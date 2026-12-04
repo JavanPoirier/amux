@@ -3259,6 +3259,9 @@
   .conn-clip-ico { flex-shrink: 0; }
   .conn-clip-body { flex: 1; min-width: 0; }
   .conn-clip-err { color: var(--red); font-size: var(--fs-xs); }
+  /* A folder path has no spaces: break it anywhere so it wraps in its column
+     instead of running under the age and Retry, or past the dialog. */
+  .conn-upload-name { overflow-wrap: anywhere; }
   .conn-clip-age { color: var(--dim); flex-shrink: 0; font-variant-numeric: tabular-nums; font-size: var(--fs-sm); }
   /* History, the search and the way to the shared dictionary: one row at every width. */
   .dict-subtabs span.dict-subtab { cursor: default; }

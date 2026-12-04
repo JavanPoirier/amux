@@ -86,6 +86,9 @@ test('an unwritable folder is refused at start, never replayed, and Clear remove
     await expect(row).toContainText('not allowed to write');
     await expect(row.getByRole('button', { name: 'Retry' })).toBeVisible();
     await expect(row.getByRole('button', { name: /Remove note\.txt/ })).toBeVisible();
+    // The folder path has no spaces; it wraps in its column rather than
+    // running under the age and Retry (seen at 1280 and 375 px, 2026-12-04).
+    expect(await row.locator('.conn-upload-name').evaluate(el => el.scrollWidth - el.clientWidth), 'the path fits its column').toBeLessThanOrEqual(1);
     await page.screenshot({ path: info.outputPath('upload-queue-row.png') });
 
     // Retry is the person's call: it runs once and is refused again.
