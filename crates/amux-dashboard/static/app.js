@@ -2333,7 +2333,7 @@ function showConnHistory(opts) {
         + '</div>'
         + '<span style="color:var(--dim);flex-shrink:0;font-variant-numeric:tabular-nums;font-size:var(--fs-sm);">' + timeStr + '</span>'
         + (_outboxIsMessage(q) && (blocked || uncertain) ? ' <button type="button" class="btn conn-op-retry" onclick="_outboxRetryNow(\'' + escJs(q.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();" title="Send again">Send again</button>' : '')
-        + (blocked ? ' <button type="button" class="conn-op-dismiss" aria-label="Dismiss failed change" onclick="_dismissQueuedOp(\'' + escJs(q.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();showConnHistory();" title="Dismiss">&#x2715;</button>' : '')
+        + (blocked ? ' <button type="button" class="conn-op-dismiss" aria-label="Dismiss failed change" onclick="_connDismissOp(\'' + escJs(q.id) + '\');" title="Dismiss">&#x2715;</button>' : '')
         + '</div>';
     }).join('');
     const draftRows = drafts.map(d =>
@@ -5812,6 +5812,14 @@ async function _dismissQueuedOp(id) {
   }
   if (!offlineQueue.length && !drafts.length) _writeError = '';
   updateConnectionStatus();
+}
+
+// The modal's ✕: redraw only after the removal has landed. Redrawing in the
+// same tick drew the row again from the old queue, so it took two presses
+// (owner, 2026-12-04).
+async function _connDismissOp(id) {
+  await _dismissQueuedOp(id);
+  if (document.getElementById('conn-hist-modal')) { document.getElementById('conn-hist-modal').remove(); showConnHistory(); }
 }
 
 async function _clearBlockedOps() {
