@@ -895,6 +895,9 @@ Counts (controls inventoried, async, writes, reads, gaps) are printed by the scr
 | index.html | Read Aloud | `_ttsSpeak` | async (writes) | no busy state (request after an await); disables itself; toast on failure; toast on success | yes | yes |
 | app.js | Talk to us  get started | `_upgradeCheckout` | async (writes) | no busy state (request after an await); no double-press guard; failure only in Recent actions; success only in Recent actions | yes | yes |
 | index.html | Upgrade | `_upgradeCheckout` | async (writes) | no busy state (request after an await); no double-press guard; failure only in Recent actions; success only in Recent actions | yes | yes |
+| index.html | files-clearupq-oitem | `_upqClearAll` | async (writes) | no busy state (request after an await); no double-press guard; failure only in Recent actions; toast on success | yes | yes |
+| app.js | Remove  | `_upqRemoveFromQueue` | async (writes) | no busy state (request after an await); no double-press guard; failure only in Recent actions; success only in Recent actions | yes | yes |
+| app.js | Retry | `_upqRetry` | async (writes) | no busy state (request after an await); no double-press guard; failure only in Recent actions; success only in Recent actions | yes | yes |
 | app.js | ${_vaultIcon(audit)}View Audit Log | `_vaultAudit` | async (reads) | no busy state (request after an await); no double-press guard; failure only in Recent actions | yes | yes |
 | app.js | Remove | `_vaultRemove` | async (writes) | no busy state (request after an await); no double-press guard; toast on failure; toast on success | yes | yes |
 | app.js | Remove | `_vaultRemove` | async (writes) | no busy state (request after an await); no double-press guard; toast on failure; toast on success | yes | yes |
@@ -1463,6 +1466,7 @@ These change the screen immediately (open a menu, switch a tab) and need no busy
 | index.html | Save | `_fileSave` | onclick |
 | index.html | button | `_filesClearOfflineCache` | onclick |
 | index.html | Teleprompter | `_filesOpenTeleprompter` | onclick |
+| index.html | files-upq-oitem | `_filesOverflowClose` | onclick |
 | index.html | More | `_filesOverflowToggle` | onclick |
 | app.js | ${esc(b)} | `_filterBranches` | onclick |
 | app.js | Find issues | `_fowChip` | onclick |
@@ -1928,7 +1932,7 @@ These change the screen immediately (open a menu, switch a tab) and need no busy
 | index.html | A | `toggleSortMenu` | onclick |
 | index.html | Upload | `triggerExploreUpload` | onclick |
 | index.html | Upload files into this folder | `triggerFilesUpload` | onclick |
-| index.html | button | `triggerFilesUpload` | onclick |
+| index.html | files-upload-oitem | `triggerFilesUpload` | onclick |
 | index.html | button | `wsApplyPreset` | onclick |
 | index.html | button | `wsApplyPreset` | onclick |
 | index.html | button | `wsApplyPreset` | onclick |

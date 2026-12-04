@@ -2254,7 +2254,7 @@ function _localWriteNotice() {
   return _localWriteError ? '<div role="alert" style="padding:var(--space-2-5) 0;color:var(--red);">'
     + esc(_localWriteError) + '. The message has not left this device. Keep the draft and retry Send.</div>' : '';
 }
-function showConnHistory() {
+function showConnHistory(opts) {
   const eps = _connEpisodes();
   const stateLabel = { live: '● Live', polling: '● Polling', offline: '● Offline', auth: '● Access required', error: '● Sync error' }[_connState] || '● —';
   const stateColor = { live: 'var(--green)', polling: 'color-mix(in srgb, var(--yellow) 93%, var(--on-solid))', offline: 'var(--red)', auth: 'var(--red)', error: 'var(--red)' }[_connState] || 'var(--dim)';
@@ -2312,7 +2312,7 @@ function showConnHistory() {
       + blips.length + ' momentary fallback' + (blips.length === 1 ? '' : 's') + ' to polling, under '
       + Math.round(_CONN_BLIP_MS / 1000) + 's each, recovered automatically. Not listed above.</div></div>'
     : '';
-  const pending = offlineQueue.length + drafts.length + _dictPendingN;
+  const pending = offlineQueue.length + drafts.length + _dictPendingN + _upqPendingRows.length;
   // Render pending outbox items inline in the connection modal so the user
   // can see what "N pending" means without opening a second modal (Ethan
   // 2026-09-14: "this should be in the 1 pending modal").
@@ -2355,10 +2355,26 @@ function showConnHistory() {
         + (_dictNoResend(c) ? '' : ' <button type="button" class="btn conn-op-retry" onclick="_dictRetry(\'' + escJs(c.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();" title="Send this recording again">Send again</button>')
         + '</div>';
     }).join('');
+    // Files queued from Files/Explore: one row each, with Retry and Remove. A
+    // failed one (read-only folder, full disk) waits here for a decision;
+    // before, nothing listed them and nothing could remove one (owner, 2026-12-04).
+    const uploadRows = _upqPendingRows.map(u => {
+      const age = Math.floor((Date.now() - (u.failed?.ts || u.ts || Date.now())) / 60000);
+      const where = (u.dir || '').replace(/\/+$/, '') + '/';
+      return '<div class="conn-clip-row conn-upload-row" data-upload-id="' + esc(u.id) + '">'
+        + '<span class="conn-clip-ico">' + (u.failed ? '🔴' : '⬆️') + '</span>'
+        + '<div class="conn-clip-body"><div class="conn-upload-name">Upload ' + esc(u.name || 'file') + ' to ' + esc(where) + '</div>'
+        + (u.failed ? '<div class="conn-clip-err">' + esc(_uploadFailureReason(u.failed.code, u.failed.error)) + ' \u2014 not retried automatically</div>' : '')
+        + '</div>'
+        + '<span class="conn-clip-age">' + (age < 1 ? 'just now' : age + 'm ago') + '</span>'
+        + ' <button type="button" class="btn conn-op-retry" onclick="document.getElementById(\'conn-hist-modal\')?.remove();_upqRetry(\'' + escJs(u.id) + '\');" title="Try this upload again now">Retry</button>'
+        + ' <button type="button" class="conn-op-dismiss" aria-label="Remove ' + esc(u.name || 'file') + ' from the upload queue" onclick="_upqRemoveFromQueue(\'' + escJs(u.id) + '\');" title="Remove from the queue (not uploaded)">&#x2715;</button>'
+        + '</div>';
+    }).join('');
     pendingHtml = '<div style="margin-top:var(--space-2-5);padding-top:var(--space-2);border-top:1px solid var(--border);">'
       + '<div style="display:flex;align-items:center;gap:var(--space-1-5);margin-bottom:var(--space-1);"><b style="font-size:var(--fs-lg);">Pending operations</b>'
       + '<span style="font-size:var(--fs-xs);color:var(--dim);">' + pending + '</span></div>'
-      + draftRows + itemRows + clipRows
+      + draftRows + itemRows + clipRows + (uploadRows ? '<div id="conn-upload-rows">' + uploadRows + '</div>' : '')
       // forceRetry, not runSyncBanner: replay skips blocked changes, and since
       // 07b42586 this modal is the only place a failed change is shown, so
       // its Retry has to re-arm them or a failed change can never be retried.
@@ -2379,6 +2395,7 @@ function showConnHistory() {
     + _pingWidgetHtml() + _swOfflineNoticeHtml() + '<div id="conn-modal-read-notice">' + _sessionReadNotice() + '</div><div id="conn-modal-write-notice">' + _localWriteNotice() + '</div>' + rows + blipHtml + pendingHtml + clearHtml + '</div>';
   document.body.appendChild(modal);
   modal.querySelector('#conn-modal-read-notice')._noticeHTML = _sessionReadNotice();
+  if (opts?.focus === 'uploads') modal.querySelector('#conn-upload-rows')?.scrollIntoView({block:'nearest'});
 }
 
 // ═══════ DEVICE NAME / CLOUD IDENTITY ═══════
@@ -4831,10 +4848,47 @@ async function _upqRemove(id) {
   await _idb.update(_UPQ_KEY, current => (current || []).filter(x => x.id !== id));
   _upqRenderBadge();
 }
-async function _upqCancel(id) {
+async function _upqCancel(id, quiet) {
   await _upqRemove(id);
   _interactionSet('int_upload_' + id, {phase:'refused', feedback:{message:'Upload cancelled'}});
-  showToast('Removed from the upload queue (NOT uploaded)');
+  if (!quiet) showToast('Removed from the upload queue (NOT uploaded)');
+}
+// A failed upload waits for a person: automatic passes skip it. Retry clears
+// the mark and runs one pass now; a refusal that still holds marks it again.
+async function _upqRetry(id) {
+  await _idb.updateUpload(id, {failed:null});
+  await _idb.update(_UPQ_KEY, current => (current || []).map(x => x.id === id ? {...x, failed:null} : x));
+  await _upqRenderBadge();
+  _upqBeacon('retry', 1);
+  return runSyncBanner(false);
+}
+async function _upqRemoveFromQueue(id) {
+  await _upqCancel(id);
+  await _upqRenderBadge();
+  _upqBeacon('remove', 1);
+  if (document.getElementById('conn-hist-modal')) { document.getElementById('conn-hist-modal').remove(); showConnHistory(); }
+}
+// Files ⋯ › Clear upload queue: every queued file, failed or not, after a confirm.
+async function _upqClearAll() {
+  const rows = await _upqList();
+  if (!rows.length) { showToast('The upload queue is empty'); return; }
+  const n = rows.length;
+  if (!await showConfirm('Remove ' + n + ' queued upload' + (n === 1 ? '' : 's') + ' from this device? '
+    + (n === 1 ? 'It has' : 'They have') + ' not been uploaded, and the copy saved here is deleted.', 'Clear queue', true)) return;
+  let removed = 0;
+  for (const row of rows) {
+    try { await _upqCancel(row.id, true); removed++; } catch (error) { _uploadStorageError('clear-failed', error); }
+  }
+  await _upqRenderBadge();
+  _upqBeacon('clear', removed, n);
+  showToast('Removed ' + removed + ' upload' + (removed === 1 ? '' : 's') + ' from the queue (NOT uploaded)');
+}
+// What the person did with the queue, so "the queue never empties" and "they
+// cleared it" read differently in /api/client-debug.
+function _upqBeacon(action, n, considered) {
+  fetch(API + '/api/client-debug', {method:'POST', _skipOutbox:true,
+    headers:_authHeaders({'Content-Type':'application/json'}), signal:AbortSignal.timeout(5000),
+    body:JSON.stringify({kind:'upload-queue', action, n, measured:true, n_considered:considered ?? n, ver:APP_VER})}).catch(() => {});
 }
 
 // Files share the reconnect checklist and replay flight with ordinary writes.
@@ -4848,9 +4902,14 @@ async function _syncOneUpload(item, onProgress) {
     const current = (await _upqList()).find(row => row.id === item.id);
     if (!current) throw new Error('Upload changed in another tab — refresh to review');
     if (current.surface === 'directory') {
-      const f = {...current, file:_storedUploadFile(current), stored:true, chunk:0};
+      const f = {...current, file:_storedUploadFile(current), stored:true, chunk:0, failed:null};
       // A finish receipt may already be durable if the page closed before removal.
       if (!f.path || !f.url) await _runUpload(f, {render:() => { if (onProgress) onProgress(f); }});
+      if (f.failed) {
+        // Permanent: mark the row so automatic passes leave it for a person.
+        await _idb.updateUpload(item.id, {failed:f.failed});
+        throw Object.assign(new Error(_uploadFailureReason(f.failed.code, f.error)), {permanent:true});
+      }
       if (!f.path || !f.url) throw new Error(f.error || 'Server has not confirmed this file');
     } else {
       // A row queued before the IDB chunk store (kept under upload_queue, the
@@ -4865,6 +4924,10 @@ async function _syncOneUpload(item, onProgress) {
         file:new File([blob], current.name || 'upload.bin', {type:current.mime || blob.type || ''}),
         noLocalCopy:true, chunk:0};
       await _runUpload(f, {render:() => { if (onProgress) onProgress(f); }});
+      if (f.failed) {
+        await _idb.update(_UPQ_KEY, rows => (rows || []).map(x => x.id === item.id ? {...x, failed:f.failed} : x));
+        throw Object.assign(new Error(_uploadFailureReason(f.failed.code, f.error)), {permanent:true});
+      }
       if (!f.path || !f.url) throw new Error(f.error || 'Server has not confirmed this file');
     }
     await _upqRemove(item.id);
@@ -4897,7 +4960,10 @@ async function _pendingSummary() {
   // try says so, with its error, rather than reading "sending" (owner, 2026-10-31).
   const sending = clips.filter(x => x.state === 'sending' && !_dictSendingStale(x));
   const waiting = clips.filter(x => !held.includes(x) && !sending.includes(x));
-  return { files: files.length, clips: clips.length, total: files.length + clips.length, bytes,
+  const filesFailed = files.filter(x => x.failed).length;
+  // Metadata only, for the Pending operations rows (showConnHistory is sync).
+  _upqPendingRows = files.map(({file, blob, bytes, ...rest}) => rest);
+  return { files: files.length, filesFailed, clips: clips.length, total: files.length + clips.length, bytes,
     clipsHeld: held.length, clipsSending: sending.length, clipsWaiting: waiting.length,
     clipError: ((waiting[0] || held[0] || {}).error || ''),
     clipSession: (held[0] || clips[0] || {}).session || '' };
@@ -4916,34 +4982,89 @@ function _fmtPendingBytes(b) {
                           : Math.max(1, Math.round(b / 1024)) + ' KB';
 }
 
-// A pending upload must never be indistinguishable from a lost one.
+// A pending upload must never be indistinguishable from a lost one, and a
+// failed one never reads "sending" (owner, 2026-12-04).
+let _upqPendingRows = [];
 async function _upqRenderBadge() {
   const p = await _pendingSummary();
+  const waitingFiles = p.files - p.filesFailed;
   document.querySelectorAll('.upq-badge').forEach(el => {
-    if (!p.total) { el.style.display = 'none'; el.textContent = ''; return; }
+    if (!p.total) { el.style.display = 'none'; el.textContent = ''; el.onclick = null; return; }
     // Name BOTH kinds when both are present. "3 queued uploads" while one of
     // them is a voice note is the partial-count problem with extra confidence.
     const parts = [];
-    if (p.files) parts.push(p.files + ' upload' + (p.files === 1 ? '' : 's'));
+    if (waitingFiles) parts.push(waitingFiles + ' upload' + (waitingFiles === 1 ? '' : 's'));
     if (p.clips) parts.push(p.clips + ' recording' + (p.clips === 1 ? '' : 's'));
+    const failedText = p.filesFailed ? p.filesFailed + ' upload' + (p.filesFailed === 1 ? '' : 's') + ' failed' : '';
     el.style.display = '';
-    el.textContent = parts.join(' + ') + ' queued (' + _fmtPendingBytes(p.bytes) + ')'
+    el.textContent = (parts.length ? parts.join(' + ') + ' queued (' + _fmtPendingBytes(p.bytes) + ')'
       + (!online ? ' \u2014 waiting for connection'
         : p.clipsHeld ? ' \u2014 ' + p.clipsHeld + ' not sent, open to retry'
         : p.clips && !p.clipsSending ? ' \u2014 retrying soon' + (p.clipError ? ' (' + p.clipError.slice(0, 60) + ')' : '')
-        : ' \u2014 sending\u2026');
-    // Recordings are handled in the Dictation tab; say so and go there.
-    el.classList.toggle('upq-badge-link', !!p.clips);
-    el.title = p.clips ? 'Open the Dictation tab, where each recording can be played, retried or deleted' : '';
-    el.onclick = p.clips ? () => _upqOpenRecordings(p.clipSession) : null;
-    if (p.clips) { el.setAttribute('role', 'button'); el.tabIndex = 0; el.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); _upqOpenRecordings(p.clipSession); } }; }
-    else { el.removeAttribute('role'); el.removeAttribute('tabindex'); el.onkeydown = null; }
+        : waitingFiles || p.clipsSending ? ' \u2014 sending\u2026' : '') : '')
+      + (parts.length && failedText ? ' \u00b7 ' : '') + failedText;
+    el.classList.toggle('upq-badge-failed', !!p.filesFailed);
+    // Files open the upload queue (each with Retry and Remove); recordings
+    // alone are handled in the Dictation tab, so a clips-only badge goes there.
+    const open = p.files ? () => showConnHistory({focus:'uploads'}) : () => _upqOpenRecordings(p.clipSession);
+    el.classList.add('upq-badge-link');
+    el.title = p.files ? 'Open the upload queue: retry or remove each file'
+      : 'Open the Dictation tab, where each recording can be played, retried or deleted';
+    el.onclick = open;
+    el.setAttribute('role', 'button'); el.tabIndex = 0;
+    el.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } };
   });
+  const item = document.getElementById('files-clearupq-oitem');
+  if (item) {
+    item.style.display = p.files ? '' : 'none';
+    const lbl = document.getElementById('files-clearupq-label');
+    if (lbl) lbl.textContent = 'Clear upload queue (' + p.files + ')';
+  }
+  const qitem = document.getElementById('files-upq-oitem');
+  if (qitem) {
+    qitem.style.display = p.files ? '' : 'none';
+    const lbl = document.getElementById('files-upq-label');
+    if (lbl) lbl.textContent = 'Upload queue (' + (!p.filesFailed ? p.files
+      : p.filesFailed === p.files ? p.filesFailed + ' failed' : p.files + ', ' + p.filesFailed + ' failed') + ')';
+  }
 }
 
+// Folders `/api/ls` said this server cannot write (`writable:false`), keyed by
+// the path the view asked for and the one the server resolved. Upload into one
+// is refused here, before the bytes are copied to this device or sent: a file
+// dropped into `/` on macOS used to upload fully, fail at assembly and replay
+// forever (owner, 2026-12-04). The server's start preflight is the backstop.
+const _dirWritable = new Map();
+function _noteDirWritable(path, data) {
+  if (!data || typeof data.writable !== 'boolean') return;
+  _dirWritable.set(path, data.writable);
+  if (data.path) _dirWritable.set(data.path, data.writable);
+  if (path === (typeof _filesPath !== 'undefined' ? _filesPath : null)) _filesUploadControls(path);
+}
+const _UNWRITABLE_TIP = 'amux cannot write in this folder, so files cannot be uploaded here';
+function _filesUploadControls(path) {
+  const off = _dirWritable.get(path) === false;
+  for (const id of ['files-upload-btn', 'files-upload-oitem']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (!('titleOn' in el.dataset)) el.dataset.titleOn = el.getAttribute('title') || '';
+    el.disabled = off;
+    // Each control keeps its own title while enabled (specs and screen readers
+    // find the toolbar button by it); the reason replaces it only while off.
+    if (off) el.title = _UNWRITABLE_TIP;
+    else if (el.dataset.titleOn) el.title = el.dataset.titleOn;
+    else el.removeAttribute('title');
+  }
+}
 // One entry point for BOTH surfaces, so audio and file uploads cannot drift.
 async function _uploadOrQueue(files, dir, kind) {
   let queued = 0, failed = 0;
+  if (_dirWritable.get(dir) === false) {
+    const n = Array.from(files || []).length;
+    showToast('Not uploaded: ' + _UNWRITABLE_TIP + ' (' + dir + ')');
+    _upqBeacon('refused_unwritable', n);
+    return {uploaded:0, queued:0, failed:n};
+  }
   for (const file of Array.from(files || [])) {
     try { await _upqAdd(file, dir, kind); queued++; }
     catch (error) { failed++; showToast('File not saved locally — keep the original and retry'); }
@@ -5343,7 +5464,9 @@ async function _runSyncBanner(quiet = false, token = null) {
   });
   let skipped = 0;
   _syncSetPhase('read_upload_list');
-  const uploads = await _upqListBounded();
+  // A row marked failed (a refusal no retry fixes) waits for a person: its
+  // Retry clears the mark. Replaying it here looped forever (owner, 2026-12-04).
+  const uploads = (await _upqListBounded()).filter(row => !row.failed);
   _uploadSyncPending = uploads.length > 0;
   // Dictation clips ride the same pass as messages and uploads (owner,
   // 2026-11-17): one checklist, one pending count, one retry loop. An automatic
@@ -5568,7 +5691,7 @@ async function _runSyncBanner(quiet = false, token = null) {
     try { await _syncOneUpload(item.file, progress); item.status = 'done'; item.progress = ''; }
     catch (error) {
       item.status = 'failed'; item.label += ' — ' + String(error.message || error);
-      _uploadStorageError('sync-unconfirmed', error);
+      if (!error.permanent) _uploadStorageError('sync-unconfirmed', error);
     }
     // A repaint queued by the last progress tick must not land AFTER the pass
     // writes its final title ("7 synced"): on iOS Safari it did, and the
@@ -5601,7 +5724,7 @@ async function _runSyncBanner(quiet = false, token = null) {
     }
   }
   if (clips.length) await _dictPendingBadge();
-  _uploadSyncPending = (await _upqListBounded()).length > 0;
+  _uploadSyncPending = (await _upqListBounded()).some(row => !row.failed);
   if (uploads.length) {
     _upqRenderBadge();
     if (typeof loadFiles === 'function' && typeof _filesPath !== 'undefined') loadFiles(_filesPath);
@@ -5972,7 +6095,7 @@ async function clearQueue() {
 }
 async function forceRetry() {
   closeQueueModal();
-  if (!offlineQueue.length && !drafts.length && !_dictPendingN) return;
+  if (!offlineQueue.length && !drafts.length && !_dictPendingN && !_upqPendingRows.length) return;
   const rearmed = offlineQueue.filter(q => q.state === 'blocked').length;
   if (rearmed) {
     // A failed change re-armed by the owner: visible in /api/client-debug so a
@@ -26975,8 +27098,10 @@ async function _uploadRequest(f, phase, url, options) {
       const data = await response.json().catch(() => ({}));
       if (!response.ok || data.error) {
         const status = response.status;
+        const code = _uploadPermanentCode(status, data);
         throw Object.assign(new Error(data.error || ('Upload request failed (HTTP ' + status + ')')),
-          {status, retryable:[408,425,429,500,502,503,504].includes(status) || (status === 404 && phase !== 'start')});
+          {status, code, permanent:!!code,
+           retryable:!code && ([408,425,429,500,502,503,504].includes(status) || (status === 404 && phase !== 'start'))});
       }
       return data;
     })()]);
@@ -26985,6 +27110,28 @@ async function _uploadRequest(f, phase, url, options) {
     controller.signal.removeEventListener('abort', onAbort);
     if (f.aborter === controller) f.aborter = null;
   }
+}
+// Failures no retry can fix: the destination is read-only, not ours to write,
+// full, gone, or refused by policy. The server names them in `code`; a server
+// from before the codes answered the first three with a bare 500 carrying the
+// OS message, and every 500 was retried, so a file dropped into `/` on macOS
+// was replayed by every sync pass forever (owner, 2026-12-04). The OS-message
+// fallback keeps that row from looping against such a server.
+const _UPLOAD_PERMANENT_CODES = ['read_only', 'permission_denied', 'no_space', 'not_a_directory', 'refused'];
+function _uploadPermanentCode(status, data) {
+  if (data && _UPLOAD_PERMANENT_CODES.includes(data.code)) return data.code;
+  const os = /\(os error (\d+)\)/.exec((data && data.error) || '');
+  const byErrno = os && {30:'read_only', 13:'permission_denied', 1:'permission_denied', 28:'no_space'}[os[1]];
+  if (byErrno) return byErrno;
+  if (status === 403) return 'refused';
+  return '';
+}
+function _uploadFailureReason(code, fallback) {
+  return {read_only:'the folder is on a read-only disk',
+    permission_denied:'amux is not allowed to write in that folder',
+    no_space:'the disk is full',
+    not_a_directory:'the folder no longer exists',
+    refused:'amux does not allow uploads into that folder'}[code] || fallback || 'Upload failed';
 }
 async function _runUpload(f, sink) {
   if (f.inflight || f.cancelled) return;
@@ -27011,7 +27158,10 @@ async function _runUpload(f, sink) {
         f.uploadChunks = Math.ceil(file.size / chunkSize) || 1;
         const start = f.uploadId ? {id:f.uploadId} : await _uploadRequest(f, 'start', API + '/api/upload/start', {
           method:'POST', headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({name:file.name, size:file.size, chunks:f.uploadChunks})});
+          // A directory upload names its folder so start refuses an unwritable
+          // one before any byte is sent (the server ignores `dir` otherwise).
+          body:JSON.stringify({name:file.name, size:file.size, chunks:f.uploadChunks,
+            ...(f.surface === 'directory' ? {dir:f.dir} : {})})});
         if (typeof start.id !== 'string' || !start.id) throw new Error('Server did not return an upload ID');
         f.uploadId = start.id;
         await _persistAttachment(f);
@@ -27085,7 +27235,13 @@ async function _runUpload(f, sink) {
     if (!f.cancelled) {
       workflow.send({type:'FAIL'});
       f.error = error.message || 'Upload failed'; f.status = '';
-      showToast('Upload failed: ' + f.error + ' — use Retry on the chip');
+      f.failed = error.permanent ? {code:error.code, error:f.error, status:error.status || 0, ts:Date.now()} : null;
+      if (f.surface !== 'directory') showToast('Upload failed: ' + f.error + ' — use Retry on the chip');
+      // Files and Explore have no chip: name the file, say why, and where the
+      // queue is. A permanent failure waits there; anything else retries.
+      else showToast('Could not upload ' + (f.name || 'the file') + ': '
+        + (f.failed ? _uploadFailureReason(f.failed.code, f.error) + '. Retry or remove it in \u22EF \u203A Upload queue'
+                    : f.error + '. It will retry automatically (\u22EF \u203A Upload queue)'));
     }
   } finally {
     if (f.cancelled) workflow.send({type:'CANCEL'});
@@ -39627,8 +39783,10 @@ async function loadFiles(path) {
   // Show the saved copy at once, refresh it from the server, and give the
   // server a bounded wait.
   let fresh = false;
+  _filesUploadControls(path);
   _idb.getFile(path).then(cached => {
     if (!current() || fresh || !cached || cached.type !== 'dir') return;
+    _noteDirWritable(path, cached.data);
     _renderFilesEntries(body, path, cached.data, cached.ts);
   }).catch(() => {});
   try {
@@ -39638,6 +39796,7 @@ async function loadFiles(path) {
     if (!current()) return;
     fresh = true;
     if (data.error) { body.innerHTML = '<div style="padding:var(--space-4);color:var(--dim)">' + esc(data.error) + '</div>'; return; }
+    _noteDirWritable(path, data);
     _renderFilesEntries(body, path, data, false);
     _idb.setFile(path, { type: 'dir', data });
     _autoCacheDirFiles(path, data.entries);   // background: cache small text files (.md, …) for offline
@@ -40094,7 +40253,8 @@ function _renderFilesEntries(body, path, data, cacheTs) {
   }
 
   // Drag-and-drop upload
-  body.ondragover = e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
+  // An unwritable folder shows the no-drop cursor; a drop there is refused in _uploadOrQueue.
+  body.ondragover = e => { e.preventDefault(); if (_dirWritable.get(path) === false) { e.dataTransfer.dropEffect = 'none'; return; } e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
   body.ondragleave = () => body.classList.remove('files-drop-active');
   body.ondrop = e => { e.preventDefault(); body.classList.remove('files-drop-active'); if (e.dataTransfer.files.length) handleFilesUpload(e.dataTransfer.files); };
   _feMarkDownloaded();   // async: flag rows whose file is downloaded on this device
@@ -43573,6 +43733,7 @@ async function _mdaiDoConnect(sourceAbs, targetRel) {
 
 
 function triggerFilesUpload() {
+  if (_dirWritable.get(_filesPath) === false) { showToast(_UNWRITABLE_TIP); return; }
   const inp = document.getElementById('files-upload-input');
   inp.value = '';
   inp.click();
@@ -44295,6 +44456,7 @@ async function loadExplore(path) {
     const r = await fetch(API + '/api/ls?path=' + encodeURIComponent(path) + (_exploreShowHidden ? '&hidden=1' : ''));
     const data = await r.json();
     if (data.error) { body.innerHTML = `<div style="padding:var(--space-4);color:var(--dim)">${esc(data.error)}</div>`; return; }
+    _noteDirWritable(path, data);
     _idb.setFile(path, { type: 'dir', data });
     _renderExploreEntries(body, path, data, false);
   } catch(e) {
@@ -44309,7 +44471,8 @@ async function loadExplore(path) {
 function _renderExploreEntries(body, path, data, cacheTs) {
   _exploreLastData = { path, data, cacheTs };  // cache for search re-filter
   body.innerHTML = '';
-  body.ondragover = e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
+  // An unwritable folder shows the no-drop cursor; a drop there is refused in _uploadOrQueue.
+  body.ondragover = e => { e.preventDefault(); if (_dirWritable.get(path) === false) { e.dataTransfer.dropEffect = 'none'; return; } e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
   body.ondragleave = () => body.classList.remove('files-drop-active');
   body.ondrop = e => { e.preventDefault(); body.classList.remove('files-drop-active'); if (e.dataTransfer.files.length) handleExploreUpload(e.dataTransfer.files); };
   if (cacheTs) {
