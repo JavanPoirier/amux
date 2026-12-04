@@ -1643,6 +1643,17 @@
     line-height: 1; flex-shrink: 0; transition: background 0.12s, color 0.12s;
     display: flex; align-items: center; gap: var(--space-1); white-space: nowrap;
   }
+  /* "Save for offline" progress: sits in the toolbar's one row while a save runs. */
+  .files-offline-progress {
+    display: flex; align-items: center; gap: var(--space-1); flex-shrink: 1; min-width: 0;
+    font-size: var(--fs-xs); color: var(--dim); white-space: nowrap;
+  }
+  .files-offline-progress-text { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .files-offline-cancel { font-size: var(--fs-xs); }
+  .files-offline-confirm { font-size: var(--fs-md); line-height: 1.5; }
+  .files-offline-choice { display: flex; gap: var(--space-2); align-items: baseline; margin: var(--space-1) 0; cursor: pointer; }
+  .files-offline-note { color: var(--dim); margin-top: var(--space-2); }
+  .files-offline-warn { color: var(--orange); margin-top: var(--space-2); font-weight: 600; }
   .fe-tb-btn:hover { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
   .fe-tb-btn.active { background: var(--accent); color: var(--on-solid); border-color: var(--accent); }
   /* The labeled action row (Home / New Folder / New File / New .mdai / Upload /
