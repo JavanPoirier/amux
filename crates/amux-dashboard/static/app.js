@@ -43649,6 +43649,23 @@ const _SKIP_CACHE_ROOTS = new Set(['/System','/Library','/private','/usr','/bin'
 const _OFFLINE_FILE_MAX = 200000;   // per-file cap for "Save for offline" (bigger files are skipped, and counted)
 const _OFFLINE_SCAN_MAX_DIRS = 400; // the listing-only pre-scan stops here and says the estimate is partial
 const _OFFLINE_SCAN_MAX_MS = 20000; // ...or after this long
+// One folder or file that never answers must not hold the scan or the save.
+// Measured 2026-12-05: on this Mac readdir("/home"), the autofs mount point,
+// hung for over 40 s, and the confirm never appeared.
+const _OFFLINE_LS_TIMEOUT_MS = 8000;
+const _OFFLINE_FILE_TIMEOUT_MS = 20000;
+// fetch() bounded by the run's own signal and a timeout. A timeout rejects
+// with timedOut set, so callers can count it apart from a Cancel.
+async function _offlineFetch(url, signal, ms) {
+  const c = new AbortController();
+  const onAbort = () => c.abort();
+  signal.addEventListener('abort', onAbort, { once: true });
+  let timedOut = false;
+  const t = setTimeout(() => { timedOut = true; c.abort(); }, ms);
+  try { return await fetch(url, { signal: c.signal }); }
+  catch (e) { if (timedOut) e.timedOut = true; throw e; }
+  finally { clearTimeout(t); signal.removeEventListener('abort', onAbort); }
+}
 // One rule decides what the walker saves; the pre-scan estimate uses the same
 // one, so the confirm's numbers are the walk's numbers. Returns 'save',
 // 'large' (eligible type, over the per-file cap) or '' (not a cacheable type).
@@ -43670,9 +43687,17 @@ function _offlineEstBytes(entry) {
 }
 function _offlineJoin(path, name) { return path.replace(/\/$/, '') + '/' + name; }
 // Which subfolders the walk descends into. Shared by the pre-scan and the walk.
-function _offlineDescend(path, entry) {
+// `siblings` is the listing the entry came from: a macOS root (it has System
+// and Users) also skips /home and /net, which are autofs mount points there.
+function _offlineDescend(path, entry, siblings) {
   if (_SKIP_CACHE_DIRS.has(entry.name)) return false;
-  return !(path === '/' && _SKIP_CACHE_ROOTS.has('/' + entry.name));
+  if (path !== '/') return true;
+  if (_SKIP_CACHE_ROOTS.has('/' + entry.name)) return false;
+  if (entry.name === 'home' || entry.name === 'net') {
+    const names = new Set((siblings || []).map(e => e.name));
+    if (names.has('System') && names.has('Users')) return false;
+  }
+  return true;
 }
 function _offlineIsBroadRoot(path) {
   const p = (path || '/').replace(/\/+$/, '') || '/';
@@ -43709,7 +43734,7 @@ function _offlineSaveOnNavigate(path) {
 // Listing-only pre-scan: no file bodies. Counts what the walk would save at
 // depth 0 (this folder) and at full depth, in one pass.
 async function _offlineScan(rootPath, maxDepth, signal) {
-  const est = { here: { files: 0, bytes: 0, large: 0 }, all: { files: 0, bytes: 0, large: 0 }, dirs: 0, partial: false };
+  const est = { here: { files: 0, bytes: 0, large: 0 }, all: { files: 0, bytes: 0, large: 0 }, dirs: 0, partial: false, slow: 0 };
   const queue = [[rootPath, 0]];
   const deadline = Date.now() + _OFFLINE_SCAN_MAX_MS;
   let active = 0;
@@ -43724,16 +43749,16 @@ async function _offlineScan(rootPath, maxDepth, signal) {
       active++;
       let data = null;
       try {
-        const r = await fetch(API + '/api/ls?path=' + encodeURIComponent(path), { signal });
+        const r = await _offlineFetch(API + '/api/ls?path=' + encodeURIComponent(path), signal, _OFFLINE_LS_TIMEOUT_MS);
         if (r.ok) data = await r.json();
-      } catch (e) { /* unreadable folder: not counted */ }
+      } catch (e) { if (e && e.timedOut) { est.slow++; est.partial = true; } }
       active--;
       if (!data || data.error || signal.aborted) continue;
       est.dirs++;
       if (_offlineRun) { _offlineRun.dirs = est.dirs; _offlineProgressRender(); }
       for (const entry of (data.entries || [])) {
         if (entry.type === 'dir') {
-          if (depth < maxDepth && _offlineDescend(path, entry)) queue.push([_offlineJoin(path, entry.name), depth + 1]);
+          if (depth < maxDepth && _offlineDescend(path, entry, data.entries)) queue.push([_offlineJoin(path, entry.name), depth + 1]);
           continue;
         }
         const kind = _offlineEligible(entry);
@@ -43761,6 +43786,20 @@ async function cacheFilesDir(rootPath, maxDepth = 2) {
   _offlineRun.phase = 'confirm';
   _offlineProgressRender();
 
+  // Nothing eligible: say so, and offer no Save (amux-file-ux, 2026-12-05:
+  // /usr/share/man offered "Save ~0 files (~0 B)").
+  if (!est.all.files) {
+    _offlineRun = null; _offlineProgressRender();
+    const why = [];
+    if (est.all.large) why.push(est.all.large + ' file' + (est.all.large === 1 ? ' is' : 's are') + ' over ' + _fmtBytes(_OFFLINE_FILE_MAX) + '.');
+    if (est.slow) why.push(est.slow + ' folder' + (est.slow === 1 ? '' : 's') + ' did not answer within ' + (_OFFLINE_LS_TIMEOUT_MS / 1000) + ' s.');
+    try { amuxTrack('files_offline_save', { measured: true, verdict: 'nothing_eligible', n_considered: est.dirs, skipped_large: est.all.large, slow_dirs: est.slow, partial: est.partial }); } catch (e) { console.warn('[offline] nothing-eligible beacon failed', e); }
+    await showAlert('Nothing to save for offline in ' + rootPath + '. Only text and image files up to '
+      + _fmtBytes(_OFFLINE_FILE_MAX) + ' are saved' + (est.dirs ? ', and ' + est.dirs + ' folder' + (est.dirs === 1 ? ' has' : 's have') + ' none' : '') + '.'
+      + (why.length ? ' ' + why.join(' ') : ''));
+    return;
+  }
+
   const budget = _offlineMB * 1048576;
   const approx = est.partial ? 'at least ' : '~';
   const line = (e) => approx + e.files + ' file' + (e.files === 1 ? '' : 's') + ' (' + approx + _fmtBytes(e.bytes) + ')';
@@ -43768,7 +43807,8 @@ async function cacheFilesDir(rootPath, maxDepth = 2) {
   const warn = [];
   if (_offlineIsBroadRoot(rootPath)) warn.push('This is ' + (rootPath === '/' ? 'the whole disk' : 'your home folder') + '. System folders are skipped, but it can still be a lot.');
   if (over) warn.push('That is more than your limit, so saving will stop at ' + _offlineMB + ' MB.');
-  if (est.partial) warn.push('Only ' + est.dirs + ' folders were checked before the scan stopped, so there may be more.');
+  if (est.slow) warn.push(est.slow + ' folder' + (est.slow === 1 ? '' : 's') + ' did not answer within ' + (_OFFLINE_LS_TIMEOUT_MS / 1000) + ' s and ' + (est.slow === 1 ? 'was' : 'were') + ' skipped.');
+  else if (est.partial) warn.push('Only ' + est.dirs + ' folders were checked before the scan stopped, so there may be more.');
   const radio = (val, label, checked) => '<label class="files-offline-choice">'
     + '<input type="radio" name="offline-depth" value="' + val + '"' + (checked ? ' checked' : '') + '> <span>' + esc(label) + '</span></label>';
   const body = '<div class="files-offline-confirm">'
@@ -43783,7 +43823,7 @@ async function cacheFilesDir(rootPath, maxDepth = 2) {
   const choice = (document.querySelector('input[name="offline-depth"]:checked') || {}).value || 'all';
   if (!ok || ctrl.signal.aborted) {
     _offlineRun = null; _offlineProgressRender();
-    try { amuxTrack('files_offline_save', { measured: true, verdict: 'declined', n_considered: est.all.files, est_bytes: est.all.bytes, partial: est.partial }); } catch (e) { console.warn('[offline] declined beacon failed', e); }
+    try { amuxTrack('files_offline_save', { measured: true, verdict: 'declined', n_considered: est.all.files, est_bytes: est.all.bytes, partial: est.partial, slow_dirs: est.slow }); } catch (e) { console.warn('[offline] declined beacon failed', e); }
     return;
   }
   const depthLimit = choice === 'here' ? 0 : maxDepth;
@@ -43796,16 +43836,18 @@ async function cacheFilesDir(rootPath, maxDepth = 2) {
 
 async function _offlineWalk(rootPath, maxDepth, budget, signal, est) {
   const run = _offlineRun;
-  const res = { saved: 0, bytes: 0, large: 0, failed: 0, dirs: 0, stop: 'done' };
+  // bytes counts everything stored (it is what the limit bounds); fileBytes only
+  // the saved files, which is what the person is told was saved.
+  const res = { saved: 0, bytes: 0, fileBytes: 0, large: 0, failed: 0, dirs: 0, slowDirs: 0, stop: 'done' };
   const stopAtLimit = (b) => { if (res.bytes + b > budget) { res.stop = 'limit'; return true; } return false; };
   async function walkDir(path, depth) {
     if (signal.aborted || res.stop !== 'done') return;
     let data;
     try {
-      const r = await fetch(API + '/api/ls?path=' + encodeURIComponent(path), { signal });
+      const r = await _offlineFetch(API + '/api/ls?path=' + encodeURIComponent(path), signal, _OFFLINE_LS_TIMEOUT_MS);
       if (!r.ok) return;
       data = await r.json();
-    } catch (e) { return; }
+    } catch (e) { if (e && e.timedOut) res.slowDirs++; return; }
     if (!data || data.error || signal.aborted) return;
     const listing = { type: 'dir', data };
     const lb = _idbEntryBytes(listing);
@@ -43816,7 +43858,7 @@ async function _offlineWalk(rootPath, maxDepth, budget, signal, est) {
       if (signal.aborted || res.stop !== 'done') return;
       const entryPath = _offlineJoin(path, entry.name);
       if (entry.type === 'dir') {
-        if (depth < maxDepth && _offlineDescend(path, entry)) await walkDir(entryPath, depth + 1);
+        if (depth < maxDepth && _offlineDescend(path, entry, data.entries)) await walkDir(entryPath, depth + 1);
         continue;
       }
       const kind = _offlineEligible(entry);
@@ -43824,15 +43866,15 @@ async function _offlineWalk(rootPath, maxDepth, budget, signal, est) {
       if (kind === 'large') { res.large++; continue; }
       if (stopAtLimit(_offlineEstBytes(entry))) return;
       try {
-        const fr = await fetch(API + '/api/file?path=' + encodeURIComponent(entryPath), { signal });
+        const fr = await _offlineFetch(API + '/api/file?path=' + encodeURIComponent(entryPath), signal, _OFFLINE_FILE_TIMEOUT_MS);
         const fd = fr.ok ? await fr.json() : null;
         if (!fd || fd.error) { res.failed++; continue; }
         const row = { type: 'file', data: fd };
         const b = _idbEntryBytes(row);
         if (stopAtLimit(b)) return;
         await _idb.setFile(entryPath, row);
-        res.saved++; res.bytes += b;
-        if (run) { run.done = res.saved; run.bytes = res.bytes; _offlineProgressRender(); }
+        res.saved++; res.bytes += b; res.fileBytes += b;
+        if (run) { run.done = res.saved; run.bytes = res.fileBytes; _offlineProgressRender(); }
       } catch (e) { if (signal.aborted) return; res.failed++; }
     }
   }
@@ -43845,9 +43887,11 @@ async function _offlineWalk(rootPath, maxDepth, budget, signal, est) {
   _offlineRun = null;
   _offlineProgressRender();
   try { _offlineInfoRefresh(); } catch (e) { console.warn('[offline] storage info refresh failed', e); }
-  const parts = ['Saved ' + res.saved + ' file' + (res.saved === 1 ? '' : 's') + ' (' + _fmtBytes(res.bytes) + ')'];
+  const parts = ['Saved ' + res.saved + ' file' + (res.saved === 1 ? '' : 's') + ' (' + _fmtBytes(res.fileBytes) + ')'
+    + (res.dirs ? ' and ' + res.dirs + ' folder listing' + (res.dirs === 1 ? '' : 's') : '')];
   if (res.large) parts.push('skipped ' + res.large + ' too large');
   if (res.failed) parts.push(res.failed + ' could not be read');
+  if (res.slowDirs) parts.push(res.slowDirs + ' folder' + (res.slowDirs === 1 ? '' : 's') + ' did not answer');
   if (evicted) parts.push('removed ' + evicted + ' older');
   if (res.stop === 'limit') parts.push('stopped at the ' + _offlineMB + ' MB limit');
   else if (res.stop === 'cancelled') parts.push('cancelled');
@@ -43856,8 +43900,8 @@ async function _offlineWalk(rootPath, maxDepth, budget, signal, est) {
   try {
     amuxTrack('files_offline_save', {
       measured: true, verdict: res.stop, n_considered: est.files, est_bytes: est.bytes,
-      saved: res.saved, saved_bytes: res.bytes, dirs: res.dirs, skipped_large: res.large,
-      failed: res.failed, evicted, budget_mb: _offlineMB, depth: maxDepth,
+      saved: res.saved, saved_bytes: res.fileBytes, stored_bytes: res.bytes, dirs: res.dirs, skipped_large: res.large,
+      failed: res.failed, slow_dirs: res.slowDirs, evicted, budget_mb: _offlineMB, depth: maxDepth,
     });
   } catch (e) { console.warn('[offline] save beacon failed', e); }
   return res;
