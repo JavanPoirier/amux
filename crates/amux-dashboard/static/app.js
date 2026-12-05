@@ -39633,6 +39633,7 @@ async function loadFiles(path) {
   const body = document.getElementById('files-body');
   body.innerHTML = '<div style="padding:var(--space-4);color:var(--dim)">Loading...</div>';
   _filesPath = path;
+  _offlineSaveOnNavigate(path);
   _filesRecentAdd(path, 'dir');
   // Update URL hash so path is shareable / bookmarkable (hash works in PWA mode).
   // A file open over the listing keeps the address: the listing behind a
@@ -43677,54 +43678,269 @@ async function _offlineMBSet(n) {
   showToast('Offline limit ' + n + ' MB' + (res.removed ? ' — evicted ' + res.removed + ' file(s)' : ''));
 }
 const _SKIP_CACHE_DIRS = new Set(['.git','node_modules','__pycache__','.next','.nuxt','dist','build','.venv','venv','.tox','.mypy_cache','target','vendor']);
+// macOS system roots. Saving from "/" used to walk into all of them with one
+// sequential fetch per file (amux-file-ux, 2026-12-04). They are skipped only
+// as children of "/": a person who opens /usr and saves it chose it.
+const _SKIP_CACHE_ROOTS = new Set(['/System','/Library','/private','/usr','/bin','/sbin','/Volumes','/dev','/cores','/etc','/var','/tmp','/opt']);
+const _OFFLINE_FILE_MAX = 200000;   // per-file cap for "Save for offline" (bigger files are skipped, and counted)
+const _OFFLINE_SCAN_MAX_DIRS = 400; // the listing-only pre-scan stops here and says the estimate is partial
+const _OFFLINE_SCAN_MAX_MS = 20000; // ...or after this long
+// One folder or file that never answers must not hold the scan or the save.
+// Measured 2026-12-05: on this Mac readdir("/home"), the autofs mount point,
+// hung for over 40 s, and the confirm never appeared.
+const _OFFLINE_LS_TIMEOUT_MS = 8000;
+const _OFFLINE_FILE_TIMEOUT_MS = 20000;
+// fetch() bounded by the run's own signal and a timeout. A timeout rejects
+// with timedOut set, so callers can count it apart from a Cancel.
+async function _offlineFetch(url, signal, ms) {
+  const c = new AbortController();
+  const onAbort = () => c.abort();
+  signal.addEventListener('abort', onAbort, { once: true });
+  let timedOut = false;
+  const t = setTimeout(() => { timedOut = true; c.abort(); }, ms);
+  try { return await fetch(url, { signal: c.signal }); }
+  catch (e) { if (timedOut) e.timedOut = true; throw e; }
+  finally { clearTimeout(t); signal.removeEventListener('abort', onAbort); }
+}
+// One rule decides what the walker saves; the pre-scan estimate uses the same
+// one, so the confirm's numbers are the walk's numbers. Returns 'save',
+// 'large' (eligible type, over the per-file cap) or '' (not a cacheable type).
+function _offlineEligible(entry) {
+  const dot = entry.name.lastIndexOf('.');
+  const ext = dot >= 0 ? entry.name.slice(dot).toLowerCase() : '';
+  const size = entry.size || 0;
+  const isImg = _CACHEABLE_IMG_EXTS.has(ext);
+  const isText = _CACHEABLE_TEXT_EXTS.has(ext) || (!ext && size < 50000);
+  if (!isText && !isImg) return '';
+  return size > _OFFLINE_FILE_MAX ? 'large' : 'save';
+}
+// Approximate stored bytes for a file before it is fetched: images are kept
+// as base64 data URLs (4/3 of the file), text as itself.
+function _offlineEstBytes(entry) {
+  const dot = entry.name.lastIndexOf('.');
+  const ext = dot >= 0 ? entry.name.slice(dot).toLowerCase() : '';
+  return Math.ceil((entry.size || 0) * (_CACHEABLE_IMG_EXTS.has(ext) ? 4 / 3 : 1));
+}
+function _offlineJoin(path, name) { return path.replace(/\/$/, '') + '/' + name; }
+// Which subfolders the walk descends into. Shared by the pre-scan and the walk.
+// `siblings` is the listing the entry came from: a macOS root (it has System
+// and Users) also skips /home and /net, which are autofs mount points there.
+function _offlineDescend(path, entry, siblings) {
+  if (_SKIP_CACHE_DIRS.has(entry.name)) return false;
+  if (path !== '/') return true;
+  if (_SKIP_CACHE_ROOTS.has('/' + entry.name)) return false;
+  if (entry.name === 'home' || entry.name === 'net') {
+    const names = new Set((siblings || []).map(e => e.name));
+    if (names.has('System') && names.has('Users')) return false;
+  }
+  return true;
+}
+function _offlineIsBroadRoot(path) {
+  const p = (path || '/').replace(/\/+$/, '') || '/';
+  return p === '/' || p === (_filesCwd || '').replace(/\/+$/, '') || /^\/(Users|home)\/[^/]+$/.test(p) || p === '/root';
+}
 
-async function cacheFilesDir(rootPath, maxDepth = 2) {
-  const statusEl = document.getElementById('files-cache-status');
-  const btn = document.getElementById('files-cache-btn');
-  let count = 0;
-  const setStatus = msg => { if (statusEl) statusEl.textContent = msg; };
-  setStatus('Scanning\u2026');
-  if (btn) { btn.disabled = true; btn.textContent = '\u23F3 Caching'; }
+// The run in progress: {root, ctrl, phase, done, total, bytes}. One at a time.
+let _offlineRun = null;
+function _offlineProgressRender() {
+  const el = document.getElementById('files-offline-progress');
+  if (!el) return;
+  const r = _offlineRun;
+  if (!r || r.phase === 'confirm') { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const text = r.phase === 'scan'
+    ? 'Checking ' + r.dirs + ' folder' + (r.dirs === 1 ? '' : 's') + '…'
+    : 'Saving ' + r.done + ' / ' + r.total + ' · ' + _fmtBytes(r.bytes);
+  el.style.display = '';
+  el.innerHTML = '<span class="files-offline-progress-text">' + esc(text) + '</span>'
+    + '<button class="fe-tb-btn files-offline-cancel" onclick="_offlineSaveCancel(\'button\')">Cancel</button>';
+}
+function _offlineSaveCancel(why) {
+  if (_offlineRun && !_offlineRun.ctrl.signal.aborted) { _offlineRun.why = why; _offlineRun.ctrl.abort(); }
+}
+// Leaving the folder being saved stops the save; opening a subfolder of it does not.
+function _offlineSaveOnNavigate(path) {
+  const r = _offlineRun;
+  if (!r) return;
+  const root = r.root.replace(/\/+$/, '');
+  const p = (path || '/').replace(/\/+$/, '');
+  if (p === root || (root === '' ? true : p.startsWith(root + '/'))) return;
+  _offlineSaveCancel('navigated');
+}
 
-  async function walkDir(path, depth) {
-    try {
-      const r = await fetch(API + '/api/ls?path=' + encodeURIComponent(path));
-      if (!r.ok) return;
-      const data = await r.json();
-      if (data.error) return;
-      await _idb.setFile(path, { type: 'dir', data });
-      count++;
-      setStatus('Cached ' + count + ' items\u2026');
+// Listing-only pre-scan: no file bodies. Counts what the walk would save at
+// depth 0 (this folder) and at full depth, in one pass.
+async function _offlineScan(rootPath, maxDepth, signal) {
+  const est = { here: { files: 0, bytes: 0, large: 0 }, all: { files: 0, bytes: 0, large: 0 }, dirs: 0, partial: false, slow: 0 };
+  const queue = [[rootPath, 0]];
+  const deadline = Date.now() + _OFFLINE_SCAN_MAX_MS;
+  let active = 0;
+  // A few listings at a time: one cold or network folder must not hold the
+  // confirm for the whole scan.
+  async function worker() {
+    while (!signal.aborted) {
+      if (est.dirs + active >= _OFFLINE_SCAN_MAX_DIRS || Date.now() > deadline) { if (queue.length) est.partial = true; return; }
+      const next = queue.shift();
+      if (!next) { if (!active) return; await new Promise(r => setTimeout(r, 20)); continue; }
+      const [path, depth] = next;
+      active++;
+      let data = null;
+      try {
+        const r = await _offlineFetch(API + '/api/ls?path=' + encodeURIComponent(path), signal, _OFFLINE_LS_TIMEOUT_MS);
+        if (r.ok) data = await r.json();
+      } catch (e) { if (e && e.timedOut) { est.slow++; est.partial = true; } }
+      active--;
+      if (!data || data.error || signal.aborted) continue;
+      est.dirs++;
+      if (_offlineRun) { _offlineRun.dirs = est.dirs; _offlineProgressRender(); }
       for (const entry of (data.entries || [])) {
-        const entryPath = path.replace(/\/$/, '') + '/' + entry.name;
         if (entry.type === 'dir') {
-          if (depth < maxDepth && !_SKIP_CACHE_DIRS.has(entry.name)) {
-            await walkDir(entryPath, depth + 1);
-          }
-        } else {
-          const dot = entry.name.lastIndexOf('.');
-          const ext = dot >= 0 ? entry.name.slice(dot).toLowerCase() : '';
-          const isImg = _CACHEABLE_IMG_EXTS.has(ext);
-          const isText = _CACHEABLE_TEXT_EXTS.has(ext) || (!ext && (entry.size || 0) < 50000);
-          if (!isText && !isImg) continue;
-          if (isImg && (entry.size || 0) > 200000) continue;
-          if (!isImg && (entry.size || 0) > 200000) continue;
-          try {
-            const fr = await fetch(API + '/api/file?path=' + encodeURIComponent(entryPath));
-            if (fr.ok) {
-              const fd = await fr.json();
-              if (!fd.error) { await _idb.setFile(entryPath, { type: 'file', data: fd }); count++; setStatus('Cached ' + count + ' items\u2026'); }
-            }
-          } catch(e) {}
+          if (depth < maxDepth && _offlineDescend(path, entry, data.entries)) queue.push([_offlineJoin(path, entry.name), depth + 1]);
+          continue;
+        }
+        const kind = _offlineEligible(entry);
+        if (!kind) continue;
+        for (const bk of (depth === 0 ? [est.here, est.all] : [est.all])) {
+          if (kind === 'large') bk.large++;
+          else { bk.files++; bk.bytes += _offlineEstBytes(entry); }
         }
       }
-    } catch(e) {}
+    }
+  }
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return signal.aborted ? null : est;
+}
+
+async function cacheFilesDir(rootPath, maxDepth = 2) {
+  if (_offlineRun) { showToast('Already saving ' + _offlineRun.root + ' for offline'); return; }
+  const ctrl = new AbortController();
+  _offlineRun = { root: rootPath, ctrl, phase: 'scan', dirs: 0, done: 0, total: 0, bytes: 0, why: '' };
+  _offlineProgressRender();
+  let est;
+  try { est = await _offlineScan(rootPath, maxDepth, ctrl.signal); }
+  finally { if (!est) { _offlineRun = null; _offlineProgressRender(); } }
+  if (!est) { showToast('Save for offline cancelled'); return; }
+  _offlineRun.phase = 'confirm';
+  _offlineProgressRender();
+
+  // Nothing eligible: say so, and offer no Save (amux-file-ux, 2026-12-05:
+  // /usr/share/man offered "Save ~0 files (~0 B)").
+  if (!est.all.files) {
+    _offlineRun = null; _offlineProgressRender();
+    const why = [];
+    if (est.all.large) why.push(est.all.large + ' file' + (est.all.large === 1 ? ' is' : 's are') + ' over ' + _fmtBytes(_OFFLINE_FILE_MAX) + '.');
+    if (est.slow) why.push(est.slow + ' folder' + (est.slow === 1 ? '' : 's') + ' did not answer within ' + (_OFFLINE_LS_TIMEOUT_MS / 1000) + ' s.');
+    try { amuxTrack('files_offline_save', { measured: true, verdict: 'nothing_eligible', n_considered: est.dirs, skipped_large: est.all.large, slow_dirs: est.slow, partial: est.partial }); } catch (e) { console.warn('[offline] nothing-eligible beacon failed', e); }
+    await showAlert('Nothing to save for offline in ' + rootPath + '. Only text and image files up to '
+      + _fmtBytes(_OFFLINE_FILE_MAX) + ' are saved' + (est.dirs ? ', and ' + est.dirs + ' folder' + (est.dirs === 1 ? ' has' : 's have') + ' none' : '') + '.'
+      + (why.length ? ' ' + why.join(' ') : ''));
+    return;
   }
 
-  await walkDir(rootPath, 0);
-  if (btn) { btn.disabled = false; btn.textContent = '\u2601 Cache'; }
-  setStatus('\u2713 ' + count + ' cached');
-  setTimeout(() => setStatus(''), 5000);
+  const budget = _offlineMB * 1048576;
+  const approx = est.partial ? 'at least ' : '~';
+  const line = (e) => approx + e.files + ' file' + (e.files === 1 ? '' : 's') + ' (' + approx + _fmtBytes(e.bytes) + ')';
+  const over = est.all.bytes > budget;
+  const warn = [];
+  if (_offlineIsBroadRoot(rootPath)) warn.push('This is ' + (rootPath === '/' ? 'the whole disk' : 'your home folder') + '. System folders are skipped, but it can still be a lot.');
+  if (over) warn.push('That is more than your limit, so saving will stop at ' + _offlineMB + ' MB.');
+  if (est.slow) warn.push(est.slow + ' folder' + (est.slow === 1 ? '' : 's') + ' did not answer within ' + (_OFFLINE_LS_TIMEOUT_MS / 1000) + ' s and ' + (est.slow === 1 ? 'was' : 'were') + ' skipped.');
+  else if (est.partial) warn.push('Only ' + est.dirs + ' folders were checked before the scan stopped, so there may be more.');
+  const radio = (val, label, checked) => '<label class="files-offline-choice">'
+    + '<input type="radio" name="offline-depth" value="' + val + '"' + (checked ? ' checked' : '') + '> <span>' + esc(label) + '</span></label>';
+  const body = '<div class="files-offline-confirm">'
+    + radio('all', 'Include subfolders: ' + line(est.all), !over || est.here.files === 0)
+    + radio('here', 'This folder only: ' + line(est.here), over && est.here.files > 0)
+    + '<div class="files-offline-note">Your limit is ' + _offlineMB + ' MB. Older saved files are removed first to make room.'
+    + ((est.all.large) ? ' ' + est.all.large + ' file' + (est.all.large === 1 ? '' : 's') + ' over ' + _fmtBytes(_OFFLINE_FILE_MAX) + ' will be skipped.' : '') + '</div>'
+    + (warn.length ? '<div class="files-offline-warn">' + warn.map(esc).join('<br>') + '</div>' : '')
+    + '</div>';
+  const shown = showFormModal('Save ' + line(est.all) + ' from ' + rootPath + ' for offline?', body, 'Save');
+  const ok = await shown;
+  const choice = (document.querySelector('input[name="offline-depth"]:checked') || {}).value || 'all';
+  if (!ok || ctrl.signal.aborted) {
+    _offlineRun = null; _offlineProgressRender();
+    try { amuxTrack('files_offline_save', { measured: true, verdict: 'declined', n_considered: est.all.files, est_bytes: est.all.bytes, partial: est.partial, slow_dirs: est.slow }); } catch (e) { console.warn('[offline] declined beacon failed', e); }
+    return;
+  }
+  const depthLimit = choice === 'here' ? 0 : maxDepth;
+  const pick = choice === 'here' ? est.here : est.all;
+  _offlineRun.phase = 'save';
+  _offlineRun.total = pick.files;
+  _offlineProgressRender();
+  await _offlineWalk(rootPath, depthLimit, budget, ctrl.signal, pick);
+}
+
+async function _offlineWalk(rootPath, maxDepth, budget, signal, est) {
+  const run = _offlineRun;
+  // bytes counts everything stored (it is what the limit bounds); fileBytes only
+  // the saved files, which is what the person is told was saved.
+  const res = { saved: 0, bytes: 0, fileBytes: 0, large: 0, failed: 0, dirs: 0, slowDirs: 0, stop: 'done' };
+  const stopAtLimit = (b) => { if (res.bytes + b > budget) { res.stop = 'limit'; return true; } return false; };
+  async function walkDir(path, depth) {
+    if (signal.aborted || res.stop !== 'done') return;
+    let data;
+    try {
+      const r = await _offlineFetch(API + '/api/ls?path=' + encodeURIComponent(path), signal, _OFFLINE_LS_TIMEOUT_MS);
+      if (!r.ok) return;
+      data = await r.json();
+    } catch (e) { if (e && e.timedOut) res.slowDirs++; return; }
+    if (!data || data.error || signal.aborted) return;
+    const listing = { type: 'dir', data };
+    const lb = _idbEntryBytes(listing);
+    if (stopAtLimit(lb)) return;
+    await _idb.setFile(path, listing);
+    res.bytes += lb; res.dirs++;
+    for (const entry of (data.entries || [])) {
+      if (signal.aborted || res.stop !== 'done') return;
+      const entryPath = _offlineJoin(path, entry.name);
+      if (entry.type === 'dir') {
+        if (depth < maxDepth && _offlineDescend(path, entry, data.entries)) await walkDir(entryPath, depth + 1);
+        continue;
+      }
+      const kind = _offlineEligible(entry);
+      if (!kind) continue;
+      if (kind === 'large') { res.large++; continue; }
+      if (stopAtLimit(_offlineEstBytes(entry))) return;
+      try {
+        const fr = await _offlineFetch(API + '/api/file?path=' + encodeURIComponent(entryPath), signal, _OFFLINE_FILE_TIMEOUT_MS);
+        const fd = fr.ok ? await fr.json() : null;
+        if (!fd || fd.error) { res.failed++; continue; }
+        const row = { type: 'file', data: fd };
+        const b = _idbEntryBytes(row);
+        if (stopAtLimit(b)) return;
+        await _idb.setFile(entryPath, row);
+        res.saved++; res.bytes += b; res.fileBytes += b;
+        if (run) { run.done = res.saved; run.bytes = res.fileBytes; _offlineProgressRender(); }
+      } catch (e) { if (signal.aborted) return; res.failed++; }
+    }
+  }
+  try { await walkDir(rootPath, 0); } catch (e) { console.warn('[offline] save walk failed', e); }
+  if (signal.aborted) res.stop = (run && run.why === 'navigated') ? 'navigated' : 'cancelled';
+  // The new files are the newest; evicting oldest-opened first keeps the
+  // whole store inside the limit the person set.
+  let evicted = 0;
+  try { evicted = (await _idb.trimFilesToBytes(budget)).removed || 0; } catch (e) { console.warn('[offline] trim after save failed', e); }
+  _offlineRun = null;
+  _offlineProgressRender();
+  try { _offlineInfoRefresh(); } catch (e) { console.warn('[offline] storage info refresh failed', e); }
+  const parts = ['Saved ' + res.saved + ' file' + (res.saved === 1 ? '' : 's') + ' (' + _fmtBytes(res.fileBytes) + ')'
+    + (res.dirs ? ' and ' + res.dirs + ' folder listing' + (res.dirs === 1 ? '' : 's') : '')];
+  if (res.large) parts.push('skipped ' + res.large + ' too large');
+  if (res.failed) parts.push(res.failed + ' could not be read');
+  if (res.slowDirs) parts.push(res.slowDirs + ' folder' + (res.slowDirs === 1 ? '' : 's') + ' did not answer');
+  if (evicted) parts.push('removed ' + evicted + ' older');
+  if (res.stop === 'limit') parts.push('stopped at the ' + _offlineMB + ' MB limit');
+  else if (res.stop === 'cancelled') parts.push('cancelled');
+  else if (res.stop === 'navigated') parts.push('stopped when you left the folder');
+  showToast(parts.join(', '));
+  try {
+    amuxTrack('files_offline_save', {
+      measured: true, verdict: res.stop, n_considered: est.files, est_bytes: est.bytes,
+      saved: res.saved, saved_bytes: res.fileBytes, stored_bytes: res.bytes, dirs: res.dirs, skipped_large: res.large,
+      failed: res.failed, slow_dirs: res.slowDirs, evicted, budget_mb: _offlineMB, depth: maxDepth,
+    });
+  } catch (e) { console.warn('[offline] save beacon failed', e); }
+  return res;
 }
 
 function openExplore(startPath, session) {
