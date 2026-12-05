@@ -2190,66 +2190,6 @@ function _fmtClock(ts) {
   const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   return ts >= today.getTime() ? t : (d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + t);
 }
-// ── Latency probe ───────────────────────────────────────────────────────────
-// Measures round-trip time to the amux server from THIS device, which is the
-// number that matters when the dashboard feels slow over Tailscale or cellular
-// — server-side timings cannot see the network in between.
-//
-// Uses a real endpoint rather than a synthetic one: /api/ping would measure a
-// path nothing else takes. Samples several times and reports min/median/max,
-// because a single sample on a mobile radio is mostly noise. Cache-busted so a
-// 304 does not time an empty round trip.
-function _pingWidgetHtml() {
-  return '<div id="ping-box" style="border-top:1px solid var(--border);padding:var(--space-2-5) 0 var(--space-1);">'
-    + '<div style="display:flex;align-items:center;gap:var(--space-2);">'
-    + '<button id="ping-btn" onclick="_runPing()" style="min-height:36px;padding:var(--space-1) var(--space-3);border:1px solid var(--border);'
-    + 'border-radius:var(--radius-lg);background:var(--card);color:var(--text);font-size:var(--fs-md);font-weight:600;cursor:pointer;">Ping server</button>'
-    + '<span id="ping-out" style="font-size:var(--fs-md);color:var(--dim);font-variant-numeric:tabular-nums;">measure round-trip latency</span>'
-    + '</div><div id="ping-detail" style="font-size:var(--fs-xs);color:var(--dim);margin-top:var(--space-1);"></div></div>';
-}
-
-async function _runPing(n) {
-  const btn = document.getElementById('ping-btn');
-  const out = document.getElementById('ping-out');
-  const det = document.getElementById('ping-detail');
-  if (!out) return;
-  const N = n || 5;
-  if (btn) { btn.disabled = true; btn.style.opacity = '0.6'; }
-  const ms = [];
-  let failed = 0;
-  for (let i = 0; i < N; i++) {
-    if (out) out.textContent = 'pinging ' + (i + 1) + '/' + N + '…';
-    const t0 = performance.now();
-    try {
-      // no-store + a unique query defeats both the HTTP cache and the ETag/304
-      // path, so this times a real request instead of a revalidation.
-      const r = await fetch(API + '/api/prefs?key=_ping&_p=' + Date.now() + '_' + i,
-                            { cache: 'no-store' });
-      await r.text();
-      ms.push(performance.now() - t0);
-    } catch (e) { failed++; }
-    await new Promise(r => setTimeout(r, 120));
-  }
-  if (btn) { btn.disabled = false; btn.style.opacity = ''; }
-  if (!ms.length) {
-    out.innerHTML = '<span style="color:var(--red);">unreachable</span>';
-    if (det) det.textContent = N + '/' + N + ' requests failed — the server is not answering from this device.';
-    return;
-  }
-  const sorted = [...ms].sort((a, b) => a - b);
-  const med = sorted[Math.floor(sorted.length / 2)];
-  const lo = sorted[0], hi = sorted[sorted.length - 1];
-  const col = med < 80 ? 'var(--green)' : med < 250 ? 'color-mix(in srgb, var(--yellow) 93%, var(--on-solid))' : 'var(--red)';
-  out.innerHTML = '<b style="color:' + col + ';">' + Math.round(med) + ' ms</b>'
-                + '<span style="color:var(--dim);"> median</span>';
-  if (det) {
-    det.textContent = 'min ' + Math.round(lo) + ' · max ' + Math.round(hi)
-      + ' · ' + ms.length + '/' + N + ' ok'
-      + (failed ? ' · ' + failed + ' failed' : '')
-      + ' · ' + (location.protocol === 'https:' ? 'https' : 'http') + ' to ' + location.host;
-  }
-}
-
 function _localWriteNotice() {
   return _localWriteError ? '<div role="alert" style="padding:var(--space-2-5) 0;color:var(--red);">'
     + esc(_localWriteError) + '. The message has not left this device. Keep the draft and retry Send.</div>' : '';
@@ -2392,7 +2332,7 @@ function showConnHistory(opts) {
     + '<div class="conn-hist-head"><b id="conn-modal-title" class="conn-hist-title">Connection</b>'
     + '<span id="conn-modal-status" class="conn-hist-status" style="color:' + stateColor + ';">' + stateLabel + '</span><button class="btn conn-hist-close" id="conn-modal-close" aria-label="Close connection history" onclick="this.closest(\'#conn-hist-modal\').remove()">&#x2715;</button></div>'
     + '<div class="conn-hist-subtitle">Connection interruptions on this device (this browser)</div>'
-    + _pingWidgetHtml() + _swOfflineNoticeHtml() + '<div id="conn-modal-read-notice">' + _sessionReadNotice() + '</div><div id="conn-modal-write-notice">' + _localWriteNotice() + '</div>' + rows + blipHtml + pendingHtml + clearHtml + '</div>';
+    + _swOfflineNoticeHtml() + '<div id="conn-modal-read-notice">' + _sessionReadNotice() + '</div><div id="conn-modal-write-notice">' + _localWriteNotice() + '</div>' + rows + blipHtml + pendingHtml + clearHtml + '</div>';
   document.body.appendChild(modal);
   modal.querySelector('#conn-modal-read-notice')._noticeHTML = _sessionReadNotice();
   if (opts?.focus === 'uploads') modal.querySelector('#conn-upload-rows')?.scrollIntoView({block:'nearest'});
