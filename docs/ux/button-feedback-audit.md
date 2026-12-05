@@ -1290,11 +1290,10 @@ These change the screen immediately (open a menu, switch a tab) and need no busy
 | app.js | Cancel | `` | onclick |
 | app.js | Choose a folder | `` | onclick |
 | app.js | Choose files | `` | onclick |
-| app.js | Clear history | `` | onclick |
 | app.js | Close | `` | onclick |
 | app.js | Close | `` | onclick |
 | app.js | Close | `` | onclick |
-| app.js | Close connection history | `` | onclick |
+| app.js | Close connection status | `` | onclick |
 | app.js | Commit  | `` | onclick |
 | app.js | Drag to move | `` | onclick |
 | app.js | Import… | `` | onclick |

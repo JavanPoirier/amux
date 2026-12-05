@@ -7847,7 +7847,8 @@ input.mdai-edge-path-input:focus { border-color: var(--accent); box-shadow: 0 0 
 #conn-hist-modal .conn-hist-title { font-size: var(--fs-2xl); flex: 1; min-width: 0; }
 #conn-hist-modal .conn-hist-status { font-size: var(--fs-md); font-weight: 600; white-space: nowrap; }
 #conn-hist-modal .conn-hist-close { flex-shrink: 0; min-width: 44px; min-height: 44px; }
-#conn-hist-modal .conn-hist-subtitle { color: var(--dim); font-size: var(--fs-sm); margin-bottom: var(--space-2-5); }
+#conn-hist-modal .conn-hist-pending { padding-top: var(--space-2); }
+#conn-hist-modal .conn-hist-empty { color: var(--dim); font-size: var(--fs-md); padding: var(--space-2-5) var(--space-0-5); }
 @media (max-width:600px) {
   #conn-hist-modal.conn-hist-overlay {
     align-items: stretch;
@@ -7868,7 +7869,6 @@ input.mdai-edge-path-input:focus { border-color: var(--accent); box-shadow: 0 0 
   }
   #conn-hist-modal .conn-hist-title { font-size: var(--fs-2xl); }
   #conn-hist-modal .conn-hist-status { max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
-  #conn-hist-modal .conn-hist-subtitle { font-size: var(--fs-md); line-height: 1.35; }
   #conn-hist-modal .btn { min-height: 44px; }
 }
 @media (max-width:600px) {

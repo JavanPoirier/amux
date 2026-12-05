@@ -2118,140 +2118,22 @@ window.addEventListener('storage', event => {
   catch (error) { _writeError = error.message; updateConnectionStatus(); }
 });
 
-// ═══════ CONNECTION HISTORY ═══════
-// Log every connection-state transition (live ↔ polling ↔ offline) with a
-// timestamp so the user can review disconnections from this client. Persisted
-// to localStorage so history survives reloads. Clicking the status pill shows it.
+// ═══════ CONNECTION STATE ═══════
+// The status pill opens the Connection dialog: the current state and what is
+// waiting to send. The per-device interruption history it used to list was
+// removed (owner, 2026-12-04: "just the live status ... and then have the list
+// of pending operations"); amux_conn_events is no longer written.
 let _connState = null;   // 'live' | 'polling' | 'offline' — null until first update
-let _connEvents = [];
-try { _connEvents = JSON.parse(localStorage.getItem('amux_conn_events') || '[]'); } catch(e) { _connEvents = []; }
-const _CONN_SESSION_START = Date.now();
-// AMUX-3917. `hid` records whether the PAGE WAS HIDDEN at the transition.
-// Without it a backgrounded phone and a server outage are the same row: Ethan's
-// panel showed "Disconnected (offline) 4h 16m, 9:38 PM → 1:55 AM", which was an
-// iPhone asleep overnight, rendered as the largest incident on the screen. The
-// browser fires the same offline transition for both, so no amount of reading
-// the transitions can separate them; the discriminator has to be recorded AT the
-// transition or it does not exist.
 function _recordConnState(s) {
-  if (s === _connState) return;
-  const prev = _connState;
   _connState = s;
-  if (prev === null) return;   // first observation — not a transition, don't log
-  _connEvents.push({ ts: Date.now(), from: prev, to: s, hid: document.hidden ? 1 : 0 });
-  if (_connEvents.length > 300) _connEvents = _connEvents.slice(-300);
-  try { localStorage.setItem('amux_conn_events', JSON.stringify(_connEvents)); } catch(e) {}
-}
-// Group raw transitions into degradation episodes: from leaving 'live' until
-// returning to it. Tracks the worst state reached (offline worse than polling).
-function _connEpisodes() {
-  const eps = [];
-  let cur = null;
-  for (const e of _connEvents) {
-    if (e.to !== 'live') {
-      // `hid` is absent on events stored before AMUX-3917. Undefined is carried
-      // through as UNKNOWN rather than coerced to false: "we did not look" and
-      // "we looked and the page was visible" are different facts, and reading
-      // the first as the second is what would let an old sleep keep posing as
-      // an outage with a confident new label on it.
-      if (!cur) cur = { start: e.ts, worst: e.to, hid: ('hid' in e) ? !!e.hid : null };
-      else if (['offline', 'auth', 'error'].includes(e.to)) cur.worst = e.to;
-    } else if (cur) {
-      cur.end = e.ts; eps.push(cur); cur = null;
-    }
-  }
-  if (cur) eps.push(cur);   // still degraded (ongoing)
-  return eps.reverse();     // most recent first
-}
-
-// A momentary fallback to polling that recovered on its own is the reconnect
-// logic WORKING. Ten of them listed as incidents is what made the panel read as
-// a wall of outages; six of the ten rows on Ethan's screen were 0s or 1s.
-const _CONN_BLIP_MS = 5000;
-
-// What a row IS, separated from how it renders so it can be reasoned about (and
-// tested) without a DOM.
-//   'sleep'  — offline that began while the page was hidden: the device slept or
-//              the app was backgrounded. Not an amux outage.
-//   'blip'   — under 5s and never offline: recovered automatically.
-//   'outage' — everything else, including any offline episode we cannot attribute.
-function _connEpisodeKind(ep, now) {
-  const dur = (ep.end || now) - ep.start;
-  if (ep.worst === 'offline' && ep.hid === true) return 'sleep';
-  if (ep.worst === 'polling' && ep.end && dur < _CONN_BLIP_MS) return 'blip';
-  return 'outage';
-}
-// _fmtDur lives once, further down. A second copy was declared here; the last
-// declaration wins in a classic script, so this one was already dead — the
-// surviving version is kept as-is so nothing on screen changes.
-function _fmtClock(ts) {
-  const d = new Date(ts);
-  const today = new Date(); today.setHours(0,0,0,0);
-  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
-  return ts >= today.getTime() ? t : (d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + t);
 }
 function _localWriteNotice() {
   return _localWriteError ? '<div role="alert" style="padding:var(--space-2-5) 0;color:var(--red);">'
     + esc(_localWriteError) + '. The message has not left this device. Keep the draft and retry Send.</div>' : '';
 }
 function showConnHistory(opts) {
-  const eps = _connEpisodes();
   const stateLabel = { live: '● Live', polling: '● Polling', offline: '● Offline', auth: '● Access required', error: '● Sync error' }[_connState] || '● —';
   const stateColor = { live: 'var(--green)', polling: 'color-mix(in srgb, var(--yellow) 93%, var(--on-solid))', offline: 'var(--red)', auth: 'var(--red)', error: 'var(--red)' }[_connState] || 'var(--dim)';
-  const _now = Date.now();
-  const kinds = eps.map(ep => _connEpisodeKind(ep, _now));
-  const blips = eps.filter((_, i) => kinds[i] === 'blip');
-  const shown = eps.filter((_, i) => kinds[i] !== 'blip');
-  let rows = '';
-  if (!eps.length) {
-    rows = '<div style="color:var(--dim);font-size:var(--fs-lg);padding:var(--space-2-5) var(--space-0-5);">No interruptions recorded on this device since ' + _fmtClock(_CONN_SESSION_START) + '. Solid connection. 🟢</div>';
-  } else if (!shown.length) {
-    rows = '<div style="color:var(--dim);font-size:var(--fs-lg);padding:var(--space-2-5) var(--space-0-5);">No outages on this device since ' + _fmtClock(_CONN_SESSION_START) + '. Solid connection. 🟢</div>';
-  } else {
-    rows = shown.map(ep => {
-      const kind = _connEpisodeKind(ep, _now);
-      const ongoing = !ep.end;
-      const dur = _fmtDur((ep.end || _now) - ep.start);
-      const isOff = ep.worst === 'offline';
-      const sleep = kind === 'sleep';
-      const ico = sleep ? '🌙' : isOff ? '🔴' : '🟡';
-      const label = ep.worst === 'auth' ? 'Workspace access required'
-                  : ep.worst === 'error' ? 'Worker updates unavailable'
-                  : sleep ? 'Device asleep or app backgrounded'
-                  : isOff ? 'Disconnected (offline)'
-                  : 'Degraded to polling';
-      const when = _fmtClock(ep.start) + ' → ' + (ongoing ? '<span style="color:' + (isOff ? 'var(--red)' : 'color-mix(in srgb, var(--yellow) 93%, var(--on-solid))') + '">ongoing</span>' : _fmtClock(ep.end));
-      // WHAT THE RECORD CANNOT SAY, said in the row rather than left to the
-      // reader (AMUX-3917). An offline episode stored before this build carries
-      // no visibility flag, so a sleeping phone and a real outage are the same
-      // bytes. Claiming either would be a guess; naming the gap is not.
-      const note = sleep
-        ? '<div style="color:var(--dim);font-size:var(--fs-xs);">Not an amux outage: the browser reports offline while the page is hidden. Data resumed on wake.</div>'
-        : (isOff && ep.hid === null
-            ? '<div style="color:var(--dim);font-size:var(--fs-xs);">Cause not recorded on this build — a sleeping or backgrounded device looks identical to an outage here.</div>'
-            : '');
-      return '<div style="display:flex;gap:var(--space-2);align-items:baseline;padding:var(--space-1-5) var(--space-0-5);border-top:1px solid var(--border);font-size:var(--fs-md);">'
-        + '<span style="flex-shrink:0;">' + ico + '</span>'
-        + '<div style="flex:1;min-width:0;"><div style="font-weight:600;">' + label + '</div>'
-        + '<div style="color:var(--dim);font-size:var(--fs-sm);">' + when + '</div>' + note + '</div>'
-        + '<span style="color:var(--dim);flex-shrink:0;font-variant-numeric:tabular-nums;">' + dur + '</span></div>';
-    }).join('');
-    // Collapsed by default (Ethan, 2026-10-03: "make these entire lists an
-    // accordion not expanded by default"). The summary keeps the count and the
-    // latest one visible, so the state still reads without opening it.
-    const latest = shown[0];
-    rows = '<details class="list-acc" id="conn-hist-list"><summary>' + shown.length + ' interruption' + (shown.length === 1 ? '' : 's')
-      + (latest ? ' · latest ' + _fmtClock(latest.start) : '') + '</summary>' + rows + '</details>';
-  }
-  // THE COUNT BESIDE THE ZERO. Folded blips are summarised, never silently
-  // dropped: "no outages" and "no data" must not render the same, and a client
-  // that starts flapping should show it as a rising number here.
-  const blipHtml = blips.length
-    ? '<div style="display:flex;gap:var(--space-2);align-items:baseline;padding:var(--space-1-5) var(--space-0-5);border-top:1px solid var(--border);font-size:var(--fs-md);color:var(--dim);">'
-      + '<span style="flex-shrink:0;">✅</span><div style="flex:1;min-width:0;">'
-      + blips.length + ' momentary fallback' + (blips.length === 1 ? '' : 's') + ' to polling, under '
-      + Math.round(_CONN_BLIP_MS / 1000) + 's each, recovered automatically. Not listed above.</div></div>'
-    : '';
   const pending = offlineQueue.length + drafts.length + _dictPendingN + _upqPendingRows.length;
   // Render pending outbox items inline in the connection modal so the user
   // can see what "N pending" means without opening a second modal (Ethan
@@ -2311,7 +2193,7 @@ function showConnHistory(opts) {
         + ' <button type="button" class="conn-op-dismiss" aria-label="Remove ' + esc(u.name || 'file') + ' from the upload queue" onclick="_upqRemoveFromQueue(\'' + escJs(u.id) + '\');" title="Remove from the queue (not uploaded)">&#x2715;</button>'
         + '</div>';
     }).join('');
-    pendingHtml = '<div style="margin-top:var(--space-2-5);padding-top:var(--space-2);border-top:1px solid var(--border);">'
+    pendingHtml = '<div class="conn-hist-pending">'
       + '<div style="display:flex;align-items:center;gap:var(--space-1-5);margin-bottom:var(--space-1);"><b style="font-size:var(--fs-lg);">Pending operations</b>'
       + '<span style="font-size:var(--fs-xs);color:var(--dim);">' + pending + '</span></div>'
       + draftRows + itemRows + clipRows + (uploadRows ? '<div id="conn-upload-rows">' + uploadRows + '</div>' : '')
@@ -2321,18 +2203,14 @@ function showConnHistory(opts) {
       + '<div style="margin-top:var(--space-1-5);"><button class="btn" id="conn-retry-now" onclick="event.preventDefault();document.getElementById(\'conn-hist-modal\').remove();forceRetry();" style="font-size:var(--fs-sm);">Retry now</button></div>'
       + '</div>';
   }
-  const clearHtml = _connEvents.length
-    ? '<button onclick="_connEvents=[];localStorage.removeItem(\'amux_conn_events\');document.getElementById(\'conn-hist-modal\').remove();" style="margin-top:var(--space-3);background:none;border:1px solid var(--border);border-radius:var(--radius-md);padding:var(--space-1) var(--space-2-5);font-size:var(--fs-sm);color:var(--dim);cursor:pointer;">Clear history</button>'
-    : '';
   const modal = document.createElement('div');
   modal.id = 'conn-hist-modal';
   modal.className = 'conn-hist-overlay';
   modal.onclick = e => { if (e.target === modal) modal.remove(); };
   modal.innerHTML = '<div class="conn-hist-box" role="dialog" aria-modal="true" aria-labelledby="conn-modal-title" onclick="event.stopPropagation()">'
     + '<div class="conn-hist-head"><b id="conn-modal-title" class="conn-hist-title">Connection</b>'
-    + '<span id="conn-modal-status" class="conn-hist-status" style="color:' + stateColor + ';">' + stateLabel + '</span><button class="btn conn-hist-close" id="conn-modal-close" aria-label="Close connection history" onclick="this.closest(\'#conn-hist-modal\').remove()">&#x2715;</button></div>'
-    + '<div class="conn-hist-subtitle">Connection interruptions on this device (this browser)</div>'
-    + _swOfflineNoticeHtml() + '<div id="conn-modal-read-notice">' + _sessionReadNotice() + '</div><div id="conn-modal-write-notice">' + _localWriteNotice() + '</div>' + rows + blipHtml + pendingHtml + clearHtml + '</div>';
+    + '<span id="conn-modal-status" class="conn-hist-status" style="color:' + stateColor + ';">' + stateLabel + '</span><button class="btn conn-hist-close" id="conn-modal-close" aria-label="Close connection status" onclick="this.closest(\'#conn-hist-modal\').remove()">&#x2715;</button></div>'
+    + _swOfflineNoticeHtml() + '<div id="conn-modal-read-notice">' + _sessionReadNotice() + '</div><div id="conn-modal-write-notice">' + _localWriteNotice() + '</div>' + (pendingHtml || '<div class="conn-hist-empty">Nothing waiting to send.</div>') + '</div>';
   document.body.appendChild(modal);
   modal.querySelector('#conn-modal-read-notice')._noticeHTML = _sessionReadNotice();
   if (opts?.focus === 'uploads') modal.querySelector('#conn-upload-rows')?.scrollIntoView({block:'nearest'});
