@@ -2118,201 +2118,23 @@ window.addEventListener('storage', event => {
   catch (error) { _writeError = error.message; updateConnectionStatus(); }
 });
 
-// ═══════ CONNECTION HISTORY ═══════
-// Log every connection-state transition (live ↔ polling ↔ offline) with a
-// timestamp so the user can review disconnections from this client. Persisted
-// to localStorage so history survives reloads. Clicking the status pill shows it.
+// ═══════ CONNECTION STATE ═══════
+// The status pill opens the Connection dialog: the current state and what is
+// waiting to send. The per-device interruption history it used to list was
+// removed (owner, 2026-12-04: "just the live status ... and then have the list
+// of pending operations"); amux_conn_events is no longer written.
 let _connState = null;   // 'live' | 'polling' | 'offline' — null until first update
-let _connEvents = [];
-try { _connEvents = JSON.parse(localStorage.getItem('amux_conn_events') || '[]'); } catch(e) { _connEvents = []; }
-const _CONN_SESSION_START = Date.now();
-// AMUX-3917. `hid` records whether the PAGE WAS HIDDEN at the transition.
-// Without it a backgrounded phone and a server outage are the same row: Ethan's
-// panel showed "Disconnected (offline) 4h 16m, 9:38 PM → 1:55 AM", which was an
-// iPhone asleep overnight, rendered as the largest incident on the screen. The
-// browser fires the same offline transition for both, so no amount of reading
-// the transitions can separate them; the discriminator has to be recorded AT the
-// transition or it does not exist.
 function _recordConnState(s) {
-  if (s === _connState) return;
-  const prev = _connState;
   _connState = s;
-  if (prev === null) return;   // first observation — not a transition, don't log
-  _connEvents.push({ ts: Date.now(), from: prev, to: s, hid: document.hidden ? 1 : 0 });
-  if (_connEvents.length > 300) _connEvents = _connEvents.slice(-300);
-  try { localStorage.setItem('amux_conn_events', JSON.stringify(_connEvents)); } catch(e) {}
 }
-// Group raw transitions into degradation episodes: from leaving 'live' until
-// returning to it. Tracks the worst state reached (offline worse than polling).
-function _connEpisodes() {
-  const eps = [];
-  let cur = null;
-  for (const e of _connEvents) {
-    if (e.to !== 'live') {
-      // `hid` is absent on events stored before AMUX-3917. Undefined is carried
-      // through as UNKNOWN rather than coerced to false: "we did not look" and
-      // "we looked and the page was visible" are different facts, and reading
-      // the first as the second is what would let an old sleep keep posing as
-      // an outage with a confident new label on it.
-      if (!cur) cur = { start: e.ts, worst: e.to, hid: ('hid' in e) ? !!e.hid : null };
-      else if (['offline', 'auth', 'error'].includes(e.to)) cur.worst = e.to;
-    } else if (cur) {
-      cur.end = e.ts; eps.push(cur); cur = null;
-    }
-  }
-  if (cur) eps.push(cur);   // still degraded (ongoing)
-  return eps.reverse();     // most recent first
-}
-
-// A momentary fallback to polling that recovered on its own is the reconnect
-// logic WORKING. Ten of them listed as incidents is what made the panel read as
-// a wall of outages; six of the ten rows on Ethan's screen were 0s or 1s.
-const _CONN_BLIP_MS = 5000;
-
-// What a row IS, separated from how it renders so it can be reasoned about (and
-// tested) without a DOM.
-//   'sleep'  — offline that began while the page was hidden: the device slept or
-//              the app was backgrounded. Not an amux outage.
-//   'blip'   — under 5s and never offline: recovered automatically.
-//   'outage' — everything else, including any offline episode we cannot attribute.
-function _connEpisodeKind(ep, now) {
-  const dur = (ep.end || now) - ep.start;
-  if (ep.worst === 'offline' && ep.hid === true) return 'sleep';
-  if (ep.worst === 'polling' && ep.end && dur < _CONN_BLIP_MS) return 'blip';
-  return 'outage';
-}
-// _fmtDur lives once, further down. A second copy was declared here; the last
-// declaration wins in a classic script, so this one was already dead — the
-// surviving version is kept as-is so nothing on screen changes.
-function _fmtClock(ts) {
-  const d = new Date(ts);
-  const today = new Date(); today.setHours(0,0,0,0);
-  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
-  return ts >= today.getTime() ? t : (d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + t);
-}
-// ── Latency probe ───────────────────────────────────────────────────────────
-// Measures round-trip time to the amux server from THIS device, which is the
-// number that matters when the dashboard feels slow over Tailscale or cellular
-// — server-side timings cannot see the network in between.
-//
-// Uses a real endpoint rather than a synthetic one: /api/ping would measure a
-// path nothing else takes. Samples several times and reports min/median/max,
-// because a single sample on a mobile radio is mostly noise. Cache-busted so a
-// 304 does not time an empty round trip.
-function _pingWidgetHtml() {
-  return '<div id="ping-box" style="border-top:1px solid var(--border);padding:var(--space-2-5) 0 var(--space-1);">'
-    + '<div style="display:flex;align-items:center;gap:var(--space-2);">'
-    + '<button id="ping-btn" onclick="_runPing()" style="min-height:36px;padding:var(--space-1) var(--space-3);border:1px solid var(--border);'
-    + 'border-radius:var(--radius-lg);background:var(--card);color:var(--text);font-size:var(--fs-md);font-weight:600;cursor:pointer;">Ping server</button>'
-    + '<span id="ping-out" style="font-size:var(--fs-md);color:var(--dim);font-variant-numeric:tabular-nums;">measure round-trip latency</span>'
-    + '</div><div id="ping-detail" style="font-size:var(--fs-xs);color:var(--dim);margin-top:var(--space-1);"></div></div>';
-}
-
-async function _runPing(n) {
-  const btn = document.getElementById('ping-btn');
-  const out = document.getElementById('ping-out');
-  const det = document.getElementById('ping-detail');
-  if (!out) return;
-  const N = n || 5;
-  if (btn) { btn.disabled = true; btn.style.opacity = '0.6'; }
-  const ms = [];
-  let failed = 0;
-  for (let i = 0; i < N; i++) {
-    if (out) out.textContent = 'pinging ' + (i + 1) + '/' + N + '…';
-    const t0 = performance.now();
-    try {
-      // no-store + a unique query defeats both the HTTP cache and the ETag/304
-      // path, so this times a real request instead of a revalidation.
-      const r = await fetch(API + '/api/prefs?key=_ping&_p=' + Date.now() + '_' + i,
-                            { cache: 'no-store' });
-      await r.text();
-      ms.push(performance.now() - t0);
-    } catch (e) { failed++; }
-    await new Promise(r => setTimeout(r, 120));
-  }
-  if (btn) { btn.disabled = false; btn.style.opacity = ''; }
-  if (!ms.length) {
-    out.innerHTML = '<span style="color:var(--red);">unreachable</span>';
-    if (det) det.textContent = N + '/' + N + ' requests failed — the server is not answering from this device.';
-    return;
-  }
-  const sorted = [...ms].sort((a, b) => a - b);
-  const med = sorted[Math.floor(sorted.length / 2)];
-  const lo = sorted[0], hi = sorted[sorted.length - 1];
-  const col = med < 80 ? 'var(--green)' : med < 250 ? 'color-mix(in srgb, var(--yellow) 93%, var(--on-solid))' : 'var(--red)';
-  out.innerHTML = '<b style="color:' + col + ';">' + Math.round(med) + ' ms</b>'
-                + '<span style="color:var(--dim);"> median</span>';
-  if (det) {
-    det.textContent = 'min ' + Math.round(lo) + ' · max ' + Math.round(hi)
-      + ' · ' + ms.length + '/' + N + ' ok'
-      + (failed ? ' · ' + failed + ' failed' : '')
-      + ' · ' + (location.protocol === 'https:' ? 'https' : 'http') + ' to ' + location.host;
-  }
-}
-
 function _localWriteNotice() {
   return _localWriteError ? '<div role="alert" style="padding:var(--space-2-5) 0;color:var(--red);">'
     + esc(_localWriteError) + '. The message has not left this device. Keep the draft and retry Send.</div>' : '';
 }
-function showConnHistory() {
-  const eps = _connEpisodes();
+function showConnHistory(opts) {
   const stateLabel = { live: '● Live', polling: '● Polling', offline: '● Offline', auth: '● Access required', error: '● Sync error' }[_connState] || '● —';
   const stateColor = { live: 'var(--green)', polling: 'color-mix(in srgb, var(--yellow) 93%, var(--on-solid))', offline: 'var(--red)', auth: 'var(--red)', error: 'var(--red)' }[_connState] || 'var(--dim)';
-  const _now = Date.now();
-  const kinds = eps.map(ep => _connEpisodeKind(ep, _now));
-  const blips = eps.filter((_, i) => kinds[i] === 'blip');
-  const shown = eps.filter((_, i) => kinds[i] !== 'blip');
-  let rows = '';
-  if (!eps.length) {
-    rows = '<div style="color:var(--dim);font-size:var(--fs-lg);padding:var(--space-2-5) var(--space-0-5);">No interruptions recorded on this device since ' + _fmtClock(_CONN_SESSION_START) + '. Solid connection. 🟢</div>';
-  } else if (!shown.length) {
-    rows = '<div style="color:var(--dim);font-size:var(--fs-lg);padding:var(--space-2-5) var(--space-0-5);">No outages on this device since ' + _fmtClock(_CONN_SESSION_START) + '. Solid connection. 🟢</div>';
-  } else {
-    rows = shown.map(ep => {
-      const kind = _connEpisodeKind(ep, _now);
-      const ongoing = !ep.end;
-      const dur = _fmtDur((ep.end || _now) - ep.start);
-      const isOff = ep.worst === 'offline';
-      const sleep = kind === 'sleep';
-      const ico = sleep ? '🌙' : isOff ? '🔴' : '🟡';
-      const label = ep.worst === 'auth' ? 'Workspace access required'
-                  : ep.worst === 'error' ? 'Worker updates unavailable'
-                  : sleep ? 'Device asleep or app backgrounded'
-                  : isOff ? 'Disconnected (offline)'
-                  : 'Degraded to polling';
-      const when = _fmtClock(ep.start) + ' → ' + (ongoing ? '<span style="color:' + (isOff ? 'var(--red)' : 'color-mix(in srgb, var(--yellow) 93%, var(--on-solid))') + '">ongoing</span>' : _fmtClock(ep.end));
-      // WHAT THE RECORD CANNOT SAY, said in the row rather than left to the
-      // reader (AMUX-3917). An offline episode stored before this build carries
-      // no visibility flag, so a sleeping phone and a real outage are the same
-      // bytes. Claiming either would be a guess; naming the gap is not.
-      const note = sleep
-        ? '<div style="color:var(--dim);font-size:var(--fs-xs);">Not an amux outage: the browser reports offline while the page is hidden. Data resumed on wake.</div>'
-        : (isOff && ep.hid === null
-            ? '<div style="color:var(--dim);font-size:var(--fs-xs);">Cause not recorded on this build — a sleeping or backgrounded device looks identical to an outage here.</div>'
-            : '');
-      return '<div style="display:flex;gap:var(--space-2);align-items:baseline;padding:var(--space-1-5) var(--space-0-5);border-top:1px solid var(--border);font-size:var(--fs-md);">'
-        + '<span style="flex-shrink:0;">' + ico + '</span>'
-        + '<div style="flex:1;min-width:0;"><div style="font-weight:600;">' + label + '</div>'
-        + '<div style="color:var(--dim);font-size:var(--fs-sm);">' + when + '</div>' + note + '</div>'
-        + '<span style="color:var(--dim);flex-shrink:0;font-variant-numeric:tabular-nums;">' + dur + '</span></div>';
-    }).join('');
-    // Collapsed by default (Ethan, 2026-10-03: "make these entire lists an
-    // accordion not expanded by default"). The summary keeps the count and the
-    // latest one visible, so the state still reads without opening it.
-    const latest = shown[0];
-    rows = '<details class="list-acc" id="conn-hist-list"><summary>' + shown.length + ' interruption' + (shown.length === 1 ? '' : 's')
-      + (latest ? ' · latest ' + _fmtClock(latest.start) : '') + '</summary>' + rows + '</details>';
-  }
-  // THE COUNT BESIDE THE ZERO. Folded blips are summarised, never silently
-  // dropped: "no outages" and "no data" must not render the same, and a client
-  // that starts flapping should show it as a rising number here.
-  const blipHtml = blips.length
-    ? '<div style="display:flex;gap:var(--space-2);align-items:baseline;padding:var(--space-1-5) var(--space-0-5);border-top:1px solid var(--border);font-size:var(--fs-md);color:var(--dim);">'
-      + '<span style="flex-shrink:0;">✅</span><div style="flex:1;min-width:0;">'
-      + blips.length + ' momentary fallback' + (blips.length === 1 ? '' : 's') + ' to polling, under '
-      + Math.round(_CONN_BLIP_MS / 1000) + 's each, recovered automatically. Not listed above.</div></div>'
-    : '';
-  const pending = offlineQueue.length + drafts.length + _dictPendingN;
+  const pending = offlineQueue.length + drafts.length + _dictPendingN + _upqPendingRows.length;
   // Render pending outbox items inline in the connection modal so the user
   // can see what "N pending" means without opening a second modal (Ethan
   // 2026-09-14: "this should be in the 1 pending modal").
@@ -2333,7 +2155,7 @@ function showConnHistory() {
         + '</div>'
         + '<span style="color:var(--dim);flex-shrink:0;font-variant-numeric:tabular-nums;font-size:var(--fs-sm);">' + timeStr + '</span>'
         + (_outboxIsMessage(q) && (blocked || uncertain) ? ' <button type="button" class="btn conn-op-retry" onclick="_outboxRetryNow(\'' + escJs(q.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();" title="Send again">Send again</button>' : '')
-        + (blocked ? ' <button type="button" class="conn-op-dismiss" aria-label="Dismiss failed change" onclick="_dismissQueuedOp(\'' + escJs(q.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();showConnHistory();" title="Dismiss">&#x2715;</button>' : '')
+        + (blocked ? ' <button type="button" class="conn-op-dismiss" aria-label="Dismiss failed change" onclick="_connDismissOp(\'' + escJs(q.id) + '\');" title="Dismiss">&#x2715;</button>' : '')
         + '</div>';
     }).join('');
     const draftRows = drafts.map(d =>
@@ -2355,30 +2177,48 @@ function showConnHistory() {
         + (_dictNoResend(c) ? '' : ' <button type="button" class="btn conn-op-retry" onclick="_dictRetry(\'' + escJs(c.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();" title="Send this recording again">Send again</button>')
         + '</div>';
     }).join('');
-    pendingHtml = '<div style="margin-top:var(--space-2-5);padding-top:var(--space-2);border-top:1px solid var(--border);">'
+    // Files queued from Files/Explore: one row each, with Retry and Remove. A
+    // failed one (read-only folder, full disk) waits here for a decision;
+    // before, nothing listed them and nothing could remove one (owner, 2026-12-04).
+    const uploadRows = _upqPendingRows.map(u => {
+      const age = Math.floor((Date.now() - (u.failed?.ts || u.ts || Date.now())) / 60000);
+      const where = (u.dir || '').replace(/\/+$/, '') + '/';
+      // The age rides at the end of the last text line and ✕ sits over ↻ in
+      // one icon column, so the path and the reason get the row's width
+      // (owner, 2026-12-05).
+      const ageHtml = '<span class="conn-upload-age"> \u00b7 ' + (age < 1 ? 'just now' : age + 'm ago') + '</span>';
+      return '<div class="conn-clip-row conn-upload-row" data-upload-id="' + esc(u.id) + '">'
+        + '<span class="conn-clip-ico">' + (u.failed ? '🔴' : '⬆️') + '</span>'
+        + '<div class="conn-clip-body"><div class="conn-upload-name">Upload ' + esc(u.name || 'file') + ' to ' + esc(where) + (u.failed ? '' : ageHtml) + '</div>'
+        + (u.failed ? '<div class="conn-clip-err">' + esc(_uploadFailureReason(u.failed.code, u.failed.error)) + ' \u2014 not retried automatically' + ageHtml + '</div>' : '')
+        + '</div>'
+        + '<div class="conn-upload-acts">'
+        + '<button type="button" class="conn-op-dismiss" aria-label="Remove ' + esc(u.name || 'file') + ' from the upload queue" onclick="_upqRemoveFromQueue(\'' + escJs(u.id) + '\');" title="Remove from the queue (not uploaded)">&#x2715;</button>'
+        + '<button type="button" class="conn-op-dismiss conn-op-retry-ico" aria-label="Retry ' + esc(u.name || 'file') + '" onclick="document.getElementById(\'conn-hist-modal\')?.remove();_upqRetry(\'' + escJs(u.id) + '\');" title="Try this upload again now">&#x21bb;</button>'
+        + '</div>'
+        + '</div>';
+    }).join('');
+    pendingHtml = '<div class="conn-hist-pending">'
       + '<div style="display:flex;align-items:center;gap:var(--space-1-5);margin-bottom:var(--space-1);"><b style="font-size:var(--fs-lg);">Pending operations</b>'
       + '<span style="font-size:var(--fs-xs);color:var(--dim);">' + pending + '</span></div>'
-      + draftRows + itemRows + clipRows
+      + draftRows + itemRows + clipRows + (uploadRows ? '<div id="conn-upload-rows">' + uploadRows + '</div>' : '')
       // forceRetry, not runSyncBanner: replay skips blocked changes, and since
       // 07b42586 this modal is the only place a failed change is shown, so
       // its Retry has to re-arm them or a failed change can never be retried.
       + '<div style="margin-top:var(--space-1-5);"><button class="btn" id="conn-retry-now" onclick="event.preventDefault();document.getElementById(\'conn-hist-modal\').remove();forceRetry();" style="font-size:var(--fs-sm);">Retry now</button></div>'
       + '</div>';
   }
-  const clearHtml = _connEvents.length
-    ? '<button onclick="_connEvents=[];localStorage.removeItem(\'amux_conn_events\');document.getElementById(\'conn-hist-modal\').remove();" style="margin-top:var(--space-3);background:none;border:1px solid var(--border);border-radius:var(--radius-md);padding:var(--space-1) var(--space-2-5);font-size:var(--fs-sm);color:var(--dim);cursor:pointer;">Clear history</button>'
-    : '';
   const modal = document.createElement('div');
   modal.id = 'conn-hist-modal';
   modal.className = 'conn-hist-overlay';
   modal.onclick = e => { if (e.target === modal) modal.remove(); };
   modal.innerHTML = '<div class="conn-hist-box" role="dialog" aria-modal="true" aria-labelledby="conn-modal-title" onclick="event.stopPropagation()">'
     + '<div class="conn-hist-head"><b id="conn-modal-title" class="conn-hist-title">Connection</b>'
-    + '<span id="conn-modal-status" class="conn-hist-status" style="color:' + stateColor + ';">' + stateLabel + '</span><button class="btn conn-hist-close" id="conn-modal-close" aria-label="Close connection history" onclick="this.closest(\'#conn-hist-modal\').remove()">&#x2715;</button></div>'
-    + '<div class="conn-hist-subtitle">Connection interruptions on this device (this browser)</div>'
-    + _pingWidgetHtml() + _swOfflineNoticeHtml() + '<div id="conn-modal-read-notice">' + _sessionReadNotice() + '</div><div id="conn-modal-write-notice">' + _localWriteNotice() + '</div>' + rows + blipHtml + pendingHtml + clearHtml + '</div>';
+    + '<span id="conn-modal-status" class="conn-hist-status" style="color:' + stateColor + ';">' + stateLabel + '</span><button class="btn conn-hist-close" id="conn-modal-close" aria-label="Close connection status" onclick="this.closest(\'#conn-hist-modal\').remove()">&#x2715;</button></div>'
+    + _swOfflineNoticeHtml() + '<div id="conn-modal-read-notice">' + _sessionReadNotice() + '</div><div id="conn-modal-write-notice">' + _localWriteNotice() + '</div>' + (pendingHtml || '<div class="conn-hist-empty">Nothing waiting to send.</div>') + '</div>';
   document.body.appendChild(modal);
   modal.querySelector('#conn-modal-read-notice')._noticeHTML = _sessionReadNotice();
+  if (opts?.focus === 'uploads') modal.querySelector('#conn-upload-rows')?.scrollIntoView({block:'nearest'});
 }
 
 // ═══════ DEVICE NAME / CLOUD IDENTITY ═══════
@@ -4831,10 +4671,47 @@ async function _upqRemove(id) {
   await _idb.update(_UPQ_KEY, current => (current || []).filter(x => x.id !== id));
   _upqRenderBadge();
 }
-async function _upqCancel(id) {
+async function _upqCancel(id, quiet) {
   await _upqRemove(id);
   _interactionSet('int_upload_' + id, {phase:'refused', feedback:{message:'Upload cancelled'}});
-  showToast('Removed from the upload queue (NOT uploaded)');
+  if (!quiet) showToast('Removed from the upload queue (NOT uploaded)');
+}
+// A failed upload waits for a person: automatic passes skip it. Retry clears
+// the mark and runs one pass now; a refusal that still holds marks it again.
+async function _upqRetry(id) {
+  await _idb.updateUpload(id, {failed:null});
+  await _idb.update(_UPQ_KEY, current => (current || []).map(x => x.id === id ? {...x, failed:null} : x));
+  await _upqRenderBadge();
+  _upqBeacon('retry', 1);
+  return runSyncBanner(false);
+}
+async function _upqRemoveFromQueue(id) {
+  await _upqCancel(id);
+  await _upqRenderBadge();
+  _upqBeacon('remove', 1);
+  if (document.getElementById('conn-hist-modal')) { document.getElementById('conn-hist-modal').remove(); showConnHistory(); }
+}
+// Files ⋯ › Clear upload queue: every queued file, failed or not, after a confirm.
+async function _upqClearAll() {
+  const rows = await _upqList();
+  if (!rows.length) { showToast('The upload queue is empty'); return; }
+  const n = rows.length;
+  if (!await showConfirm('Remove ' + n + ' queued upload' + (n === 1 ? '' : 's') + ' from this device? '
+    + (n === 1 ? 'It has' : 'They have') + ' not been uploaded, and the copy saved here is deleted.', 'Clear queue', true)) return;
+  let removed = 0;
+  for (const row of rows) {
+    try { await _upqCancel(row.id, true); removed++; } catch (error) { _uploadStorageError('clear-failed', error); }
+  }
+  await _upqRenderBadge();
+  _upqBeacon('clear', removed, n);
+  showToast('Removed ' + removed + ' upload' + (removed === 1 ? '' : 's') + ' from the queue (NOT uploaded)');
+}
+// What the person did with the queue, so "the queue never empties" and "they
+// cleared it" read differently in /api/client-debug.
+function _upqBeacon(action, n, considered) {
+  fetch(API + '/api/client-debug', {method:'POST', _skipOutbox:true,
+    headers:_authHeaders({'Content-Type':'application/json'}), signal:AbortSignal.timeout(5000),
+    body:JSON.stringify({kind:'upload-queue', action, n, measured:true, n_considered:considered ?? n, ver:APP_VER})}).catch(() => {});
 }
 
 // Files share the reconnect checklist and replay flight with ordinary writes.
@@ -4848,9 +4725,14 @@ async function _syncOneUpload(item, onProgress) {
     const current = (await _upqList()).find(row => row.id === item.id);
     if (!current) throw new Error('Upload changed in another tab — refresh to review');
     if (current.surface === 'directory') {
-      const f = {...current, file:_storedUploadFile(current), stored:true, chunk:0};
+      const f = {...current, file:_storedUploadFile(current), stored:true, chunk:0, failed:null};
       // A finish receipt may already be durable if the page closed before removal.
       if (!f.path || !f.url) await _runUpload(f, {render:() => { if (onProgress) onProgress(f); }});
+      if (f.failed) {
+        // Permanent: mark the row so automatic passes leave it for a person.
+        await _idb.updateUpload(item.id, {failed:f.failed});
+        throw Object.assign(new Error(_uploadFailureReason(f.failed.code, f.error)), {permanent:true});
+      }
       if (!f.path || !f.url) throw new Error(f.error || 'Server has not confirmed this file');
     } else {
       // A row queued before the IDB chunk store (kept under upload_queue, the
@@ -4865,6 +4747,10 @@ async function _syncOneUpload(item, onProgress) {
         file:new File([blob], current.name || 'upload.bin', {type:current.mime || blob.type || ''}),
         noLocalCopy:true, chunk:0};
       await _runUpload(f, {render:() => { if (onProgress) onProgress(f); }});
+      if (f.failed) {
+        await _idb.update(_UPQ_KEY, rows => (rows || []).map(x => x.id === item.id ? {...x, failed:f.failed} : x));
+        throw Object.assign(new Error(_uploadFailureReason(f.failed.code, f.error)), {permanent:true});
+      }
       if (!f.path || !f.url) throw new Error(f.error || 'Server has not confirmed this file');
     }
     await _upqRemove(item.id);
@@ -4897,7 +4783,10 @@ async function _pendingSummary() {
   // try says so, with its error, rather than reading "sending" (owner, 2026-10-31).
   const sending = clips.filter(x => x.state === 'sending' && !_dictSendingStale(x));
   const waiting = clips.filter(x => !held.includes(x) && !sending.includes(x));
-  return { files: files.length, clips: clips.length, total: files.length + clips.length, bytes,
+  const filesFailed = files.filter(x => x.failed).length;
+  // Metadata only, for the Pending operations rows (showConnHistory is sync).
+  _upqPendingRows = files.map(({file, blob, bytes, ...rest}) => rest);
+  return { files: files.length, filesFailed, clips: clips.length, total: files.length + clips.length, bytes,
     clipsHeld: held.length, clipsSending: sending.length, clipsWaiting: waiting.length,
     clipError: ((waiting[0] || held[0] || {}).error || ''),
     clipSession: (held[0] || clips[0] || {}).session || '' };
@@ -4916,34 +4805,89 @@ function _fmtPendingBytes(b) {
                           : Math.max(1, Math.round(b / 1024)) + ' KB';
 }
 
-// A pending upload must never be indistinguishable from a lost one.
+// A pending upload must never be indistinguishable from a lost one, and a
+// failed one never reads "sending" (owner, 2026-12-04).
+let _upqPendingRows = [];
 async function _upqRenderBadge() {
   const p = await _pendingSummary();
+  const waitingFiles = p.files - p.filesFailed;
   document.querySelectorAll('.upq-badge').forEach(el => {
-    if (!p.total) { el.style.display = 'none'; el.textContent = ''; return; }
+    if (!p.total) { el.style.display = 'none'; el.textContent = ''; el.onclick = null; return; }
     // Name BOTH kinds when both are present. "3 queued uploads" while one of
     // them is a voice note is the partial-count problem with extra confidence.
     const parts = [];
-    if (p.files) parts.push(p.files + ' upload' + (p.files === 1 ? '' : 's'));
+    if (waitingFiles) parts.push(waitingFiles + ' upload' + (waitingFiles === 1 ? '' : 's'));
     if (p.clips) parts.push(p.clips + ' recording' + (p.clips === 1 ? '' : 's'));
+    const failedText = p.filesFailed ? p.filesFailed + ' upload' + (p.filesFailed === 1 ? '' : 's') + ' failed' : '';
     el.style.display = '';
-    el.textContent = parts.join(' + ') + ' queued (' + _fmtPendingBytes(p.bytes) + ')'
+    el.textContent = (parts.length ? parts.join(' + ') + ' queued (' + _fmtPendingBytes(p.bytes) + ')'
       + (!online ? ' \u2014 waiting for connection'
         : p.clipsHeld ? ' \u2014 ' + p.clipsHeld + ' not sent, open to retry'
         : p.clips && !p.clipsSending ? ' \u2014 retrying soon' + (p.clipError ? ' (' + p.clipError.slice(0, 60) + ')' : '')
-        : ' \u2014 sending\u2026');
-    // Recordings are handled in the Dictation tab; say so and go there.
-    el.classList.toggle('upq-badge-link', !!p.clips);
-    el.title = p.clips ? 'Open the Dictation tab, where each recording can be played, retried or deleted' : '';
-    el.onclick = p.clips ? () => _upqOpenRecordings(p.clipSession) : null;
-    if (p.clips) { el.setAttribute('role', 'button'); el.tabIndex = 0; el.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); _upqOpenRecordings(p.clipSession); } }; }
-    else { el.removeAttribute('role'); el.removeAttribute('tabindex'); el.onkeydown = null; }
+        : waitingFiles || p.clipsSending ? ' \u2014 sending\u2026' : '') : '')
+      + (parts.length && failedText ? ' \u00b7 ' : '') + failedText;
+    el.classList.toggle('upq-badge-failed', !!p.filesFailed);
+    // Files open the upload queue (each with Retry and Remove); recordings
+    // alone are handled in the Dictation tab, so a clips-only badge goes there.
+    const open = p.files ? () => showConnHistory({focus:'uploads'}) : () => _upqOpenRecordings(p.clipSession);
+    el.classList.add('upq-badge-link');
+    el.title = p.files ? 'Open the upload queue: retry or remove each file'
+      : 'Open the Dictation tab, where each recording can be played, retried or deleted';
+    el.onclick = open;
+    el.setAttribute('role', 'button'); el.tabIndex = 0;
+    el.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } };
   });
+  const item = document.getElementById('files-clearupq-oitem');
+  if (item) {
+    item.style.display = p.files ? '' : 'none';
+    const lbl = document.getElementById('files-clearupq-label');
+    if (lbl) lbl.textContent = 'Clear upload queue (' + p.files + ')';
+  }
+  const qitem = document.getElementById('files-upq-oitem');
+  if (qitem) {
+    qitem.style.display = p.files ? '' : 'none';
+    const lbl = document.getElementById('files-upq-label');
+    if (lbl) lbl.textContent = 'Upload queue (' + (!p.filesFailed ? p.files
+      : p.filesFailed === p.files ? p.filesFailed + ' failed' : p.files + ', ' + p.filesFailed + ' failed') + ')';
+  }
 }
 
+// Folders `/api/ls` said this server cannot write (`writable:false`), keyed by
+// the path the view asked for and the one the server resolved. Upload into one
+// is refused here, before the bytes are copied to this device or sent: a file
+// dropped into `/` on macOS used to upload fully, fail at assembly and replay
+// forever (owner, 2026-12-04). The server's start preflight is the backstop.
+const _dirWritable = new Map();
+function _noteDirWritable(path, data) {
+  if (!data || typeof data.writable !== 'boolean') return;
+  _dirWritable.set(path, data.writable);
+  if (data.path) _dirWritable.set(data.path, data.writable);
+  if (path === (typeof _filesPath !== 'undefined' ? _filesPath : null)) _filesUploadControls(path);
+}
+const _UNWRITABLE_TIP = 'amux cannot write in this folder, so files cannot be uploaded here';
+function _filesUploadControls(path) {
+  const off = _dirWritable.get(path) === false;
+  for (const id of ['files-upload-btn', 'files-upload-oitem']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (!('titleOn' in el.dataset)) el.dataset.titleOn = el.getAttribute('title') || '';
+    el.disabled = off;
+    // Each control keeps its own title while enabled (specs and screen readers
+    // find the toolbar button by it); the reason replaces it only while off.
+    if (off) el.title = _UNWRITABLE_TIP;
+    else if (el.dataset.titleOn) el.title = el.dataset.titleOn;
+    else el.removeAttribute('title');
+  }
+}
 // One entry point for BOTH surfaces, so audio and file uploads cannot drift.
 async function _uploadOrQueue(files, dir, kind) {
   let queued = 0, failed = 0;
+  if (_dirWritable.get(dir) === false) {
+    const n = Array.from(files || []).length;
+    showToast('Not uploaded: ' + _UNWRITABLE_TIP + ' (' + dir + ')');
+    _upqBeacon('refused_unwritable', n);
+    return {uploaded:0, queued:0, failed:n};
+  }
   for (const file of Array.from(files || [])) {
     try { await _upqAdd(file, dir, kind); queued++; }
     catch (error) { failed++; showToast('File not saved locally — keep the original and retry'); }
@@ -5343,7 +5287,9 @@ async function _runSyncBanner(quiet = false, token = null) {
   });
   let skipped = 0;
   _syncSetPhase('read_upload_list');
-  const uploads = await _upqListBounded();
+  // A row marked failed (a refusal no retry fixes) waits for a person: its
+  // Retry clears the mark. Replaying it here looped forever (owner, 2026-12-04).
+  const uploads = (await _upqListBounded()).filter(row => !row.failed);
   _uploadSyncPending = uploads.length > 0;
   // Dictation clips ride the same pass as messages and uploads (owner,
   // 2026-11-17): one checklist, one pending count, one retry loop. An automatic
@@ -5568,7 +5514,7 @@ async function _runSyncBanner(quiet = false, token = null) {
     try { await _syncOneUpload(item.file, progress); item.status = 'done'; item.progress = ''; }
     catch (error) {
       item.status = 'failed'; item.label += ' — ' + String(error.message || error);
-      _uploadStorageError('sync-unconfirmed', error);
+      if (!error.permanent) _uploadStorageError('sync-unconfirmed', error);
     }
     // A repaint queued by the last progress tick must not land AFTER the pass
     // writes its final title ("7 synced"): on iOS Safari it did, and the
@@ -5601,7 +5547,7 @@ async function _runSyncBanner(quiet = false, token = null) {
     }
   }
   if (clips.length) await _dictPendingBadge();
-  _uploadSyncPending = (await _upqListBounded()).length > 0;
+  _uploadSyncPending = (await _upqListBounded()).some(row => !row.failed);
   if (uploads.length) {
     _upqRenderBadge();
     if (typeof loadFiles === 'function' && typeof _filesPath !== 'undefined') loadFiles(_filesPath);
@@ -5689,6 +5635,14 @@ async function _dismissQueuedOp(id) {
   }
   if (!offlineQueue.length && !drafts.length) _writeError = '';
   updateConnectionStatus();
+}
+
+// The modal's ✕: redraw only after the removal has landed. Redrawing in the
+// same tick drew the row again from the old queue, so it took two presses
+// (owner, 2026-12-04).
+async function _connDismissOp(id) {
+  await _dismissQueuedOp(id);
+  if (document.getElementById('conn-hist-modal')) { document.getElementById('conn-hist-modal').remove(); showConnHistory(); }
 }
 
 async function _clearBlockedOps() {
@@ -5972,7 +5926,7 @@ async function clearQueue() {
 }
 async function forceRetry() {
   closeQueueModal();
-  if (!offlineQueue.length && !drafts.length && !_dictPendingN) return;
+  if (!offlineQueue.length && !drafts.length && !_dictPendingN && !_upqPendingRows.length) return;
   const rearmed = offlineQueue.filter(q => q.state === 'blocked').length;
   if (rearmed) {
     // A failed change re-armed by the owner: visible in /api/client-debug so a
@@ -27011,8 +26965,10 @@ async function _uploadRequest(f, phase, url, options) {
       const data = await response.json().catch(() => ({}));
       if (!response.ok || data.error) {
         const status = response.status;
+        const code = _uploadPermanentCode(status, data);
         throw Object.assign(new Error(data.error || ('Upload request failed (HTTP ' + status + ')')),
-          {status, retryable:[408,425,429,500,502,503,504].includes(status) || (status === 404 && phase !== 'start')});
+          {status, code, permanent:!!code,
+           retryable:!code && ([408,425,429,500,502,503,504].includes(status) || (status === 404 && phase !== 'start'))});
       }
       return data;
     })()]);
@@ -27021,6 +26977,28 @@ async function _uploadRequest(f, phase, url, options) {
     controller.signal.removeEventListener('abort', onAbort);
     if (f.aborter === controller) f.aborter = null;
   }
+}
+// Failures no retry can fix: the destination is read-only, not ours to write,
+// full, gone, or refused by policy. The server names them in `code`; a server
+// from before the codes answered the first three with a bare 500 carrying the
+// OS message, and every 500 was retried, so a file dropped into `/` on macOS
+// was replayed by every sync pass forever (owner, 2026-12-04). The OS-message
+// fallback keeps that row from looping against such a server.
+const _UPLOAD_PERMANENT_CODES = ['read_only', 'permission_denied', 'no_space', 'not_a_directory', 'refused'];
+function _uploadPermanentCode(status, data) {
+  if (data && _UPLOAD_PERMANENT_CODES.includes(data.code)) return data.code;
+  const os = /\(os error (\d+)\)/.exec((data && data.error) || '');
+  const byErrno = os && {30:'read_only', 13:'permission_denied', 1:'permission_denied', 28:'no_space'}[os[1]];
+  if (byErrno) return byErrno;
+  if (status === 403) return 'refused';
+  return '';
+}
+function _uploadFailureReason(code, fallback) {
+  return {read_only:'the folder is on a read-only disk',
+    permission_denied:'amux is not allowed to write in that folder',
+    no_space:'the disk is full',
+    not_a_directory:'the folder no longer exists',
+    refused:'amux does not allow uploads into that folder'}[code] || fallback || 'Upload failed';
 }
 async function _runUpload(f, sink) {
   if (f.inflight || f.cancelled) return;
@@ -27047,7 +27025,10 @@ async function _runUpload(f, sink) {
         f.uploadChunks = Math.ceil(file.size / chunkSize) || 1;
         const start = f.uploadId ? {id:f.uploadId} : await _uploadRequest(f, 'start', API + '/api/upload/start', {
           method:'POST', headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({name:file.name, size:file.size, chunks:f.uploadChunks})});
+          // A directory upload names its folder so start refuses an unwritable
+          // one before any byte is sent (the server ignores `dir` otherwise).
+          body:JSON.stringify({name:file.name, size:file.size, chunks:f.uploadChunks,
+            ...(f.surface === 'directory' ? {dir:f.dir} : {})})});
         if (typeof start.id !== 'string' || !start.id) throw new Error('Server did not return an upload ID');
         f.uploadId = start.id;
         await _persistAttachment(f);
@@ -27121,7 +27102,13 @@ async function _runUpload(f, sink) {
     if (!f.cancelled) {
       workflow.send({type:'FAIL'});
       f.error = error.message || 'Upload failed'; f.status = '';
-      showToast('Upload failed: ' + f.error + ' — use Retry on the chip');
+      f.failed = error.permanent ? {code:error.code, error:f.error, status:error.status || 0, ts:Date.now()} : null;
+      if (f.surface !== 'directory') showToast('Upload failed: ' + f.error + ' — use Retry on the chip');
+      // Files and Explore have no chip: name the file, say why, and where the
+      // queue is. A permanent failure waits there; anything else retries.
+      else showToast('Could not upload ' + (f.name || 'the file') + ': '
+        + (f.failed ? _uploadFailureReason(f.failed.code, f.error) + '. Retry or remove it in \u22EF \u203A Upload queue'
+                    : f.error + '. It will retry automatically (\u22EF \u203A Upload queue)'));
     }
   } finally {
     if (f.cancelled) workflow.send({type:'CANCEL'});
@@ -39663,8 +39650,10 @@ async function loadFiles(path) {
   // Show the saved copy at once, refresh it from the server, and give the
   // server a bounded wait.
   let fresh = false;
+  _filesUploadControls(path);
   _idb.getFile(path).then(cached => {
     if (!current() || fresh || !cached || cached.type !== 'dir') return;
+    _noteDirWritable(path, cached.data);
     _renderFilesEntries(body, path, cached.data, cached.ts);
   }).catch(() => {});
   try {
@@ -39674,6 +39663,7 @@ async function loadFiles(path) {
     if (!current()) return;
     fresh = true;
     if (data.error) { body.innerHTML = '<div style="padding:var(--space-4);color:var(--dim)">' + esc(data.error) + '</div>'; return; }
+    _noteDirWritable(path, data);
     _renderFilesEntries(body, path, data, false);
     _idb.setFile(path, { type: 'dir', data });
     _autoCacheDirFiles(path, data.entries);   // background: cache small text files (.md, …) for offline
@@ -40130,7 +40120,8 @@ function _renderFilesEntries(body, path, data, cacheTs) {
   }
 
   // Drag-and-drop upload
-  body.ondragover = e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
+  // An unwritable folder shows the no-drop cursor; a drop there is refused in _uploadOrQueue.
+  body.ondragover = e => { e.preventDefault(); if (_dirWritable.get(path) === false) { e.dataTransfer.dropEffect = 'none'; return; } e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
   body.ondragleave = () => body.classList.remove('files-drop-active');
   body.ondrop = e => { e.preventDefault(); body.classList.remove('files-drop-active'); if (e.dataTransfer.files.length) handleFilesUpload(e.dataTransfer.files); };
   _feMarkDownloaded();   // async: flag rows whose file is downloaded on this device
@@ -43609,6 +43600,7 @@ async function _mdaiDoConnect(sourceAbs, targetRel) {
 
 
 function triggerFilesUpload() {
+  if (_dirWritable.get(_filesPath) === false) { showToast(_UNWRITABLE_TIP); return; }
   const inp = document.getElementById('files-upload-input');
   inp.value = '';
   inp.click();
@@ -44331,6 +44323,7 @@ async function loadExplore(path) {
     const r = await fetch(API + '/api/ls?path=' + encodeURIComponent(path) + (_exploreShowHidden ? '&hidden=1' : ''));
     const data = await r.json();
     if (data.error) { body.innerHTML = `<div style="padding:var(--space-4);color:var(--dim)">${esc(data.error)}</div>`; return; }
+    _noteDirWritable(path, data);
     _idb.setFile(path, { type: 'dir', data });
     _renderExploreEntries(body, path, data, false);
   } catch(e) {
@@ -44345,7 +44338,8 @@ async function loadExplore(path) {
 function _renderExploreEntries(body, path, data, cacheTs) {
   _exploreLastData = { path, data, cacheTs };  // cache for search re-filter
   body.innerHTML = '';
-  body.ondragover = e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
+  // An unwritable folder shows the no-drop cursor; a drop there is refused in _uploadOrQueue.
+  body.ondragover = e => { e.preventDefault(); if (_dirWritable.get(path) === false) { e.dataTransfer.dropEffect = 'none'; return; } e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
   body.ondragleave = () => body.classList.remove('files-drop-active');
   body.ondrop = e => { e.preventDefault(); body.classList.remove('files-drop-active'); if (e.dataTransfer.files.length) handleExploreUpload(e.dataTransfer.files); };
   if (cacheTs) {
