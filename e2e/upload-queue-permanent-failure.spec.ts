@@ -90,6 +90,17 @@ test('an unwritable folder is refused at start, never replayed, and Clear remove
     // Retry is the ↻ glyph, not a word, so the reason keeps the row's width (owner, 2026-12-05).
     await expect(retry).toHaveText('\u21bb');
     expect((await retry.boundingBox())!.width, 'Retry is an icon-sized target').toBeLessThanOrEqual(48);
+    // ✕ sits over ↻ in one column, and the age ends the reason line rather
+    // than taking a column of its own, so the text gets the width (owner, 2026-12-05).
+    const remove = row.getByRole('button', { name: /Remove note\.txt/ });
+    const [rb, xb] = [(await retry.boundingBox())!, (await remove.boundingBox())!];
+    expect(Math.abs(rb.x - xb.x), 'Retry and Remove share a column').toBeLessThanOrEqual(1);
+    expect(rb.y, 'Remove is above Retry').toBeGreaterThanOrEqual(xb.y + xb.height - 1);
+    await expect(row.locator('.conn-clip-age')).toHaveCount(0);
+    await expect(row.locator('.conn-clip-err .conn-upload-age')).toHaveText(/just now|\dm ago/);
+    const text = (await row.locator('.conn-clip-body').boundingBox())!;
+    const whole = (await row.boundingBox())!;
+    expect(whole.x + whole.width - (text.x + text.width), 'only the icon column sits right of the text').toBeLessThanOrEqual(48);
     // The folder path has no spaces; it wraps in its column rather than
     // running under the age and Retry (seen at 1280 and 375 px, 2026-12-04).
     expect(await row.locator('.conn-upload-name').evaluate(el => el.scrollWidth - el.clientWidth), 'the path fits its column').toBeLessThanOrEqual(1);

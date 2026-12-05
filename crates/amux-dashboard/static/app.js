@@ -2183,15 +2183,19 @@ function showConnHistory(opts) {
     const uploadRows = _upqPendingRows.map(u => {
       const age = Math.floor((Date.now() - (u.failed?.ts || u.ts || Date.now())) / 60000);
       const where = (u.dir || '').replace(/\/+$/, '') + '/';
+      // The age rides at the end of the last text line and ✕ sits over ↻ in
+      // one icon column, so the path and the reason get the row's width
+      // (owner, 2026-12-05).
+      const ageHtml = '<span class="conn-upload-age"> \u00b7 ' + (age < 1 ? 'just now' : age + 'm ago') + '</span>';
       return '<div class="conn-clip-row conn-upload-row" data-upload-id="' + esc(u.id) + '">'
         + '<span class="conn-clip-ico">' + (u.failed ? '🔴' : '⬆️') + '</span>'
-        + '<div class="conn-clip-body"><div class="conn-upload-name">Upload ' + esc(u.name || 'file') + ' to ' + esc(where) + '</div>'
-        + (u.failed ? '<div class="conn-clip-err">' + esc(_uploadFailureReason(u.failed.code, u.failed.error)) + ' \u2014 not retried automatically</div>' : '')
+        + '<div class="conn-clip-body"><div class="conn-upload-name">Upload ' + esc(u.name || 'file') + ' to ' + esc(where) + (u.failed ? '' : ageHtml) + '</div>'
+        + (u.failed ? '<div class="conn-clip-err">' + esc(_uploadFailureReason(u.failed.code, u.failed.error)) + ' \u2014 not retried automatically' + ageHtml + '</div>' : '')
         + '</div>'
-        + '<span class="conn-clip-age">' + (age < 1 ? 'just now' : age + 'm ago') + '</span>'
-        // An icon, not a labelled button: the reason beside it gets the width (owner, 2026-12-05).
-        + ' <button type="button" class="conn-op-dismiss conn-op-retry-ico" aria-label="Retry ' + esc(u.name || 'file') + '" onclick="document.getElementById(\'conn-hist-modal\')?.remove();_upqRetry(\'' + escJs(u.id) + '\');" title="Try this upload again now">&#x21bb;</button>'
-        + ' <button type="button" class="conn-op-dismiss" aria-label="Remove ' + esc(u.name || 'file') + ' from the upload queue" onclick="_upqRemoveFromQueue(\'' + escJs(u.id) + '\');" title="Remove from the queue (not uploaded)">&#x2715;</button>'
+        + '<div class="conn-upload-acts">'
+        + '<button type="button" class="conn-op-dismiss" aria-label="Remove ' + esc(u.name || 'file') + ' from the upload queue" onclick="_upqRemoveFromQueue(\'' + escJs(u.id) + '\');" title="Remove from the queue (not uploaded)">&#x2715;</button>'
+        + '<button type="button" class="conn-op-dismiss conn-op-retry-ico" aria-label="Retry ' + esc(u.name || 'file') + '" onclick="document.getElementById(\'conn-hist-modal\')?.remove();_upqRetry(\'' + escJs(u.id) + '\');" title="Try this upload again now">&#x21bb;</button>'
+        + '</div>'
         + '</div>';
     }).join('');
     pendingHtml = '<div class="conn-hist-pending">'
