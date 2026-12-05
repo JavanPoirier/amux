@@ -6,7 +6,7 @@
 //   - /api/upload/start refuses the folder before any chunk is sent, with a code;
 //   - the queued row is marked failed, automatic passes leave it alone, and the
 //     badge says "failed", not "sending";
-//   - the badge opens the queue, where the row has Retry and Remove;
+//   - the badge opens the queue, where the row has Retry (↻) and Remove (✕);
 //   - Files ⋯ › Clear upload queue removes it;
 //   - a folder /api/ls calls unwritable has Upload disabled.
 // The folder is a 0555 temp folder, so this runs on any machine that is not root.
@@ -84,15 +84,19 @@ test('an unwritable folder is refused at start, never replayed, and Clear remove
     await expect(row).toHaveCount(1);
     await expect(row).toContainText('note.txt');
     await expect(row).toContainText('not allowed to write');
-    await expect(row.getByRole('button', { name: 'Retry' })).toBeVisible();
+    const retry = row.getByRole('button', { name: 'Retry note.txt' });
+    await expect(retry).toBeVisible();
     await expect(row.getByRole('button', { name: /Remove note\.txt/ })).toBeVisible();
+    // Retry is the ↻ glyph, not a word, so the reason keeps the row's width (owner, 2026-12-05).
+    await expect(retry).toHaveText('\u21bb');
+    expect((await retry.boundingBox())!.width, 'Retry is an icon-sized target').toBeLessThanOrEqual(48);
     // The folder path has no spaces; it wraps in its column rather than
     // running under the age and Retry (seen at 1280 and 375 px, 2026-12-04).
     expect(await row.locator('.conn-upload-name').evaluate(el => el.scrollWidth - el.clientWidth), 'the path fits its column').toBeLessThanOrEqual(1);
     await page.screenshot({ path: info.outputPath('upload-queue-row.png') });
 
     // Retry is the person's call: it runs once and is refused again.
-    await row.getByRole('button', { name: 'Retry' }).click();
+    await retry.click();
     await expect.poll(() => starts.length, { message: JSON.stringify(calls) }).toBe(2);
     await expect.poll(async () => (await queue(page))[0]?.failed?.code).toBe('permission_denied');
 

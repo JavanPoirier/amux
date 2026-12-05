@@ -2189,7 +2189,8 @@ function showConnHistory(opts) {
         + (u.failed ? '<div class="conn-clip-err">' + esc(_uploadFailureReason(u.failed.code, u.failed.error)) + ' \u2014 not retried automatically</div>' : '')
         + '</div>'
         + '<span class="conn-clip-age">' + (age < 1 ? 'just now' : age + 'm ago') + '</span>'
-        + ' <button type="button" class="btn conn-op-retry" onclick="document.getElementById(\'conn-hist-modal\')?.remove();_upqRetry(\'' + escJs(u.id) + '\');" title="Try this upload again now">Retry</button>'
+        // An icon, not a labelled button: the reason beside it gets the width (owner, 2026-12-05).
+        + ' <button type="button" class="conn-op-dismiss conn-op-retry-ico" aria-label="Retry ' + esc(u.name || 'file') + '" onclick="document.getElementById(\'conn-hist-modal\')?.remove();_upqRetry(\'' + escJs(u.id) + '\');" title="Try this upload again now">&#x21bb;</button>'
         + ' <button type="button" class="conn-op-dismiss" aria-label="Remove ' + esc(u.name || 'file') + ' from the upload queue" onclick="_upqRemoveFromQueue(\'' + escJs(u.id) + '\');" title="Remove from the queue (not uploaded)">&#x2715;</button>'
         + '</div>';
     }).join('');
