@@ -1309,6 +1309,8 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
         </button>
       </div>
     </div>
+    <!-- "Save for offline" progress and Cancel (cacheFilesDir); hidden when idle -->
+    <span id="files-offline-progress" class="files-offline-progress" role="status" aria-live="polite" style="display:none;"></span>
   </div>
   <!-- Quick-access row: a filter (kept per device), then its chips on one line -->
   <div id="files-bookmarks" style="padding:var(--space-1) var(--space-2-5);border-bottom:1px solid var(--border);flex-shrink:0;background:var(--card);display:flex;gap:var(--space-1-5);overflow-x:auto;scrollbar-width:none;align-items:center;">
