@@ -3936,6 +3936,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_navNote": {
+      "kind": "command._navNote",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_navRestore": {
       "kind": "command._navRestore",
       "feedback_required": true,

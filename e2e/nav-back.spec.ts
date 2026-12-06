@@ -147,3 +147,55 @@ test('a worker shows the same back button beside its name, and it goes back', as
   await expect(page.locator('#peek-overlay')).toBeHidden();
   await expect.poll(() => view(page)).toBe('board');
 });
+
+// Owner, 2026-12-06: "in a terminal view of a worker you have to press the
+// back button twice". A card's name is a /#peek= link, opened through the
+// own-link handler, which sets location.hash: the browser pushed an entry
+// with no nav index and the nav pushed a second for the same worker, so the
+// first Back landed on the unindexed one and did nothing.
+async function openWorkerFromCard(page: Page) {
+  await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({json: [{name: 'nav-c', running: true, status: 'idle', dir: '/tmp'}]}));
+  await page.route(/\/api\/sessions\/nav-c\/peek\?/, r => r.fulfill({json: {name: 'nav-c', live: 'output', history: ''}}));
+  await page.route(/\/api\/sessions\/nav-c\/subagents$/, r => r.fulfill({json: {session: 'nav-c', subagents: []}}));
+  allowUnusedRoute(page, /\/api\/sessions\/nav-c\/subagents$/);
+  allowUnusedRoute(page, /\/api\/sessions\/nav-c\/peek\?/);
+  await page.goto('/');
+  await page.waitForFunction(() => typeof _nav === 'object' && _nav.pos === 0);
+  const before = await page.evaluate(() => ({hl: history.length, view: activeView}));
+  await page.getByText('nav-c', {exact: true}).first().click();
+  await page.waitForFunction(() => !_nav.restoring && _nav.list[_nav.pos] && _nav.list[_nav.pos].k === 'peek');
+  await expect(page.locator('#peek-overlay')).toBeVisible();
+  return before;
+}
+
+test('a worker opened from its card closes with one press of back', async ({page}) => {
+  const before = await openWorkerFromCard(page);
+  // One browser entry for the one place moved to, not two.
+  expect(await page.evaluate(() => history.length)).toBe(before.hl + 1);
+  expect(await page.evaluate(() => history.state && history.state.amuxNav)).toBe(1);
+  await page.locator('#peek-overlay .nav-back-btn').click();
+  await expect(page.locator('#peek-overlay')).toBeHidden();
+  await expect.poll(() => view(page)).toBe(before.view);
+});
+
+// The same report: "the focus box ... seems pretty skewed". The title row
+// clips overflow, so a ring drawn outside the button showed only on its right
+// and bottom edges. The whole ring must sit inside the row.
+test('the worker\'s back button draws its whole focus ring inside the title row', async ({page}) => {
+  await openWorkerFromCard(page);
+  const back = page.locator('#peek-overlay .nav-back-btn');
+  await back.evaluate(b => (b as any).focus({focusVisible: true}));
+  const g = await back.evaluate(b => {
+    const c = getComputedStyle(b);
+    const w = parseFloat(c.outlineWidth) || 0, off = parseFloat(c.outlineOffset) || 0;
+    const r = b.getBoundingClientRect(), row = document.getElementById('peek-title-row')!.getBoundingClientRect();
+    const out = Math.max(0, w + off);
+    return {style: c.outlineStyle, w, ring: [r.left - out, r.top - out, r.right + out, r.bottom + out], row: [row.left, row.top, row.right, row.bottom]};
+  });
+  expect(g.style, 'a visible ring').not.toBe('none');
+  expect(g.w).toBeGreaterThan(0);
+  expect(g.ring[0]).toBeGreaterThanOrEqual(g.row[0]);
+  expect(g.ring[1]).toBeGreaterThanOrEqual(g.row[1]);
+  expect(g.ring[2]).toBeLessThanOrEqual(g.row[2]);
+  expect(g.ring[3]).toBeLessThanOrEqual(g.row[3]);
+});

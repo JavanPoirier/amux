@@ -66035,10 +66035,20 @@ function _navNote() {
   const first = _nav.list.length === 1 && _nav.base === 0;
   if (_nav.list.length > _NAV_MAX) { _nav.list.shift(); _nav.base++; }
   _nav.pos = _nav.list.length - 1;
+  // A place reached by a hash navigation (a worker card's name link through
+  // _openOwnLink, a notification, an #issue= link) already has its own
+  // browser entry: the browser pushed one with no index. Pushing a second left
+  // that unindexed entry between the two places, so the first Back landed on
+  // it, popstate ignored it, and Back had to be pressed twice (owner,
+  // 2026-12-06). That entry becomes this place's entry instead.
+  const st = history.state;
+  const adopt = !first && !(st && (typeof st.amuxNav === 'number' || st.amuxPresent));
   try {
-    if (first) history.replaceState(Object.assign({}, history.state, { amuxNav: 0 }), '', location.href);
+    if (first) history.replaceState(Object.assign({}, st, { amuxNav: 0 }), '', location.href);
+    else if (adopt) history.replaceState(Object.assign({}, st && typeof st === 'object' ? st : {}, { amuxNav: _nav.base + _nav.pos }), '', location.href);
     else history.pushState({ amuxNav: _nav.base + _nav.pos }, '', location.href);
   } catch (e) {}
+  if (adopt) _navBeacon('nav_adopted_hash_entry', { place: cur.k });
   _navRender();
 }
 
