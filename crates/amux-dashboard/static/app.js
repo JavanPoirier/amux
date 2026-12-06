@@ -72296,9 +72296,21 @@ async function _htmlSiteFrame(iframe, path, fallback) {
   const mint = (p) => _pubFetch('/site-view', { method: 'POST', body: JSON.stringify({ path: p }) });
   let view;
   try { view = await mint(path); } catch (e) { fallback(); return; }
-  const onPub = !!view.pub_url && !(await _appsOriginReachable(view.url));
+  // The server knows when it was reached through a relay with no apps address
+  // configured (prefer_pub); otherwise ask whether this browser reaches it.
+  const reachable = view.prefer_pub ? null : await _appsOriginReachable(view.url);
+  const onPub = !!view.pub_url && (view.prefer_pub || !reachable);
   const urlOf = (v) => (onPub && v.pub_url ? v.pub_url : v.url);
   iframe.src = urlOf(view);
+  try {
+    fetch(API + '/api/client-debug', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+      body: JSON.stringify({ kind: 'site-view-frame', id: view.id || null,
+        frame: onPub ? 'pub' : 'apps_origin', prefer_pub: !!view.prefer_pub, apps_reachable: reachable,
+        verdict: onPub ? 'site_view_on_pub' : 'site_view_on_apps_origin', measured: true, n_considered: 1,
+        ver: (typeof APP_VER !== 'undefined' ? APP_VER : '?') })
+    }).catch(() => {});
+  } catch (e) {}
   _appFrameWatch(iframe, {
     async reopen(p) {
       const page = p.split(/[?#]/)[0];

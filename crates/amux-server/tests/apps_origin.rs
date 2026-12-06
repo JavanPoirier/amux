@@ -371,6 +371,8 @@ async fn a_file_opens_as_its_folders_site_and_nothing_outside_it() {
     // sandbox, where no cookie is sent, so the view id is the only key.
     let pub_url = v["pub_url"].as_str().unwrap().to_string();
     assert_eq!(pub_url, format!("/pub/{id}/landing/core.html"));
+    // This server has an apps address configured, so a direct mint keeps it.
+    assert_eq!(v["prefer_pub"].as_bool(), Some(false), "{v}");
     let pub_get = |p: String| async move {
         let res = dashboard().oneshot(Request::builder().uri(&p).header(header::HOST, "sandbox.amux.io").body(Body::empty()).unwrap()).await.unwrap();
         let st = res.status();

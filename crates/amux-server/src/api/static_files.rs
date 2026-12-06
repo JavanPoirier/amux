@@ -540,7 +540,7 @@ fn owner_bootstrap_allowed(
 /// cloudflared sends `Cf-Connecting-Ip` and `X-Forwarded-For`; Caddy and
 /// nginx send `X-Forwarded-For` or `Forwarded`. A browser talking to this
 /// server directly sends none of them.
-const RELAY_HEADERS: &[&str] = &["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip"];
+pub(crate) const RELAY_HEADERS: &[&str] = &["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip"];
 
 /// A request that came through a reverse proxy is not "this machine", even
 /// though the proxy connects from loopback.

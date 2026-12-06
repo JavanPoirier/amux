@@ -182,6 +182,9 @@ self.addEventListener('fetch', e => {
 
   // API requests: network only (app JS handles offline queue)
   if (url.pathname.startsWith('/api/')) return;
+  // Public links and site views (/pub/<id>/...) are someone's live files:
+  // never from this cache, or a page changed on disk shows its old copy.
+  if (url.pathname.startsWith('/pub/')) return;
 
 
   // Main HTML (SPA): network-first, always cache as canonical '/' key
