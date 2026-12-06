@@ -20065,6 +20065,18 @@ function _offlineCacheInfo() {
   return { n, kb };
 }
 
+// The server answered something in the last 25 s: its event stream pings
+// every 10 s, so silence that long means the connection, not one request.
+function _peekServerAlive() {
+  return typeof _lastDataTime === 'number' && _lastDataTime > 0 && Date.now() - _lastDataTime < 25000;
+}
+function _peekSlowText(alive) {
+  return alive
+    ? 'No saved copy of this worker on this device yet. The server is up but slow to send it '
+      + '(the machine is busy); still trying. Messages you send now go through as usual.'
+    : 'No saved copy of this worker on this device yet (a worker is saved each time you open it online). '
+      + 'The server is unreachable and retrying; messages you send now are kept and delivered in order when it returns.';
+}
 function _paintCachedPeek(cached) {
   if (!cached || (!cached.output && !cached.history)) return false;
   // A saved TERMINAL frame. The chat renderer keeps its own history, and it
@@ -24969,7 +24981,11 @@ async function _refreshPeekFrame(liveOnly, request) {
   const _peekAc = request.controller;
   // Headers are not a completed frame. Keep the deadline armed through body
   // consumption; otherwise a half-open response strands the awaited poll loop.
-  const _peekTimeout = setTimeout(() => _peekAc.abort(), liveOnly ? 3000 : 15000);
+  // A worker this device has never shown waits longer for its first frame: on
+  // a loaded Mac the peek route answered in 15-200 s while everything else
+  // still answered (12-05, 18:33Z), and a 15 s abort left an empty view.
+  const _peekFirstFrame = !liveOnly && (!lastPeekHTML || lastPeekHTML.includes('Loading...'));
+  const _peekTimeout = setTimeout(() => _peekAc.abort(), liveOnly ? 3000 : _peekFirstFrame ? 45000 : 15000);
   let phase = 'headers';
   try {
     // Codex history comes from its rollout, not tmux scrollback. Match the
@@ -25194,10 +25210,16 @@ async function _refreshPeekFrame(liveOnly, request) {
         // ~11s). Say so — the poll keeps retrying and heals within seconds; a
         // silent EMPTY terminal here read as a broken peek.
         // Offline-first: say what this device holds, and that sending works.
-        body.innerHTML = '<span style="color:var(--dim)">No saved copy of this worker on this device yet '
-          + '(a worker is saved each time you open it online). The server is unreachable and retrying; '
-          + 'messages you send now are kept and delivered in order when it returns.</span>';
-        statusEl.textContent = 'Reconnecting…';
+        // UNREACHABLE ONLY WHEN IT IS (owner, 12-05: "This keeps happening fix
+        // it"). The server's event stream pings every 10 s; if it spoke in the
+        // last 25 s the server is up and this one request was slow, which the
+        // old text called unreachable. _peekSlowText says which, and the
+        // beacon carries it so a sweep can count both.
+        const slow = _peekServerAlive();
+        body.innerHTML = '<span style="color:var(--dim)">' + _peekSlowText(slow) + '</span>';
+        statusEl.textContent = slow ? 'Loading… the server is busy' : 'Reconnecting…';
+        _peekPollBeacon('first-frame-missing', name, { phase, verdict: slow ? 'peek_slow_server_alive' : 'peek_server_unreachable',
+          reason: _peekAc.signal.aborted ? 'timeout' : 'request_or_render_error', measured: true, n_considered: 1 });
       }
     }
   } finally { clearTimeout(_peekTimeout); }
@@ -40137,6 +40159,7 @@ function _filesOverflowToggle() {
   if (!menu) return;
   menu.classList.toggle('open');
   if (menu.classList.contains('open')) {
+    _filesPinsIntoMenu();
     // Refresh the "Clear downloaded files" label with the live count + size.
     _idb.cacheStats().then(s => {
       const lbl = document.getElementById('files-clearcache-label');
@@ -40147,6 +40170,38 @@ function _filesOverflowToggle() {
     const close = (e) => { if (!document.getElementById('files-overflow-wrap')?.contains(e.target)) { menu.classList.remove('open'); document.removeEventListener('click', close, true); } };
     setTimeout(() => document.addEventListener('click', close, true), 0);
   }
+}
+// On a phone the pinned-folder chips have no row of their own: the More menu
+// lists them, each one clicking the chip it stands for, so a chip's own
+// behaviour (open, recent, shared) stays in one place.
+function _filesPinsIntoMenu() {
+  const box = document.getElementById('files-pins-omenu');
+  const chips = document.getElementById('files-bookmarks-list');
+  if (!box || !chips) return;
+  box.innerHTML = '';
+  [...chips.querySelectorAll('button')].forEach(chip => {
+    const it = document.createElement('button');
+    it.className = 'fe-tb-oitem';
+    it.textContent = chip.textContent.trim() || chip.title || 'Pinned folder';
+    it.title = chip.title || '';
+    it.onclick = () => { _filesOverflowClose(); chip.click(); };
+    box.appendChild(it);
+  });
+  const pin = document.createElement('button');
+  pin.className = 'fe-tb-oitem';
+  pin.textContent = 'Pin this folder\u2026';
+  pin.onclick = () => { _filesOverflowClose(); _filesPinMenu(document.getElementById('files-overflow-btn')); };
+  box.appendChild(pin);
+}
+function _filesSearchToggle(force) {
+  const view = document.getElementById('files-view');
+  const btn = document.getElementById('files-search-toggle');
+  const inp = document.getElementById('files-search');
+  if (!view) return;
+  const open = typeof force === 'boolean' ? force : !view.classList.contains('fe-search-open');
+  view.classList.toggle('fe-search-open', open);
+  if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open && inp) inp.focus();
 }
 function _filesOverflowClose() {
   document.getElementById('files-overflow-menu')?.classList.remove('open');
@@ -44613,6 +44668,14 @@ function _updateFilesSessionBtn() {
   if (backBtn) backBtn.style.display = show ? 'inline-flex' : 'none';
   if (backLbl && _exploreSession) backLbl.textContent = _exploreSession;
   if (olbl && _exploreSession) olbl.textContent = 'Set dir for ' + _exploreSession;
+  const backItem = document.getElementById('files-back-oitem');
+  if (backItem) backItem.style.display = show ? 'flex' : 'none';
+  const backItemLbl = document.getElementById('files-back-oitem-label');
+  if (backItemLbl && _exploreSession) backItemLbl.textContent = 'Back to ' + _exploreSession;
+  const onlyItem = document.getElementById('files-only-oitem');
+  if (onlyItem) onlyItem.style.display = show ? 'flex' : 'none';
+  const onlyItemLbl = document.getElementById('files-only-oitem-label');
+  if (onlyItemLbl) onlyItemLbl.textContent = (_filesWorkerOnlyOn() ? '\u2713 ' : '') + 'Only ' + (_exploreSession || 'this worker') + "'s files";
   const only = document.getElementById('files-worker-only-btn');
   if (only) {
     only.style.display = show ? 'inline-flex' : 'none';
