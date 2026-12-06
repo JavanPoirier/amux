@@ -22308,6 +22308,30 @@ async function _psfLoad(dirPath) {
   }
 }
 
+// A preview that could not be shown, reported so the owner hears of it
+// (owner, 2026-12-06): the server turns this beacon into a
+// `file.preview_failed` event (api/mod.rs client_debug_post). `stage` is
+// 'server' (it answered an error other than not-found) or 'render' (it
+// answered and drawing threw). An unreachable server is not a failed
+// preview, and its beacon could not be sent anyway.
+function _filePreviewFailed(path, stage, err, where) {
+  const name = String(path || '').split('/').pop();
+  const ext = (/\.([^.\/]+)$/.exec(name) || [, ''])[1].toLowerCase();
+  const error = String((err && err.message) || err || '').slice(0, 300);
+  console.warn('[file preview] ' + where + ' could not show ' + path + ' (' + stage + '): ' + error, err);
+  try {
+    window._clientDebug && window._clientDebug('file-preview-failed', { verdict: 'file_preview_failed', stage, where, path: String(path || ''), ext, error, measured: true, n_considered: 1 });
+  } catch (e) { console.warn('[file preview] failure beacon not sent', e); }
+}
+// When drawing a preview throws, the file is still readable: its text.
+function _filePreviewAsText(el, data, err) {
+  if (!el) return;
+  el.className = 'file-overlay-body file-code';
+  const text = data && typeof data.content === 'string' ? data.content : '';
+  el.innerHTML = '<div class="file-preview-failed" role="alert">'
+    + 'This preview could not be drawn' + (text ? ', so this is the file\'s text' : '') + '. (' + esc(String((err && err.message) || err || 'unknown error')) + ')</div>'
+    + (text ? '<pre class="file-preview-failed-text">' + esc(text) + '</pre>' : '');
+}
 async function _psfViewFile(filePath) {
   const generation = ++_psfLoadGeneration;
   _psfLastData = null;
@@ -22322,13 +22346,19 @@ async function _psfViewFile(filePath) {
   const fname = filePath.split('/').pop();
   bc.innerHTML = '<span class="psf-crumb" onclick="_psfLoad(\'' + dir.replace(/'/g, "\\'") + '\')">← back</span><span style="color:var(--dim)"> / </span><span style="color:var(--text)">' + esc(fname) + '</span>';
   body.innerHTML = '<div style="padding:var(--space-3);color:var(--dim)">Loading...</div>';
+  let answered = null;   // the server's answer, once it has one (a later throw is a drawing failure)
   try {
     let url = API + '/api/file?path=' + encodeURIComponent(filePath);
     if (peekSessionDir) url += '&cwd=' + encodeURIComponent(peekSessionDir);
     const r = await fetch(url);
     const data = await r.json();
     if (!_psfAcceptResponse(generation)) return;
-    if (data.error) { body.innerHTML = '<div style="padding:var(--space-3);color:var(--dim)">Error: ' + esc(data.error) + '</div>'; return; }
+    if (data.error) {
+      if (!/not found|no such|does not exist|enoent/i.test(data.error)) _filePreviewFailed(filePath, 'server', data.error, 'files-pane');
+      body.innerHTML = '<div style="padding:var(--space-3);color:var(--dim)">Error: ' + esc(data.error) + '</div>';
+      return;
+    }
+    answered = data;
     body.innerHTML = '';
     const content = document.createElement('div');
     content.style.cssText = 'flex:1;min-height:0;margin:0;border-radius:0;overflow:auto;';
@@ -22385,6 +22415,7 @@ async function _psfViewFile(filePath) {
     body.appendChild(content);
   } catch(e) {
     if (!_psfAcceptResponse(generation)) return;
+    if (answered) { _filePreviewFailed(filePath, 'render', e, 'files-pane'); _filePreviewAsText(body, answered, e); return; }
     body.innerHTML = '<div style="padding:var(--space-3);color:var(--dim)">Error: ' + esc(e.message) + '</div>';
   }
 }
@@ -38480,7 +38511,7 @@ async function openFilePreview(path, options = {}) {
   // saved-offline sat on "Loading..." while the server was unreachable,
   // because a hung request never reached the cache in the catch below).
   const gen = ++_filePreviewGen;
-  let fresh = false;
+  let fresh = false, shown = false;
   if (!options.readOnly) {
     _idb.getFile(path).then(cached => {
       if (gen !== _filePreviewGen || fresh || !cached || cached.type !== 'file') return;
@@ -38504,6 +38535,7 @@ async function openFilePreview(path, options = {}) {
       const bodyEl = document.getElementById('file-body');
       bodyEl.className = 'file-overlay-body';
       const notFound = /not found|no such|does not exist|enoent/i.test(data.error);
+      if (!notFound) _filePreviewFailed(path, 'server', data.error, 'overlay');
       bodyEl.innerHTML = notFound
         // Inherit the body's colour: in light mode the file body stays dark
         // (#1c2128 on #cdd9e5), so var(--text) drew a near-black heading on
@@ -38557,6 +38589,7 @@ async function openFilePreview(path, options = {}) {
     dlBtn.dataset.filename = data.path.split('/').pop();
     dlBtn.style.display = '';
     _renderFileBody(data, _fileViewMode);
+    shown = true;
     _spSetupEditableTitle(path, data);
     if (data.source === 'git') {
       const banner = document.createElement('div');
@@ -38588,6 +38621,13 @@ async function openFilePreview(path, options = {}) {
     }
   } catch(e) {
     if (gen !== _filePreviewGen) return;
+    // ONLY A FAILED REQUEST IS "could not reach the server". The preview is
+    // already on screen when saving the offline copy fails (a full storage
+    // quota): keep it. The server answered but drawing its answer threw: say
+    // that, show the text, and report it, rather than blaming the connection
+    // (owner, 2026-12-06: "tell me when one fails to show").
+    if (shown) { console.warn('[file preview] shown, but the offline copy was not saved: ' + path, e); return; }
+    if (fresh) { _filePreviewFailed(path, 'render', e, 'overlay'); try { _mdxHide(); } catch (e2) { console.warn('[file preview] could not hide the markdown editor', e2); } _filePreviewAsText(document.getElementById('file-body'), _fileData, e); return; }
     // The server has answered (by failing): the cache-first read above must
     // not relabel the copy as "checking" after this says "Offline".
     fresh = true;

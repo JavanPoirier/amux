@@ -1329,7 +1329,32 @@ pub(crate) fn client_debug_of_kind(kind: &str) -> Option<Vec<serde_json::Value>>
     )
 }
 
+/// A file preview the dashboard could not show (`_filePreviewFailed` in
+/// app.js) becomes a `file.preview_failed` event, so a subscription tells the
+/// owner without anyone polling (owner, 2026-12-06: "tell me when one fails
+/// to show"). The event's data and its dedupe key (one per file, stage and
+/// ten minutes), or None for any other beacon.
+pub(crate) fn preview_failed_event(body: &serde_json::Value, client: &str, ts: u64) -> Option<(serde_json::Value, String)> {
+    if body.get("kind").and_then(|v| v.as_str()) != Some("file-preview-failed") {
+        return None;
+    }
+    let s = |k: &str, max: usize| body.get(k).and_then(|v| v.as_str()).unwrap_or("").chars().take(max).collect::<String>();
+    let (path, stage) = (s("path", 1024), s("stage", 16));
+    let data = serde_json::json!({
+        "path": path, "ext": s("ext", 16), "stage": stage, "where": s("where", 32),
+        "error": s("error", 300), "client": client.chars().take(160).collect::<String>(),
+    });
+    Some((data, format!("file.preview_failed:{stage}:{path}:{}", ts / 600)))
+}
+
+/// At most this many `file.preview_failed` events an hour: past it the
+/// beacon is still logged at WARN, but a looping client cannot fill the
+/// event ledger.
+const PREVIEW_FAILED_EVENTS_PER_HOUR: u32 = 30;
+static PREVIEW_FAILED_HOUR: std::sync::Mutex<(u64, u32)> = std::sync::Mutex::new((0, 0));
+
 async fn client_debug_post(
+    axum::extract::State(state): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::Json<serde_json::Value> {
@@ -1381,6 +1406,20 @@ async fn client_debug_post(
             e.1 = ts;
             e.2 = kind.clone();
             e.3 = client.chars().take(120).collect();
+        }
+    }
+    if let Some((data, idem)) = preview_failed_event(&body, &client, ts) {
+        let admitted = PREVIEW_FAILED_HOUR.lock().map(|mut w| {
+            if w.0 != ts / 3600 {
+                *w = (ts / 3600, 0);
+            }
+            w.1 += 1;
+            w.1 <= PREVIEW_FAILED_EVENTS_PER_HOUR
+        }).ok();   // a PoisonError holds the guard, which cannot live across the await below
+        tracing::warn!(client = %client, payload = %body, admitted = ?admitted, measured = true, n_considered = 1,
+            verdict = "file_preview_failed", "the dashboard could not show a file preview");
+        if admitted.unwrap_or(false) {
+            crate::api::session_verbs::emit_event(&state, "", "file.preview_failed", Some(data), Some(idem), "dashboard").await;
         }
     }
     if let Ok(mut ring) = CLIENT_DEBUG_RING.lock() {
@@ -1872,5 +1911,39 @@ mod public_write_tests {
         // The reads beside them stay public, as their comments promise.
         let st = app.clone().oneshot(send("GET", "/api/system-jobs", "")).await.unwrap().status();
         assert_ne!(st, StatusCode::UNAUTHORIZED, "GET /api/system-jobs stays public");
+    }
+}
+
+#[cfg(test)]
+mod preview_failed_tests {
+    use super::preview_failed_event;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_failed_preview_beacon_becomes_an_event() {
+        assert!(preview_failed_event(&json!({"kind": "peek-poll", "path": "/a.md"}), "c", 0).is_none());
+        let body = json!({"kind": "file-preview-failed", "stage": "render", "where": "overlay",
+            "path": "/x/notes.md", "ext": "md", "error": "boom"});
+        let (data, idem) = preview_failed_event(&body, "id=1", 6_000).expect("a failed preview is an event");
+        assert_eq!(data["path"], "/x/notes.md");
+        assert_eq!(data["ext"], "md");
+        assert_eq!(data["stage"], "render");
+        assert_eq!(data["where"], "overlay");
+        assert_eq!(data["error"], "boom");
+        assert_eq!(data["client"], "id=1");
+        // One per file and stage per ten minutes; another file, stage or window is its own.
+        assert_eq!(preview_failed_event(&body, "id=2", 6_599).unwrap().1, idem);
+        assert_ne!(preview_failed_event(&body, "id=1", 6_600).unwrap().1, idem);
+        let other = json!({"kind": "file-preview-failed", "stage": "server", "path": "/x/notes.md"});
+        assert_ne!(preview_failed_event(&other, "id=1", 6_000).unwrap().1, idem);
+    }
+
+    #[test]
+    fn a_failed_preview_event_is_bounded() {
+        let long = "e".repeat(5_000);
+        let body = json!({"kind": "file-preview-failed", "stage": "render", "path": "/a", "error": long});
+        let (data, _) = preview_failed_event(&body, &"c".repeat(500), 0).unwrap();
+        assert_eq!(data["error"].as_str().unwrap().len(), 300);
+        assert_eq!(data["client"].as_str().unwrap().len(), 160);
     }
 }

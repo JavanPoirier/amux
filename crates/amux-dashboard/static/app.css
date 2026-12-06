@@ -1335,6 +1335,9 @@
   /* Syntax-highlighted code preview (highlight.js). The theme stylesheet colors
      .hljs; we own layout + fill. */
   .file-overlay-body.file-code { padding: 0; }
+  /* A preview that could not be drawn: one dim line, then the file's text (_filePreviewAsText). */
+  .file-preview-failed { padding: var(--space-2) var(--space-3); color: var(--dim); }
+  .file-preview-failed-text { margin: 0; padding: var(--space-3); white-space: pre-wrap; word-break: break-word; }
   /* Gutter and code are SIBLINGS, never interleaved — see the note in
      _fileHighlightHTML: hljs spans straddle newlines, so per-line injection into
      the highlighted markup is malformed by construction. The two columns stay in
