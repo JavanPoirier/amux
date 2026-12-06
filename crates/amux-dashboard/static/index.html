@@ -1229,7 +1229,7 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
         <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M7 1H3a1 1 0 00-1 1v9a1 1 0 001 1h7a1 1 0 001-1V5L7 1z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M7 1v4h4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.5 6.6 7 7.9 8.3 8.4 7 8.9 6.5 10.2 6 8.9 4.7 8.4 6 7.9Z" fill="currentColor"/></svg>
         <span>New .mdai</span>
       </button>
-      <button class="fe-tb-btn" onclick="triggerFilesUpload()" title="Upload files into this folder">
+      <button class="fe-tb-btn" id="files-upload-btn" onclick="triggerFilesUpload()" title="Upload files into this folder">
         <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M6.5 9V3M3.5 5.5l3-3 3 3M2 10.5h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span>Upload</span>
       </button>
@@ -1243,7 +1243,10 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
       </button>
     </div>
     <input type="file" id="files-upload-input" multiple style="display:none;" onchange="handleFilesUpload(this.files)">
-    <span id="files-cache-status" style="font-size:var(--fs-xs);color:var(--dim);white-space:nowrap;flex-shrink:0;"><span class="upq-badge" style="display:none;"></span></span>
+    <span id="files-cache-status" style="font-size:var(--fs-xs);color:var(--dim);white-space:nowrap;flex-shrink:0;"></span>
+    <!-- The upload queue badge sits beside the status text, never inside it:
+         handleFilesUpload and cacheFilesDir set that element's textContent. -->
+    <span class="upq-badge" id="files-upq-badge" style="display:none;"></span>
     <!-- More menu (the ellipsis menu): the full action list, always available -->
     <div class="fe-tb-overflow" id="files-overflow-wrap">
       <button class="fe-tb-btn" onclick="_filesOverflowToggle()" title="More" aria-label="More" aria-haspopup="menu" id="files-overflow-btn">
@@ -1280,9 +1283,17 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
           <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M7 1H3a1 1 0 00-1 1v9a1 1 0 001 1h7a1 1 0 001-1V5L7 1z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M7 1v4h4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.5 6.6 7 7.9 8.3 8.4 7 8.9 6.5 10.2 6 8.9 4.7 8.4 6 7.9Z" fill="currentColor"/></svg>
           New .mdai node
         </button>
-        <button class="fe-tb-oitem" onclick="triggerFilesUpload();_filesOverflowClose()">
+        <button class="fe-tb-oitem" id="files-upload-oitem" onclick="triggerFilesUpload();_filesOverflowClose()">
           <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M6.5 9V3M3.5 5.5l3-3 3 3M2 10.5h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           Upload files
+        </button>
+        <button class="fe-tb-oitem" id="files-upq-oitem" onclick="_filesOverflowClose();showConnHistory({focus:'uploads'})" style="display:none;">
+          <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M6.5 8V2M4 4.5l2.5-2.5L9 4.5M2 9.5h9M2 11.5h9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span id="files-upq-label">Upload queue</span>
+        </button>
+        <button class="fe-tb-oitem" id="files-clearupq-oitem" onclick="_filesOverflowClose();_upqClearAll()" style="display:none;">
+          <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M2.5 3.5h8M5 3.5V2.5a1 1 0 011-1h1a1 1 0 011 1v1M3.5 3.5l.5 7a1 1 0 001 1h3a1 1 0 001-1l.5-7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span id="files-clearupq-label">Clear upload queue</span>
         </button>
         <button class="fe-tb-oitem" onclick="cacheFilesDir(_filesPath);_filesOverflowClose()">
           <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><rect x="1" y="1" width="11" height="11" rx="1.5" stroke="currentColor" stroke-width="1.3"/><rect x="3.5" y="1" width="5" height="3.5" rx="0.5" stroke="currentColor" stroke-width="1.2"/><rect x="2.5" y="6.5" width="8" height="4.5" rx="0.5" stroke="currentColor" stroke-width="1.2"/></svg>
@@ -1307,6 +1318,8 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
         </button>
       </div>
     </div>
+    <!-- "Save for offline" progress and Cancel (cacheFilesDir); hidden when idle -->
+    <span id="files-offline-progress" class="files-offline-progress" role="status" aria-live="polite" style="display:none;"></span>
   </div>
   <!-- Quick-access row: a filter (kept per device), then its chips on one line -->
   <div id="files-bookmarks" style="padding:var(--space-1) var(--space-2-5);border-bottom:1px solid var(--border);flex-shrink:0;background:var(--card);display:flex;gap:var(--space-1-5);overflow-x:auto;scrollbar-width:none;align-items:center;">
@@ -1336,6 +1349,8 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
   <!-- Header + rows share ONE horizontal-scroll container so on a narrow
        (mobile) screen you scroll sideways to reveal Size/Modified with the
        header staying aligned, instead of those columns being hidden. -->
+  <!-- The list and, on desktop, the image preview drawer beside it (app.js _fd*). -->
+  <div id="fe-split" class="fe-split">
   <div id="fe-scroll" class="fe-scroll">
     <div id="fe-col-headers" class="fe-col-headers" style="display:none;">
       <div class="fe-col-hdr" id="fe-hdr-name" data-sort-col="name" onclick="_filesSetSort('name')"><input type="checkbox" class="fe-check-all" data-fsel-body="#files-body" title="Select all" aria-label="Select all" onclick="event.stopPropagation()">Name</div>
@@ -1346,6 +1361,19 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
     </div>
     <div id="files-body"></div>
   </div>
+  <aside id="fe-drawer" class="fe-drawer" aria-label="File preview" hidden>
+    <div id="fe-drawer-grip" class="fe-drawer-grip" role="separator" aria-orientation="vertical" aria-label="Resize the preview" title="Drag to resize; double-click to reset" tabindex="0"></div>
+    <div class="fe-drawer-head">
+      <div class="fe-drawer-title"><span id="fe-drawer-name" class="fe-drawer-name"></span><span id="fe-drawer-count" class="fe-drawer-count"></span></div>
+      <button id="fe-drawer-prev" class="btn fe-drawer-btn" type="button" onclick="_fdStep(-1)" aria-label="Previous file" title="Previous file (&#x2190; or &#x2191;)">&#x2039;</button>
+      <button id="fe-drawer-next" class="btn fe-drawer-btn" type="button" onclick="_fdStep(1)" aria-label="Next file" title="Next file (&#x2192; or &#x2193;). In text: Space, PgUp/PgDn, Home/End scroll">&#x203A;</button>
+      <button id="fe-drawer-open" class="btn fe-drawer-btn" type="button" onclick="_fdOpenFull()" title="Open in the viewer (Enter)">Open</button>
+      <button id="fe-drawer-close" class="btn fe-drawer-btn" type="button" onclick="_fdClose()" aria-label="Close the preview" title="Close the preview (Esc)">&#x2715;</button>
+    </div>
+    <div id="fe-drawer-body" class="fe-drawer-body"></div>
+    <div id="fe-drawer-meta" class="fe-drawer-meta"></div>
+  </aside>
+  </div><!-- /fe-split -->
   <div id="fe-status" class="fe-status"></div>
   <!-- Library view: flat, searchable, faceted cover grid (ebook folders) -->
   <div id="files-library" style="display:none;flex-direction:column;flex:1;min-height:0;">
@@ -2267,6 +2295,13 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
     .upq-badge-link { cursor:pointer; }
     .upq-badge-link:hover { background:color-mix(in srgb, var(--yellow) 26%, transparent); }
     .upq-badge-link:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+    /* A failed upload reads as failed, not as sending (owner, 2026-12-04). */
+    .upq-badge.upq-badge-failed { color:var(--red); background:color-mix(in srgb, var(--red) 12%, transparent);
+      border-color:color-mix(in srgb, var(--red) 45%, transparent); }
+    .upq-badge.upq-badge-failed.upq-badge-link:hover { background:color-mix(in srgb, var(--red) 22%, transparent); }
+    #files-upq-badge { white-space:nowrap; min-width:0; flex-shrink:1; overflow:hidden; text-overflow:ellipsis; }
+    /* An unwritable folder: Upload is off, with its reason in the tooltip. */
+    .fe-tb-btn:disabled, .fe-tb-oitem:disabled { opacity:.45; cursor:not-allowed; }
     /* Peek messages multi-select (AMUX-2319) */
     #pm-selbar { display:none; gap:var(--space-2); align-items:center; flex-wrap:wrap;
       padding:var(--space-2) var(--space-2-5); margin:0 var(--space-2-5) var(--space-1-5); border:1px solid var(--accent);
@@ -4354,7 +4389,7 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
     <button class="nav-back-btn" type="button" aria-label="Back" title="Back" hidden>&#x2039;</button>
     <div class="file-title-wrap">
       <h2 id="file-title">file</h2>
-      <div class="file-meta-row"><div id="file-subpath" class="file-subpath"></div><span id="file-fresh" class="file-fresh" role="status" hidden></span></div>
+      <div class="file-meta-row"><div id="file-subpath" class="file-subpath"></div><span id="file-fresh" class="file-fresh" role="status" hidden></span><span id="file-nav-count" class="file-nav-count" hidden></span></div>
     </div>
     <div class="file-view-tabs" id="file-view-tabs" style="display:none;">
       <button class="file-view-tab active" id="file-tab-preview" onclick="setFileViewMode('preview')">Preview</button>
@@ -4407,6 +4442,9 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
     <button class="btn" onclick="_mdSearchClose()" title="Close search">&#x2715;</button>
   </div>
   <div id="file-body" class="file-overlay-body"></div>
+  <!-- Previous / next image or video in the folder (app.js _fnavStep). -->
+  <button id="file-nav-prev" class="file-nav-btn prev" type="button" onclick="_fnavStep(-1)" aria-label="Previous in folder" title="Previous (&#x2190;)" hidden>&#x2039;</button>
+  <button id="file-nav-next" class="file-nav-btn next" type="button" onclick="_fnavStep(1)" aria-label="Next in folder" title="Next (&#x2192;)" hidden>&#x203A;</button>
   <div id="file-edit-wrap"><textarea id="file-edit-ta" class="file-edit-ta" spellcheck="false" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='s'){event.preventDefault();_fileSave();}"></textarea></div>
   <!-- The markdown editor (owner, 2026-10-29): source on the left with a
        formatting bar, line numbers and a status line; Preview, Diff and

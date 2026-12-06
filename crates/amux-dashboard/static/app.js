@@ -2118,201 +2118,23 @@ window.addEventListener('storage', event => {
   catch (error) { _writeError = error.message; updateConnectionStatus(); }
 });
 
-// ═══════ CONNECTION HISTORY ═══════
-// Log every connection-state transition (live ↔ polling ↔ offline) with a
-// timestamp so the user can review disconnections from this client. Persisted
-// to localStorage so history survives reloads. Clicking the status pill shows it.
+// ═══════ CONNECTION STATE ═══════
+// The status pill opens the Connection dialog: the current state and what is
+// waiting to send. The per-device interruption history it used to list was
+// removed (owner, 2026-12-04: "just the live status ... and then have the list
+// of pending operations"); amux_conn_events is no longer written.
 let _connState = null;   // 'live' | 'polling' | 'offline' — null until first update
-let _connEvents = [];
-try { _connEvents = JSON.parse(localStorage.getItem('amux_conn_events') || '[]'); } catch(e) { _connEvents = []; }
-const _CONN_SESSION_START = Date.now();
-// AMUX-3917. `hid` records whether the PAGE WAS HIDDEN at the transition.
-// Without it a backgrounded phone and a server outage are the same row: Ethan's
-// panel showed "Disconnected (offline) 4h 16m, 9:38 PM → 1:55 AM", which was an
-// iPhone asleep overnight, rendered as the largest incident on the screen. The
-// browser fires the same offline transition for both, so no amount of reading
-// the transitions can separate them; the discriminator has to be recorded AT the
-// transition or it does not exist.
 function _recordConnState(s) {
-  if (s === _connState) return;
-  const prev = _connState;
   _connState = s;
-  if (prev === null) return;   // first observation — not a transition, don't log
-  _connEvents.push({ ts: Date.now(), from: prev, to: s, hid: document.hidden ? 1 : 0 });
-  if (_connEvents.length > 300) _connEvents = _connEvents.slice(-300);
-  try { localStorage.setItem('amux_conn_events', JSON.stringify(_connEvents)); } catch(e) {}
 }
-// Group raw transitions into degradation episodes: from leaving 'live' until
-// returning to it. Tracks the worst state reached (offline worse than polling).
-function _connEpisodes() {
-  const eps = [];
-  let cur = null;
-  for (const e of _connEvents) {
-    if (e.to !== 'live') {
-      // `hid` is absent on events stored before AMUX-3917. Undefined is carried
-      // through as UNKNOWN rather than coerced to false: "we did not look" and
-      // "we looked and the page was visible" are different facts, and reading
-      // the first as the second is what would let an old sleep keep posing as
-      // an outage with a confident new label on it.
-      if (!cur) cur = { start: e.ts, worst: e.to, hid: ('hid' in e) ? !!e.hid : null };
-      else if (['offline', 'auth', 'error'].includes(e.to)) cur.worst = e.to;
-    } else if (cur) {
-      cur.end = e.ts; eps.push(cur); cur = null;
-    }
-  }
-  if (cur) eps.push(cur);   // still degraded (ongoing)
-  return eps.reverse();     // most recent first
-}
-
-// A momentary fallback to polling that recovered on its own is the reconnect
-// logic WORKING. Ten of them listed as incidents is what made the panel read as
-// a wall of outages; six of the ten rows on Ethan's screen were 0s or 1s.
-const _CONN_BLIP_MS = 5000;
-
-// What a row IS, separated from how it renders so it can be reasoned about (and
-// tested) without a DOM.
-//   'sleep'  — offline that began while the page was hidden: the device slept or
-//              the app was backgrounded. Not an amux outage.
-//   'blip'   — under 5s and never offline: recovered automatically.
-//   'outage' — everything else, including any offline episode we cannot attribute.
-function _connEpisodeKind(ep, now) {
-  const dur = (ep.end || now) - ep.start;
-  if (ep.worst === 'offline' && ep.hid === true) return 'sleep';
-  if (ep.worst === 'polling' && ep.end && dur < _CONN_BLIP_MS) return 'blip';
-  return 'outage';
-}
-// _fmtDur lives once, further down. A second copy was declared here; the last
-// declaration wins in a classic script, so this one was already dead — the
-// surviving version is kept as-is so nothing on screen changes.
-function _fmtClock(ts) {
-  const d = new Date(ts);
-  const today = new Date(); today.setHours(0,0,0,0);
-  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
-  return ts >= today.getTime() ? t : (d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + t);
-}
-// ── Latency probe ───────────────────────────────────────────────────────────
-// Measures round-trip time to the amux server from THIS device, which is the
-// number that matters when the dashboard feels slow over Tailscale or cellular
-// — server-side timings cannot see the network in between.
-//
-// Uses a real endpoint rather than a synthetic one: /api/ping would measure a
-// path nothing else takes. Samples several times and reports min/median/max,
-// because a single sample on a mobile radio is mostly noise. Cache-busted so a
-// 304 does not time an empty round trip.
-function _pingWidgetHtml() {
-  return '<div id="ping-box" style="border-top:1px solid var(--border);padding:var(--space-2-5) 0 var(--space-1);">'
-    + '<div style="display:flex;align-items:center;gap:var(--space-2);">'
-    + '<button id="ping-btn" onclick="_runPing()" style="min-height:36px;padding:var(--space-1) var(--space-3);border:1px solid var(--border);'
-    + 'border-radius:var(--radius-lg);background:var(--card);color:var(--text);font-size:var(--fs-md);font-weight:600;cursor:pointer;">Ping server</button>'
-    + '<span id="ping-out" style="font-size:var(--fs-md);color:var(--dim);font-variant-numeric:tabular-nums;">measure round-trip latency</span>'
-    + '</div><div id="ping-detail" style="font-size:var(--fs-xs);color:var(--dim);margin-top:var(--space-1);"></div></div>';
-}
-
-async function _runPing(n) {
-  const btn = document.getElementById('ping-btn');
-  const out = document.getElementById('ping-out');
-  const det = document.getElementById('ping-detail');
-  if (!out) return;
-  const N = n || 5;
-  if (btn) { btn.disabled = true; btn.style.opacity = '0.6'; }
-  const ms = [];
-  let failed = 0;
-  for (let i = 0; i < N; i++) {
-    if (out) out.textContent = 'pinging ' + (i + 1) + '/' + N + '…';
-    const t0 = performance.now();
-    try {
-      // no-store + a unique query defeats both the HTTP cache and the ETag/304
-      // path, so this times a real request instead of a revalidation.
-      const r = await fetch(API + '/api/prefs?key=_ping&_p=' + Date.now() + '_' + i,
-                            { cache: 'no-store' });
-      await r.text();
-      ms.push(performance.now() - t0);
-    } catch (e) { failed++; }
-    await new Promise(r => setTimeout(r, 120));
-  }
-  if (btn) { btn.disabled = false; btn.style.opacity = ''; }
-  if (!ms.length) {
-    out.innerHTML = '<span style="color:var(--red);">unreachable</span>';
-    if (det) det.textContent = N + '/' + N + ' requests failed — the server is not answering from this device.';
-    return;
-  }
-  const sorted = [...ms].sort((a, b) => a - b);
-  const med = sorted[Math.floor(sorted.length / 2)];
-  const lo = sorted[0], hi = sorted[sorted.length - 1];
-  const col = med < 80 ? 'var(--green)' : med < 250 ? 'color-mix(in srgb, var(--yellow) 93%, var(--on-solid))' : 'var(--red)';
-  out.innerHTML = '<b style="color:' + col + ';">' + Math.round(med) + ' ms</b>'
-                + '<span style="color:var(--dim);"> median</span>';
-  if (det) {
-    det.textContent = 'min ' + Math.round(lo) + ' · max ' + Math.round(hi)
-      + ' · ' + ms.length + '/' + N + ' ok'
-      + (failed ? ' · ' + failed + ' failed' : '')
-      + ' · ' + (location.protocol === 'https:' ? 'https' : 'http') + ' to ' + location.host;
-  }
-}
-
 function _localWriteNotice() {
   return _localWriteError ? '<div role="alert" style="padding:var(--space-2-5) 0;color:var(--red);">'
     + esc(_localWriteError) + '. The message has not left this device. Keep the draft and retry Send.</div>' : '';
 }
-function showConnHistory() {
-  const eps = _connEpisodes();
+function showConnHistory(opts) {
   const stateLabel = { live: '● Live', polling: '● Polling', offline: '● Offline', auth: '● Access required', error: '● Sync error' }[_connState] || '● —';
   const stateColor = { live: 'var(--green)', polling: 'color-mix(in srgb, var(--yellow) 93%, var(--on-solid))', offline: 'var(--red)', auth: 'var(--red)', error: 'var(--red)' }[_connState] || 'var(--dim)';
-  const _now = Date.now();
-  const kinds = eps.map(ep => _connEpisodeKind(ep, _now));
-  const blips = eps.filter((_, i) => kinds[i] === 'blip');
-  const shown = eps.filter((_, i) => kinds[i] !== 'blip');
-  let rows = '';
-  if (!eps.length) {
-    rows = '<div style="color:var(--dim);font-size:var(--fs-lg);padding:var(--space-2-5) var(--space-0-5);">No interruptions recorded on this device since ' + _fmtClock(_CONN_SESSION_START) + '. Solid connection. 🟢</div>';
-  } else if (!shown.length) {
-    rows = '<div style="color:var(--dim);font-size:var(--fs-lg);padding:var(--space-2-5) var(--space-0-5);">No outages on this device since ' + _fmtClock(_CONN_SESSION_START) + '. Solid connection. 🟢</div>';
-  } else {
-    rows = shown.map(ep => {
-      const kind = _connEpisodeKind(ep, _now);
-      const ongoing = !ep.end;
-      const dur = _fmtDur((ep.end || _now) - ep.start);
-      const isOff = ep.worst === 'offline';
-      const sleep = kind === 'sleep';
-      const ico = sleep ? '🌙' : isOff ? '🔴' : '🟡';
-      const label = ep.worst === 'auth' ? 'Workspace access required'
-                  : ep.worst === 'error' ? 'Worker updates unavailable'
-                  : sleep ? 'Device asleep or app backgrounded'
-                  : isOff ? 'Disconnected (offline)'
-                  : 'Degraded to polling';
-      const when = _fmtClock(ep.start) + ' → ' + (ongoing ? '<span style="color:' + (isOff ? 'var(--red)' : 'color-mix(in srgb, var(--yellow) 93%, var(--on-solid))') + '">ongoing</span>' : _fmtClock(ep.end));
-      // WHAT THE RECORD CANNOT SAY, said in the row rather than left to the
-      // reader (AMUX-3917). An offline episode stored before this build carries
-      // no visibility flag, so a sleeping phone and a real outage are the same
-      // bytes. Claiming either would be a guess; naming the gap is not.
-      const note = sleep
-        ? '<div style="color:var(--dim);font-size:var(--fs-xs);">Not an amux outage: the browser reports offline while the page is hidden. Data resumed on wake.</div>'
-        : (isOff && ep.hid === null
-            ? '<div style="color:var(--dim);font-size:var(--fs-xs);">Cause not recorded on this build — a sleeping or backgrounded device looks identical to an outage here.</div>'
-            : '');
-      return '<div style="display:flex;gap:var(--space-2);align-items:baseline;padding:var(--space-1-5) var(--space-0-5);border-top:1px solid var(--border);font-size:var(--fs-md);">'
-        + '<span style="flex-shrink:0;">' + ico + '</span>'
-        + '<div style="flex:1;min-width:0;"><div style="font-weight:600;">' + label + '</div>'
-        + '<div style="color:var(--dim);font-size:var(--fs-sm);">' + when + '</div>' + note + '</div>'
-        + '<span style="color:var(--dim);flex-shrink:0;font-variant-numeric:tabular-nums;">' + dur + '</span></div>';
-    }).join('');
-    // Collapsed by default (Ethan, 2026-10-03: "make these entire lists an
-    // accordion not expanded by default"). The summary keeps the count and the
-    // latest one visible, so the state still reads without opening it.
-    const latest = shown[0];
-    rows = '<details class="list-acc" id="conn-hist-list"><summary>' + shown.length + ' interruption' + (shown.length === 1 ? '' : 's')
-      + (latest ? ' · latest ' + _fmtClock(latest.start) : '') + '</summary>' + rows + '</details>';
-  }
-  // THE COUNT BESIDE THE ZERO. Folded blips are summarised, never silently
-  // dropped: "no outages" and "no data" must not render the same, and a client
-  // that starts flapping should show it as a rising number here.
-  const blipHtml = blips.length
-    ? '<div style="display:flex;gap:var(--space-2);align-items:baseline;padding:var(--space-1-5) var(--space-0-5);border-top:1px solid var(--border);font-size:var(--fs-md);color:var(--dim);">'
-      + '<span style="flex-shrink:0;">✅</span><div style="flex:1;min-width:0;">'
-      + blips.length + ' momentary fallback' + (blips.length === 1 ? '' : 's') + ' to polling, under '
-      + Math.round(_CONN_BLIP_MS / 1000) + 's each, recovered automatically. Not listed above.</div></div>'
-    : '';
-  const pending = offlineQueue.length + drafts.length + _dictPendingN;
+  const pending = offlineQueue.length + drafts.length + _dictPendingN + _upqPendingRows.length;
   // Render pending outbox items inline in the connection modal so the user
   // can see what "N pending" means without opening a second modal (Ethan
   // 2026-09-14: "this should be in the 1 pending modal").
@@ -2333,7 +2155,7 @@ function showConnHistory() {
         + '</div>'
         + '<span style="color:var(--dim);flex-shrink:0;font-variant-numeric:tabular-nums;font-size:var(--fs-sm);">' + timeStr + '</span>'
         + (_outboxIsMessage(q) && (blocked || uncertain) ? ' <button type="button" class="btn conn-op-retry" onclick="_outboxRetryNow(\'' + escJs(q.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();" title="Send again">Send again</button>' : '')
-        + (blocked ? ' <button type="button" class="conn-op-dismiss" aria-label="Dismiss failed change" onclick="_dismissQueuedOp(\'' + escJs(q.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();showConnHistory();" title="Dismiss">&#x2715;</button>' : '')
+        + (blocked ? ' <button type="button" class="conn-op-dismiss" aria-label="Dismiss failed change" onclick="_connDismissOp(\'' + escJs(q.id) + '\');" title="Dismiss">&#x2715;</button>' : '')
         + '</div>';
     }).join('');
     const draftRows = drafts.map(d =>
@@ -2355,30 +2177,48 @@ function showConnHistory() {
         + (_dictNoResend(c) ? '' : ' <button type="button" class="btn conn-op-retry" onclick="_dictRetry(\'' + escJs(c.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();" title="Send this recording again">Send again</button>')
         + '</div>';
     }).join('');
-    pendingHtml = '<div style="margin-top:var(--space-2-5);padding-top:var(--space-2);border-top:1px solid var(--border);">'
+    // Files queued from Files/Explore: one row each, with Retry and Remove. A
+    // failed one (read-only folder, full disk) waits here for a decision;
+    // before, nothing listed them and nothing could remove one (owner, 2026-12-04).
+    const uploadRows = _upqPendingRows.map(u => {
+      const age = Math.floor((Date.now() - (u.failed?.ts || u.ts || Date.now())) / 60000);
+      const where = (u.dir || '').replace(/\/+$/, '') + '/';
+      // The age rides at the end of the last text line and ✕ sits over ↻ in
+      // one icon column, so the path and the reason get the row's width
+      // (owner, 2026-12-05).
+      const ageHtml = '<span class="conn-upload-age"> \u00b7 ' + (age < 1 ? 'just now' : age + 'm ago') + '</span>';
+      return '<div class="conn-clip-row conn-upload-row" data-upload-id="' + esc(u.id) + '">'
+        + '<span class="conn-clip-ico">' + (u.failed ? '🔴' : '⬆️') + '</span>'
+        + '<div class="conn-clip-body"><div class="conn-upload-name">Upload ' + esc(u.name || 'file') + ' to ' + esc(where) + (u.failed ? '' : ageHtml) + '</div>'
+        + (u.failed ? '<div class="conn-clip-err">' + esc(_uploadFailureReason(u.failed.code, u.failed.error)) + ' \u2014 not retried automatically' + ageHtml + '</div>' : '')
+        + '</div>'
+        + '<div class="conn-upload-acts">'
+        + '<button type="button" class="conn-op-dismiss" aria-label="Remove ' + esc(u.name || 'file') + ' from the upload queue" onclick="_upqRemoveFromQueue(\'' + escJs(u.id) + '\');" title="Remove from the queue (not uploaded)">&#x2715;</button>'
+        + '<button type="button" class="conn-op-dismiss conn-op-retry-ico" aria-label="Retry ' + esc(u.name || 'file') + '" onclick="document.getElementById(\'conn-hist-modal\')?.remove();_upqRetry(\'' + escJs(u.id) + '\');" title="Try this upload again now">&#x21bb;</button>'
+        + '</div>'
+        + '</div>';
+    }).join('');
+    pendingHtml = '<div class="conn-hist-pending">'
       + '<div style="display:flex;align-items:center;gap:var(--space-1-5);margin-bottom:var(--space-1);"><b style="font-size:var(--fs-lg);">Pending operations</b>'
       + '<span style="font-size:var(--fs-xs);color:var(--dim);">' + pending + '</span></div>'
-      + draftRows + itemRows + clipRows
+      + draftRows + itemRows + clipRows + (uploadRows ? '<div id="conn-upload-rows">' + uploadRows + '</div>' : '')
       // forceRetry, not runSyncBanner: replay skips blocked changes, and since
       // 07b42586 this modal is the only place a failed change is shown, so
       // its Retry has to re-arm them or a failed change can never be retried.
       + '<div style="margin-top:var(--space-1-5);"><button class="btn" id="conn-retry-now" onclick="event.preventDefault();document.getElementById(\'conn-hist-modal\').remove();forceRetry();" style="font-size:var(--fs-sm);">Retry now</button></div>'
       + '</div>';
   }
-  const clearHtml = _connEvents.length
-    ? '<button onclick="_connEvents=[];localStorage.removeItem(\'amux_conn_events\');document.getElementById(\'conn-hist-modal\').remove();" style="margin-top:var(--space-3);background:none;border:1px solid var(--border);border-radius:var(--radius-md);padding:var(--space-1) var(--space-2-5);font-size:var(--fs-sm);color:var(--dim);cursor:pointer;">Clear history</button>'
-    : '';
   const modal = document.createElement('div');
   modal.id = 'conn-hist-modal';
   modal.className = 'conn-hist-overlay';
   modal.onclick = e => { if (e.target === modal) modal.remove(); };
   modal.innerHTML = '<div class="conn-hist-box" role="dialog" aria-modal="true" aria-labelledby="conn-modal-title" onclick="event.stopPropagation()">'
     + '<div class="conn-hist-head"><b id="conn-modal-title" class="conn-hist-title">Connection</b>'
-    + '<span id="conn-modal-status" class="conn-hist-status" style="color:' + stateColor + ';">' + stateLabel + '</span><button class="btn conn-hist-close" id="conn-modal-close" aria-label="Close connection history" onclick="this.closest(\'#conn-hist-modal\').remove()">&#x2715;</button></div>'
-    + '<div class="conn-hist-subtitle">Connection interruptions on this device (this browser)</div>'
-    + _pingWidgetHtml() + _swOfflineNoticeHtml() + '<div id="conn-modal-read-notice">' + _sessionReadNotice() + '</div><div id="conn-modal-write-notice">' + _localWriteNotice() + '</div>' + rows + blipHtml + pendingHtml + clearHtml + '</div>';
+    + '<span id="conn-modal-status" class="conn-hist-status" style="color:' + stateColor + ';">' + stateLabel + '</span><button class="btn conn-hist-close" id="conn-modal-close" aria-label="Close connection status" onclick="this.closest(\'#conn-hist-modal\').remove()">&#x2715;</button></div>'
+    + _swOfflineNoticeHtml() + '<div id="conn-modal-read-notice">' + _sessionReadNotice() + '</div><div id="conn-modal-write-notice">' + _localWriteNotice() + '</div>' + (pendingHtml || '<div class="conn-hist-empty">Nothing waiting to send.</div>') + '</div>';
   document.body.appendChild(modal);
   modal.querySelector('#conn-modal-read-notice')._noticeHTML = _sessionReadNotice();
+  if (opts?.focus === 'uploads') modal.querySelector('#conn-upload-rows')?.scrollIntoView({block:'nearest'});
 }
 
 // ═══════ DEVICE NAME / CLOUD IDENTITY ═══════
@@ -4831,10 +4671,47 @@ async function _upqRemove(id) {
   await _idb.update(_UPQ_KEY, current => (current || []).filter(x => x.id !== id));
   _upqRenderBadge();
 }
-async function _upqCancel(id) {
+async function _upqCancel(id, quiet) {
   await _upqRemove(id);
   _interactionSet('int_upload_' + id, {phase:'refused', feedback:{message:'Upload cancelled'}});
-  showToast('Removed from the upload queue (NOT uploaded)');
+  if (!quiet) showToast('Removed from the upload queue (NOT uploaded)');
+}
+// A failed upload waits for a person: automatic passes skip it. Retry clears
+// the mark and runs one pass now; a refusal that still holds marks it again.
+async function _upqRetry(id) {
+  await _idb.updateUpload(id, {failed:null});
+  await _idb.update(_UPQ_KEY, current => (current || []).map(x => x.id === id ? {...x, failed:null} : x));
+  await _upqRenderBadge();
+  _upqBeacon('retry', 1);
+  return runSyncBanner(false);
+}
+async function _upqRemoveFromQueue(id) {
+  await _upqCancel(id);
+  await _upqRenderBadge();
+  _upqBeacon('remove', 1);
+  if (document.getElementById('conn-hist-modal')) { document.getElementById('conn-hist-modal').remove(); showConnHistory(); }
+}
+// Files ⋯ › Clear upload queue: every queued file, failed or not, after a confirm.
+async function _upqClearAll() {
+  const rows = await _upqList();
+  if (!rows.length) { showToast('The upload queue is empty'); return; }
+  const n = rows.length;
+  if (!await showConfirm('Remove ' + n + ' queued upload' + (n === 1 ? '' : 's') + ' from this device? '
+    + (n === 1 ? 'It has' : 'They have') + ' not been uploaded, and the copy saved here is deleted.', 'Clear queue', true)) return;
+  let removed = 0;
+  for (const row of rows) {
+    try { await _upqCancel(row.id, true); removed++; } catch (error) { _uploadStorageError('clear-failed', error); }
+  }
+  await _upqRenderBadge();
+  _upqBeacon('clear', removed, n);
+  showToast('Removed ' + removed + ' upload' + (removed === 1 ? '' : 's') + ' from the queue (NOT uploaded)');
+}
+// What the person did with the queue, so "the queue never empties" and "they
+// cleared it" read differently in /api/client-debug.
+function _upqBeacon(action, n, considered) {
+  fetch(API + '/api/client-debug', {method:'POST', _skipOutbox:true,
+    headers:_authHeaders({'Content-Type':'application/json'}), signal:AbortSignal.timeout(5000),
+    body:JSON.stringify({kind:'upload-queue', action, n, measured:true, n_considered:considered ?? n, ver:APP_VER})}).catch(() => {});
 }
 
 // Files share the reconnect checklist and replay flight with ordinary writes.
@@ -4848,9 +4725,14 @@ async function _syncOneUpload(item, onProgress) {
     const current = (await _upqList()).find(row => row.id === item.id);
     if (!current) throw new Error('Upload changed in another tab — refresh to review');
     if (current.surface === 'directory') {
-      const f = {...current, file:_storedUploadFile(current), stored:true, chunk:0};
+      const f = {...current, file:_storedUploadFile(current), stored:true, chunk:0, failed:null};
       // A finish receipt may already be durable if the page closed before removal.
       if (!f.path || !f.url) await _runUpload(f, {render:() => { if (onProgress) onProgress(f); }});
+      if (f.failed) {
+        // Permanent: mark the row so automatic passes leave it for a person.
+        await _idb.updateUpload(item.id, {failed:f.failed});
+        throw Object.assign(new Error(_uploadFailureReason(f.failed.code, f.error)), {permanent:true});
+      }
       if (!f.path || !f.url) throw new Error(f.error || 'Server has not confirmed this file');
     } else {
       // A row queued before the IDB chunk store (kept under upload_queue, the
@@ -4865,6 +4747,10 @@ async function _syncOneUpload(item, onProgress) {
         file:new File([blob], current.name || 'upload.bin', {type:current.mime || blob.type || ''}),
         noLocalCopy:true, chunk:0};
       await _runUpload(f, {render:() => { if (onProgress) onProgress(f); }});
+      if (f.failed) {
+        await _idb.update(_UPQ_KEY, rows => (rows || []).map(x => x.id === item.id ? {...x, failed:f.failed} : x));
+        throw Object.assign(new Error(_uploadFailureReason(f.failed.code, f.error)), {permanent:true});
+      }
       if (!f.path || !f.url) throw new Error(f.error || 'Server has not confirmed this file');
     }
     await _upqRemove(item.id);
@@ -4897,7 +4783,10 @@ async function _pendingSummary() {
   // try says so, with its error, rather than reading "sending" (owner, 2026-10-31).
   const sending = clips.filter(x => x.state === 'sending' && !_dictSendingStale(x));
   const waiting = clips.filter(x => !held.includes(x) && !sending.includes(x));
-  return { files: files.length, clips: clips.length, total: files.length + clips.length, bytes,
+  const filesFailed = files.filter(x => x.failed).length;
+  // Metadata only, for the Pending operations rows (showConnHistory is sync).
+  _upqPendingRows = files.map(({file, blob, bytes, ...rest}) => rest);
+  return { files: files.length, filesFailed, clips: clips.length, total: files.length + clips.length, bytes,
     clipsHeld: held.length, clipsSending: sending.length, clipsWaiting: waiting.length,
     clipError: ((waiting[0] || held[0] || {}).error || ''),
     clipSession: (held[0] || clips[0] || {}).session || '' };
@@ -4916,34 +4805,89 @@ function _fmtPendingBytes(b) {
                           : Math.max(1, Math.round(b / 1024)) + ' KB';
 }
 
-// A pending upload must never be indistinguishable from a lost one.
+// A pending upload must never be indistinguishable from a lost one, and a
+// failed one never reads "sending" (owner, 2026-12-04).
+let _upqPendingRows = [];
 async function _upqRenderBadge() {
   const p = await _pendingSummary();
+  const waitingFiles = p.files - p.filesFailed;
   document.querySelectorAll('.upq-badge').forEach(el => {
-    if (!p.total) { el.style.display = 'none'; el.textContent = ''; return; }
+    if (!p.total) { el.style.display = 'none'; el.textContent = ''; el.onclick = null; return; }
     // Name BOTH kinds when both are present. "3 queued uploads" while one of
     // them is a voice note is the partial-count problem with extra confidence.
     const parts = [];
-    if (p.files) parts.push(p.files + ' upload' + (p.files === 1 ? '' : 's'));
+    if (waitingFiles) parts.push(waitingFiles + ' upload' + (waitingFiles === 1 ? '' : 's'));
     if (p.clips) parts.push(p.clips + ' recording' + (p.clips === 1 ? '' : 's'));
+    const failedText = p.filesFailed ? p.filesFailed + ' upload' + (p.filesFailed === 1 ? '' : 's') + ' failed' : '';
     el.style.display = '';
-    el.textContent = parts.join(' + ') + ' queued (' + _fmtPendingBytes(p.bytes) + ')'
+    el.textContent = (parts.length ? parts.join(' + ') + ' queued (' + _fmtPendingBytes(p.bytes) + ')'
       + (!online ? ' \u2014 waiting for connection'
         : p.clipsHeld ? ' \u2014 ' + p.clipsHeld + ' not sent, open to retry'
         : p.clips && !p.clipsSending ? ' \u2014 retrying soon' + (p.clipError ? ' (' + p.clipError.slice(0, 60) + ')' : '')
-        : ' \u2014 sending\u2026');
-    // Recordings are handled in the Dictation tab; say so and go there.
-    el.classList.toggle('upq-badge-link', !!p.clips);
-    el.title = p.clips ? 'Open the Dictation tab, where each recording can be played, retried or deleted' : '';
-    el.onclick = p.clips ? () => _upqOpenRecordings(p.clipSession) : null;
-    if (p.clips) { el.setAttribute('role', 'button'); el.tabIndex = 0; el.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); _upqOpenRecordings(p.clipSession); } }; }
-    else { el.removeAttribute('role'); el.removeAttribute('tabindex'); el.onkeydown = null; }
+        : waitingFiles || p.clipsSending ? ' \u2014 sending\u2026' : '') : '')
+      + (parts.length && failedText ? ' \u00b7 ' : '') + failedText;
+    el.classList.toggle('upq-badge-failed', !!p.filesFailed);
+    // Files open the upload queue (each with Retry and Remove); recordings
+    // alone are handled in the Dictation tab, so a clips-only badge goes there.
+    const open = p.files ? () => showConnHistory({focus:'uploads'}) : () => _upqOpenRecordings(p.clipSession);
+    el.classList.add('upq-badge-link');
+    el.title = p.files ? 'Open the upload queue: retry or remove each file'
+      : 'Open the Dictation tab, where each recording can be played, retried or deleted';
+    el.onclick = open;
+    el.setAttribute('role', 'button'); el.tabIndex = 0;
+    el.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } };
   });
+  const item = document.getElementById('files-clearupq-oitem');
+  if (item) {
+    item.style.display = p.files ? '' : 'none';
+    const lbl = document.getElementById('files-clearupq-label');
+    if (lbl) lbl.textContent = 'Clear upload queue (' + p.files + ')';
+  }
+  const qitem = document.getElementById('files-upq-oitem');
+  if (qitem) {
+    qitem.style.display = p.files ? '' : 'none';
+    const lbl = document.getElementById('files-upq-label');
+    if (lbl) lbl.textContent = 'Upload queue (' + (!p.filesFailed ? p.files
+      : p.filesFailed === p.files ? p.filesFailed + ' failed' : p.files + ', ' + p.filesFailed + ' failed') + ')';
+  }
 }
 
+// Folders `/api/ls` said this server cannot write (`writable:false`), keyed by
+// the path the view asked for and the one the server resolved. Upload into one
+// is refused here, before the bytes are copied to this device or sent: a file
+// dropped into `/` on macOS used to upload fully, fail at assembly and replay
+// forever (owner, 2026-12-04). The server's start preflight is the backstop.
+const _dirWritable = new Map();
+function _noteDirWritable(path, data) {
+  if (!data || typeof data.writable !== 'boolean') return;
+  _dirWritable.set(path, data.writable);
+  if (data.path) _dirWritable.set(data.path, data.writable);
+  if (path === (typeof _filesPath !== 'undefined' ? _filesPath : null)) _filesUploadControls(path);
+}
+const _UNWRITABLE_TIP = 'amux cannot write in this folder, so files cannot be uploaded here';
+function _filesUploadControls(path) {
+  const off = _dirWritable.get(path) === false;
+  for (const id of ['files-upload-btn', 'files-upload-oitem']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (!('titleOn' in el.dataset)) el.dataset.titleOn = el.getAttribute('title') || '';
+    el.disabled = off;
+    // Each control keeps its own title while enabled (specs and screen readers
+    // find the toolbar button by it); the reason replaces it only while off.
+    if (off) el.title = _UNWRITABLE_TIP;
+    else if (el.dataset.titleOn) el.title = el.dataset.titleOn;
+    else el.removeAttribute('title');
+  }
+}
 // One entry point for BOTH surfaces, so audio and file uploads cannot drift.
 async function _uploadOrQueue(files, dir, kind) {
   let queued = 0, failed = 0;
+  if (_dirWritable.get(dir) === false) {
+    const n = Array.from(files || []).length;
+    showToast('Not uploaded: ' + _UNWRITABLE_TIP + ' (' + dir + ')');
+    _upqBeacon('refused_unwritable', n);
+    return {uploaded:0, queued:0, failed:n};
+  }
   for (const file of Array.from(files || [])) {
     try { await _upqAdd(file, dir, kind); queued++; }
     catch (error) { failed++; showToast('File not saved locally — keep the original and retry'); }
@@ -5343,7 +5287,9 @@ async function _runSyncBanner(quiet = false, token = null) {
   });
   let skipped = 0;
   _syncSetPhase('read_upload_list');
-  const uploads = await _upqListBounded();
+  // A row marked failed (a refusal no retry fixes) waits for a person: its
+  // Retry clears the mark. Replaying it here looped forever (owner, 2026-12-04).
+  const uploads = (await _upqListBounded()).filter(row => !row.failed);
   _uploadSyncPending = uploads.length > 0;
   // Dictation clips ride the same pass as messages and uploads (owner,
   // 2026-11-17): one checklist, one pending count, one retry loop. An automatic
@@ -5568,7 +5514,7 @@ async function _runSyncBanner(quiet = false, token = null) {
     try { await _syncOneUpload(item.file, progress); item.status = 'done'; item.progress = ''; }
     catch (error) {
       item.status = 'failed'; item.label += ' — ' + String(error.message || error);
-      _uploadStorageError('sync-unconfirmed', error);
+      if (!error.permanent) _uploadStorageError('sync-unconfirmed', error);
     }
     // A repaint queued by the last progress tick must not land AFTER the pass
     // writes its final title ("7 synced"): on iOS Safari it did, and the
@@ -5601,7 +5547,7 @@ async function _runSyncBanner(quiet = false, token = null) {
     }
   }
   if (clips.length) await _dictPendingBadge();
-  _uploadSyncPending = (await _upqListBounded()).length > 0;
+  _uploadSyncPending = (await _upqListBounded()).some(row => !row.failed);
   if (uploads.length) {
     _upqRenderBadge();
     if (typeof loadFiles === 'function' && typeof _filesPath !== 'undefined') loadFiles(_filesPath);
@@ -5689,6 +5635,14 @@ async function _dismissQueuedOp(id) {
   }
   if (!offlineQueue.length && !drafts.length) _writeError = '';
   updateConnectionStatus();
+}
+
+// The modal's ✕: redraw only after the removal has landed. Redrawing in the
+// same tick drew the row again from the old queue, so it took two presses
+// (owner, 2026-12-04).
+async function _connDismissOp(id) {
+  await _dismissQueuedOp(id);
+  if (document.getElementById('conn-hist-modal')) { document.getElementById('conn-hist-modal').remove(); showConnHistory(); }
 }
 
 async function _clearBlockedOps() {
@@ -5972,7 +5926,7 @@ async function clearQueue() {
 }
 async function forceRetry() {
   closeQueueModal();
-  if (!offlineQueue.length && !drafts.length && !_dictPendingN) return;
+  if (!offlineQueue.length && !drafts.length && !_dictPendingN && !_upqPendingRows.length) return;
   const rearmed = offlineQueue.filter(q => q.state === 'blocked').length;
   if (rearmed) {
     // A failed change re-armed by the owner: visible in /api/client-debug so a
@@ -10407,7 +10361,7 @@ async function _fhRead(path) {
 // Every file link: a markdown link carries the full path; a path in worker
 // output (Messages, Chat, a peek) is relative to the worker, so it is resolved
 // the way its context menu resolves it.
-const _FH_LINKS = '.md-file-link[data-file]:not([data-dir]), .file-link[data-path], .md-link[data-path]';
+const _FH_LINKS = '.md-file-link[data-file]:not([data-dir]), .file-link[data-path]:not([data-dir]), .md-link[data-path]';
 async function _fhPath(a) {
   if (a.classList.contains('md-file-link')) return a.dataset.file || '';
   const raw = (a.dataset.path || '').replace(/(?::\d+){1,2}$/, '');
@@ -22849,6 +22803,22 @@ function stripAnsi(text) {
 // paths, and repo-relative paths (a/b/c.md, crates/x/y.rs:12). Returns sorted,
 // non-overlapping {start,end,type,value} over the PLAIN text.
 const _LINK_TLDS = 'com|org|net|io|ai|app|dev|co|so|us|me|xyz|cloud|tech|site|page|info|biz|tv|gg|ly|build|tools|systems';
+// A FOLDER IN WORKER OUTPUT IS A LINK TOO (owner, 2026-12-05: a worker answered
+// with "/Users/…/2026-12-05-app-v2/screenshots/" and it was plain text; "I
+// should be able to open this and have it directly bring me into the file
+// explorer"). Every output linkifier needed an extension, so only files linked.
+// A folder is an absolute or ~/ path of two or more parts that ends in "/", or
+// one under a home-like root (/Users, /home, ~/…), where an extensionless path
+// is almost always a folder. Elsewhere (/api/fs/resolve, /dev/null) it needs
+// the slash. A click asks the server which it is (_openPathFromOutput).
+function _isOutputFolderPath(p) {
+  p = String(p || '');
+  if (!/^(?:\/|~\/)/.test(p)) return false;
+  if (p.replace(/^~/, '').split('/').filter(Boolean).length < 2) return false;
+  if (p.endsWith('/')) return true;
+  // Without the slash, a last part with a dot (v22.22.0, .zshrc) may be a file.
+  return /^(?:~|\/(?:Users|home|Volumes|private|tmp|opt|mnt|srv))\//.test(p) && !p.slice(p.lastIndexOf('/') + 1).includes('.');
+}
 function _detectTextLinks(plain) {
   const out = [];
   const add = (start, end, type, value) => {
@@ -22907,6 +22877,16 @@ function _detectTextLinks(plain) {
     }
     add(st, en, 'file', m[2]);
   }
+  const folder = /(^|[\s(\x60'"=:\[@])((?:\/|~\/)(?:[\w.@+-]+\/)+(?:[\w.@+-]*\w)?)(?![\w\/@+-])/g;
+  while ((m = folder.exec(plain))) {
+    const st = m.index + m[1].length, en = st + m[2].length;
+    if (!notCall(en) || !_isOutputFolderPath(m[2])) continue;
+    // A hard wrap is not the end of a path: a line that stops mid-path and a
+    // next line that carries on with path text means this is the head
+    // of a wrapped path (usually a file), not a folder.
+    if (plain[en] === '\n' && !m[2].endsWith('/') && /^[\w.@+-]+[\/.]/.test(plain.slice(en + 1))) continue;
+    add(st, en, 'dir', m[2]);
+  }
   // Bare domains: lowercase only; a one-label host (x.com) only on the common
   // TLDs, anything else needs two labels (flawless-footage.ts.app).
   const dom = new RegExp('(^|[^\\w@/.:-])((?:[a-z0-9-]+\\.)+(?:' + _LINK_TLDS + ')(?:/[^\\s<>"\'`)\\]]*)?)(?![\\w.-]*\\w)', 'g');
@@ -22930,6 +22910,7 @@ function _linkWrap(L, htmlText) {
     return '<a href="' + ea(L.value) + '" target="_blank" rel="noopener noreferrer"' + (fp ? ' class="own-file-link" title="' + ea(L.value) + '"' : '') + '>'
       + (fp ? ea(fp) : htmlText) + '</a>';
   }
+  if (L.type === 'dir') return _outputFileLink('file-link', L.value, ' data-dir="1" title="Open in Files: ' + ea(L.value) + '"', htmlText);
   const cls = /\.md(?::\d+)*$/i.test(L.value) ? 'md-link' : 'file-link';
   const title = typeof _resolveOutputPath === 'function' ? ' title="Open: ' + ea(_resolveOutputPath(L.value.replace(/(?::\d+){1,2}$/, ''))) + '"' : '';
   return _outputFileLink(cls, L.value, title, htmlText);
@@ -22954,8 +22935,9 @@ function _outputFileHref(p) {
   if (typeof _resolveOutputPath !== 'function' || typeof _encodeHashPath !== 'function') return '';
   const raw = String(p || '').replace(/(?::\d+){1,2}$/, '');
   const cwd = (typeof peekSessionDir === 'string' && peekSessionDir) || '';
-  const full = _outputHrefCache.get(cwd + '\n' + raw) || _resolveOutputPath(raw);
+  let full = _outputHrefCache.get(cwd + '\n' + raw) || _resolveOutputPath(raw);
   if (!full.startsWith('/') && !full.startsWith('~/')) return '';
+  if (full.length > 1) full = full.replace(/\/+$/, '');
   return location.origin + location.pathname + (typeof _linkViewerQuery === 'function' ? _linkViewerQuery() : '') + '#path=' + _encodeHashPath(full);
 }
 // labelHtml is already-escaped HTML (the visible path, possibly coloured).
@@ -23269,7 +23251,7 @@ function _fileCtxMenu(e, link) {
   _fileCtx = ctx;
   const item = (act, icon, label) => '<div class="card-menu-item" role="menuitem" data-act="' + act + '"><span class="mi">' + icon + '</span> ' + label + '</div>';
   let h = item('open', '&#x2197;', 'Open');
-  if (_fileCtxCanSplit()) h += item('split', '&#x25EB;', 'Open in split pane');
+  if (_fileCtxCanSplit() && !link.dataset.dir) h += item('split', '&#x25EB;', 'Open in split pane');
   h += item('window', '&#x29C9;', 'Open in new window');
   h += '<div class="card-menu-sep"></div>' + item('copy', '&#x2398;', 'Copy path');
   const m = document.createElement('div');
@@ -23357,7 +23339,26 @@ async function _openPathFromOutput(p) {
     } catch (e) {}
     return;
   }
-  openExplore(full, (typeof peekSession !== 'undefined' && peekSession) ? peekSession : null);
+  const dir = full.length > 1 ? full.replace(/\/+$/, '') : full;
+  let verdict = 'folder';
+  if (!/\/$/.test(full)) {
+    // No extension and no slash: a Makefile or a binary is a file, not a folder.
+    // /api/ls answers "not a directory" for a file and a missing path alike, so
+    // the parent's listing says which; a missing path goes to Files as before.
+    try {
+      const ls = async q => (await fetch(API + '/api/ls?path=' + encodeURIComponent(q), { headers: _authHeaders() })).json();
+      const d = await ls(dir);
+      if (d && d.error) {
+        const cut = dir.lastIndexOf('/');
+        const up = await ls(dir.slice(0, cut) || '/');
+        const name = dir.slice(cut + 1);
+        verdict = ((up && up.entries) || []).some(e => e.name === name && e.type === 'file') ? 'file' : 'missing';
+      }
+    } catch (e) { verdict = 'unchecked'; console.warn('[amux] output link: could not check the folder', e); }
+  }
+  try { amuxTrack('output_folder_link', { verdict, measured: verdict !== 'unchecked', n_considered: 1 }); } catch (e) {}
+  if (verdict === 'file') return openFilePreview(dir);
+  openExplore(dir, (typeof peekSession !== 'undefined' && peekSession) ? peekSession : null);
 }
 
 // Turn file paths in ALREADY-ESCAPED peek HTML into links to the file browser.
@@ -23392,7 +23393,7 @@ function _linkifyPaths(safeHtml) {
     // part of the path (Ethan, 2026-09-24: `@/Users/ethan/.amux/uploads/x.png`
     // opened /Users/ethan/Dev/amux/@/Users/…). Consumed as its own group and
     // re-emitted as plain text, so the link carries the real path.
-    const RE = /(^|[\s(\[>"'`,;=])(@?)((?:~\/|\.?\/)?(?:[\w.@-]+\/)+[\w.@-]+\.[A-Za-z0-9]{1,8})(:\d+)?(?![^<]*>)/gm;
+    const RE = /(^|[\s(\[>"'`,;=])(@?)((?:~\/|\.?\/)?(?:[\w.@-]+\/)+[\w.@-]+\.[A-Za-z0-9]{1,8}|(?:~\/|\/)(?:[\w.@-]+\/)+[\w.@-]*)(:\d+)?(?![^<]*>)/gm;
     return String(safeHtml).replace(RE, (m, pre, at, path, line, offset, whole) => {
       // Already a link: ansiToHtml now links paths on the plain text (so a path
       // split by syntax colours still links). Do not wrap it a second time.
@@ -23423,7 +23424,10 @@ function _linkifyPaths(safeHtml) {
       let p = path, tail = line || '';
       const dot = p.match(/\.$/);
       if (dot) { p = p.slice(0, -1); tail = '.' + tail; }
-      if (!/\.[A-Za-z0-9]{1,8}$/.test(p)) return m;
+      // A folder (see _isOutputFolderPath) opens the Files view at it.
+      const isDir = !/\.[A-Za-z0-9]{1,8}$/.test(p);
+      if (isDir && !_isOutputFolderPath(p)) return m;
+      if (isDir) return pre + at + _outputFileLink('file-link', p, ' data-dir="1" title="Open in Files: ' + esc(p) + '"', esc(p + (line || ''))) + (dot ? '.' : '');
       // A RELATIVE path is only meaningful against the session's cwd. With no
       // cwd we cannot resolve it, and linking it anyway would render text that
       // looks clickable and does nothing — the precise failure this file already
@@ -27064,8 +27068,10 @@ async function _uploadRequest(f, phase, url, options) {
       const data = await response.json().catch(() => ({}));
       if (!response.ok || data.error) {
         const status = response.status;
+        const code = _uploadPermanentCode(status, data);
         throw Object.assign(new Error(data.error || ('Upload request failed (HTTP ' + status + ')')),
-          {status, retryable:[408,425,429,500,502,503,504].includes(status) || (status === 404 && phase !== 'start')});
+          {status, code, permanent:!!code,
+           retryable:!code && ([408,425,429,500,502,503,504].includes(status) || (status === 404 && phase !== 'start'))});
       }
       return data;
     })()]);
@@ -27074,6 +27080,28 @@ async function _uploadRequest(f, phase, url, options) {
     controller.signal.removeEventListener('abort', onAbort);
     if (f.aborter === controller) f.aborter = null;
   }
+}
+// Failures no retry can fix: the destination is read-only, not ours to write,
+// full, gone, or refused by policy. The server names them in `code`; a server
+// from before the codes answered the first three with a bare 500 carrying the
+// OS message, and every 500 was retried, so a file dropped into `/` on macOS
+// was replayed by every sync pass forever (owner, 2026-12-04). The OS-message
+// fallback keeps that row from looping against such a server.
+const _UPLOAD_PERMANENT_CODES = ['read_only', 'permission_denied', 'no_space', 'not_a_directory', 'refused'];
+function _uploadPermanentCode(status, data) {
+  if (data && _UPLOAD_PERMANENT_CODES.includes(data.code)) return data.code;
+  const os = /\(os error (\d+)\)/.exec((data && data.error) || '');
+  const byErrno = os && {30:'read_only', 13:'permission_denied', 1:'permission_denied', 28:'no_space'}[os[1]];
+  if (byErrno) return byErrno;
+  if (status === 403) return 'refused';
+  return '';
+}
+function _uploadFailureReason(code, fallback) {
+  return {read_only:'the folder is on a read-only disk',
+    permission_denied:'amux is not allowed to write in that folder',
+    no_space:'the disk is full',
+    not_a_directory:'the folder no longer exists',
+    refused:'amux does not allow uploads into that folder'}[code] || fallback || 'Upload failed';
 }
 async function _runUpload(f, sink) {
   if (f.inflight || f.cancelled) return;
@@ -27100,7 +27128,10 @@ async function _runUpload(f, sink) {
         f.uploadChunks = Math.ceil(file.size / chunkSize) || 1;
         const start = f.uploadId ? {id:f.uploadId} : await _uploadRequest(f, 'start', API + '/api/upload/start', {
           method:'POST', headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({name:file.name, size:file.size, chunks:f.uploadChunks})});
+          // A directory upload names its folder so start refuses an unwritable
+          // one before any byte is sent (the server ignores `dir` otherwise).
+          body:JSON.stringify({name:file.name, size:file.size, chunks:f.uploadChunks,
+            ...(f.surface === 'directory' ? {dir:f.dir} : {})})});
         if (typeof start.id !== 'string' || !start.id) throw new Error('Server did not return an upload ID');
         f.uploadId = start.id;
         await _persistAttachment(f);
@@ -27174,7 +27205,13 @@ async function _runUpload(f, sink) {
     if (!f.cancelled) {
       workflow.send({type:'FAIL'});
       f.error = error.message || 'Upload failed'; f.status = '';
-      showToast('Upload failed: ' + f.error + ' — use Retry on the chip');
+      f.failed = error.permanent ? {code:error.code, error:f.error, status:error.status || 0, ts:Date.now()} : null;
+      if (f.surface !== 'directory') showToast('Upload failed: ' + f.error + ' — use Retry on the chip');
+      // Files and Explore have no chip: name the file, say why, and where the
+      // queue is. A permanent failure waits there; anything else retries.
+      else showToast('Could not upload ' + (f.name || 'the file') + ': '
+        + (f.failed ? _uploadFailureReason(f.failed.code, f.error) + '. Retry or remove it in \u22EF \u203A Upload queue'
+                    : f.error + '. It will retry automatically (\u22EF \u203A Upload queue)'));
     }
   } finally {
     if (f.cancelled) workflow.send({type:'CANCEL'});
@@ -33914,10 +33951,29 @@ let _fileViewMode = 'preview';
 // (ctrl+wheel on Chrome, gesture events on Safari), wheel-pan when zoomed, and
 // double-tap/click to toggle. Element-level transform (the PWA viewport locks
 // page zoom, so we can't rely on the browser's own pinch).
-function _attachImageZoom(wrap, img) {
+// opts.full (the Files viewer and its drawer, owner 2026-12-05: "intuitive
+// zoom", and no visible controls over the preview): the plain scroll wheel
+// zooms around the cursor too, a mouse drags to pan when zoomed, a "150%"
+// label shows for a second while the zoom changes and never at rest, and
+// wrap._zoom takes the + − 0 keys. Without it (split pane, diagrams) the wheel
+// zooms only with Ctrl, as before.
+function _attachImageZoom(wrap, img, opts) {
+  opts = opts || {};
   let scale = 1, tx = 0, ty = 0;
   const MIN = 1, MAX = 8, clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-  function apply() { img.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')'; wrap.classList.toggle('zoomed', scale > 1.01); }
+  let label = null, labelTimer = 0, shown = 1;
+  function apply() {
+    img.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+    wrap.classList.toggle('zoomed', scale > 1.01);
+    // The level, briefly, only when it changed: not a control, never at rest.
+    if (label && Math.abs(scale - shown) > 0.001) {
+      shown = scale;
+      label.textContent = Math.round(scale * 100) + '%';
+      label.classList.add('show');
+      clearTimeout(labelTimer);
+      labelTimer = setTimeout(() => label.classList.remove('show'), 1000);
+    }
+  }
   function clampPan() {
     const r = wrap.getBoundingClientRect();
     const maxX = Math.max(0, (img.offsetWidth * scale - r.width) / 2);
@@ -33934,12 +33990,48 @@ function _attachImageZoom(wrap, img) {
     clampPan(); apply();
   }
   const reset = () => { scale = 1; tx = 0; ty = 0; apply(); };
-  // Desktop: trackpad pinch (ctrl+wheel) zooms; plain wheel pans when zoomed.
-  wrap.addEventListener('wheel', e => {
+  const center = () => { const r = wrap.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  const zoomBy = (f) => { const [cx, cy] = center(); zoomAt(f, cx, cy); };
+  // Desktop: trackpad pinch (ctrl+wheel) zooms; plain wheel pans when zoomed,
+  // or zooms too with opts.full. A mouse notch is ~100px of delta (or 3 lines):
+  // unclamped it jumped ~2.7x per notch with Ctrl, which read as the browser
+  // zooming. Each event is clamped so a notch is one ~20% step, while a
+  // trackpad's small pinch deltas pass through as before.
+  const onWheel = e => {
     e.preventDefault();
-    if (e.ctrlKey) zoomAt(Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY);
+    const dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+    if (e.ctrlKey) zoomAt(Math.exp(-clamp(dy, -25, 25) * 0.01), e.clientX, e.clientY);
+    else if (opts.full) zoomAt(Math.exp(-clamp(dy, -100, 100) * 0.002), e.clientX, e.clientY);
     else if (scale > 1) { tx -= e.deltaX; ty -= e.deltaY; clampPan(); apply(); }
-  }, { passive: false });
+  };
+  wrap.addEventListener('wheel', onWheel, { passive: false });
+  if (opts.full) {
+    // A mouse drags the zoomed image. Touch keeps its own pan below.
+    let drag = null;
+    wrap.addEventListener('pointerdown', e => {
+      if (e.pointerType !== 'mouse' || e.button !== 0 || scale <= 1) return;
+      e.preventDefault();
+      drag = { x: e.clientX, y: e.clientY, id: e.pointerId };
+      try { wrap.setPointerCapture(e.pointerId); } catch (err) { /* the pointer is gone already */ }
+      wrap.classList.add('panning');
+    });
+    wrap.addEventListener('pointermove', e => {
+      if (!drag || e.pointerId !== drag.id) return;
+      tx += e.clientX - drag.x; ty += e.clientY - drag.y;
+      drag.x = e.clientX; drag.y = e.clientY;
+      clampPan(); apply();
+    });
+    const endDrag = e => { if (!drag || e.pointerId !== drag.id) return; drag = null; wrap.classList.remove('panning'); };
+    wrap.addEventListener('pointerup', endDrag);
+    wrap.addEventListener('pointercancel', endDrag);
+    label = document.createElement('div');
+    label.className = 'img-zoom-level';
+    label.setAttribute('role', 'status');
+    label.setAttribute('aria-live', 'polite');
+    wrap.appendChild(label);
+    wrap.classList.add('img-zoom-full');
+    apply();
+  }
   // Safari desktop trackpad pinch (non-standard gesture events).
   let gScale = 1;
   wrap.addEventListener('gesturestart', e => { e.preventDefault(); gScale = scale; }, { passive: false });
@@ -33972,7 +34064,24 @@ function _attachImageZoom(wrap, img) {
     }
   }, { passive: false });
   wrap.addEventListener('touchend', e => { if (e.touches.length < 2) { lastDist = 0; lastMid = null; } });
-  return { zoomAt, reset };
+  const api = { zoomAt, reset, zoomBy, wheel: onWheel, scale: () => scale };
+  wrap._zoom = api;
+  return api;
+}
+// The + − 0 keys for a zoomable image in `root` (the viewer body or the drawer).
+// True when the key was a zoom key and there was an image to zoom.
+function _imgZoomKey(e, root) {
+  if (e.metaKey || e.ctrlKey || e.altKey) return false;
+  const wrap = root && root.querySelector('.img-zoom-wrap.img-zoom-full');
+  const z = wrap && wrap._zoom;
+  if (!z) return false;
+  const k = e.key;
+  if (k === '+' || k === '=') z.zoomBy(1.5);
+  else if (k === '-' || k === '_') z.zoomBy(1 / 1.5);
+  else if (k === '0') z.reset();
+  else return false;
+  e.preventDefault();
+  return true;
 }
 
 // Mobile file-preview header: collapse all actions into a ⋮ dropdown so the title
@@ -34694,6 +34803,52 @@ function _fileHighlightHTML(data) {
     + '</div>';
 }
 
+// ONE TEXT PREVIEW for the viewer and the Files drawer (owner, 2026-12-05:
+// "Markdown, JSON, .txt and generally any text file should open in the
+// preview, nicely formatted"). Returns { kind, cls, html }: cls goes on a
+// .file-overlay-body. Markdown is rendered with its frontmatter, CSV is a table,
+// JSON is pretty-printed and highlighted (with a note when it does not parse),
+// code is highlighted. Options for the drawer: `plain` shows .txt, .log and
+// text with no known grammar as wrapped monospace rather than letting
+// highlightAuto guess colours; `cut` says only the head of the file is here,
+// so a JSON parse error means nothing; `readOnly` renders CSV as a plain table,
+// because renderCsvTable is the viewer's one interactive table (fixed ids and
+// module state for sort, filter and freeze) and a second copy would take them.
+const _PLAIN_TEXT_EXT = /^(txt|text|log|out|err)$/;
+function _fileTextPreviewHtml(data, opts) {
+  opts = opts || {};
+  const content = data.content || '';
+  const { name, ext } = _fileExtName(data);
+  if (data.is_csv) {
+    return { kind: 'csv', cls: 'file-csv', html: opts.readOnly ? _csvStaticTable(content, opts.cut) : renderCsvTable(content) };
+  }
+  if (data.is_markdown) {
+    const fm = _parseFrontmatter(content);
+    return { kind: 'markdown', cls: 'markdown md-content', html: _renderFrontmatterBlock(fm.meta) + renderMarkdown(fm.body, data.path, { workers: true }) };
+  }
+  if (opts.plain && (_PLAIN_TEXT_EXT.test(ext) || !(_HLJS_EXT[ext] || _HLJS_EXT[name]))) {
+    return { kind: 'text', cls: 'file-raw', html: esc(content) };
+  }
+  let note = '';
+  if (!opts.cut && !data.truncated && (ext === 'json' || ext === 'geojson') && content.trim() && content.length <= _HL_MAX) {
+    try { JSON.parse(content); }
+    catch (e) { note = '<div class="file-json-invalid" role="note">Not valid JSON: ' + esc(e.message) + '</div>'; }
+  }
+  return { kind: 'code', cls: 'file-code', html: note + _fileHighlightHTML(data) };
+}
+// A read-only CSV/TSV table in the viewer's table style, for the drawer.
+function _csvStaticTable(text, cut) {
+  if (cut) { const nl = text.lastIndexOf('\n'); if (nl > 0) text = text.slice(0, nl); }   // the last row may be half a row
+  const parsed = (window.Papa ? Papa.parse(text, { header: false, skipEmptyLines: true, dynamicTyping: false }) : { data: [] });
+  if (!parsed.data.length) return '<em style="color:var(--dim)">Empty file</em>';
+  const MAX = 500, head = parsed.data[0], rows = parsed.data.slice(1), shown = rows.slice(0, MAX);
+  const more = rows.length > MAX ? '<div class="csv-toolbar"><span class="csv-meta">First ' + MAX + ' of ' + rows.length.toLocaleString() + (cut ? '+' : '') + ' rows</span></div>' : '';
+  return more + '<div class="csv-wrap"><table class="csv-table"><thead><tr><th class="csv-rownum">#</th>'
+    + head.map(h => '<th><span class="csv-th-text" title="' + _csvEsc(h) + '">' + _csvEsc(h) + '</span></th>').join('') + '</tr></thead><tbody>'
+    + shown.map((r, ri) => '<tr><td class="csv-rownum">' + (ri + 1) + '</td>' + head.map((_, ci) => '<td title="' + _csvEsc(r[ci]) + '">' + _csvEsc(r[ci]) + '</td>').join('') + '</tr>').join('')
+    + '</tbody></table></div>';
+}
+
 // AMUX-3068: render PDFs with pdf.js so agent-produced reports preview on iOS.
 // The native <embed type=application/pdf> shows a blank box on iOS Safari / the
 // iOS PWA (mobile WebKit won't render inline PDFs), and amux is mobile-first, so
@@ -35197,7 +35352,7 @@ async function _renderBinaryPreview(data, body) {
         const img = document.createElement('img');
         img.className = 'img-zoomable';
         img.alt = fname;
-        img.onload = () => { if (!live()) return ok(); main.replaceChildren(wrap); _attachImageZoom(wrap, img); ok(); };
+        img.onload = () => { if (!live()) return ok(); main.replaceChildren(wrap); _attachImageZoom(wrap, img, { full: true }); ok(); };
         img.onerror = () => fail(new Error(kind === 'quicklook' ? 'Quick Look could not draw it' : 'no tool here could convert it'));
         wrap.appendChild(img);
         img.src = _authUrl(_binPrevUrl('preview-image', data));
@@ -35497,7 +35652,7 @@ function _renderFileBody(data, mode) {
     img.className = 'img-zoomable';
     wrap.appendChild(img);
     body.appendChild(wrap);
-    _attachImageZoom(wrap, img);
+    _attachImageZoom(wrap, img, { full: true });
     return;
   }
   if (data.is_pdf) {
@@ -35637,19 +35792,7 @@ function _renderFileBody(data, mode) {
     return;
   }
   // Preview
-  if (data.is_csv) {
-    body.className = 'file-overlay-body file-csv';
-    body.innerHTML = renderCsvTable(data.content);
-    _bindReadPosDiv(body, data.path);
-  } else if (data.is_markdown) {
-    body.className = 'file-overlay-body markdown md-content';
-    const fm = _parseFrontmatter(data.content);
-    body.innerHTML = _renderFrontmatterBlock(fm.meta) + renderMarkdown(fm.body, data.path, { workers: true });
-    _bindMdFileLinks(body);
-    _fileBindAnchors(body);
-    _bindReadPosDiv(body, data.path);
-    _mdAskPaint();
-  } else if (data.is_html) {
+  if (data.is_html && !data.is_csv && !data.is_markdown) {
     body.className = 'file-overlay-body file-html-preview';
     const iframe = document.createElement('iframe');
     // allow-scripts (NOT allow-same-origin) → the page's own JS runs so it's
@@ -35687,11 +35830,19 @@ function _renderFileBody(data, mode) {
         });
       } catch(e) {}
     };
+  } else if (data.is_csv || data.is_markdown) {
+    const v = _fileTextPreviewHtml(data);
+    body.className = 'file-overlay-body ' + v.cls;
+    body.innerHTML = v.html;
+    if (v.kind === 'markdown') { _bindMdFileLinks(body); _fileBindAnchors(body); }
+    _bindReadPosDiv(body, data.path);
+    if (v.kind === 'markdown') _mdAskPaint();
   } else {
     // Code / plain text — syntax-highlighted preview (JSON/JSONL pretty-printed).
     // The Raw tab still shows unformatted text (mode==='raw' above).
-    body.className = 'file-overlay-body file-code';
-    body.innerHTML = _fileHighlightHTML(data);
+    const v = _fileTextPreviewHtml(data);
+    body.className = 'file-overlay-body ' + v.cls;
+    body.innerHTML = v.html;
     _bindReadPosDiv(body, data.path);
     // If this file's grammar is not in the common bundle, fetch it and re-render
     // once. Render-then-upgrade rather than await-then-render so the file is on
@@ -35702,7 +35853,7 @@ function _renderFileBody(data, mode) {
         if (!ok) return;
         const b2 = document.getElementById('file-body');
         if (!b2 || !b2.classList.contains('file-code')) return;   // user moved on
-        b2.innerHTML = _fileHighlightHTML(data);
+        b2.innerHTML = _fileTextPreviewHtml(data).html;
         _bindReadPosDiv(b2, data.path);
       });
     }
@@ -38280,6 +38431,7 @@ async function _openXlsxPreview(path) {
   const subEl = document.getElementById('file-subpath');
   if (subEl) { const dir = path.slice(0, path.lastIndexOf('/')) || '/'; subEl.textContent = dir; subEl.title = path; }
   document.getElementById('file-overlay').dataset.path = path;
+  _fnavRender(path);
   _fvAnnOpen(path);
   _fileHashSync(path);
   _fileFresh(null);
@@ -38447,7 +38599,19 @@ function _fileHashSync(path) {
     // Closed while the address moved elsewhere: what the file covered is
     // gone already, and it must not be put back by a later close (land review F1).
     if (!path && !own) { _fileHashUnder = null; return; }
-    if (h !== want) history.replaceState(history.state, '', location.pathname + location.search + want);
+    // WHO OPENED THE FILE travels with the address (owner, 2026-12-05: "pressing X
+    // takes me back to the terminal"). After a reload (a deploy, a trial rebuild,
+    // an iOS resume) the boot could not tell this #path=<file> from a link pasted
+    // from outside, so its close cleared the address and went to the worker view.
+    // history.state survives a reload and a pasted link has none, so a file opened
+    // over the Files view says so here and its close goes back to its folder.
+    let st = history.state;
+    if (path) {
+      const from = activeView === 'files' ? 'files' : 'other';
+      const m = st && st.amuxFileFrom;
+      if (!m || m.path !== path || m.from !== from) st = Object.assign({}, st, { amuxFileFrom: { path, from } });
+    }
+    if (h !== want || st !== history.state) history.replaceState(st, '', location.pathname + location.search + want);
   } catch (e) {}
 }
 async function openFilePreview(path, options = {}) {
@@ -38497,6 +38661,8 @@ async function openFilePreview(path, options = {}) {
   // The path the open file is saved under (Mac app restore, tab URLs): the
   // title can read as the markdown heading or carry a "cached" suffix.
   document.getElementById('file-overlay').dataset.path = path;
+  _fnavRender(path);
+  _fnavPrefetchAround(path, false);
   _fvAnnOpen(path);
   _fileHashSync(path);
   _fileFresh(null);   // the last file's label is not this one's
@@ -38511,10 +38677,11 @@ async function openFilePreview(path, options = {}) {
   // saved-offline sat on "Loading..." while the server was unreachable,
   // because a hung request never reached the cache in the catch below).
   const gen = ++_filePreviewGen;
-  let fresh = false, shown = false;
+  let fresh = false, shown = false, cachedShown = null;
   if (!options.readOnly) {
     _idb.getFile(path).then(cached => {
       if (gen !== _filePreviewGen || fresh || !cached || cached.type !== 'file') return;
+      cachedShown = cached.data;
       _fileShowCached(path, cached);
     }).catch(() => {});
   }
@@ -38588,8 +38755,11 @@ async function openFilePreview(path, options = {}) {
     dlBtn.dataset.url = API + '/api/file/raw?path=' + encodeURIComponent(data.path);
     dlBtn.dataset.filename = data.path.split('/').pop();
     dlBtn.style.display = '';
-    _renderFileBody(data, _fileViewMode);
-    shown = true;
+    // The same picture already shown from this device's copy (a prefetched
+    // neighbour) is not drawn again: that would reset a zoom begun meanwhile.
+    const sameImage = data.is_image && data.data_url && cachedShown && cachedShown.data_url === data.data_url;
+    if (!sameImage) _renderFileBody(data, _fileViewMode);
+    shown = true;   // on screen either way: a later throw is the offline save, not the preview
     _spSetupEditableTitle(path, data);
     if (data.source === 'git') {
       const banner = document.createElement('div');
@@ -38767,6 +38937,7 @@ function closeFilePreview() {
   _cTitleEl.onkeydown = null;
   delete _cTitleEl.dataset.spEditable;
   document.getElementById('file-overlay').classList.remove('active');
+  _fnavRender(null);
   _fileHashSync(null);
   _fileFresh(null);
   document.getElementById('file-download-btn').style.display = 'none'; _presentSetup(null);
@@ -38778,6 +38949,9 @@ function closeFilePreview() {
   document.getElementById('file-edit-wrap').style.display = 'none';
   document.getElementById('file-body').style.display = '';
   const closingPath = (_fileData && _fileData.path) || null;
+  // The drawer follows the viewer: after stepping there, it shows the last image viewed.
+  const viewed = document.getElementById('file-overlay').dataset.path || '';
+  if (_fd.path && viewed && viewed !== _fd.path && _fnavList(viewed, _FNAV_ANY).length) _fdShow(viewed);
   _fileData = null;
   _fileViewMode = 'preview';
   // A load still in flight belongs to a viewer that is gone: without this its
@@ -38810,6 +38984,436 @@ function _fileBootLinkClose() {
   amuxTrack('file_link_close', { verdict: 'address_cleared', measured: true, n_considered: 1 });
   switchView('sessions');
 }
+
+// ── PREVIOUS / NEXT IN THE FOLDER (owner, 2026-12-05: "after opening an image,
+// Left and Right should go to the previous and next item in the folder, so I
+// can sort through them"). The list is the Files view's rows as shown, read
+// when the key is pressed, so it follows the current sort, filter and search.
+// Only images and videos step: text, PDF and the editor keep their arrow keys.
+const _FNAV_MEDIA = /\.(png|jpe?g|gif|webp|bmp|avif|svg|ico|heic|heif|tiff?|mp4|m4v|mov|webm|ogv)$/i;
+const _FNAV_IMAGE = /\.(png|jpe?g|gif|webp|bmp|avif|svg|ico|heic|heif|tiff?)$/i;
+const _FNAV_ANY = /[^/]$/;   // every file: the drawer steps through them all
+function _fnavDir(p) { return String(p || '').slice(0, String(p || '').lastIndexOf('/')); }
+// The media files beside `path` in the Files list, in the order shown. Empty
+// when the file did not come from the list that is showing.
+function _fnavList(path, re) {
+  re = re || _FNAV_MEDIA;
+  if (!path || !re.test(path) || activeView !== 'files') return [];
+  const body = document.getElementById('files-body');
+  if (!body) return [];
+  const dir = _fnavDir(path), out = [];
+  for (const r of body.querySelectorAll('.fe-row[data-type="file"]')) {
+    const p = r.dataset.path || '';
+    if (_fnavDir(p) === dir && re.test(p)) out.push(p);
+  }
+  return out.includes(path) ? out : [];
+}
+function _fnavCurrent() {
+  const ov = document.getElementById('file-overlay');
+  return ov && ov.classList.contains('active') ? (ov.dataset.path || '') : '';
+}
+// The ‹ › buttons and the "3 / 40" count for the open file (null: hide them).
+function _fnavRender(path) {
+  const list = path ? _fnavList(path) : [];
+  const i = list.indexOf(path), on = list.length > 1;
+  const prev = document.getElementById('file-nav-prev'), next = document.getElementById('file-nav-next');
+  const count = document.getElementById('file-nav-count');
+  if (prev) { prev.hidden = !on; prev.disabled = i <= 0; }
+  if (next) { next.hidden = !on; next.disabled = i < 0 || i >= list.length - 1; }
+  if (count) { count.hidden = !on; count.textContent = on ? (i + 1) + ' / ' + list.length : ''; }
+}
+// LOAD THE NEIGHBOURS AHEAD (owner, 2026-12-05: "Left and Right should feel
+// instant"). The viewer opens cache-first from this device's file store, so the
+// previous and next images are fetched into it (and decoded) while the current
+// one is looked at; the drawer, which shows the raw image, warms the browser's
+// image cache the same way. One fetch per file a minute, images only.
+const _fnavPrefetched = new Map();
+function _fnavPrefetchAround(path, forDrawer) {
+  const list = _fnavList(path, _FNAV_IMAGE), i = list.indexOf(path);
+  if (i < 0) return;
+  if (_fnavPrefetched.size > 500) _fnavPrefetched.clear();
+  for (const p of [list[i + 1], list[i - 1]]) {
+    if (!p) continue;
+    const key = (forDrawer ? 'raw:' : 'file:') + p, t = _fnavPrefetched.get(key);
+    if (t && Date.now() - t < 60000) continue;
+    _fnavPrefetched.set(key, Date.now());
+    if (forDrawer) { const im = new Image(); im.decoding = 'async'; im.src = _authUrl(API + '/api/file/raw?path=' + encodeURIComponent(p)); continue; }
+    fetch(API + '/api/file?path=' + encodeURIComponent(p), { signal: AbortSignal.timeout(15000) })
+      .then(r => r.json())
+      .then(data => {
+        if (!data || data.error || !data.is_image) return;
+        const n = data.data_url ? data.data_url.length : 0;
+        if (n > 0 && n <= _FILE_CACHE_MAX) { _idb.setFile(p, { type: 'file', data }); const im = new Image(); im.src = data.data_url; }
+        else if (data.raw_url) { const im = new Image(); im.src = _authUrl(API + data.raw_url); }
+      })
+      .catch(e => { _fnavPrefetched.delete(key); console.warn('[files] prefetch of the next image failed', e); });
+  }
+}
+// Step the viewer by `delta` through the folder. True when the step was ours
+// to take (it may sit at an end). It stops at either end rather than wrapping,
+// as Quick Look does.
+function _fnavStep(delta) {
+  const cur = _fnavCurrent();
+  const list = _fnavList(cur), i = list.indexOf(cur);
+  if (i < 0 || list.length < 2) return false;
+  const j = i + delta;
+  if (j < 0 || j >= list.length) {
+    amuxTrack('file_step', { verdict: 'at_end', measured: true, n_considered: list.length });
+    return true;
+  }
+  const next = list[j];
+  // The row follows the file when the opened file was the one selection (a
+  // double-click selects it), so closing lands on the last file viewed. A
+  // multi-selection is left alone; a tap on a phone selects nothing.
+  const body = document.getElementById('files-body');
+  if (_fsel.root === body && _fsel.paths.size === 1 && _fsel.paths.has(cur)) {
+    _fsel.paths = new Set([next]); _fsel.anchor = next; _fselApply();
+  }
+  const row = body && Array.from(body.querySelectorAll('.fe-row')).find(r => r.dataset.path === next);
+  if (row) row.scrollIntoView({ block: 'nearest' });
+  const prefetched = _fnavPrefetched.has('file:' + next);
+  openFilePreview(next);
+  amuxTrack('file_step', { verdict: delta < 0 ? 'prev' : 'next', prefetched, measured: true, n_considered: list.length });
+  return true;
+}
+
+// ── THE PREVIEW DRAWER (owner, 2026-12-05: "when an image is clicked, keep the
+// selection, but also open a preview in a drawer that slides in from the side,
+// inside the page; resizable, especially on desktop"). Desktop pointer only: a
+// single click on an image row selects it (as before) and shows it here, beside
+// the list, which stays usable. Left/Right step through the folder's images,
+// Enter opens the full viewer, Escape closes the drawer before it clears the
+// selection. A phone has no room for it: a tap opens the full viewer, which
+// swipes (_fnavStep). The width is this device's, in localStorage.
+const _FD_WIDTH_KEY = 'amux_files_drawer_w';
+const _FD_MIN = 280;
+const _fd = { path: '', gen: 0 };
+function _fdAvailable() {
+  return !_feTouchDevice() && !(window.matchMedia && window.matchMedia('(max-width: 600px)').matches);
+}
+function _fdMaxWidth() {
+  const split = document.getElementById('fe-split');
+  return Math.max(_FD_MIN, Math.round((split ? split.clientWidth : innerWidth) * 0.7));
+}
+function _fdDefaultWidth() {
+  const split = document.getElementById('fe-split');
+  return Math.round((split ? split.clientWidth : innerWidth) * 0.4);
+}
+// From the drawer's top (or the sticky line once scrolled) to the window's bottom.
+function _fdFit() {
+  const el = document.getElementById('fe-drawer'), split = document.getElementById('fe-split');
+  if (!el || el.hidden || !split) return;
+  const stick = parseFloat(getComputedStyle(el).top) || 0;
+  const top = Math.max(split.getBoundingClientRect().top, stick);
+  el.style.height = Math.max(240, Math.round(innerHeight - top - 12)) + 'px';
+}
+let _fdFitRaf = 0;
+window.addEventListener('scroll', () => {
+  if (!_fd.path || _fdFitRaf) return;
+  _fdFitRaf = requestAnimationFrame(() => { _fdFitRaf = 0; _fdFit(); });
+}, { passive: true });
+function _fdApplyWidth(w, save) {
+  const el = document.getElementById('fe-drawer');
+  if (!el) return;
+  const px = Math.min(_fdMaxWidth(), Math.max(_FD_MIN, Math.round(w)));
+  el.style.width = px + 'px';
+  if (save) { try { localStorage.setItem(_FD_WIDTH_KEY, String(px)); } catch (e) { console.warn('[files] drawer width not saved', e); } }
+}
+function _fdSavedWidth() {
+  let w = 0;
+  try { w = parseInt(localStorage.getItem(_FD_WIDTH_KEY) || '', 10) || 0; } catch (e) { w = 0; }
+  return w || _fdDefaultWidth();
+}
+// A single click on a file row shows it in the drawer: an image, a text file
+// formatted, anything else as a card. Folders never reach here (they open on
+// click).
+function _fdOnRowClick(row, ev) {
+  if (!row || !row.closest('#files-body') || !_fdAvailable()) return;
+  // A modifier click builds a multi-selection; the drawer stays on what it shows.
+  // (The capture-phase selection listener usually takes these first.)
+  if (ev && (ev.metaKey || ev.ctrlKey || ev.shiftKey)) return;
+  const p = row.dataset.path || '';
+  if (row.dataset.type === 'file' && p) _fdShow(p);
+  else if (_fd.path) _fdClose();
+}
+// What the drawer shows for a file. An image as itself; a known non-text kind
+// (archives, media, office, PDF, and HTML, which opens as a site in the viewer)
+// as a card; anything else is fetched and shown as text unless its first bytes
+// say it is binary.
+const _FD_CARD_EXT = /\.(html?|xhtml|pdf|zip|gz|tgz|bz2|xz|zst|tar|7z|rar|dmg|pkg|iso|exe|bin|so|dylib|dll|o|a|class|jar|wasm|mp3|wav|m4a|flac|ogg|oga|aac|opus|mp4|m4v|mov|webm|ogv|mkv|avi|docx?|xlsx?|xlsm|pptx?|odt|ods|odp|key|numbers|pages|sqlite3?|db|psd|ai|sketch|fig|ttf|otf|woff2?|eot|parquet|pkl|pickle|npy|npz|pt|pth|onnx|safetensors|gguf|epub|mobi|mdai)$/i;
+function _fdKind(path) {
+  if (_FNAV_IMAGE.test(path)) return 'image';
+  if (_FD_CARD_EXT.test(path)) return 'card';
+  return 'text';
+}
+function _fdRow(path) {
+  return Array.from(document.querySelectorAll('#files-body .fe-row')).find(r => r.dataset.path === path) || null;
+}
+// The keys, said where they are used (owner, 2026-12-05): in the footer and on ‹ ›.
+const _FD_KEYS_STEP = '← → ↑ ↓ step';
+function _fdFooter(path, kind) {
+  const row = _fdRow(path);
+  const size = row ? ((row.querySelector('.fe-cell-size') || {}).textContent || '').trim() : '';
+  const mod = row ? ((row.querySelector('.fe-cell-date') || {}).textContent || '').trim() : '';
+  const keys = kind === 'text' ? _FD_KEYS_STEP + ' · Space, PgUp/PgDn, Home/End scroll · Enter opens'
+    : kind === 'image' ? _FD_KEYS_STEP + ' · wheel zooms · Enter opens'
+    : _FD_KEYS_STEP + ' · Enter opens';
+  const meta = document.getElementById('fe-drawer-meta');
+  meta.innerHTML = '<span class="fe-drawer-facts">' + esc([size, mod && ('modified ' + mod)].filter(Boolean).join(' · ')) + '</span>'
+    + '<span class="fe-drawer-keys" title="' + esc(keys) + '">' + esc(keys) + '</span>';
+  return { size, mod };
+}
+// THE HEAD OF A TEXT FILE, not all of it: the drawer asks /api/file/raw for
+// the first 256 KB with a Range header, so a 5 MB log costs 256 KB and the
+// list never waits on it. Cut at the last whole line. Answers are kept 30 s
+// so stepping back is instant and the neighbours can load ahead.
+const _FD_TEXT_MAX = 256 * 1024;
+const _fdTextCache = new Map();
+function _fdFetchText(path) {
+  const hit = _fdTextCache.get(path);
+  if (hit && Date.now() - hit.at < 30000) return hit.p;
+  const p = (async () => {
+    const r = await fetch(API + '/api/file/raw?path=' + encodeURIComponent(path),
+      { headers: _authHeaders({ Range: 'bytes=0-' + (_FD_TEXT_MAX - 1) }), signal: AbortSignal.timeout(15000) });
+    if (r.status === 416) return { text: '', total: 0, shown: 0, cut: false };   // an empty file has no byte 0
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    let bytes = new Uint8Array(await r.arrayBuffer());
+    const m = /\/(\d+)\s*$/.exec(r.headers.get('content-range') || '');
+    const total = m ? Number(m[1]) : bytes.length;
+    if (bytes.length > _FD_TEXT_MAX) bytes = bytes.subarray(0, _FD_TEXT_MAX);   // a server that ignored the Range
+    if (bytes.subarray(0, 8192).includes(0)) return { binary: true, total };
+    let text = new TextDecoder('utf-8').decode(bytes);
+    const cut = total > bytes.length;
+    if (cut) {
+      const nl = text.lastIndexOf('\n');
+      text = nl > text.length / 2 ? text.slice(0, nl + 1) : text.replace(/�+$/, '');
+    }
+    return { text, total, shown: bytes.length, cut };
+  })();
+  if (_fdTextCache.size > 40) _fdTextCache.clear();
+  _fdTextCache.set(path, { at: Date.now(), p });
+  p.catch(() => _fdTextCache.delete(path));
+  return p;
+}
+function _fdShow(path) {
+  const el = document.getElementById('fe-drawer');
+  if (!el || !path) return;
+  const opening = el.hidden;
+  _fd.path = path;
+  const gen = ++_fd.gen;
+  if (opening) { _fdApplyWidth(_fdSavedWidth(), false); el.hidden = false; el.classList.add('fe-drawer-in'); _fdFit(); }
+  document.getElementById('fe-drawer-name').textContent = path.split('/').pop();
+  document.getElementById('fe-drawer-name').title = path;
+  const list = _fnavList(path, _FNAV_ANY), i = list.indexOf(path);
+  const count = document.getElementById('fe-drawer-count');
+  count.textContent = list.length > 1 ? (i + 1) + ' / ' + list.length : '';
+  document.getElementById('fe-drawer-prev').disabled = i <= 0;
+  document.getElementById('fe-drawer-next').disabled = i < 0 || i >= list.length - 1;
+  const body = document.getElementById('fe-drawer-body');
+  body.innerHTML = '';
+  const kind = _fdKind(path);
+  body.className = 'fe-drawer-body fe-drawer-body-' + kind;
+  _fdFooter(path, kind);
+  if (kind === 'image') _fdShowImage(path, gen, body);
+  else if (kind === 'card') _fdShowCard(path, gen, '');
+  else _fdShowText(path, gen, body);
+  _fnavPrefetchAround(path, true);
+  for (const q of [list[i + 1], list[i - 1]]) if (q && _fdKind(q) === 'text') _fdFetchText(q).catch(() => {});
+  if (opening) amuxTrack('files_drawer', { verdict: 'opened', kind, measured: true, n_considered: list.length });
+}
+function _fdShowImage(path, gen, body) {
+  const wrap = document.createElement('div');
+  wrap.className = 'img-zoom-wrap';
+  const img = document.createElement('img');
+  img.className = 'img-zoomable fe-drawer-img';
+  img.alt = path.split('/').pop();
+  img.decoding = 'async';
+  // Offline, or the server gone: the copy saved on this device, if there is one.
+  img.onerror = () => {
+    if (gen !== _fd.gen) return;
+    _idb.getFile(path).then(c => {
+      if (gen !== _fd.gen) return;
+      const d = c && c.type === 'file' ? c.data : null;
+      const src = d && (d.data_url || (d.blob ? URL.createObjectURL(d.blob) : ''));
+      if (src) { img.onerror = null; img.src = src; return; }
+      body.innerHTML = '<div class="fe-drawer-empty">Could not load this image, and it has no saved copy on this device.</div>';
+      amuxTrack('files_drawer', { verdict: 'image_unavailable', measured: true, n_considered: 1 });
+    }).catch(() => {});
+  };
+  img.src = _authUrl(API + '/api/file/raw?path=' + encodeURIComponent(path));
+  wrap.appendChild(img);
+  body.appendChild(wrap);
+  _attachImageZoom(wrap, img, { full: true });
+}
+// A file the drawer does not draw: what it is, and the way to open it.
+function _fdShowCard(path, gen, why) {
+  if (gen !== _fd.gen) return;
+  const body = document.getElementById('fe-drawer-body');
+  body.className = 'fe-drawer-body fe-drawer-body-card';
+  const row = _fdRow(path);
+  const name = path.split('/').pop(), ext = name.includes('.') ? name.split('.').pop().toUpperCase() : '';
+  const type = why === 'binary' ? 'Binary file' + (ext ? ' (' + ext + ')' : '')
+    : /^X?HTML?$/.test(ext) ? 'Web page: opens as a site'
+    : ext ? ext + ' file' : 'File';
+  const f = _fdFooter(path, 'card');
+  const icon = row && row.querySelector('.fe-cell-name .fe-icon, .fe-cell-name svg, .fe-cell-name img');
+  const fact = (k, v) => v ? '<div class="fe-drawer-card-fact"><span>' + k + '</span><span>' + esc(v) + '</span></div>' : '';
+  body.innerHTML = '<div class="fe-drawer-card">'
+    + '<div class="fe-drawer-card-icon" aria-hidden="true">' + (icon ? icon.outerHTML : '&#x1F4C4;') + '</div>'
+    + '<div class="fe-drawer-card-name">' + esc(name) + '</div>'
+    + fact('Type', type) + fact('Size', f.size) + fact('Modified', f.mod)
+    + '<button type="button" class="btn btn-primary fe-drawer-card-open" onclick="_fdOpenFull()">Open</button>'
+    + '</div>';
+}
+// A text file: plain at once, then formatted after the frame paints (a big
+// file is highlighted off the click), with a bar when only its head is here.
+function _fdShowText(path, gen, body) {
+  body.innerHTML = '<div class="fe-drawer-empty">Loading…</div>';
+  _fdFetchText(path).then(res => {
+    if (gen !== _fd.gen) return;
+    if (res.binary) { _fdShowCard(path, gen, 'binary'); return; }
+    const ext = (path.split('/').pop().split('.').pop() || '').toLowerCase();
+    const data = { path, content: res.text, is_markdown: /^(md|markdown|mdx)$/.test(ext), is_csv: /^(csv|tsv)$/.test(ext) };
+    const box = document.createElement('div');
+    box.className = 'file-overlay-body file-raw fe-drawer-text';
+    box.textContent = res.text;
+    const parts = [];
+    if (res.cut) {
+      const bar = document.createElement('div');
+      bar.className = 'fe-drawer-cut';
+      bar.innerHTML = 'Showing the first ' + esc(_fmtBytes(res.shown)) + ' of ' + esc(_fmtBytes(res.total))
+        + ' · <button type="button" class="fe-drawer-cut-open" onclick="_fdOpenFull()">Open for all</button>';
+      parts.push(bar);
+    }
+    parts.push(box);
+    body.replaceChildren(...parts);
+    const format = () => {
+      if (gen !== _fd.gen) return;
+      const v = _fileTextPreviewHtml(data, { plain: true, cut: res.cut, readOnly: true });
+      box.className = 'file-overlay-body fe-drawer-text ' + v.cls;
+      box.innerHTML = v.html;
+      if (v.kind === 'markdown') _bindMdFileLinks(box);
+      const lang = v.kind === 'code' && (_HLJS_EXT[ext] || '');
+      if (lang && window.hljs && !hljs.getLanguage(lang)) {
+        _hljsEnsureLang(lang).then(ok => { if (ok && gen === _fd.gen) box.innerHTML = _fileTextPreviewHtml(data, { plain: true, cut: res.cut, readOnly: true }).html; });
+      }
+    };
+    if (res.text.length <= 32 * 1024) format(); else requestAnimationFrame(() => setTimeout(format, 0));
+    amuxTrack('files_drawer', { verdict: 'text_shown', cut: !!res.cut, bytes: res.shown, total: res.total, measured: true, n_considered: 1 });
+  }).catch(e => {
+    if (gen !== _fd.gen) return;
+    body.innerHTML = '<div class="fe-drawer-empty">Could not load this file.</div>';
+    console.warn('[files] drawer: text not loaded', path, e);
+    amuxTrack('files_drawer', { verdict: 'text_unavailable', measured: true, n_considered: 1 });
+  });
+}
+function _fdClose() {
+  const el = document.getElementById('fe-drawer');
+  if (!el || el.hidden) { _fd.path = ''; return; }
+  _fd.path = ''; _fd.gen++;
+  el.hidden = true; el.classList.remove('fe-drawer-in');
+  document.getElementById('fe-drawer-body').innerHTML = '';
+}
+// Step the drawer through the folder's files in list order (Up/Down and
+// Left/Right alike, as Quick Look does). A single selection follows it, as
+// Finder's arrow keys do; a multi-selection stays.
+function _fdStep(delta) {
+  const list = _fnavList(_fd.path, _FNAV_ANY), i = list.indexOf(_fd.path);
+  if (i < 0) return false;
+  const j = i + delta;
+  if (j < 0 || j >= list.length) return true;
+  const next = list[j], body = document.getElementById('files-body');
+  if (_fsel.paths.size <= 1) {
+    _fsel.root = body; _fsel.paths = new Set([next]); _fsel.anchor = next; _fselApply();
+  }
+  const row = Array.from(body.querySelectorAll('.fe-row')).find(r => r.dataset.path === next);
+  if (row) row.scrollIntoView({ block: 'nearest' });
+  _fdShow(next);
+  return true;
+}
+function _fdOpenFull() { if (_fd.path) openFilePreview(_fd.path); }
+document.addEventListener('keydown', (e) => {
+  if (!_fd.path || activeView !== 'files' || e.defaultPrevented) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const fo = document.getElementById('file-overlay');
+  if (fo && fo.classList.contains('active')) return;
+  if (document.querySelector('.modal-overlay.open, #modal-backdrop.open')) return;
+  const t = e.target;
+  if (t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) return;
+  if (t && t.id === 'fe-drawer-grip') return;   // the grip's own arrows resize
+  if (_imgZoomKey(e, document.getElementById('fe-drawer-body'))) return;
+  const k = e.key;
+  // A text preview scrolls with the page keys; the arrows always step
+  // (owner, 2026-12-05), so holding Down never stalls on a long file.
+  const box = document.querySelector('#fe-drawer-body .fe-drawer-text');
+  if (box && !(t && /^(BUTTON|A)$/.test(t.tagName))) {
+    const page = Math.max(40, box.clientHeight * 0.9);
+    let dy = null;
+    if (k === ' ' || k === 'PageDown') dy = (k === ' ' && e.shiftKey) ? -page : page;
+    else if (k === 'PageUp') dy = -page;
+    if (dy !== null) { e.preventDefault(); box.scrollBy({ top: dy }); return; }
+    if (k === 'Home' || k === 'End') { e.preventDefault(); box.scrollTop = k === 'Home' ? 0 : box.scrollHeight; return; }
+  }
+  if (k === 'ArrowLeft' || k === 'ArrowUp') { e.preventDefault(); _fdStep(-1); }
+  else if (k === 'ArrowRight' || k === 'ArrowDown') { e.preventDefault(); _fdStep(1); }
+  else if (k === 'Enter') { e.preventDefault(); _fdOpenFull(); }
+});
+// Ctrl+wheel (a trackpad pinch) anywhere over the viewer or the drawer zooms
+// the image, never the page: past the image's own frame (the header, the
+// margins) the browser used to take it as page zoom.
+['file-overlay', 'fe-drawer'].forEach(id => {
+  const host = document.getElementById(id);
+  if (!host) return;
+  host.addEventListener('wheel', e => {
+    if (!e.ctrlKey) return;
+    const w = host.querySelector('.img-zoom-wrap.img-zoom-full');
+    if (!w || !w._zoom || w.contains(e.target)) return;
+    w._zoom.wheel(e);
+  }, { passive: false });
+});
+// Resize by dragging the left edge; double-click resets; arrows on the focused
+// grip move it by 24px for keyboard users.
+(function () {
+  const grip = document.getElementById('fe-drawer-grip');
+  if (!grip) return;
+  let startX = 0, startW = 0, dragging = false;
+  grip.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const el = document.getElementById('fe-drawer');
+    dragging = true; startX = e.clientX; startW = el.getBoundingClientRect().width;
+    grip.setPointerCapture(e.pointerId);
+    document.body.classList.add('fe-drawer-resizing');
+    e.preventDefault();
+  });
+  grip.addEventListener('pointermove', (e) => { if (dragging) _fdApplyWidth(startW + (startX - e.clientX), false); });
+  const end = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove('fe-drawer-resizing');
+    try { grip.releasePointerCapture(e.pointerId); } catch (err) { /* already released */ }
+    _fdApplyWidth(document.getElementById('fe-drawer').getBoundingClientRect().width, true);
+  };
+  grip.addEventListener('pointerup', end);
+  grip.addEventListener('pointercancel', end);
+  grip.addEventListener('dblclick', () => {
+    try { localStorage.removeItem(_FD_WIDTH_KEY); } catch (e) { console.warn('[files] drawer width not reset', e); }
+    _fdApplyWidth(_fdDefaultWidth(), false);
+  });
+  grip.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const w = document.getElementById('fe-drawer').getBoundingClientRect().width;
+    _fdApplyWidth(w + (e.key === 'ArrowLeft' ? 24 : -24), true);
+  });
+  // A narrower window keeps the drawer within its 70% cap; a phone-sized one closes it.
+  window.addEventListener('resize', () => {
+    if (!_fd.path) return;
+    if (!_fdAvailable()) { _fdClose(); return; }
+    const el = document.getElementById('fe-drawer');
+    _fdApplyWidth(el.getBoundingClientRect().width, false);
+    _fdFit();
+  });
+})();
 
 async function _downloadFileBytes(url, filename) {
   try {
@@ -39628,7 +40232,8 @@ async function _libOpen() {
     _libBuildFacet('lib-format', d.facets.formats, 'All formats');
     _libBuildFacet('lib-tag', d.facets.tags, 'All groups');
     document.getElementById('files-library').style.display = 'flex';
-    document.getElementById('fe-scroll').style.display = 'none';
+    _fdClose();
+    document.getElementById('fe-split').style.display = 'none';
     document.getElementById('fe-status').style.display = 'none';
     const searchWrap = document.getElementById('files-search').parentElement;
     if (searchWrap) searchWrap.style.display = 'none';
@@ -39638,7 +40243,7 @@ async function _libOpen() {
 }
 function _libClose() {
   document.getElementById('files-library').style.display = 'none';
-  document.getElementById('fe-scroll').style.display = '';
+  document.getElementById('fe-split').style.display = '';
   document.getElementById('fe-status').style.display = '';
   const searchWrap = document.getElementById('files-search').parentElement;
   if (searchWrap) searchWrap.style.display = '';
@@ -39876,6 +40481,8 @@ async function loadFiles(path) {
   const body = document.getElementById('files-body');
   body.innerHTML = '<div style="padding:var(--space-4);color:var(--dim)">Loading...</div>';
   _filesPath = path;
+  if (_fd.path && _fnavDir(_fd.path) !== String(path || '').replace(/\/$/, '')) _fdClose();
+  _offlineSaveOnNavigate(path);
   _filesRecentAdd(path, 'dir');
   // Update URL hash so path is shareable / bookmarkable (hash works in PWA mode).
   // A file open over the listing keeps the address: the listing behind a
@@ -39906,8 +40513,10 @@ async function loadFiles(path) {
   // Show the saved copy at once, refresh it from the server, and give the
   // server a bounded wait.
   let fresh = false;
+  _filesUploadControls(path);
   _idb.getFile(path).then(cached => {
     if (!current() || fresh || !cached || cached.type !== 'dir') return;
+    _noteDirWritable(path, cached.data);
     _renderFilesEntries(body, path, cached.data, cached.ts);
   }).catch(() => {});
   try {
@@ -39917,6 +40526,7 @@ async function loadFiles(path) {
     if (!current()) return;
     fresh = true;
     if (data.error) { body.innerHTML = '<div style="padding:var(--space-4);color:var(--dim)">' + esc(data.error) + '</div>'; return; }
+    _noteDirWritable(path, data);
     _renderFilesEntries(body, path, data, false);
     _idb.setFile(path, { type: 'dir', data });
     _autoCacheDirFiles(path, data.entries);   // background: cache small text files (.md, …) for offline
@@ -40030,7 +40640,7 @@ function _feBuildRow(entry, parentPath, depth, q, opts) {
       row.onclick = () => openFile(entryPath);
     } else {
       row.title = 'Double-click to open';
-      row.onclick = (ev) => _fselClick(row, ev || {});
+      row.onclick = (ev) => { _fselClick(row, ev || {}); _fdOnRowClick(row, ev || {}); };
       row.ondblclick = () => openFile(entryPath);
     }
   }
@@ -40294,6 +40904,11 @@ document.addEventListener('keydown', (e) => {
   const root = _fsel.root && document.contains(_fsel.root) && _fsel.root.offsetParent ? _fsel.root : null;
   // Esc with a selection only clears it, as in Finder: it used to reach the
   // worker view's own Esc handler too and close the whole view.
+  // A file open over the list takes Escape first: it closes the file and keeps
+  // the selection, so the folder comes back as it was left.
+  const fo = document.getElementById('file-overlay');
+  if (e.key === 'Escape' && fo && fo.classList.contains('active')) return;
+  if (e.key === 'Escape' && _fd.path && activeView === 'files') { e.preventDefault(); e.stopImmediatePropagation(); _fdClose(); return; }
   if (e.key === 'Escape' && _fsel.paths.size) { e.preventDefault(); e.stopImmediatePropagation(); _fselClear(); return; }
   if (root && (e.metaKey || e.ctrlKey) && (e.key === 'a' || e.key === 'A')) { e.preventDefault(); _fselSelectAll(root); }
 }, true);
@@ -40373,7 +40988,8 @@ function _renderFilesEntries(body, path, data, cacheTs) {
   }
 
   // Drag-and-drop upload
-  body.ondragover = e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
+  // An unwritable folder shows the no-drop cursor; a drop there is refused in _uploadOrQueue.
+  body.ondragover = e => { e.preventDefault(); if (_dirWritable.get(path) === false) { e.dataTransfer.dropEffect = 'none'; return; } e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
   body.ondragleave = () => body.classList.remove('files-drop-active');
   body.ondrop = e => { e.preventDefault(); body.classList.remove('files-drop-active'); if (e.dataTransfer.files.length) handleFilesUpload(e.dataTransfer.files); };
   _feMarkDownloaded();   // async: flag rows whose file is downloaded on this device
@@ -43852,6 +44468,7 @@ async function _mdaiDoConnect(sourceAbs, targetRel) {
 
 
 function triggerFilesUpload() {
+  if (_dirWritable.get(_filesPath) === false) { showToast(_UNWRITABLE_TIP); return; }
   const inp = document.getElementById('files-upload-input');
   inp.value = '';
   inp.click();
@@ -43920,54 +44537,269 @@ async function _offlineMBSet(n) {
   showToast('Offline limit ' + n + ' MB' + (res.removed ? ' — evicted ' + res.removed + ' file(s)' : ''));
 }
 const _SKIP_CACHE_DIRS = new Set(['.git','node_modules','__pycache__','.next','.nuxt','dist','build','.venv','venv','.tox','.mypy_cache','target','vendor']);
+// macOS system roots. Saving from "/" used to walk into all of them with one
+// sequential fetch per file (amux-file-ux, 2026-12-04). They are skipped only
+// as children of "/": a person who opens /usr and saves it chose it.
+const _SKIP_CACHE_ROOTS = new Set(['/System','/Library','/private','/usr','/bin','/sbin','/Volumes','/dev','/cores','/etc','/var','/tmp','/opt']);
+const _OFFLINE_FILE_MAX = 200000;   // per-file cap for "Save for offline" (bigger files are skipped, and counted)
+const _OFFLINE_SCAN_MAX_DIRS = 400; // the listing-only pre-scan stops here and says the estimate is partial
+const _OFFLINE_SCAN_MAX_MS = 20000; // ...or after this long
+// One folder or file that never answers must not hold the scan or the save.
+// Measured 2026-12-05: on this Mac readdir("/home"), the autofs mount point,
+// hung for over 40 s, and the confirm never appeared.
+const _OFFLINE_LS_TIMEOUT_MS = 8000;
+const _OFFLINE_FILE_TIMEOUT_MS = 20000;
+// fetch() bounded by the run's own signal and a timeout. A timeout rejects
+// with timedOut set, so callers can count it apart from a Cancel.
+async function _offlineFetch(url, signal, ms) {
+  const c = new AbortController();
+  const onAbort = () => c.abort();
+  signal.addEventListener('abort', onAbort, { once: true });
+  let timedOut = false;
+  const t = setTimeout(() => { timedOut = true; c.abort(); }, ms);
+  try { return await fetch(url, { signal: c.signal }); }
+  catch (e) { if (timedOut) e.timedOut = true; throw e; }
+  finally { clearTimeout(t); signal.removeEventListener('abort', onAbort); }
+}
+// One rule decides what the walker saves; the pre-scan estimate uses the same
+// one, so the confirm's numbers are the walk's numbers. Returns 'save',
+// 'large' (eligible type, over the per-file cap) or '' (not a cacheable type).
+function _offlineEligible(entry) {
+  const dot = entry.name.lastIndexOf('.');
+  const ext = dot >= 0 ? entry.name.slice(dot).toLowerCase() : '';
+  const size = entry.size || 0;
+  const isImg = _CACHEABLE_IMG_EXTS.has(ext);
+  const isText = _CACHEABLE_TEXT_EXTS.has(ext) || (!ext && size < 50000);
+  if (!isText && !isImg) return '';
+  return size > _OFFLINE_FILE_MAX ? 'large' : 'save';
+}
+// Approximate stored bytes for a file before it is fetched: images are kept
+// as base64 data URLs (4/3 of the file), text as itself.
+function _offlineEstBytes(entry) {
+  const dot = entry.name.lastIndexOf('.');
+  const ext = dot >= 0 ? entry.name.slice(dot).toLowerCase() : '';
+  return Math.ceil((entry.size || 0) * (_CACHEABLE_IMG_EXTS.has(ext) ? 4 / 3 : 1));
+}
+function _offlineJoin(path, name) { return path.replace(/\/$/, '') + '/' + name; }
+// Which subfolders the walk descends into. Shared by the pre-scan and the walk.
+// `siblings` is the listing the entry came from: a macOS root (it has System
+// and Users) also skips /home and /net, which are autofs mount points there.
+function _offlineDescend(path, entry, siblings) {
+  if (_SKIP_CACHE_DIRS.has(entry.name)) return false;
+  if (path !== '/') return true;
+  if (_SKIP_CACHE_ROOTS.has('/' + entry.name)) return false;
+  if (entry.name === 'home' || entry.name === 'net') {
+    const names = new Set((siblings || []).map(e => e.name));
+    if (names.has('System') && names.has('Users')) return false;
+  }
+  return true;
+}
+function _offlineIsBroadRoot(path) {
+  const p = (path || '/').replace(/\/+$/, '') || '/';
+  return p === '/' || p === (_filesCwd || '').replace(/\/+$/, '') || /^\/(Users|home)\/[^/]+$/.test(p) || p === '/root';
+}
 
-async function cacheFilesDir(rootPath, maxDepth = 2) {
-  const statusEl = document.getElementById('files-cache-status');
-  const btn = document.getElementById('files-cache-btn');
-  let count = 0;
-  const setStatus = msg => { if (statusEl) statusEl.textContent = msg; };
-  setStatus('Scanning\u2026');
-  if (btn) { btn.disabled = true; btn.textContent = '\u23F3 Caching'; }
+// The run in progress: {root, ctrl, phase, done, total, bytes}. One at a time.
+let _offlineRun = null;
+function _offlineProgressRender() {
+  const el = document.getElementById('files-offline-progress');
+  if (!el) return;
+  const r = _offlineRun;
+  if (!r || r.phase === 'confirm') { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const text = r.phase === 'scan'
+    ? 'Checking ' + r.dirs + ' folder' + (r.dirs === 1 ? '' : 's') + '…'
+    : 'Saving ' + r.done + ' / ' + r.total + ' · ' + _fmtBytes(r.bytes);
+  el.style.display = '';
+  el.innerHTML = '<span class="files-offline-progress-text">' + esc(text) + '</span>'
+    + '<button class="fe-tb-btn files-offline-cancel" onclick="_offlineSaveCancel(\'button\')">Cancel</button>';
+}
+function _offlineSaveCancel(why) {
+  if (_offlineRun && !_offlineRun.ctrl.signal.aborted) { _offlineRun.why = why; _offlineRun.ctrl.abort(); }
+}
+// Leaving the folder being saved stops the save; opening a subfolder of it does not.
+function _offlineSaveOnNavigate(path) {
+  const r = _offlineRun;
+  if (!r) return;
+  const root = r.root.replace(/\/+$/, '');
+  const p = (path || '/').replace(/\/+$/, '');
+  if (p === root || (root === '' ? true : p.startsWith(root + '/'))) return;
+  _offlineSaveCancel('navigated');
+}
 
-  async function walkDir(path, depth) {
-    try {
-      const r = await fetch(API + '/api/ls?path=' + encodeURIComponent(path));
-      if (!r.ok) return;
-      const data = await r.json();
-      if (data.error) return;
-      await _idb.setFile(path, { type: 'dir', data });
-      count++;
-      setStatus('Cached ' + count + ' items\u2026');
+// Listing-only pre-scan: no file bodies. Counts what the walk would save at
+// depth 0 (this folder) and at full depth, in one pass.
+async function _offlineScan(rootPath, maxDepth, signal) {
+  const est = { here: { files: 0, bytes: 0, large: 0 }, all: { files: 0, bytes: 0, large: 0 }, dirs: 0, partial: false, slow: 0 };
+  const queue = [[rootPath, 0]];
+  const deadline = Date.now() + _OFFLINE_SCAN_MAX_MS;
+  let active = 0;
+  // A few listings at a time: one cold or network folder must not hold the
+  // confirm for the whole scan.
+  async function worker() {
+    while (!signal.aborted) {
+      if (est.dirs + active >= _OFFLINE_SCAN_MAX_DIRS || Date.now() > deadline) { if (queue.length) est.partial = true; return; }
+      const next = queue.shift();
+      if (!next) { if (!active) return; await new Promise(r => setTimeout(r, 20)); continue; }
+      const [path, depth] = next;
+      active++;
+      let data = null;
+      try {
+        const r = await _offlineFetch(API + '/api/ls?path=' + encodeURIComponent(path), signal, _OFFLINE_LS_TIMEOUT_MS);
+        if (r.ok) data = await r.json();
+      } catch (e) { if (e && e.timedOut) { est.slow++; est.partial = true; } }
+      active--;
+      if (!data || data.error || signal.aborted) continue;
+      est.dirs++;
+      if (_offlineRun) { _offlineRun.dirs = est.dirs; _offlineProgressRender(); }
       for (const entry of (data.entries || [])) {
-        const entryPath = path.replace(/\/$/, '') + '/' + entry.name;
         if (entry.type === 'dir') {
-          if (depth < maxDepth && !_SKIP_CACHE_DIRS.has(entry.name)) {
-            await walkDir(entryPath, depth + 1);
-          }
-        } else {
-          const dot = entry.name.lastIndexOf('.');
-          const ext = dot >= 0 ? entry.name.slice(dot).toLowerCase() : '';
-          const isImg = _CACHEABLE_IMG_EXTS.has(ext);
-          const isText = _CACHEABLE_TEXT_EXTS.has(ext) || (!ext && (entry.size || 0) < 50000);
-          if (!isText && !isImg) continue;
-          if (isImg && (entry.size || 0) > 200000) continue;
-          if (!isImg && (entry.size || 0) > 200000) continue;
-          try {
-            const fr = await fetch(API + '/api/file?path=' + encodeURIComponent(entryPath));
-            if (fr.ok) {
-              const fd = await fr.json();
-              if (!fd.error) { await _idb.setFile(entryPath, { type: 'file', data: fd }); count++; setStatus('Cached ' + count + ' items\u2026'); }
-            }
-          } catch(e) {}
+          if (depth < maxDepth && _offlineDescend(path, entry, data.entries)) queue.push([_offlineJoin(path, entry.name), depth + 1]);
+          continue;
+        }
+        const kind = _offlineEligible(entry);
+        if (!kind) continue;
+        for (const bk of (depth === 0 ? [est.here, est.all] : [est.all])) {
+          if (kind === 'large') bk.large++;
+          else { bk.files++; bk.bytes += _offlineEstBytes(entry); }
         }
       }
-    } catch(e) {}
+    }
+  }
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return signal.aborted ? null : est;
+}
+
+async function cacheFilesDir(rootPath, maxDepth = 2) {
+  if (_offlineRun) { showToast('Already saving ' + _offlineRun.root + ' for offline'); return; }
+  const ctrl = new AbortController();
+  _offlineRun = { root: rootPath, ctrl, phase: 'scan', dirs: 0, done: 0, total: 0, bytes: 0, why: '' };
+  _offlineProgressRender();
+  let est;
+  try { est = await _offlineScan(rootPath, maxDepth, ctrl.signal); }
+  finally { if (!est) { _offlineRun = null; _offlineProgressRender(); } }
+  if (!est) { showToast('Save for offline cancelled'); return; }
+  _offlineRun.phase = 'confirm';
+  _offlineProgressRender();
+
+  // Nothing eligible: say so, and offer no Save (amux-file-ux, 2026-12-05:
+  // /usr/share/man offered "Save ~0 files (~0 B)").
+  if (!est.all.files) {
+    _offlineRun = null; _offlineProgressRender();
+    const why = [];
+    if (est.all.large) why.push(est.all.large + ' file' + (est.all.large === 1 ? ' is' : 's are') + ' over ' + _fmtBytes(_OFFLINE_FILE_MAX) + '.');
+    if (est.slow) why.push(est.slow + ' folder' + (est.slow === 1 ? '' : 's') + ' did not answer within ' + (_OFFLINE_LS_TIMEOUT_MS / 1000) + ' s.');
+    try { amuxTrack('files_offline_save', { measured: true, verdict: 'nothing_eligible', n_considered: est.dirs, skipped_large: est.all.large, slow_dirs: est.slow, partial: est.partial }); } catch (e) { console.warn('[offline] nothing-eligible beacon failed', e); }
+    await showAlert('Nothing to save for offline in ' + rootPath + '. Only text and image files up to '
+      + _fmtBytes(_OFFLINE_FILE_MAX) + ' are saved' + (est.dirs ? ', and ' + est.dirs + ' folder' + (est.dirs === 1 ? ' has' : 's have') + ' none' : '') + '.'
+      + (why.length ? ' ' + why.join(' ') : ''));
+    return;
   }
 
-  await walkDir(rootPath, 0);
-  if (btn) { btn.disabled = false; btn.textContent = '\u2601 Cache'; }
-  setStatus('\u2713 ' + count + ' cached');
-  setTimeout(() => setStatus(''), 5000);
+  const budget = _offlineMB * 1048576;
+  const approx = est.partial ? 'at least ' : '~';
+  const line = (e) => approx + e.files + ' file' + (e.files === 1 ? '' : 's') + ' (' + approx + _fmtBytes(e.bytes) + ')';
+  const over = est.all.bytes > budget;
+  const warn = [];
+  if (_offlineIsBroadRoot(rootPath)) warn.push('This is ' + (rootPath === '/' ? 'the whole disk' : 'your home folder') + '. System folders are skipped, but it can still be a lot.');
+  if (over) warn.push('That is more than your limit, so saving will stop at ' + _offlineMB + ' MB.');
+  if (est.slow) warn.push(est.slow + ' folder' + (est.slow === 1 ? '' : 's') + ' did not answer within ' + (_OFFLINE_LS_TIMEOUT_MS / 1000) + ' s and ' + (est.slow === 1 ? 'was' : 'were') + ' skipped.');
+  else if (est.partial) warn.push('Only ' + est.dirs + ' folders were checked before the scan stopped, so there may be more.');
+  const radio = (val, label, checked) => '<label class="files-offline-choice">'
+    + '<input type="radio" name="offline-depth" value="' + val + '"' + (checked ? ' checked' : '') + '> <span>' + esc(label) + '</span></label>';
+  const body = '<div class="files-offline-confirm">'
+    + radio('all', 'Include subfolders: ' + line(est.all), !over || est.here.files === 0)
+    + radio('here', 'This folder only: ' + line(est.here), over && est.here.files > 0)
+    + '<div class="files-offline-note">Your limit is ' + _offlineMB + ' MB. Older saved files are removed first to make room.'
+    + ((est.all.large) ? ' ' + est.all.large + ' file' + (est.all.large === 1 ? '' : 's') + ' over ' + _fmtBytes(_OFFLINE_FILE_MAX) + ' will be skipped.' : '') + '</div>'
+    + (warn.length ? '<div class="files-offline-warn">' + warn.map(esc).join('<br>') + '</div>' : '')
+    + '</div>';
+  const shown = showFormModal('Save ' + line(est.all) + ' from ' + rootPath + ' for offline?', body, 'Save');
+  const ok = await shown;
+  const choice = (document.querySelector('input[name="offline-depth"]:checked') || {}).value || 'all';
+  if (!ok || ctrl.signal.aborted) {
+    _offlineRun = null; _offlineProgressRender();
+    try { amuxTrack('files_offline_save', { measured: true, verdict: 'declined', n_considered: est.all.files, est_bytes: est.all.bytes, partial: est.partial, slow_dirs: est.slow }); } catch (e) { console.warn('[offline] declined beacon failed', e); }
+    return;
+  }
+  const depthLimit = choice === 'here' ? 0 : maxDepth;
+  const pick = choice === 'here' ? est.here : est.all;
+  _offlineRun.phase = 'save';
+  _offlineRun.total = pick.files;
+  _offlineProgressRender();
+  await _offlineWalk(rootPath, depthLimit, budget, ctrl.signal, pick);
+}
+
+async function _offlineWalk(rootPath, maxDepth, budget, signal, est) {
+  const run = _offlineRun;
+  // bytes counts everything stored (it is what the limit bounds); fileBytes only
+  // the saved files, which is what the person is told was saved.
+  const res = { saved: 0, bytes: 0, fileBytes: 0, large: 0, failed: 0, dirs: 0, slowDirs: 0, stop: 'done' };
+  const stopAtLimit = (b) => { if (res.bytes + b > budget) { res.stop = 'limit'; return true; } return false; };
+  async function walkDir(path, depth) {
+    if (signal.aborted || res.stop !== 'done') return;
+    let data;
+    try {
+      const r = await _offlineFetch(API + '/api/ls?path=' + encodeURIComponent(path), signal, _OFFLINE_LS_TIMEOUT_MS);
+      if (!r.ok) return;
+      data = await r.json();
+    } catch (e) { if (e && e.timedOut) res.slowDirs++; return; }
+    if (!data || data.error || signal.aborted) return;
+    const listing = { type: 'dir', data };
+    const lb = _idbEntryBytes(listing);
+    if (stopAtLimit(lb)) return;
+    await _idb.setFile(path, listing);
+    res.bytes += lb; res.dirs++;
+    for (const entry of (data.entries || [])) {
+      if (signal.aborted || res.stop !== 'done') return;
+      const entryPath = _offlineJoin(path, entry.name);
+      if (entry.type === 'dir') {
+        if (depth < maxDepth && _offlineDescend(path, entry, data.entries)) await walkDir(entryPath, depth + 1);
+        continue;
+      }
+      const kind = _offlineEligible(entry);
+      if (!kind) continue;
+      if (kind === 'large') { res.large++; continue; }
+      if (stopAtLimit(_offlineEstBytes(entry))) return;
+      try {
+        const fr = await _offlineFetch(API + '/api/file?path=' + encodeURIComponent(entryPath), signal, _OFFLINE_FILE_TIMEOUT_MS);
+        const fd = fr.ok ? await fr.json() : null;
+        if (!fd || fd.error) { res.failed++; continue; }
+        const row = { type: 'file', data: fd };
+        const b = _idbEntryBytes(row);
+        if (stopAtLimit(b)) return;
+        await _idb.setFile(entryPath, row);
+        res.saved++; res.bytes += b; res.fileBytes += b;
+        if (run) { run.done = res.saved; run.bytes = res.fileBytes; _offlineProgressRender(); }
+      } catch (e) { if (signal.aborted) return; res.failed++; }
+    }
+  }
+  try { await walkDir(rootPath, 0); } catch (e) { console.warn('[offline] save walk failed', e); }
+  if (signal.aborted) res.stop = (run && run.why === 'navigated') ? 'navigated' : 'cancelled';
+  // The new files are the newest; evicting oldest-opened first keeps the
+  // whole store inside the limit the person set.
+  let evicted = 0;
+  try { evicted = (await _idb.trimFilesToBytes(budget)).removed || 0; } catch (e) { console.warn('[offline] trim after save failed', e); }
+  _offlineRun = null;
+  _offlineProgressRender();
+  try { _offlineInfoRefresh(); } catch (e) { console.warn('[offline] storage info refresh failed', e); }
+  const parts = ['Saved ' + res.saved + ' file' + (res.saved === 1 ? '' : 's') + ' (' + _fmtBytes(res.fileBytes) + ')'
+    + (res.dirs ? ' and ' + res.dirs + ' folder listing' + (res.dirs === 1 ? '' : 's') : '')];
+  if (res.large) parts.push('skipped ' + res.large + ' too large');
+  if (res.failed) parts.push(res.failed + ' could not be read');
+  if (res.slowDirs) parts.push(res.slowDirs + ' folder' + (res.slowDirs === 1 ? '' : 's') + ' did not answer');
+  if (evicted) parts.push('removed ' + evicted + ' older');
+  if (res.stop === 'limit') parts.push('stopped at the ' + _offlineMB + ' MB limit');
+  else if (res.stop === 'cancelled') parts.push('cancelled');
+  else if (res.stop === 'navigated') parts.push('stopped when you left the folder');
+  showToast(parts.join(', '));
+  try {
+    amuxTrack('files_offline_save', {
+      measured: true, verdict: res.stop, n_considered: est.files, est_bytes: est.bytes,
+      saved: res.saved, saved_bytes: res.fileBytes, stored_bytes: res.bytes, dirs: res.dirs, skipped_large: res.large,
+      failed: res.failed, slow_dirs: res.slowDirs, evicted, budget_mb: _offlineMB, depth: maxDepth,
+    });
+  } catch (e) { console.warn('[offline] save beacon failed', e); }
+  return res;
 }
 
 function openExplore(startPath, session) {
@@ -44582,6 +45414,7 @@ async function loadExplore(path) {
     const r = await fetch(API + '/api/ls?path=' + encodeURIComponent(path) + (_exploreShowHidden ? '&hidden=1' : ''));
     const data = await r.json();
     if (data.error) { body.innerHTML = `<div style="padding:var(--space-4);color:var(--dim)">${esc(data.error)}</div>`; return; }
+    _noteDirWritable(path, data);
     _idb.setFile(path, { type: 'dir', data });
     _renderExploreEntries(body, path, data, false);
   } catch(e) {
@@ -44596,7 +45429,8 @@ async function loadExplore(path) {
 function _renderExploreEntries(body, path, data, cacheTs) {
   _exploreLastData = { path, data, cacheTs };  // cache for search re-filter
   body.innerHTML = '';
-  body.ondragover = e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
+  // An unwritable folder shows the no-drop cursor; a drop there is refused in _uploadOrQueue.
+  body.ondragover = e => { e.preventDefault(); if (_dirWritable.get(path) === false) { e.dataTransfer.dropEffect = 'none'; return; } e.dataTransfer.dropEffect = 'copy'; body.classList.add('files-drop-active'); };
   body.ondragleave = () => body.classList.remove('files-drop-active');
   body.ondrop = e => { e.preventDefault(); body.classList.remove('files-drop-active'); if (e.dataTransfer.files.length) handleExploreUpload(e.dataTransfer.files); };
   if (cacheTs) {
@@ -44662,11 +45496,25 @@ function _exploreSearchFilter(q) {
   const _SWIPE_MIN = 24;      // px before any visual follow starts
   const _SWIPE_CLOSE = 120;   // px of horizontal travel required to dismiss
   const _SWIPE_RATIO = 2;     // dx must be >= 2x dy: clearly sideways, not diagonal
+  const _SWIPE_NAV = 60;      // px of sideways travel that steps to the next image
   let sx = 0, sy = 0, tracking = false;
+  // PHOTO MODE (owner, 2026-12-05: sort through a folder's images on the
+  // phone). An unzoomed image in a folder with more than one: sideways swipes
+  // step through them (_fnavStep) and a swipe DOWN closes, as in a photo app.
+  // Every other file keeps swipe-right-to-close.
+  let photo = false;
+  const body = () => document.getElementById('file-body');
+  const _photoMode = () => {
+    const cur = _fnavCurrent();
+    if (!_FNAV_IMAGE.test(cur) || _fnavList(cur).length < 2) return false;
+    const wrap = document.querySelector('#file-body .img-zoom-wrap');
+    return !!wrap && !wrap.classList.contains('zoomed');
+  };
   const _cancel = () => {
     if (!tracking) return;
     tracking = false;
     el.style.transform = ''; el.style.transition = '';
+    const b = body(); if (b) { b.style.transform = ''; b.style.transition = ''; }
   };
   // True while the page is pinch-zoomed: panning a zoomed image is a pan, not a
   // dismiss, and closing the viewer under it loses the user's zoom.
@@ -44678,6 +45526,8 @@ function _exploreSearchFilter(q) {
     if (e.touches.length > 1 || _zoomed()) { _cancel(); return; }
     sx = e.touches[0].clientX; sy = e.touches[0].clientY; tracking = true;
     el.style.transition = 'none';
+    photo = _photoMode();
+    if (photo) { const b = body(); if (b) b.style.transition = 'none'; }
   }, {passive: true});
   el.addEventListener('touchmove', e => {
     // A second finger landing MID-gesture is the common case: the pinch starts
@@ -44687,6 +45537,14 @@ function _exploreSearchFilter(q) {
     const dx = e.touches[0].clientX - sx;
     const dyRaw = e.touches[0].clientY - sy;
     const dy = Math.abs(dyRaw);
+    if (photo) {
+      if (Math.abs(dx) >= _SWIPE_MIN && Math.abs(dx) >= dy * _SWIPE_RATIO) {
+        const b = body(); if (b) b.style.transform = 'translateX(' + (dx - Math.sign(dx) * _SWIPE_MIN) + 'px)';
+      } else if (dyRaw >= _SWIPE_MIN && dyRaw >= Math.abs(dx) * _SWIPE_RATIO) {
+        el.style.transform = 'translateY(' + (dyRaw - _SWIPE_MIN) + 'px)';
+      }
+      return;
+    }
     if (dy > 30 && dx < 30) { _cancel(); return; }
     // Require the motion to be clearly HORIZONTAL before it looks like a
     // dismiss. Zooming and ordinary scrolling both drift sideways a little, and
@@ -44703,6 +45561,23 @@ function _exploreSearchFilter(q) {
     const dx = e.changedTouches[0].clientX - sx;
     el.style.transition = 'transform 0.25s cubic-bezier(.4,0,.2,1)';
     const dyEnd = Math.abs(e.changedTouches[0].clientY - sy);
+    if (photo) {
+      photo = false;
+      const b = body(), dyDown = e.changedTouches[0].clientY - sy;
+      if (b) { b.style.transition = el.style.transition; b.style.transform = ''; }
+      if (Math.abs(dx) > _SWIPE_NAV && Math.abs(dx) > dyEnd * _SWIPE_RATIO) {
+        el.style.transform = '';
+        _fnavStep(dx < 0 ? 1 : -1);
+      } else if (dyDown > _SWIPE_CLOSE && dyDown > Math.abs(dx) * _SWIPE_RATIO) {
+        el.style.transform = 'translateY(100%)';
+        setTimeout(() => { dismissFilePreview(); el.style.transform = ''; el.style.transition = ''; }, 260);
+        return;
+      } else {
+        el.style.transform = '';
+      }
+      setTimeout(() => { el.style.transition = ''; if (b) b.style.transition = ''; }, 260);
+      return;
+    }
     if (dx > _SWIPE_CLOSE && dx > dyEnd * _SWIPE_RATIO) {
       el.style.transform = 'translateX(100%)';
       setTimeout(() => { dismissFilePreview(); el.style.transform = ''; el.style.transition = ''; }, 260);
@@ -46266,6 +47141,17 @@ document.addEventListener('keydown', (e) => {
       // (closing on Escape threw away a half-typed cell, 2026-10-26). The ✕ closes.
       if (_xlsxEd) return;
       dismissFilePreview();
+      return;
+    }
+    {
+      const t = e.target;
+      if (!(t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) && _imgZoomKey(e, document.getElementById('file-body'))) return;
+    }
+    // Left and Right step through the folder's images and videos (_fnavStep).
+    if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      const t = e.target;
+      const typing = t && (/^(INPUT|TEXTAREA|SELECT|VIDEO|AUDIO)$/.test(t.tagName) || t.isContentEditable);
+      if (!typing && _fnavStep(e.key === 'ArrowLeft' ? -1 : 1)) e.preventDefault();
     }
     return;
   }
@@ -66122,6 +67008,11 @@ function _navGo(i) { if (i >= 0 && i < _nav.list.length && i !== _nav.pos) histo
     if (cur && typeof cur.amuxNav === 'number' && !(state && typeof state.amuxNav === 'number')) {
       state = Object.assign({}, state && typeof state === 'object' ? state : {}, { amuxNav: cur.amuxNav });
     }
+    // Who opened the file at #path= (_fileHashSync) survives the same writes. It
+    // names its path, so a marker left on an entry that moved on never applies.
+    if (cur && cur.amuxFileFrom && !(state && 'amuxFileFrom' in state)) {
+      state = Object.assign({}, state && typeof state === 'object' ? state : {}, { amuxFileFrom: cur.amuxFileFrom });
+    }
     return rs(state, title, url);
   };
 })();
@@ -66513,8 +67404,20 @@ async function _handleDeeplink(hash) {
       const parent = dpath.split('/').slice(0, -1).join('/') || '/';
       _filesPath = parent;
       switchView('files');
+      // A file the Files view opened before the reload is not a link: closing it
+      // returns to its folder like any file opened there (see _fileHashSync).
+      const mark = history.state && history.state.amuxFileFrom;
+      const fromFiles = !!(mark && mark.from === 'files' && mark.path === dpath);
       await openFilePreview(dpath);
-      _fileBootLinkPath = (_fileData && _fileData.path) || null;
+      _fileBootLinkPath = fromFiles ? null : ((_fileData && _fileData.path) || null);
+      if (!fromFiles && _fileBootLinkPath) {
+        // Still a link after another reload: the open above wrote 'files'.
+        try { history.replaceState(Object.assign({}, history.state, { amuxFileFrom: { path: _fileBootLinkPath, from: 'link' } }), '', location.href); } catch (e) { console.warn('[amux] file link: state not kept', e); }
+      }
+      if (fromFiles) {
+        console.info('[amux] file_link_close', { verdict: 'reopened_from_files' });
+        amuxTrack('file_link_close', { verdict: 'reopened_from_files', measured: true, n_considered: 1 });
+      }
       if (edit) {
         const ok = !!(_fileData && _fileData.path && _fileEditable(_fileData));
         if (ok) setFileViewMode('edit');

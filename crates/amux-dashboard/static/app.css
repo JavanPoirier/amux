@@ -1300,6 +1300,19 @@
   .file-meta-row { display: flex; align-items: center; gap: var(--space-1-5); min-width: 0; }
   .file-meta-row .file-subpath { flex: 0 1 auto; min-width: 0; }
   .file-fresh { flex-shrink: 0; font-size: var(--fs-2xs); color: var(--dim); white-space: nowrap; }
+  /* Previous / next in the folder (app.js _fnavStep): on the image's edges,
+     44px targets, dim until hovered so they never cover the picture's detail. */
+  .file-nav-count { flex-shrink: 0; font-size: var(--fs-2xs); color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .file-nav-btn { position: absolute; top: 50%; transform: translateY(-50%); z-index: 2;
+    width: 44px; height: 44px; border-radius: var(--radius-round); border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--card) 80%, transparent); color: var(--text);
+    font-size: var(--fs-2xl); line-height: 1; display: flex; align-items: center; justify-content: center;
+    cursor: pointer; opacity: .55; box-shadow: var(--shadow-sm); padding: 0; }
+  .file-nav-btn[hidden] { display: none; }
+  .file-nav-btn:hover:not(:disabled), .file-nav-btn:focus-visible { opacity: 1; }
+  .file-nav-btn:disabled { opacity: .2; cursor: default; }
+  .file-nav-btn.prev { left: max(var(--space-3), env(safe-area-inset-left)); }
+  .file-nav-btn.next { right: max(var(--space-3), env(safe-area-inset-right)); }
   .file-fresh[hidden] { display: none; }
   .file-fresh.offline { color: var(--orange); }
   .file-subpath.clickable { cursor: pointer; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 2px; }
@@ -1338,6 +1351,9 @@
   /* A preview that could not be drawn: one dim line, then the file's text (_filePreviewAsText). */
   .file-preview-failed { padding: var(--space-2) var(--space-3); color: var(--dim); }
   .file-preview-failed-text { margin: 0; padding: var(--space-3); white-space: pre-wrap; word-break: break-word; }
+  .file-json-invalid { padding: var(--space-1) var(--space-3); font-family: var(--font-ui); font-size: var(--fs-xs); color: var(--dim);
+    border-bottom: 1px solid var(--border); white-space: normal; }
+  .file-json-invalid::before { content: '\26A0\FE0E  '; }
   /* Gutter and code are SIBLINGS, never interleaved — see the note in
      _fileHighlightHTML: hljs spans straddle newlines, so per-line injection into
      the highlighted markup is malformed by construction. The two columns stay in
@@ -1395,6 +1411,16 @@
   .img-zoom-wrap { position:absolute;inset:0;overflow:hidden;touch-action:none;display:flex;align-items:center;justify-content:center; }
   .img-zoomable { max-width:100%;max-height:100%;height:auto;border-radius:var(--radius-sm);display:block;transform-origin:center center;will-change:transform;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;cursor:zoom-in; }
   .img-zoom-wrap.zoomed .img-zoomable { cursor:grab; }
+  .img-zoom-wrap.panning .img-zoomable { cursor:grabbing; }
+  .img-zoom-wrap.img-zoom-full .img-zoomable { cursor:default; }
+  .img-zoom-wrap.img-zoom-full.zoomed .img-zoomable { cursor:grab; }
+  .img-zoom-wrap.img-zoom-full.panning .img-zoomable { cursor:grabbing; }
+  /* The zoom level, for a second while it changes (app.js _attachImageZoom
+     opts.full). Not a control: no pointer events, never shown at rest. */
+  .img-zoom-level { position:absolute; left:50%; top:var(--space-3); transform:translateX(-50%); z-index:2; pointer-events:none;
+    padding:var(--space-0-5) var(--space-2); border-radius:var(--radius-pill); font-size:var(--fs-xs); font-variant-numeric:tabular-nums;
+    background:color-mix(in srgb, var(--shade) 70%, transparent); color:var(--on-solid); opacity:0; transition:opacity .25s ease; }
+  .img-zoom-level.show { opacity:1; transition:opacity .08s ease; }
   .file-overlay-body.file-video { display:flex;flex-direction:column;align-items:center;justify-content:center;background:var(--shade);padding:0;white-space:normal; }
   .file-video-player { max-width:100%;max-height:calc(100% - 36px);outline:none;display:block; }
   .file-video-meta { width:100%;box-sizing:border-box;padding:var(--space-1-5) var(--space-3-5);display:flex;align-items:center;gap:var(--space-3);font-family:var(--font-ui);font-size:var(--fs-xs);color:var(--dim);flex-shrink:0;background:color-mix(in srgb, var(--shade) 70%, transparent); }
@@ -1646,6 +1672,17 @@
     line-height: 1; flex-shrink: 0; transition: background 0.12s, color 0.12s;
     display: flex; align-items: center; gap: var(--space-1); white-space: nowrap;
   }
+  /* "Save for offline" progress: sits in the toolbar's one row while a save runs. */
+  .files-offline-progress {
+    display: flex; align-items: center; gap: var(--space-1); flex-shrink: 1; min-width: 0;
+    font-size: var(--fs-xs); color: var(--dim); white-space: nowrap;
+  }
+  .files-offline-progress-text { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .files-offline-cancel { font-size: var(--fs-xs); }
+  .files-offline-confirm { font-size: var(--fs-md); line-height: 1.5; }
+  .files-offline-choice { display: flex; gap: var(--space-2); align-items: baseline; margin: var(--space-1) 0; cursor: pointer; }
+  .files-offline-note { color: var(--dim); margin-top: var(--space-2); }
+  .files-offline-warn { color: var(--orange); margin-top: var(--space-2); font-weight: 600; }
   .fe-tb-btn:hover { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
   .fe-tb-btn.active { background: var(--accent); color: var(--on-solid); border-color: var(--accent); }
   /* The labeled action row (Home / New Folder / New File / New .mdai / Upload /
@@ -1706,6 +1743,63 @@
      header and rows share the exact same horizontal scroll, so columns can
      never desync (the two-container version misaligned on iOS). */
   .fe-scroll { flex: 1; min-height: 0; overflow: auto; -webkit-overflow-scrolling: touch; }
+  /* The list and the image preview drawer beside it (app.js _fd*, owner
+     2026-12-05). The drawer is part of the page, not an overlay: the list
+     narrows and stays usable. Desktop only; a phone opens the full viewer. */
+  .fe-split { display: flex; flex: 1; min-height: 0; min-width: 0; }
+  .fe-split > .fe-scroll { min-width: 0; }
+  /* The page scrolls, not the list, so the drawer is sticky and app.js
+     (_fdFit) sizes it from where it sits to the bottom of the window. */
+  .fe-drawer { position: sticky; top: var(--chrome-tab-h, 0px); align-self: flex-start; flex: none;
+    display: flex; flex-direction: column; min-height: 240px; height: 60vh;
+    width: 40%; border-left: 1px solid var(--border); background: var(--card); }
+  .fe-drawer[hidden] { display: none; }
+  .fe-drawer.fe-drawer-in { animation: fe-drawer-in .18s cubic-bezier(.2,.8,.2,1); }
+  @keyframes fe-drawer-in { from { transform: translateX(var(--space-4)); opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .fe-drawer.fe-drawer-in { animation: none; } }
+  .fe-drawer-grip { position: absolute; left: -5px; top: 0; bottom: 0; width: 9px; cursor: col-resize; z-index: 1; touch-action: none; }
+  .fe-drawer-grip:hover, .fe-drawer-grip:focus-visible, body.fe-drawer-resizing .fe-drawer-grip {
+    background: linear-gradient(to right, transparent 3px, var(--accent) 3px, var(--accent) 5px, transparent 5px); outline: none; }
+  body.fe-drawer-resizing { cursor: col-resize; user-select: none; }
+  body.fe-drawer-resizing .fe-drawer-img { pointer-events: none; }
+  .fe-drawer-head { display: flex; align-items: center; gap: var(--space-1); padding: var(--space-1-5) var(--space-2);
+    border-bottom: 1px solid var(--border); min-width: 0; }
+  .fe-drawer-title { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: var(--space-1-5); }
+  .fe-drawer-name { font-size: var(--fs-md); font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fe-drawer-count { flex-shrink: 0; font-size: var(--fs-2xs); color: var(--dim); font-variant-numeric: tabular-nums; }
+  .fe-drawer-btn { flex-shrink: 0; min-width: 32px; }
+  .fe-drawer-body { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+    background: var(--bg); overflow: hidden; }
+  .fe-drawer-img { object-fit: contain; }
+  .fe-drawer-empty { color: var(--dim); font-size: var(--fs-sm); padding: var(--space-4); text-align: center; }
+  .fe-drawer-meta { display: flex; gap: var(--space-2); padding: var(--space-1) var(--space-2); font-size: var(--fs-2xs); color: var(--dim);
+    border-top: 1px solid var(--border); white-space: nowrap; min-width: 0; }
+  .fe-drawer-meta:empty { display: none; }
+  .fe-drawer-facts { flex: none; }
+  .fe-drawer-keys { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+  /* Text and cards: the preview fills the drawer and scrolls on its own; it
+     reuses the viewer's .file-overlay-body styles, without its frame. */
+  .fe-drawer-body.fe-drawer-body-text, .fe-drawer-body.fe-drawer-body-card { flex-direction: column; align-items: stretch; justify-content: flex-start; }
+  .fe-drawer-text.file-overlay-body { flex: 1; min-height: 0; border: 0; border-radius: 0; overflow: auto; }
+  .fe-drawer-text.file-overlay-body.file-raw { font-size: var(--fs-sm); padding: var(--space-2-5) var(--space-3); }
+  .fe-drawer-text.file-overlay-body.md-content { font-size: var(--fs-base); padding: var(--space-3) var(--space-3-5); }
+  /* Colours as in the viewer and the split pane: code and text keep the
+     terminal's dark body in light mode too; markdown reads on the page colour. */
+  #fe-drawer .file-overlay-body.markdown { background: var(--bg); color: var(--text); }
+  body.light #fe-drawer .file-overlay-body { background: var(--term-bg); color: var(--term-text); }
+  body.light #fe-drawer .file-overlay-body.markdown { background: var(--bg); color: var(--text); }
+  .fe-drawer-cut { flex: none; padding: var(--space-1) var(--space-2-5); font-size: var(--fs-xs); color: var(--dim);
+    border-bottom: 1px solid var(--border); background: var(--card); }
+  .fe-drawer-cut-open { background: none; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: pointer; text-decoration: underline; }
+  .fe-drawer-card { margin: auto; display: flex; flex-direction: column; align-items: center; gap: var(--space-1-5);
+    padding: var(--space-4); text-align: center; max-width: 100%; min-width: 0; }
+  .fe-drawer-card-icon { font-size: var(--fs-2xl); line-height: 1; }
+  .fe-drawer-card-icon svg, .fe-drawer-card-icon img { width: var(--space-10); height: var(--space-10); }
+  .fe-drawer-card-name { font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+  .fe-drawer-card-fact { display: flex; gap: var(--space-2); font-size: var(--fs-sm); color: var(--dim); }
+  .fe-drawer-card-fact span:last-child { color: var(--text); }
+  .fe-drawer-card-open { margin-top: var(--space-2); }
+  @media (max-width: 600px) { .fe-drawer { display: none !important; } }
   .fe-col-headers {
     display: grid; grid-template-columns: minmax(0,1fr) 60px 92px 92px 30px;
     padding: 0 var(--space-1); border-bottom: 2px solid var(--border); flex-shrink: 0;
@@ -3262,6 +3356,9 @@
   .conn-clip-ico { flex-shrink: 0; }
   .conn-clip-body { flex: 1; min-width: 0; }
   .conn-clip-err { color: var(--red); font-size: var(--fs-xs); }
+  /* A folder path has no spaces: break it anywhere so it wraps in its column
+     instead of running under the age and Retry, or past the dialog. */
+  .conn-upload-name { overflow-wrap: anywhere; }
   .conn-clip-age { color: var(--dim); flex-shrink: 0; font-variant-numeric: tabular-nums; font-size: var(--fs-sm); }
   /* History, the search and the way to the shared dictionary: one row at every width. */
   .dict-subtabs span.dict-subtab { cursor: default; }
@@ -7847,7 +7944,8 @@ input.mdai-edge-path-input:focus { border-color: var(--accent); box-shadow: 0 0 
 #conn-hist-modal .conn-hist-title { font-size: var(--fs-2xl); flex: 1; min-width: 0; }
 #conn-hist-modal .conn-hist-status { font-size: var(--fs-md); font-weight: 600; white-space: nowrap; }
 #conn-hist-modal .conn-hist-close { flex-shrink: 0; min-width: 44px; min-height: 44px; }
-#conn-hist-modal .conn-hist-subtitle { color: var(--dim); font-size: var(--fs-sm); margin-bottom: var(--space-2-5); }
+#conn-hist-modal .conn-hist-pending { padding-top: var(--space-2); }
+#conn-hist-modal .conn-hist-empty { color: var(--dim); font-size: var(--fs-md); padding: var(--space-2-5) var(--space-0-5); }
 @media (max-width:600px) {
   #conn-hist-modal.conn-hist-overlay {
     align-items: stretch;
@@ -7868,7 +7966,6 @@ input.mdai-edge-path-input:focus { border-color: var(--accent); box-shadow: 0 0 
   }
   #conn-hist-modal .conn-hist-title { font-size: var(--fs-2xl); }
   #conn-hist-modal .conn-hist-status { max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
-  #conn-hist-modal .conn-hist-subtitle { font-size: var(--fs-md); line-height: 1.35; }
   #conn-hist-modal .btn { min-height: 44px; }
 }
 @media (max-width:600px) {
@@ -8395,6 +8492,13 @@ select.input { height:var(--control-height); }
    (07b42586) as a bare glyph with 2px of padding; a phone needs 44px. */
 .conn-op-dismiss { background: none; border: none; color: var(--dim); cursor: pointer; font-size: var(--fs-xl);
   min-width: 44px; min-height: 44px; margin: calc(var(--space-3) * -1) calc(var(--space-2) * -1) calc(var(--space-3) * -1) 0; display: inline-flex; align-items: center; justify-content: center; }
+/* A queued upload's ✕ over its ↻, one 44px column at the row's right edge, so
+   the path and the reason keep the width (owner, 2026-12-05). */
+.conn-upload-row { align-items: flex-start; }
+.conn-upload-acts { display: flex; flex-direction: column; flex-shrink: 0; margin: calc(var(--space-2) * -1) calc(var(--space-2) * -1) calc(var(--space-2) * -1) 0; }
+.conn-upload-acts .conn-op-dismiss { margin: 0; }
+.conn-upload-age { color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.conn-op-retry-ico:hover, .conn-op-dismiss:hover { color: var(--text); }
 .scope-vault-list { margin: var(--space-1) 0 var(--space-2); padding-left: var(--space-4); font-size: var(--fs-md); overflow-wrap: anywhere; }
 .scope-vault .btn { min-height: 44px; }
 /* ── Vault page (AMUX-5375): Secrets + Payment Methods ───────────────────── */
