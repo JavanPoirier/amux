@@ -1067,6 +1067,12 @@ async fn serve_inner(method: Method, headers: &HeaderMap, uri: &Uri, body: Body)
     }
     let home = crate::config::amux_home();
     let Some(link) = lookup(load(&home), &id) else {
+        // An owner's site view (apps_origin.rs), for a browser that cannot
+        // reach the apps origin. Only after no link has this name, so a view
+        // never shadows a published link.
+        if let Some(r) = super::apps_origin::serve_view_on_pub(&id, uri, &tail, &method, &headers).await {
+            return r;
+        }
         tracing::info!(measured = true, n_considered = 1, verdict = "public_link_unknown", "public link not found");
         return not_found();
     };

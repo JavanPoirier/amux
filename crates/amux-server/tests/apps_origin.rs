@@ -364,4 +364,34 @@ async fn a_file_opens_as_its_folders_site_and_nothing_outside_it() {
     // A view nobody minted asks the viewer to reopen it; it serves nothing.
     let (st, _, body) = app_get_as(&format!("/app/{}/landing/core.html", "e".repeat(32)), None, "iframe").await;
     assert!(st == StatusCode::FORBIDDEN && body.contains("amux_app_reopen") && !body.contains("core page"), "{st} {body}");
+
+    // The same view on the dashboard's own origin under /pub/, for a browser
+    // behind a one-host tunnel that never reaches the apps port (owner,
+    // 2026-12-05). No sign-in: the frame's assets load cross-site from a
+    // sandbox, where no cookie is sent, so the view id is the only key.
+    let pub_url = v["pub_url"].as_str().unwrap().to_string();
+    assert_eq!(pub_url, format!("/pub/{id}/landing/core.html"));
+    let pub_get = |p: String| async move {
+        let res = dashboard().oneshot(Request::builder().uri(&p).header(header::HOST, "sandbox.amux.io").body(Body::empty()).unwrap()).await.unwrap();
+        let st = res.status();
+        let csp = res.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let cookie = res.headers().contains_key(header::SET_COOKIE);
+        let body = String::from_utf8_lossy(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).to_string();
+        (st, csp, cookie, body)
+    };
+    let (st, csp, cookie, body) = pub_get(pub_url.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("core page"), "{body}");
+    assert!(csp.starts_with("sandbox allow-scripts") && !csp.contains("allow-same-origin"), "a site page on /pub/ is not sandboxed: {csp}");
+    assert!(!cookie, "a site page on /pub/ set a cookie");
+    let (st, _, _, css) = pub_get(format!("/pub/{id}/design/a.css")).await;
+    assert!(st == StatusCode::OK && css.contains("color:red"), "the sibling stylesheet did not load on /pub/: {st} {css}");
+    let (st, _, _, hub) = pub_get(format!("/pub/{id}/")).await;
+    assert!(st == StatusCode::OK && hub.contains("<title>hub</title>"), "{st}");
+    for p in ["../outside.txt", "%2e%2e/outside.txt", ".env", "landing/../../outside.txt"] {
+        let (st, _, _, body) = pub_get(format!("/pub/{id}/{p}")).await;
+        assert!(st != StatusCode::OK && !body.contains("OUTSIDE_SECRET") && !body.contains("HIDDEN"), "/pub/ {p} was served: {st}");
+    }
+    let (st, _, _, body) = pub_get(format!("/pub/{}/landing/core.html", "e".repeat(32))).await;
+    assert!(st == StatusCode::NOT_FOUND && !body.contains("core page"), "a view nobody minted was served on /pub/: {st}");
 }

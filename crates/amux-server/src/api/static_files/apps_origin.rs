@@ -512,7 +512,38 @@ async fn serve_view(id: &str, root: &str, uri: &Uri, tail: &str, method: &Method
     r
 }
 
-const SITE_SANDBOX: &str = "sandbox allow-scripts allow-popups allow-forms allow-popups-to-escape-sandbox allow-modals allow-downloads";
+/// The same site view under `/pub/<id>/` on the dashboard's own origin, for a
+/// browser that cannot reach the apps origin. Behind a one-host tunnel the
+/// apps port is never routed: cloudflared carried only :8824 to
+/// amux.javanpoirier.com, so the frame at `:8825` timed out and an HTML file
+/// opened from Files stayed blank (owner, 2026-12-05). The single-file
+/// fallback did not help either: its CSS and scripts load cross-site from a
+/// sandboxed frame, so the Lax owner cookie (and a proxy's own sign-in
+/// cookie) is not sent and every asset was refused. `/pub/` is already the
+/// path a front door leaves open for public links, and the view id is the
+/// same 128-bit, 12-hour key the apps origin accepts with no sign-in, so this
+/// opens nothing the apps origin did not. The caller (public_links::serve)
+/// asks only after no published link has this name, and sandboxes the answer.
+pub(crate) async fn serve_view_on_pub(id: &str, uri: &Uri, tail: &str, method: &Method, headers: &HeaderMap) -> Option<Response> {
+    let root = view_root(id)?;
+    if uri.path() == format!("/pub/{id}") {
+        return Some(axum::response::Redirect::permanent(&format!("/pub/{id}/")).into_response());
+    }
+    let link = Link {
+        id: id.to_string(),
+        kind: "internal".into(),
+        path: root,
+        created_by: "site_view".into(),
+        approved_by: "owner".into(),
+        ..Default::default()
+    };
+    let r = public_links::serve_link_file(&link, uri.path(), tail, method, headers).await;
+    tracing::info!(id = %id, status = r.status().as_u16(), measured = true, n_considered = 1, verdict = "app_site_view_on_pub",
+        "a site view was served on the dashboard origin because the browser could not reach the apps origin");
+    Some(r)
+}
+
+const SITE_SANDBOX: &str ="sandbox allow-scripts allow-popups allow-forms allow-popups-to-escape-sandbox allow-modals allow-downloads";
 
 /// The folder a page's site lives in. Starts at the page's folder, climbs as
 /// many levels as the page's own `../` links need (`../design-system/x.css`),
@@ -604,6 +635,9 @@ pub(crate) async fn site_view(State(state): State<AppState>, headers: HeaderMap,
         "an HTML file was opened as its folder's website on the apps origin");
     Json(json!({
         "url": format!("{base}/app/{id}/{}", rel.join("/")),
+        // The same view on the dashboard's origin (serve_view_on_pub), for a
+        // browser that cannot reach `url`'s port.
+        "pub_url": format!("/pub/{id}/{}", rel.join("/")),
         "root": root_s,
         "id": id,
         "expires_in_s": SESSION_TTL.as_secs(),

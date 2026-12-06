@@ -72286,20 +72286,49 @@ function _appUrlAt(url, at) {
 // apps origin, so its relative CSS, scripts and links work and the pages run
 // sandboxed, away from the dashboard. `fallback` shows the file alone when
 // amux will not serve its folder.
+//
+// The apps origin is the dashboard's host on another port, which a one-host
+// tunnel never routes (owner, 2026-12-05: amux.javanpoirier.com carries only
+// :8824, so the frame at :8825 timed out and the preview stayed blank). When
+// this browser cannot reach it, the same view opens under /pub/<id>/ on the
+// dashboard's own origin (apps_origin.rs serve_view_on_pub), still sandboxed.
 async function _htmlSiteFrame(iframe, path, fallback) {
   const mint = (p) => _pubFetch('/site-view', { method: 'POST', body: JSON.stringify({ path: p }) });
   let view;
   try { view = await mint(path); } catch (e) { fallback(); return; }
-  iframe.src = view.url;
+  const onPub = !!view.pub_url && !(await _appsOriginReachable(view.url));
+  const urlOf = (v) => (onPub && v.pub_url ? v.pub_url : v.url);
+  iframe.src = urlOf(view);
   _appFrameWatch(iframe, {
     async reopen(p) {
       const page = p.split(/[?#]/)[0];
       let file = page === '/' ? path : view.root + decodeURIComponent(page);
       if (file.endsWith('/')) file += 'index.html';
-      try { view = await mint(file); _appFrameReplace(iframe, view.url + p.slice(page.length)); }
+      try { view = await mint(file); _appFrameReplace(iframe, urlOf(view) + p.slice(page.length)); }
       catch (e) { fallback(); }
     },
   });
+}
+// Whether this browser reaches the origin of `url`, asked once per origin per
+// page load. Any answer at all (an opaque no-cors response) counts; a network
+// error, an untrusted certificate or no answer within 2.5s does not.
+const _appsOriginProbe = new Map();
+function _appsOriginReachable(url) {
+  let origin;
+  try { origin = new URL(url, location.href).origin; } catch (_) { return Promise.resolve(false); }
+  if (origin === location.origin) return Promise.resolve(true);
+  if (!_appsOriginProbe.has(origin)) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 2500);
+    _appsOriginProbe.set(origin, fetch(origin + '/', { mode: 'no-cors', cache: 'no-store', credentials: 'omit', signal: ctl.signal })
+      .then(() => true, () => false)
+      .then(ok => {
+        clearTimeout(t);
+        console.info('[amux] apps_origin_probe', { origin, verdict: ok ? 'reachable' : 'unreachable_site_view_on_pub' });
+        return ok;
+      }));
+  }
+  return _appsOriginProbe.get(origin);
 }
 async function _pubRevoke(id) {
   const l = _pubLinks.find(x => x.id === id);
