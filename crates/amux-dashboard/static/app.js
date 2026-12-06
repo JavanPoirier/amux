@@ -7670,6 +7670,43 @@ function _refreshOpenPeekOnSessions() {
     }
   } catch (e) {}
 }
+// THE SAVED WORKER LIST IS WRITTEN AT MOST EVERY 30s (desktop, 2026-12-04).
+// It is ~1.7 MB at 57 workers and changes on nearly every SSE event. One
+// synchronous localStorage write per change, in every window, grew the Mac
+// app's localStorage WAL to 583 MB; its storage then stalled, IndexedDB reads
+// hit cache_read_timeout every few seconds and the app crawled. Offline
+// startup only needs a recent copy, so changes coalesce here and pagehide or
+// hiding the window flushes the newest one. `amux_sessions_cache_at` is when
+// the data was read, not when it was saved. A write slower than 50 ms is
+// reported (kind=sessions-cache verdict=sessions_cache_write_slow).
+var _SESSIONS_CACHE_MS = 30000;
+var _sessionsCachePending = null, _sessionsCacheSavedAt = 0, _sessionsCacheTimer = null, _sessionsCacheBound = false;
+function _flushSessionsCache() {
+  clearTimeout(_sessionsCacheTimer); _sessionsCacheTimer = null;
+  const p = _sessionsCachePending;
+  if (!p) return;
+  _sessionsCachePending = null;
+  _sessionsCacheSavedAt = Date.now();
+  const t0 = performance.now();
+  try { localStorage.setItem('amux_sessions_cache', p.json); localStorage.setItem('amux_sessions_cache_at', String(p.at)); }
+  catch (e2) { try { localStorage.removeItem('amux_sessions_cache'); } catch (e3) {} }
+  const ms = Math.round(performance.now() - t0);
+  if (ms > 50) {
+    try { fetch('/api/client-debug', {method: 'POST', headers: {'Content-Type': 'application/json'}, keepalive: true,
+      body: JSON.stringify({kind: 'sessions-cache', verdict: 'sessions_cache_write_slow', ms, bytes: p.json.length, measured: true, n_considered: 1})}).catch(() => {}); } catch (_) {}
+  }
+}
+function _saveSessionsCache(json) {
+  _sessionsCachePending = {json, at: Date.now()};
+  if (!_sessionsCacheBound) {
+    _sessionsCacheBound = true;
+    addEventListener('pagehide', _flushSessionsCache);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) _flushSessionsCache(); });
+  }
+  const due = _sessionsCacheSavedAt + _SESSIONS_CACHE_MS - Date.now();
+  if (due <= 0) _flushSessionsCache();
+  else if (!_sessionsCacheTimer) _sessionsCacheTimer = setTimeout(_flushSessionsCache, due);
+}
 function fetchSessions() {
   // Focus, SSE invalidation, reconnect and the fallback poll can all ask for
   // the same list at once. One browser tab should never contribute its own
@@ -7742,11 +7779,10 @@ async function _fetchSessionsOnce() {
       _peekChatStateSync();
       _stateQuery.set(['sessions'], data);
       _sessionsSnapshotEpoch++;
-      // Quota-full store: drop the cache rather than let the throw break rendering.
-      // IDB is the durable fallback (no 5MB cap), so a quota eviction here still
-      // leaves sessions recoverable on offline startup.
-      try { localStorage.setItem('amux_sessions_cache', j); localStorage.setItem('amux_sessions_cache_at', String(Date.now())); }
-      catch (e2) { try { localStorage.removeItem('amux_sessions_cache'); } catch (e3) {} }
+      // Saved at most every 30s, and a quota-full store drops it (see
+      // _saveSessionsCache). IDB is the durable fallback (no 5MB cap), so a
+      // quota eviction still leaves sessions recoverable on offline startup.
+      _saveSessionsCache(j);
       if (typeof _idb !== 'undefined') _idb.set('sessions_cache', data);
       render();
       _refreshOpenPeekOnSessions();   // list AND details update from the one event
@@ -20029,6 +20065,18 @@ function _offlineCacheInfo() {
   return { n, kb };
 }
 
+// The server answered something in the last 25 s: its event stream pings
+// every 10 s, so silence that long means the connection, not one request.
+function _peekServerAlive() {
+  return typeof _lastDataTime === 'number' && _lastDataTime > 0 && Date.now() - _lastDataTime < 25000;
+}
+function _peekSlowText(alive) {
+  return alive
+    ? 'No saved copy of this worker on this device yet. The server is up but slow to send it '
+      + '(the machine is busy); still trying. Messages you send now go through as usual.'
+    : 'No saved copy of this worker on this device yet (a worker is saved each time you open it online). '
+      + 'The server is unreachable and retrying; messages you send now are kept and delivered in order when it returns.';
+}
 function _paintCachedPeek(cached) {
   if (!cached || (!cached.output && !cached.history)) return false;
   // A saved TERMINAL frame. The chat renderer keeps its own history, and it
@@ -24883,7 +24931,11 @@ async function _refreshPeekFrame(liveOnly, request) {
   const _peekAc = request.controller;
   // Headers are not a completed frame. Keep the deadline armed through body
   // consumption; otherwise a half-open response strands the awaited poll loop.
-  const _peekTimeout = setTimeout(() => _peekAc.abort(), liveOnly ? 3000 : 15000);
+  // A worker this device has never shown waits longer for its first frame: on
+  // a loaded Mac the peek route answered in 15-200 s while everything else
+  // still answered (12-05, 18:33Z), and a 15 s abort left an empty view.
+  const _peekFirstFrame = !liveOnly && (!lastPeekHTML || lastPeekHTML.includes('Loading...'));
+  const _peekTimeout = setTimeout(() => _peekAc.abort(), liveOnly ? 3000 : _peekFirstFrame ? 45000 : 15000);
   let phase = 'headers';
   try {
     // Codex history comes from its rollout, not tmux scrollback. Match the
@@ -25108,10 +25160,16 @@ async function _refreshPeekFrame(liveOnly, request) {
         // ~11s). Say so — the poll keeps retrying and heals within seconds; a
         // silent EMPTY terminal here read as a broken peek.
         // Offline-first: say what this device holds, and that sending works.
-        body.innerHTML = '<span style="color:var(--dim)">No saved copy of this worker on this device yet '
-          + '(a worker is saved each time you open it online). The server is unreachable and retrying; '
-          + 'messages you send now are kept and delivered in order when it returns.</span>';
-        statusEl.textContent = 'Reconnecting…';
+        // UNREACHABLE ONLY WHEN IT IS (owner, 12-05: "This keeps happening fix
+        // it"). The server's event stream pings every 10 s; if it spoke in the
+        // last 25 s the server is up and this one request was slow, which the
+        // old text called unreachable. _peekSlowText says which, and the
+        // beacon carries it so a sweep can count both.
+        const slow = _peekServerAlive();
+        body.innerHTML = '<span style="color:var(--dim)">' + _peekSlowText(slow) + '</span>';
+        statusEl.textContent = slow ? 'Loading… the server is busy' : 'Reconnecting…';
+        _peekPollBeacon('first-frame-missing', name, { phase, verdict: slow ? 'peek_slow_server_alive' : 'peek_server_unreachable',
+          reason: _peekAc.signal.aborted ? 'timeout' : 'request_or_render_error', measured: true, n_considered: 1 });
       }
     }
   } finally { clearTimeout(_peekTimeout); }
@@ -36185,6 +36243,8 @@ const _MDX_BLOCKS = [
   { k: 'callout', icon: 'callout', label: 'Callout', sub: _MDX_CALLOUTS.map(([t, l]) => ({ k: 'callout:' + t, icon: 'callout', label: l })) },
   { k: 'details', icon: 'details', label: 'Collapsible section' },
   { k: 'worker', icon: 'worker', label: 'Tag a worker' },
+  '|',
+  { k: 'shortcuts', mark: '⚡', label: 'Shortcuts…' },
 ];
 // A block on its own lines: a blank line before it unless the caret already starts one.
 function _mdxBlock(text, selOff, selLen) {
@@ -36232,6 +36292,8 @@ Object.assign(_mdxTools, {
 });
 // Run a block key from either menu: h1..h6, callout:KIND, or a tool name.
 function _mdxRunBlock(k) {
+  if (k.startsWith('sc:')) { _mdxScInsert(+k.slice(3)); return; }
+  if (k === 'shortcuts') { _mdxScEdit(); return; }
   const h = /^h([1-6])$/.exec(k);
   if (h) _mdxSetLevel(+h[1]);
   else if (k.startsWith('callout:')) _mdxTools.callout(k.slice(8));
@@ -36341,7 +36403,10 @@ function _mdxSlashItems(q) {
   for (const it of _mdxFlat(_MDX_BLOCKS)) { if (it.sub) all.push(...it.sub.map(s => it.k === 'callout' ? Object.assign({}, s, { label: 'Callout: ' + s.label }) : s)); else all.push(it); }
   q = q.toLowerCase();
   if (!q) return _MDX_BLOCKS;
-  return all.filter(it => it.label.toLowerCase().split(/[\s:]+/).some(w => w.startsWith(q)) || it.label.toLowerCase().startsWith(q) || it.k === q);
+  // Your shortcuts come first: /today puts in today's date.
+  const sc = (_mdxSc || []).map((x, i) => ({ k: 'sc:' + i, mark: '⚡', label: x.trigger + ' → ' + _mdxScExpand(x.text).text, trigger: String(x.trigger || '').toLowerCase() }))
+    .filter(x => x.trigger.startsWith(q));
+  return sc.concat(all.filter(it => it.label.toLowerCase().split(/[\s:]+/).some(w => w.startsWith(q)) || it.label.toLowerCase().startsWith(q) || it.k === q));
 }
 function _mdxSlashRender() {
   const ta = document.getElementById('file-edit-ta');
@@ -36419,11 +36484,151 @@ function _mdxSlashKey(e) {
   return false;
 }
 
+// ── Shortcuts (owner, 2026-12-05: "make it so that I can create shortcuts ...
+// I can type in Today, and I press enter, and it puts in the date, like I have
+// on the To-Do.md file in the vault") ──
+// A shortcut is a word and the text it becomes. Typing the word on its own
+// (at a line start or after a space) shows what it becomes at the caret;
+// Enter or Tab puts it in, Esc or carrying on typing leaves the word alone, so
+// a sentence that ends in "today" never changes by itself. /word in the block
+// menu does the same. Kept in the server's prefs (md_shortcuts), so every
+// device has the same list; managed from the + menu's "Shortcuts…".
+// Tokens: {YYYY} {YY} {M} {MM} {MMM} {MMMM} {D} {DD} {ddd} {dddd} {H} {HH}
+// {h} {mm} {A}, and {cursor} for where the caret lands.
+const _MDX_SC_PREF = 'md_shortcuts';
+// The vault's daily heading: [[2026-12-5]] (To-Do.md).
+const _MDX_SC_DEFAULT = [{ trigger: 'today', text: '[[{YYYY}-{M}-{D}]]' }];
+let _mdxSc = null;       // the list, once loaded
+let _mdxScOpen = null;   // { start, end, i }: a shortcut word before the caret, offered
+let _mdxScSkip = -1;     // the word's start the owner dismissed with Esc
+async function _mdxScLoad() {
+  try {
+    const r = await fetch(API + '/api/prefs?key=' + _MDX_SC_PREF, { headers: _authHeaders() });
+    const d = r.ok ? await r.json() : null;
+    const v = d && d.value ? JSON.parse(d.value) : null;
+    _mdxSc = Array.isArray(v) ? v.filter(x => x && x.trigger) : _MDX_SC_DEFAULT.slice();
+  } catch (e) {
+    if (!_mdxSc) _mdxSc = _MDX_SC_DEFAULT.slice();
+    _mdxBeacon('shortcuts_load_failed', { error: String(e && e.message || e) });
+  }
+  return _mdxSc;
+}
+function _mdxScExpand(tpl, now) {
+  const d = now || new Date(), z = n => String(n).padStart(2, '0');
+  const mon = d.toLocaleString(undefined, { month: 'long' }), wd = d.toLocaleString(undefined, { weekday: 'long' });
+  const h12 = d.getHours() % 12 || 12;
+  const map = { YYYY: d.getFullYear(), YY: z(d.getFullYear() % 100), MMMM: mon, MMM: mon.slice(0, 3), MM: z(d.getMonth() + 1), M: d.getMonth() + 1,
+    DD: z(d.getDate()), D: d.getDate(), dddd: wd, ddd: wd.slice(0, 3), HH: z(d.getHours()), H: d.getHours(), hh: z(h12), h: h12,
+    mm: z(d.getMinutes()), A: d.getHours() < 12 ? 'AM' : 'PM' };
+  let caret = -1;
+  const text = String(tpl || '').replace(/\{(YYYY|YY|MMMM|MMM|MM|M|DD|D|dddd|ddd|HH|H|hh|h|mm|A|cursor)\}/g, (m, k, off) => k === 'cursor' ? '\u0000' : String(map[k]));
+  const i = text.indexOf('\u0000');
+  if (i >= 0) caret = i;
+  return { text: text.replace(/\u0000/g, ''), caret };
+}
+// The shortcut whose word sits right before the caret, alone.
+function _mdxScAt(ta) {
+  if (!_mdxSc || !_mdxSc.length || ta.selectionStart !== ta.selectionEnd) return null;
+  const a = ta.selectionStart, v = ta.value;
+  const m = /(^|\s)(\S+)$/.exec(v.slice(v.lastIndexOf('\n', a - 1) + 1, a));
+  if (!m) return null;
+  const word = m[2].toLowerCase();
+  const i = _mdxSc.findIndex(x => String(x.trigger).toLowerCase() === word);
+  return i < 0 ? null : { start: a - m[2].length, end: a, i };
+}
+function _mdxScClose() { _mdxScOpen = null; if (_mdxMenu && _mdxMenu.el.classList.contains('mdx-sc')) _mdxMenuClose(); }
+function _mdxScInput() {
+  const ta = document.getElementById('file-edit-ta');
+  if (_mdxSlash || ta.readOnly) return;
+  if (_mdxSc === null) { _mdxSc = []; _mdxScLoad(); return; }
+  const hit = _mdxScAt(ta);
+  if (!hit || hit.start === _mdxScSkip) { _mdxScClose(); return; }
+  _mdxScOpen = hit;
+  const c = _caretXY(ta), tr = _cssRect(ta), z = _uiZoomFactor();
+  const box = { left: tr.left + c.x / z, right: tr.left + c.x / z, top: tr.top + c.y / z, bottom: tr.top + (c.y + c.h) / z };
+  const x = _mdxSc[hit.i];
+  const m = _mdxMenuOpen([{ k: 'sc:' + hit.i, mark: '⚡', label: _mdxScExpand(x.text).text + '   ↵' }], box, { keepOn: ta, onPick: () => _mdxScPick() });
+  m.classList.add('mdx-slash', 'mdx-sc');
+  m.querySelector('[data-k]')?.classList.add('on');
+}
+// Put the offered shortcut in place of its word.
+function _mdxScPick() {
+  const s = _mdxScOpen;
+  _mdxScClose();
+  if (!s) return;
+  const x = (_mdxSc || [])[s.i];
+  if (!x) return;
+  const out = _mdxScExpand(x.text);
+  _mdxReplace(s.start, s.end, out.text, s.start + (out.caret >= 0 ? out.caret : out.text.length));
+  _mdxBeacon('shortcut', { trigger: x.trigger });
+}
+// From the + menu or /word: insert at the caret.
+function _mdxScInsert(i) {
+  const ta = document.getElementById('file-edit-ta');
+  const x = (_mdxSc || [])[i];
+  if (!ta || !x) return;
+  const out = _mdxScExpand(x.text), a = ta.selectionStart;
+  _mdxReplace(a, ta.selectionEnd, out.text, a + (out.caret >= 0 ? out.caret : out.text.length));
+  _mdxBeacon('shortcut', { trigger: x.trigger, via: 'menu' });
+}
+// From keydown; true when the offer took the key.
+function _mdxScKey(e) {
+  if (!_mdxScOpen) return false;
+  const ta = e.target;
+  const now = _mdxScAt(ta);
+  if (!now || now.start !== _mdxScOpen.start) { _mdxScClose(); return false; }
+  if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); _mdxScPick(); return true; }
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); _mdxScSkip = _mdxScOpen.start; _mdxScClose(); return true; }
+  return false;
+}
+// Create, change and remove shortcuts.
+async function _mdxScEdit() {
+  const list = (await _mdxScLoad()).map(x => ({ trigger: x.trigger, text: x.text }));
+  const row = (x) => '<div class="mdx-sc-row"><input class="input mdx-sc-trig" aria-label="Type this" placeholder="today" value="' + esc(x.trigger || '') + '">'
+    + '<input class="input mdx-sc-text" aria-label="To put in" placeholder="[[{YYYY}-{M}-{D}]]" value="' + esc(x.text || '') + '">'
+    + '<button type="button" class="btn mdx-sc-del" aria-label="Remove shortcut">✕</button></div>';
+  const done = showConfirm('', 'Save shortcuts');
+  const msg = document.getElementById('modal-msg');
+  msg.classList.remove('modal-text');
+  document.querySelector('#modal-backdrop .modal-box')?.classList.add('modal-form');
+  msg.innerHTML = '<div class="mdx-sc-edit"><div class="mdx-sc-h">Shortcuts</div>'
+    + '<div class="mdx-sc-help">Type the word in a markdown file and press Enter to put in its text. '
+    + 'Dates: {YYYY} {M} {MM} {D} {DD} {MMM} {ddd}; time: {H}:{mm} or {h}:{mm} {A}; {cursor} is where the caret goes.</div>'
+    + '<div id="mdx-sc-rows">' + list.map(row).join('') + '</div>'
+    + '<button type="button" class="btn mdx-sc-add">Add shortcut</button></div>';
+  msg.querySelector('.mdx-sc-edit').addEventListener('click', e => {
+    const del = e.target.closest('.mdx-sc-del');
+    if (del) { del.closest('.mdx-sc-row').remove(); return; }
+    if (e.target.closest('.mdx-sc-add')) {
+      document.getElementById('mdx-sc-rows').insertAdjacentHTML('beforeend', row({}));
+      document.querySelector('#mdx-sc-rows .mdx-sc-row:last-child .mdx-sc-trig')?.focus();
+    }
+  });
+  if (!(await done)) return;
+  const next = [], seen = new Set();
+  for (const r of msg.querySelectorAll('.mdx-sc-row')) {
+    const trigger = r.querySelector('.mdx-sc-trig').value.trim(), text = r.querySelector('.mdx-sc-text').value;
+    if (!trigger && !text.trim()) continue;
+    if (!trigger || /\s/.test(trigger)) { showToast('A shortcut is one word with no spaces: "' + trigger + '"'); return; }
+    if (seen.has(trigger.toLowerCase())) { showToast('"' + trigger + '" is listed twice'); return; }
+    seen.add(trigger.toLowerCase());
+    next.push({ trigger, text });
+  }
+  try {
+    const r = await fetch(API + '/api/prefs', { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: _MDX_SC_PREF, value: JSON.stringify(next) }) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    _mdxSc = next;
+    showToast(next.length + ' shortcut' + (next.length === 1 ? '' : 's') + ' saved');
+  } catch (e) { showToast('Shortcuts not saved: ' + e.message); }
+}
+
 // Enter carries a list on; Enter on an empty item ends it. Tab and ⇧Tab indent.
 function _mdxKeydown(e) {
   const ta = e.target;
   if (ta.readOnly) return;
   if (_mdxSlashKey(e)) return;
+  if (_mdxScKey(e)) return;
   const mod = e.metaKey || e.ctrlKey;
   if (mod && !e.altKey && e.key.toLowerCase() === 'z') { e.preventDefault(); _mdxHistStep(e.shiftKey ? 1 : -1); return; }
   if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'y') { e.preventDefault(); _mdxHistStep(1); return; }
@@ -36686,7 +36891,7 @@ function _mdxBind() {
   if (_mdxBound) return;
   _mdxBound = true;
   const ta = document.getElementById('file-edit-ta');
-  ta.addEventListener('input', e => { if (_mdxActive()) { if (e.isTrusted) _mdx.tickSaving = false; _mdxHistRecord(ta, e); _mdxChanged(); _mdxSlashInput(); } });
+  ta.addEventListener('input', e => { if (_mdxActive()) { if (e.isTrusted) _mdx.tickSaving = false; _mdxHistRecord(ta, e); _mdxChanged(); _mdxSlashInput(); _mdxScInput(); } });
   // The Mac app's Edit menu and a context menu's Undo reach the page as these.
   ta.addEventListener('beforeinput', e => {
     if (!_mdxActive() || (e.inputType !== 'historyUndo' && e.inputType !== 'historyRedo')) return;
@@ -36695,7 +36900,8 @@ function _mdxBind() {
   });
   ta.addEventListener('scroll', () => { if (_mdxActive()) _mdxSyncScroll(); });
   ['keyup', 'click', 'select'].forEach(ev => ta.addEventListener(ev, () => { if (_mdxActive()) { _mdxStatus(); _mdxLevelSync(); } }));
-  ta.addEventListener('blur', () => { if (_mdxSlash) _mdxSlashClose(); });
+  ta.addEventListener('blur', () => { if (_mdxSlash) _mdxSlashClose(); if (_mdxScOpen) _mdxScClose(); });
+  _mdxScLoad();
   _mdxToolbar();
   ta.addEventListener('keydown', e => { if (_mdxActive()) _mdxKeydown(e); });
   _atAttach(ta);   // @ offers the workers
@@ -39517,6 +39723,7 @@ function _filesOverflowToggle() {
   if (!menu) return;
   menu.classList.toggle('open');
   if (menu.classList.contains('open')) {
+    _filesPinsIntoMenu();
     // Refresh the "Clear downloaded files" label with the live count + size.
     _idb.cacheStats().then(s => {
       const lbl = document.getElementById('files-clearcache-label');
@@ -39527,6 +39734,38 @@ function _filesOverflowToggle() {
     const close = (e) => { if (!document.getElementById('files-overflow-wrap')?.contains(e.target)) { menu.classList.remove('open'); document.removeEventListener('click', close, true); } };
     setTimeout(() => document.addEventListener('click', close, true), 0);
   }
+}
+// On a phone the pinned-folder chips have no row of their own: the More menu
+// lists them, each one clicking the chip it stands for, so a chip's own
+// behaviour (open, recent, shared) stays in one place.
+function _filesPinsIntoMenu() {
+  const box = document.getElementById('files-pins-omenu');
+  const chips = document.getElementById('files-bookmarks-list');
+  if (!box || !chips) return;
+  box.innerHTML = '';
+  [...chips.querySelectorAll('button')].forEach(chip => {
+    const it = document.createElement('button');
+    it.className = 'fe-tb-oitem';
+    it.textContent = chip.textContent.trim() || chip.title || 'Pinned folder';
+    it.title = chip.title || '';
+    it.onclick = () => { _filesOverflowClose(); chip.click(); };
+    box.appendChild(it);
+  });
+  const pin = document.createElement('button');
+  pin.className = 'fe-tb-oitem';
+  pin.textContent = 'Pin this folder\u2026';
+  pin.onclick = () => { _filesOverflowClose(); _filesPinMenu(document.getElementById('files-overflow-btn')); };
+  box.appendChild(pin);
+}
+function _filesSearchToggle(force) {
+  const view = document.getElementById('files-view');
+  const btn = document.getElementById('files-search-toggle');
+  const inp = document.getElementById('files-search');
+  if (!view) return;
+  const open = typeof force === 'boolean' ? force : !view.classList.contains('fe-search-open');
+  view.classList.toggle('fe-search-open', open);
+  if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open && inp) inp.focus();
 }
 function _filesOverflowClose() {
   document.getElementById('files-overflow-menu')?.classList.remove('open');
@@ -43771,6 +44010,14 @@ function _updateFilesSessionBtn() {
   if (backBtn) backBtn.style.display = show ? 'inline-flex' : 'none';
   if (backLbl && _exploreSession) backLbl.textContent = _exploreSession;
   if (olbl && _exploreSession) olbl.textContent = 'Set dir for ' + _exploreSession;
+  const backItem = document.getElementById('files-back-oitem');
+  if (backItem) backItem.style.display = show ? 'flex' : 'none';
+  const backItemLbl = document.getElementById('files-back-oitem-label');
+  if (backItemLbl && _exploreSession) backItemLbl.textContent = 'Back to ' + _exploreSession;
+  const onlyItem = document.getElementById('files-only-oitem');
+  if (onlyItem) onlyItem.style.display = show ? 'flex' : 'none';
+  const onlyItemLbl = document.getElementById('files-only-oitem-label');
+  if (onlyItemLbl) onlyItemLbl.textContent = (_filesWorkerOnlyOn() ? '\u2713 ' : '') + 'Only ' + (_exploreSession || 'this worker') + "'s files";
   const only = document.getElementById('files-worker-only-btn');
   if (only) {
     only.style.display = show ? 'inline-flex' : 'none';
@@ -61737,9 +61984,8 @@ function connectSSE() {
           _sessionsReadAt = Date.now();
           _peekChatStateSync();
           _sessionsSnapshotEpoch++;
-          // Quota-full store: drop the cache rather than let the throw break SSE handling
-          try { localStorage.setItem('amux_sessions_cache', j); localStorage.setItem('amux_sessions_cache_at', String(Date.now())); }
-          catch (e2) { try { localStorage.removeItem('amux_sessions_cache'); } catch (e3) {} }
+          // Throttled; a quota-full store drops the cache (see _saveSessionsCache)
+          _saveSessionsCache(j);
           render();
           // Keep an OPEN peek/worker view live on a session event, not only the
           // card/list. render() above refreshed the list; the open detail view
@@ -84482,7 +84728,12 @@ function _obEnter() {
 }
 function _obLeave() { if (_obTimer) { clearInterval(_obTimer); _obTimer = null; } }
 
+// Whether amux is linked to the owner's WhatsApp (GET /api/whatsapp/status).
+let _obWa = null;
+
 async function _obLoad(quiet) {
+  if (!quiet || !_obWa) fetch(API + '/api/whatsapp/status', { headers: _authHeaders() })
+    .then(r => r.ok ? r.json() : null).then(w => { _obWa = w; if (w && !_obEditing && activeView === 'outbound') _obRender(); }).catch(() => {});
   try {
     const [r, rc] = await Promise.all([
       fetch(API + '/api/outbound/feed', { headers: _authHeaders() }),
@@ -84546,6 +84797,13 @@ function _obWhen(it) {
 function _obRoute(it) {
   if (it.via === 'browser') return { ok: true, text: 'Typed by ' + (it.worker || 'the worker') + ' in the amux browser after you approve (the site has no API)', kind: 'browser' };
   if (it.via === 'mac_app') return { ok: true, text: 'Sent through ' + (it.connector_label || 'the app on this Mac'), kind: 'mac_app' };
+  if (it.connector === 'whatsapp-native') {
+    const w = _obWa;
+    const linked = !!(w && (w.logged_in || (w.linked_on_disk && !w.logged_out)));
+    return { ok: w ? linked : null, kind: 'whatsapp',
+      text: linked ? 'Sent by amux from your WhatsApp account (a linked device), so it goes out while the Mac is locked'
+        : 'amux is not linked to your WhatsApp yet, so this would be typed into the WhatsApp app, which cannot happen while the Mac is locked' };
+  }
   if (!it.connector) return { ok: true, text: 'Sent by API', kind: 'api' };
   const c = _obConnectors[it.connector];
   if (!c) return { ok: null, text: 'Sent with the ' + (it.connector_label || it.connector) + ' connector', kind: 'api' };
@@ -84628,7 +84886,7 @@ function _obRenderList() {
       + '<span class="ob-row-when">' + esc(_obWhen(it)) + '</span></div>'
       + '<div class="ob-row-title">' + esc((it.action ? it.action.charAt(0).toUpperCase() + it.action.slice(1) + ': ' : '') + _obTitle(it)) + '</div>'
       + '<div class="ob-row-to">' + esc((it.account ? it.account + ' → ' : '') + _obWho(it))
-      + (route.ok === false ? ' <span class="ob-warn" title="' + esc(route.text) + '">connector missing</span>' : '')
+      + (route.ok === false ? ' <span class="ob-warn" title="' + esc(route.text) + '">' + (route.kind === 'whatsapp' ? 'not linked' : 'connector missing') + '</span>' : '')
       + (it.state !== 'needs' && _obState === 'all' ? ' <span class="cx-pill ' + pill[0] + '">' + esc(pill[1]) + '</span>' : '')
       + '</div></div></div>';
   }).join('');
@@ -84681,9 +84939,13 @@ function _obRenderDetail() {
   if (it.decidable) {
     actions = '<button class="btn primary ob-approve" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'approve\')">'
         + (_obBusy.has(it.ref) ? 'Working…' : (editing ? 'Approve edited' : 'Approve')) + '</button>'
-      + (it.kind === 'email' ? '<button class="btn ob-schedule" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obSchedule(this.dataset.ref)">Schedule</button>'
+      + (it.kind === 'email' || it.editable ? '<button class="btn ob-schedule" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obSchedule(this.dataset.ref)">Schedule</button>'
         + '<button class="btn ob-edit-btn" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obEdit(this.dataset.ref)">' + (editing ? 'Cancel edit' : 'Edit') + '</button>' : '')
       + '<button class="btn ob-discard" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'reject\')">Discard</button>';
+  } else if (it.cancellable) {
+    // A WhatsApp, iMessage or SMS message amux sends itself, approved or
+    // scheduled and not yet out: the owner can still call it off.
+    actions = '<button class="btn ob-discard ob-cancel" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obCancel(this.dataset.ref)">Cancel send</button>';
   }
   const parent = it.parent && (it.parent.text || it.parent.author) ? it.parent : null;
   const thread = Array.isArray(it.thread) ? it.thread : [];
@@ -84713,6 +84975,7 @@ function _obRenderDetail() {
     + '<div class="ob-tags"><span class="ob-tag">' + esc(ico + ' ' + chName) + '</span>'
       + (it.worker ? '<button class="ob-tag ob-tag-link" data-w="' + esc(it.worker) + '" onclick="openPeek(this.dataset.w)">Worker: ' + esc(it.worker) + '</button>' : '')
       + (it.card ? '<span class="ob-tag">Card ' + esc(it.card) + '</span>' : '') + '</div>'
+    + (it.draft_text ? '<details class="ob-section"><summary class="ob-section-h">' + esc(it.worker || 'The worker') + '\'s draft, before your edit</summary><div class="ob-quote">' + esc(it.draft_text) + '</div></details>' : '')
     + (it.reason ? '<div class="ob-section"><div class="ob-section-h">Why ' + esc(it.worker || 'the worker') + ' is sending it</div><div class="ob-section-b">' + esc(it.reason) + '</div></div>' : '')
     + (parent ? '<div class="ob-section"><div class="ob-section-h">What it answers</div><div class="ob-quote">'
         + (parent.author ? '<div class="ob-quote-who">' + esc(parent.author) + (parent.subject ? ' · ' + esc(parent.subject) : '') + '</div>' : '')
@@ -84760,7 +85023,8 @@ function _obRenderSide(it) {
   }
   html += '<div class="ob-card"><div class="ob-card-h">How it goes out</div>'
     + '<div class="ob-route' + (route.ok === false ? ' bad' : '') + '">' + esc(route.text) + '</div>'
-    + (route.ok === false ? '<button class="btn ob-card-btn" onclick="switchView(\'connectors\')">Connect it</button>' : '')
+    + (route.ok === false && route.kind === 'whatsapp' ? '<button class="btn ob-card-btn" onclick="_obWaLink()">Link WhatsApp</button>'
+      : (route.ok === false ? '<button class="btn ob-card-btn" onclick="switchView(\'connectors\')">Connect it</button>' : ''))
     + (it.via === 'browser' && it.state === 'approved' && it.window_until ? '<div class="ob-dim">The worker may post until ' + esc(new Date(it.window_until * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })) + '</div>' : '')
     + '</div>';
   html += '<div class="ob-card"><div class="ob-card-h">Worker</div>'
@@ -84810,6 +85074,14 @@ async function _obScheduleConfirm(ref, btn) {
   if (btn) { btn.disabled = true; btn.textContent = 'Scheduling…'; }
   const body = { send_at: when.getTime() / 1000 };
   if (_obEditing === ref) body.body = _obEditText;
+  if (it.kind !== 'email') {
+    // A message amux sends itself: the approval carries the time and any edit.
+    const err = await _obDecideOne(it, 'approve', '', body);
+    if (!err) { _obEditing = ''; showToast('Scheduled: sends ' + _apprWhenText(body.send_at)); }
+    else showToast('Not scheduled: ' + err);
+    await _obLoad();
+    return;
+  }
   const r = await _obEmailRelease(it.id, body);
   if (r.ok && r.d.scheduled) { _obEditing = ''; showToast('Scheduled: sends ' + _apprWhenText(r.d.send_at)); }
   else showToast('Not scheduled: ' + (r.d.error || ('HTTP ' + r.status)));
@@ -84826,7 +85098,7 @@ async function _obEmailRelease(id, body) {
 }
 
 // One decision through the item's own path. Returns '' on success, else why not.
-async function _obDecideOne(it, verb, reason) {
+async function _obDecideOne(it, verb, reason, extra) {
   // A CRM touch is decided with the CRM's own approve and skip, the same calls
   // the CRM tab's Outbound view makes (owner, 2026-11-30: drafted touches were
   // missing from this flow).
@@ -84850,9 +85122,13 @@ async function _obDecideOne(it, verb, reason) {
     const d = await r.json().catch(() => ({}));
     return r.ok ? '' : (d.error || ('HTTP ' + r.status));
   }
+  // A message amux sends itself takes the owner's edit (and a time, from
+  // Schedule) with the approval; outbound.rs decide_with applies them.
+  const edit = verb === 'approve' && it.editable ? { ...(_obEditing === it.ref ? { body: _obEditText } : {}), ...(extra || {}) } : {};
   const r = await fetch(API + '/api/approvals/decide', {
     method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ approval_ref: it.ref, decision: verb, reason: reason || undefined }),
+    // The kind's own fields travel in `body` (approval_cards DecideBody).
+    body: JSON.stringify({ approval_ref: it.ref, decision: verb, reason: reason || undefined, body: Object.keys(edit).length ? edit : undefined }),
   });
   const d = await r.json().catch(() => ({}));
   return r.ok && d.ok !== false ? '' : (d.error || d.code || ('HTTP ' + r.status));
@@ -84888,6 +85164,36 @@ async function _obDecide(ref, verb) {
     _obSettleUntil = Date.now() + _OB_SETTLE_MS;
     setTimeout(() => { if (activeView === 'outbound' && !_obEditing) _obRenderDetail(); }, _OB_SETTLE_MS + 30);
   }
+  await _obLoad();
+}
+
+// Link amux to the owner's WhatsApp as a device: WhatsApp issues a code the
+// owner types on the phone (Linked devices > Link with phone number instead).
+async function _obWaLink() {
+  const phone = await showPrompt('Your WhatsApp phone number, with country code. WhatsApp will give you a code to type on your phone.', '+1 555 123 4567');
+  if (phone === null || !String(phone).trim()) return;
+  const r = await fetch(API + '/api/whatsapp/link', { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: String(phone).trim() }) });
+  const d = await r.json().catch(() => ({}));
+  const code = d.status && d.status.pair_code;
+  if (code) await showConfirm('On your phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead, then type ' + code + '.', 'Done', false);
+  else showToast('No code yet: ' + ((d.status && d.status.pair_error) || d.error || ('HTTP ' + r.status)));
+  _obWa = null; await _obLoad();
+}
+
+// Call off a scheduled (or approved, not yet sent) WhatsApp, iMessage or SMS
+// message. Nothing goes out and the worker is told.
+async function _obCancel(ref) {
+  const it = _obItem(ref);
+  if (!it || _obBusy.has(ref)) return;
+  const ok = await showConfirm('Cancel this ' + _obChan(it.channel)[1] + ' message? Nothing is sent.', 'Cancel send', true);
+  if (!ok) return;
+  _obBusy.add(ref); _obRenderDetail();
+  const r = await fetch(API + '/api/outbound/' + encodeURIComponent(it.id) + '/cancel', {
+    method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: '{}',
+  });
+  const d = await r.json().catch(() => ({}));
+  _obBusy.delete(ref);
+  showToast(r.ok ? 'Cancelled. Nothing was sent.' : 'Not cancelled: ' + (d.error || d.code || ('HTTP ' + r.status)));
   await _obLoad();
 }
 

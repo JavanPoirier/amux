@@ -787,7 +787,7 @@ jobs:
         run: |
           set -uo pipefail
           python3 scripts/test-land-gate-revert-first.py
-          bash scripts/test-land-gate-capped.sh && python3 scripts/test-land-gate-rank.py && bash scripts/test-land-precheck-verdict.sh && bash scripts/test-land-cancel-for.sh && bash scripts/test-land-blame.sh && bash scripts/test-land-cancel-holder.sh && bash scripts/test-land-cancel-in-batch.sh && bash scripts/test-land-batch-other-clone.sh
+          bash scripts/test-land-gate-capped.sh && python3 scripts/test-land-gate-rank.py && bash scripts/test-land-precheck-verdict.sh && bash scripts/test-land-requeue.sh && bash scripts/test-land-cancel-for.sh && bash scripts/test-land-blame.sh && bash scripts/test-land-cancel-holder.sh && bash scripts/test-land-cancel-in-batch.sh && bash scripts/test-land-batch-other-clone.sh
       - name: land precheck verdict and attributed cancel (2/8)
         run: |
           set -uo pipefail
@@ -978,6 +978,7 @@ jobs:
         run: |
           set -uo pipefail
           ./scripts/test-board-add-flags.sh
+          ./scripts/test-board-add-owner-ask.sh
           ./scripts/test-amux-url.sh
           ./scripts/test-discard-folded-into-help.sh
           ./scripts/test-send-fallback-atomic.sh
@@ -1081,6 +1082,7 @@ jobs:
           python3 scripts/test-cargo-budget.py
           bash scripts/test-safe-cargo-sizing.sh
           bash scripts/test-safe-cargo-nice.sh
+          bash scripts/test-safe-cargo-env.sh
           bash scripts/test-safe-cargo-split.sh
           ./scripts/test-build-activation-authority.sh
           ./scripts/test-build-restamp.sh || exit 1

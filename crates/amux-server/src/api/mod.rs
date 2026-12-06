@@ -34,6 +34,7 @@ pub mod at_rest;
 pub mod approval_cards;
 pub mod outbound;
 pub mod outbound_feed;
+pub mod whatsapp;
 pub mod schedule_authority;
 pub mod connector_scope;
 pub mod email_scope;
@@ -130,6 +131,7 @@ pub mod layout_presets;
 pub mod social;
 pub mod social_browser;
 pub mod social_api;
+pub mod social_verbs;
 pub mod social_devto;
 pub mod social_native;
 pub mod social_publish;
@@ -531,6 +533,7 @@ pub fn router_with_connector_transport(
         .merge(approval_cards::routes())
         .merge(outbound::routes())
         .merge(outbound_feed::routes())
+        .merge(whatsapp::routes())
         .merge(schedule_authority::routes())
         .merge(mfa::routes())
         .merge(sso::routes())

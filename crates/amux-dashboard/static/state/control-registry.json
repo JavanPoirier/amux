@@ -2478,6 +2478,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_filesOverflowToggle": {
+      "kind": "command._filesOverflowToggle",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_filesPinItems": {
       "kind": "command._filesPinItems",
       "feedback_required": true,
@@ -2486,6 +2492,12 @@
     },
     "_filesPinMenu": {
       "kind": "command._filesPinMenu",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_filesPinsIntoMenu": {
+      "kind": "command._filesPinsIntoMenu",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -2558,6 +2570,12 @@
     },
     "_fitRules": {
       "kind": "command._fitRules",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_flushSessionsCache": {
+      "kind": "command._flushSessionsCache",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -3714,6 +3732,42 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_mdxScEdit": {
+      "kind": "command._mdxScEdit",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_mdxScInput": {
+      "kind": "command._mdxScInput",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_mdxScInsert": {
+      "kind": "command._mdxScInsert",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_mdxScKey": {
+      "kind": "command._mdxScKey",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_mdxScLoad": {
+      "kind": "command._mdxScLoad",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_mdxScPick": {
+      "kind": "command._mdxScPick",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_mdxSetMode": {
       "kind": "command._mdxSetMode",
       "feedback_required": true,
@@ -4038,6 +4092,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_obCancel": {
+      "kind": "command._obCancel",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_obDecide": {
       "kind": "command._obDecide",
       "feedback_required": true,
@@ -4058,6 +4118,12 @@
     },
     "_obScheduleConfirm": {
       "kind": "command._obScheduleConfirm",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_obWaLink": {
+      "kind": "command._obWaLink",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -5792,6 +5858,12 @@
     },
     "_savePeekTabPrefs": {
       "kind": "command._savePeekTabPrefs",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_saveSessionsCache": {
+      "kind": "command._saveSessionsCache",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
