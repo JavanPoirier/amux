@@ -200,6 +200,7 @@ const MEANINGS: &[(&str, &str)] = &[
     ("browser.route.state", "a worker read a browser route's page"),
     ("browser.route.status", "a browser route's status was read"),
     ("browser.started", "a browser was launched for a profile"),
+    ("file.preview_failed", "the dashboard could not show a file preview: fields path, ext, stage (server: it answered an error other than not-found; render: drawing its answer threw), where (overlay or files-pane), error, client. At most one per file, stage and 10 minutes, and 30 an hour"),
     ("browser.stopped", "a browser was stopped"),
     ("browser.navigated", "a browser went to a url"),
     ("email.received", "a new email arrived in a connected Gmail inbox: fields account (the inbox), from (\"Name <addr>\"), from_address, from_domain, to, cc, subject, snippet (the first lines), thread_id, message_id, labels, unread, bulk (true for a mailing list or newsletter). Match a sender with eq on from_address or from_domain, an inbox with eq on account, drop newsletters with bulk eq false; judge when the request is about what the mail means"),

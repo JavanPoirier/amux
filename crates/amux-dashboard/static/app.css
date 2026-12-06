@@ -1348,6 +1348,9 @@
   /* Syntax-highlighted code preview (highlight.js). The theme stylesheet colors
      .hljs; we own layout + fill. */
   .file-overlay-body.file-code { padding: 0; }
+  /* A preview that could not be drawn: one dim line, then the file's text (_filePreviewAsText). */
+  .file-preview-failed { padding: var(--space-2) var(--space-3); color: var(--dim); }
+  .file-preview-failed-text { margin: 0; padding: var(--space-3); white-space: pre-wrap; word-break: break-word; }
   .file-json-invalid { padding: var(--space-1) var(--space-3); font-family: var(--font-ui); font-size: var(--fs-xs); color: var(--dim);
     border-bottom: 1px solid var(--border); white-space: normal; }
   .file-json-invalid::before { content: '\26A0\FE0E  '; }
