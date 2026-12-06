@@ -72302,15 +72302,13 @@ async function _htmlSiteFrame(iframe, path, fallback) {
   const onPub = !!view.pub_url && (view.prefer_pub || !reachable);
   const urlOf = (v) => (onPub && v.pub_url ? v.pub_url : v.url);
   iframe.src = urlOf(view);
-  try {
-    fetch(API + '/api/client-debug', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
-      body: JSON.stringify({ kind: 'site-view-frame', id: view.id || null,
-        frame: onPub ? 'pub' : 'apps_origin', prefer_pub: !!view.prefer_pub, apps_reachable: reachable,
-        verdict: onPub ? 'site_view_on_pub' : 'site_view_on_apps_origin', measured: true, n_considered: 1,
-        ver: (typeof APP_VER !== 'undefined' ? APP_VER : '?') })
-    }).catch(() => {});
-  } catch (e) {}
+  fetch(API + '/api/client-debug', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+    body: JSON.stringify({ kind: 'site-view-frame', id: view.id || null,
+      frame: onPub ? 'pub' : 'apps_origin', prefer_pub: !!view.prefer_pub, apps_reachable: reachable,
+      verdict: onPub ? 'site_view_on_pub' : 'site_view_on_apps_origin', measured: true, n_considered: 1,
+      ver: (typeof APP_VER !== 'undefined' ? APP_VER : '?') })
+  }).catch(e => console.warn('[amux] site-view-frame beacon failed', e));
   _appFrameWatch(iframe, {
     async reopen(p) {
       const page = p.split(/[?#]/)[0];
