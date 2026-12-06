@@ -447,6 +447,23 @@ def nextest(tree, expr, extra=(), timeout=RUST_TIMEOUT_S):
     except subprocess.TimeoutExpired:
         return None, "nextest did not finish in %ds" % timeout, time.time() - t0
     text = r.stdout + r.stderr
+    # cargo-budget stops a run whose process group passes its RSS cap. The gate's
+    # 12 build jobs and 8 test threads took an amux-server run past the cap
+    # (26 GB against 24 GiB, AF-1620), so every Rust-touching land read
+    # rust_unmeasured. Retry once at half the parallelism before giving up.
+    if r.returncode != 0 and '"cargo_budget_stopped"' in text and '"reason": "memory"' in text:
+        jobs = max(1, int(env.get("CARGO_BUILD_JOBS") or 12) // 2)
+        threads = max(1, int(env.get("NEXTEST_TEST_THREADS") or 8) // 2)
+        log("verdict=rust_memory_stop_retry_halved build_jobs=%d test_threads=%d" % (jobs, threads))
+        sys.stderr.write("land gate: the Rust run passed the cargo memory cap; retrying once with %d build jobs "
+                         "and %d test threads (verdict=rust_memory_stop_retry_halved)\n" % (jobs, threads))
+        env.update(CARGO_BUILD_JOBS=str(jobs), NEXTEST_TEST_THREADS=str(threads))
+        left = max(60, timeout - (time.time() - t0))
+        try:
+            r = sh(cmd, cwd=tree, env=env, timeout=left)
+        except subprocess.TimeoutExpired:
+            return None, "nextest did not finish in %ds after the halved retry" % timeout, time.time() - t0
+        text = r.stdout + r.stderr
     fails = sorted({"%s %s" % m for m in NEXTEST_FAIL.findall(text)})
     summary = re.findall(r"^\s+Summary \[.*$", text, re.M)
     if r.returncode != 0 and not fails:
@@ -474,15 +491,25 @@ def rust_leg(repo, tree, files, base_tree_fn):
     out["summary"] = detail
     if not fails:
         return dict(out, verdict="rust_pass")
-    again, _, _ = nextest(tree, by_test_expr(fails))
+    # A rerun that does not measure (no FAIL lines on a non-zero exit, or a
+    # timeout) can judge nothing, and used to leave every failure blamed on the
+    # change with flaky=[] and inherited=[] (AF-1629). Say which rerun it was.
+    again, again_detail, _ = nextest(tree, by_test_expr(fails))
+    if again is None:
+        out["rerun_unmeasured"] = str(again_detail)[-600:]
     flaky = [f for f in fails if again is not None and f not in again]
     still = [f for f in fails if f not in flaky]
     inherited = []
     if still:
         btree = base_tree_fn()
-        was, _, _ = nextest(btree, by_test_expr(still))
+        was, was_detail, _ = nextest(btree, by_test_expr(still))
+        if was is None:
+            out["base_unmeasured"] = str(was_detail)[-600:]
         inherited = [f for f in still if was is not None and f in was]
     mine = [f for f in still if f not in inherited]
+    if mine and ("rerun_unmeasured" in out or "base_unmeasured" in out):
+        log("verdict=rust_failures_unclassified failing=%d rerun_measured=%s base_measured=%s" % (
+            len(mine), "rerun_unmeasured" not in out, "base_unmeasured" not in out))
     return dict(out, verdict="rust_fail" if mine else "rust_pass", failing=mine, flaky=flaky, inherited=inherited)
 
 
@@ -811,6 +838,12 @@ def render(legs):
             out.append("  flaky     " + n + " (passed on rerun, does not block)")
         for n in v.get("inherited", []):
             out.append("  inherited " + n + " (also fails on origin/main, does not block)")
+        if v.get("rerun_unmeasured"):
+            out.append("  unclassified: the rerun on this change did not measure, so no failure could be judged flaky: "
+                       + v["rerun_unmeasured"][-300:])
+        if v.get("base_unmeasured"):
+            out.append("  unclassified: the run on origin/main did not measure, so no failure could be judged inherited: "
+                       + v["base_unmeasured"][-300:])
         if v.get("detail") and v["verdict"].endswith("unmeasured"):
             out.append("  " + str(v["detail"])[-1500:])
     rv = legs["review"]

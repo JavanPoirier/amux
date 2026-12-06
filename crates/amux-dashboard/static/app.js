@@ -28284,7 +28284,13 @@ async function _approvalsRefresh() {
     //
     // The preference is per-device (localStorage), because "I have seen these"
     // is a property of the person looking, not of the server's queue.
-    const collapsed = localStorage.getItem('amuxApprCollapsed') === '1';
+    //
+    // FOLDED UNTIL OPENED (Ethan, 2026-12-06: "maximize usable screen real
+    // estate ... progressive disclosure"). Open by default, one held draft took
+    // 45% of an iPhone 13 screen and 44% of a 1440x900 desktop on every view.
+    // Folded, it is one 44px line that still names the count; a tap opens the
+    // drafts and the device remembers that ('0').
+    const collapsed = _apprCollapsed();
     // COLLAPSING THE ROWS IS NOT COLLAPSING THE BANNER (Ethan: "its still taking
     // up space"). The first version folded the CONTENT and left the container's
     // padding and the header's 6px margin, so one line of text still sat in a
@@ -28307,7 +28313,7 @@ async function _approvalsRefresh() {
       + 'transform:rotate(' + (collapsed ? '-90' : '0') + 'deg);">&#x25BE;</span>'
       + '<span>' + _apprHeadline(pending.length, grants.length) + '</span>'
       // Every channel's held messages, emails among them, in one tab.
-      + (pending.length ? '<button class="appr-btn-outline appr-open-outbound" onclick="event.stopPropagation();switchView(\'outbound\')">Open in Outbound</button>' : '')
+      + (pending.length ? '<button class="appr-btn-outline appr-open-outbound" aria-label="Open in Outbound" onclick="event.stopPropagation();switchView(\'outbound\')"><span class="appr-long">Open in </span>Outbound</button>' : '')
       + '<button class="appr-dismiss' + (pending.length ? '' : ' appr-dismiss-solo') + '" onclick="event.stopPropagation();_apprDismiss()" '
       + 'aria-label="Hide this banner" title="Hide until something new is held">&#x2715;</button>'
       + '</div>';
@@ -28527,11 +28533,13 @@ function _apprHeaders(pv) {
 }
 // Says what is waiting WITHOUT flattening two different asks into one noun. An
 // email draft and a permission grant need different decisions from the reader.
+// The words in .appr-long fold away on a phone (app.css), so the folded banner
+// is one line there: "✉️ 6 emails held". The full sentence stays in the DOM.
 function _apprHeadline(emails, grants) {
   const parts = [];
   if (grants) parts.push('\u{1F511} ' + grants + ' permission request' + (grants === 1 ? '' : 's'));
-  if (emails) parts.push('\u2709\uFE0F ' + emails + ' external email' + (emails === 1 ? '' : 's'));
-  return parts.join(' \u00B7 ') + ' held for your approval';
+  if (emails) parts.push('\u2709\uFE0F ' + emails + '<span class="appr-long"> external</span> email' + (emails === 1 ? '' : 's'));
+  return parts.join(' \u00B7 ') + ' held<span class="appr-long"> for your approval</span>';
 }
 
 async function _grantApprove(id, btn) {
@@ -28576,9 +28584,12 @@ function _apprDismiss() {
   showToast('Hidden until something new is held. Outbound still lists them.');
 }
 
+function _apprCollapsed() {
+  try { return localStorage.getItem('amuxApprCollapsed') !== '0'; } catch (e) { return true; }
+}
 function _apprToggle() {
-  const now = localStorage.getItem('amuxApprCollapsed') === '1' ? '0' : '1';
-  localStorage.setItem('amuxApprCollapsed', now);
+  const now = _apprCollapsed() ? '0' : '1';
+  try { localStorage.setItem('amuxApprCollapsed', now); } catch (e) { console.warn('amux: banner fold not saved (private mode?); this page only', e); }
   _approvalsRefresh();
 }
 // `opts` (optional): {plain: true} words the toast without machinery names,
@@ -58383,6 +58394,36 @@ function exportBoard(fmt) {
   showToast(`Exported ${items.length} issue(s) as ${ext.toUpperCase()}${q.trim() ? ' (filtered)' : ''}`);
 }
 
+// ON A PHONE THE BOARD OPENS ON AN OPEN COLUMN (Ethan, 2026-12-06: "maximize
+// usable screen real estate"). The collapsed Backlog and To Do stubs lead the
+// column order and took 305 of 358px on an iPhone 13, so the first screen was
+// two labels and a 21px sliver of the first open column. Until the person
+// scrolls the row themselves, it starts at the first open column; the stubs
+// stay one swipe to the left, in order. Beaconed once per page so a sweep can
+// see it ran (verdict=board_phone_open_first).
+let _boardColsTouched = false, _boardOpenFirstBeaconed = false;
+function _boardPhoneOpenFirst(container) {
+  if (_boardColsTouched || !container || window.innerWidth > 600) return;
+  if (!container.dataset.touchWatch) {
+    container.dataset.touchWatch = '1';
+    const mark = () => { _boardColsTouched = true; };
+    ['touchstart', 'wheel', 'pointerdown', 'keydown'].forEach(ev => container.addEventListener(ev, mark, { passive: true }));
+  }
+  if (container.scrollLeft > 0) return;
+  const lead = container.querySelector(':scope > .board-col');
+  const first = container.querySelector(':scope > .board-col:not(.col-collapsed)');
+  if (!lead || !first || first === lead) return;
+  const pad = parseFloat(getComputedStyle(container).scrollPaddingLeft) || 0;
+  const x = first.getBoundingClientRect().left - container.getBoundingClientRect().left + container.scrollLeft - pad;
+  if (x <= 0) return;
+  container.scrollLeft = x;
+  if (!_boardOpenFirstBeaconed) {
+    _boardOpenFirstBeaconed = true;
+    try { fetch(API + '/api/client-debug', { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'board-layout', verdict: 'board_phone_open_first', scrolled_px: Math.round(x), first_col: first.dataset.col || '', ver: APP_VER }) })
+      .catch(e => console.warn('amux: board layout beacon not sent', e)); } catch (e) { console.warn('amux: board layout beacon not sent', e); }
+  }
+}
 function renderBoard() {
   _boardEnsureFull();
   // Skip re-render while a drag is in progress — queue it for when drag ends
@@ -58600,6 +58641,7 @@ function renderBoard() {
   // remembered too, or its counter re-fires the bump animation on every single
   // render because `prev` is permanently 0.
   bucket.renderCols.forEach(stObj => { _prevCardRects[stObj.id] = (cols[stObj.id] || []).length; });
+  _boardPhoneOpenFirst(container);
   // An open peek Board tab reads the same boardItems this render just consumed,
   // but nothing re-rendered IT when data arrived through the normal path
   // (fetchBoard/SSE both end here) — so a peek opened before the board loaded

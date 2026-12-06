@@ -6781,3 +6781,36 @@ CARD: AF-1614
 SYMPTOM: mvs-infra filed two owner decisions on expiry rules as `amux board add "<title>"` then `amux board needsyou <id>`. The add carried no structure, so semantic intake folded each into the open card MI-6149 (card log 12:11: action=append target=MI-6149) and answered with MI-6149's id. The CLI printed that id the way it prints a new card, so the needsyou that followed rewrote MI-6149's ask and moved it to needsyou until mvs-infra moved it back. `board add` had no way to carry the ask, so the lane could not file the asks at all.
 COST: two owner asks never became cards; mixpeek-meta-worker carried them to the owner by hand, and MI-6149 sat in the owner's queue with someone else's question.
 FIX: `amux board add --actor --ask --question --unblocks` creates the card in needsyou with its typed ask in one POST. ask_* are structured keys, so intake never compares it, and the server's needsyou create gate validates the four fields in that request. Every create answered card_created=false now prints "NOT a new card", the target id and intake's reason, with verdict=board_create_folded. The server already logs the fold as "semantic intake: action=append" on the card and in server-rs.log. scripts/test-board-add-owner-ask.sh: 12 checks; dropping the warning fails 3, filing the ask as todo fails 1.
+
+## The land gate blames a change for a test that also fails on main when its rerun does not measure
+AREA: land
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-06
+SESSION: amux-frustrations
+CARD: AF-1629
+SYMPTOM: AF-1617's land (fcadfe5a7, 4 files in the order-fill path) read rust_fail on amux-server::dead_pane_status retained_dead_pane_cannot_remain_idle_in_worker_api with flaky=[] and inherited=[] (receipt d1807997560343a45fc34248c656a3f5397ca05d). The same test fails 2 of 2 on origin/main on this host. rust_leg reruns a failure on the change and then on origin/main, and a rerun that returns no result (non-zero exit with no FAIL line, or a timeout) counted as "still failing, and not on main". The report said nothing about it.
+COST: about 60 min of gate time over two runs on a loaded host; AF-1617 and AF-1621 stayed off main.
+FIX: rust_leg records rerun_unmeasured and base_unmeasured with the run's tail, the report prints an "unclassified" line naming which rerun could not judge, and the gate logs verdict=rust_failures_unclassified. It still blocks, since an unmeasured rerun cannot claim a pass. scripts/test-land-gate-rust-classify.py: 8 checks; dropping the record fails 3. The checks step that ran test-land-gate-revert-first.py on its own line under `set -uo pipefail` without -e never failed the step; both tests are now in its && chain.
+
+## amux order fills nothing on a Stripe Checkout that shows a payment-method list
+AREA: payments
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-05
+SESSION: mixpeek-finances
+CARD: AF-1617
+SYMPTOM: `amux order --amount 25 --url <Stripe Checkout on the merchant's own domain>` answered "no payment field on this page took a value": every key not_found, nothing submitted. The lane read it as card fields on the page itself that the fill skipped. The page holds them in a Stripe Payment Element frame (js.stripe.com, which the fill does reach: attached=6 reached=6 filled=[]), and that frame shows Card and Bank as radios and mounts no card field until Card is chosen. A retry against Stripe's own checkout host was refused by the payments boundary, because that command also piped through python3 and the rule matches an interpreter word plus a provider host anywhere in the command.
+COST: a real-card e2e the owner approved (MF-4819) blocked, and a wrong mechanism (custom domain, no iframe) reported upstream. On 2026-12-06 mixpeek-funnel hit the same page from the owner's flagship test (studio/e2e/flagship-lifecycle.mjs, PAY=card): same answer, email included, since Stripe shows it prefilled and read-only; its card payment was blocked too.
+FIX: vault_fill.js chooses the card payment method when a card is wanted and no card field shows (a radio or tab with value card, or a radio, tab, label or expandable button whose whole text is Card), waits up to 5 s for its fields, and returns revealed=card or card_clicked_no_fields. vault_fill_frames logs revealed=[host:card]. e2e/vault-fill-script.test.mjs: 2 new tests (radio and button openers; controls for no card wanted, a field already shown, and "Gift card balance"); dropping the click fails one, loosening the text match fails the other.
+
+## A worker's answer to an admin-group worker is refused and nobody is told
+AREA: messaging
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-05
+SESSION: mixpeek-meta-worker
+CARD: AF-1621
+SYMPTOM: mixpeek-meta-worker (groups admin, infra, mxp-cloud) messages any worker with owner reach. Its 18:00Z sweep reached mixpeek-studio, mxp-tubescience and mxp-canvas-apps; each answered at about 18:47Z and got "worker group boundary refused: mixpeek-studio [plg] -> mixpeek-meta-worker [admin, infra, mxp-cloud]". The refusal reached only the sender. The admin worker that asked saw silence and re-asked.
+COST: three answers unread for three hours, repeated re-asks to lanes that had already answered, and three lanes asking the owner to relay.
+FIX: when send_post refuses a worker's message to an admin-group worker on the group boundary, the admin worker gets a fixed notice naming the sender, the time and `amux peek <sender>`, with none of the sender's words (one per pair per hour, verdict=admin_reply_refused). The refusal itself is unchanged. An admin worker already reads any pane, so the notice reaches nothing it could not. Letting the answer through (a reply grant) is left to the owner: mention_grants.rs records the owner's rule that workers cannot open the boundary themselves.

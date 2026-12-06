@@ -7739,6 +7739,13 @@ input.mdai-edge-path-input:focus { border-color: var(--accent); box-shadow: 0 0 
 #board-view .board-page-heading h1{font-size:var(--fs-5xl);line-height:1;margin:0;display:flex;align-items:center;gap:var(--space-2)}
 #board-view .board-page-heading p{margin:0;font-size:var(--fs-base);line-height:1.2;white-space:nowrap;color:var(--dim)}
 #board-view .board-page-heading .btn.compact{min-height:28px;padding:var(--space-0-5) var(--space-2);font-size:var(--fs-base);border-radius:var(--radius-lg)}
+/* No second title on a phone (Ethan, 2026-12-06: "eliminate redundant headers").
+   The tab row already says Board, so the heading's text goes and its + rides at
+   the right end of the control row, the one + a phone sees without scrolling
+   (the row's own "+ New issue" sits past the right edge). Saves a 58px row.
+   The size rule names .btn.primary so it outranks the 42px and 38px rules for
+   this button that come later in the file. */
+@media (max-width:600px){#board-view{position:relative}#board-view .board-page-heading{position:absolute;top:0;right:0;padding:0 var(--space-0-5) 0 var(--space-1-5);z-index:2;background:var(--bg);min-height:0}#board-view .board-page-heading>div{display:none}#board-view .board-page-heading>button.btn.primary{width:44px;height:44px;min-height:44px}#board-view .board-control-row{padding-right:calc(var(--space-12) + var(--space-1))}}
 #board-view .board-page-heading>button{width:42px;height:42px;min-height:42px;font-size:var(--fs-4xl);border-radius:var(--radius-2xl);flex:0 0 auto}
 #board-view .board-control-row{display:flex;align-items:center;gap:var(--space-2);overflow-x:auto;overflow-y:visible;white-space:nowrap;padding:var(--space-0-5) 0 var(--space-2);scrollbar-width:thin;-webkit-overflow-scrolling:touch}
 #board-view .board-control-row>*{flex:0 0 auto}
@@ -10507,6 +10514,23 @@ details.settings-fold[open] > summary::before { transform: rotate(90deg); }
   .board-activity-copy { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .board-activity-item .btn { min-height: 36px; padding: var(--space-1) var(--space-2); font-size: var(--fs-xs); white-space: nowrap; }
 }
+
+/* Scheduler on a phone: one row of pills and one row of filters, then the list
+   (Ethan, 2026-12-06: "eliminate redundant headers ... progressive disclosure").
+   The tab names the view, so the title and its stats line go (the pills carry
+   the counts) and the + rides at the right end of the pills row. Search and the
+   three filters share one row that scrolls sideways. List top 373 -> 267px on
+   an iPhone 13. */
+@media (max-width: 600px) {
+  #scheduler-view { position: relative; }
+  #scheduler-view .sx-head { position: absolute; top: 0; right: 0; padding: var(--space-1) var(--space-3) 0 var(--space-1-5); z-index: 2; background: var(--bg); }
+  #scheduler-view .sx-head-title { display: none; }
+  #scheduler-view .sx-pills { padding-right: calc(var(--space-16) + var(--space-1)); }
+  #scheduler-view .sx-toolbar { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  #scheduler-view .sx-toolbar::-webkit-scrollbar { display: none; }
+  #scheduler-view .sx-toolbar .sx-search { flex: 0 0 60%; }
+  #scheduler-view .sx-filter { flex: 0 0 auto; width: auto !important; max-width: none; }
+}
 /* The scheduled-delivery tag also clears the delay: a full touch target on a phone. */
 @media(max-width:600px) { .steer-delay-tag { min-height:44px; padding:0 var(--space-3) !important; font-size:var(--fs-base) !important; } }
 /* MDAI list renders through the Files tab's file view (fe-* classes); the
@@ -12125,6 +12149,9 @@ details.ob-section > summary { cursor: pointer; }
 .ob-card-btn { align-self: flex-start; }
 body.view-outbound #email-approvals-banner { display: none !important; }
 .appr-open-outbound { margin-left: auto; }
+/* A phone folds the long words, so the folded banner is one 44px line
+   ("✉️ 6 emails held · Outbound · ✕") instead of two (Ethan, 2026-12-06). */
+@media (max-width: 600px) { #email-approvals-banner .appr-long { display: none; } }
 .appr-dismiss {
   background: transparent; color: var(--on-solid); border: 0; border-radius: var(--radius-md);
   min-width: 44px; min-height: 44px; font-size: var(--fs-lg); cursor: pointer; opacity: 0.8;
