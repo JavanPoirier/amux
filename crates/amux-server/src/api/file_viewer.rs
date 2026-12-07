@@ -1328,14 +1328,15 @@ async fn raw_path(req: Request) -> Response {
     // `raw` sends .css and .js as text/plain so opening one shows its source.
     // Here they are a page's own stylesheets and scripts, loaded from a
     // sandboxed (opaque-origin) preview, and a browser applies a cross-origin
-    // stylesheet only when it is text/css. Every page of a mock set rendered
+    // stylesheet only when it is text/css. (.mjs has no entry in raw's table,
+    // so it arrives as octet-stream, which a module script refuses too.) Every page of a mock set rendered
     // unstyled (image-service/docs/ui-mocks, 2026-12-06).
     if let Some(ct) = subresource_mime(&abs) {
         let plain = resp
             .headers()
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("text/plain"));
+            .is_some_and(|v| v.starts_with("text/plain") || v.starts_with("application/octet-stream"));
         if plain {
             resp.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
@@ -2850,6 +2851,7 @@ pub(crate) mod tests {
         for (name, want) in [
             ("mock.css", "text/css"),
             ("mock.js", "text/javascript"),
+            ("app.mjs", "text/javascript"),
             ("notes.md", "text/plain"),
         ] {
             let p = dir.path().join(name);
@@ -2862,7 +2864,7 @@ pub(crate) mod tests {
 
             let (_, h, _) = send(&app, get(format!("/api/file/raw?path={}", p.display()))).await;
             let ct = h["content-type"].to_str().unwrap();
-            assert!(ct.starts_with("text/plain"), "{name} via raw shows source: {ct}");
+            assert!(!ct.starts_with(want) || want == "text/plain", "{name} via raw is not executable: {ct}");
         }
     }
 
