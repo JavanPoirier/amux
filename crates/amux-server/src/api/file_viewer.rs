@@ -1299,6 +1299,15 @@ fn pct_encode_query(s: &str) -> String {
     out
 }
 
+/// The type a page's subresource needs to be applied rather than shown.
+fn subresource_mime(path: &str) -> Option<&'static str> {
+    match py_suffix(Path::new(path)).as_str() {
+        ".css" => Some("text/css; charset=utf-8"),
+        ".js" | ".mjs" => Some("text/javascript; charset=utf-8"),
+        _ => None,
+    }
+}
+
 async fn raw_path(req: Request) -> Response {
     let rest = req
         .uri()
@@ -1316,6 +1325,24 @@ async fn raw_path(req: Request) -> Response {
         Err(_) => return j(400, json!({"error": "bad path"})),
     };
     let mut resp = raw(Request::from_parts(parts, body)).await;
+    // `raw` sends .css and .js as text/plain so opening one shows its source.
+    // Here they are a page's own stylesheets and scripts, loaded from a
+    // sandboxed (opaque-origin) preview, and a browser applies a cross-origin
+    // stylesheet only when it is text/css. Every page of a mock set rendered
+    // unstyled (image-service/docs/ui-mocks, 2026-12-06).
+    if let Some(ct) = subresource_mime(&abs) {
+        let plain = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/plain"));
+        if plain {
+            resp.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static(ct),
+            );
+        }
+    }
     let is_html = resp
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -2810,6 +2837,33 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK, "a client holding the old version must get the new one");
         assert_eq!(body, b"<p>Everyone ok!</p>");
         assert_ne!(h["etag"].to_str().unwrap(), first);
+    }
+
+    /// A previewed page's stylesheet and script must carry their real types:
+    /// the preview is a sandboxed iframe, and a browser ignores a cross-origin
+    /// stylesheet served as text/plain. `raw?path=` keeps text/plain so a
+    /// direct open still shows the source.
+    #[tokio::test]
+    async fn raw_path_serves_a_pages_css_and_js_with_their_real_types() {
+        let app = app();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, want) in [
+            ("mock.css", "text/css"),
+            ("mock.js", "text/javascript"),
+            ("notes.md", "text/plain"),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "x").unwrap();
+            let get = |uri: String| HttpRequest::builder().uri(uri).body(Body::empty()).unwrap();
+            let (status, h, _) = send(&app, get(format!("/api/file/raw-path{}", p.display()))).await;
+            assert_eq!(status, StatusCode::OK);
+            let ct = h["content-type"].to_str().unwrap();
+            assert!(ct.starts_with(want), "{name} via raw-path: {ct}");
+
+            let (_, h, _) = send(&app, get(format!("/api/file/raw?path={}", p.display()))).await;
+            let ct = h["content-type"].to_str().unwrap();
+            assert!(ct.starts_with("text/plain"), "{name} via raw shows source: {ct}");
+        }
     }
 
     #[tokio::test]
