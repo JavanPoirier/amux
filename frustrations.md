@@ -6814,3 +6814,80 @@ CARD: AF-1621
 SYMPTOM: mixpeek-meta-worker (groups admin, infra, mxp-cloud) messages any worker with owner reach. Its 18:00Z sweep reached mixpeek-studio, mxp-tubescience and mxp-canvas-apps; each answered at about 18:47Z and got "worker group boundary refused: mixpeek-studio [plg] -> mixpeek-meta-worker [admin, infra, mxp-cloud]". The refusal reached only the sender. The admin worker that asked saw silence and re-asked.
 COST: three answers unread for three hours, repeated re-asks to lanes that had already answered, and three lanes asking the owner to relay.
 FIX: when send_post refuses a worker's message to an admin-group worker on the group boundary, the admin worker gets a fixed notice naming the sender, the time and `amux peek <sender>`, with none of the sender's words (one per pair per hour, verdict=admin_reply_refused). The refusal itself is unchanged. An admin worker already reads any pane, so the notice reaches nothing it could not. Letting the answer through (a reply grant) is left to the owner: mention_grants.rs records the owner's rule that workers cannot open the boundary themselves.
+
+## The ChatGPT/Codex connector fails with -32603 because cloud.amux.io stopped serving /mcp, and the relay status read ok
+AREA: connectors
+SEVERITY: blocks-work
+STATUS: open
+DATE: 2026-12-06
+SESSION: amux-mentions bridge (Codex, on the owner's request)
+CARD: AF-1634
+SYMPTOM: codex_apps/amux.list_workers({}) failed three times with "Mcp error: -32603: Internal error" while the local API answered 200. No tool_call has reached the server since 2026-10-08 (chatgpt-app-audit.jsonl). /api/tunnel/status read running=true ok=true with url=null and error "register failed: 404 for https://cloud.amux.io/tunnel/register". cloud.amux.io is now the Cloudflare Worker: /mcp and the OAuth metadata 302 to amux.io/concierge (aa4e58578), POST /mcp is 404. gateway.py still carries the /mcp front door and /tunnel/register, but nothing routes that host to it.
+COST: the installed ChatGPT/Codex connector is dead with an opaque error; a lane built a separate local plugin to reach workers; the relay retried every 30 s for weeks with nothing in the log.
+FIX: partial. /api/tunnel/status gains verdict (relay_serving, relay_unregistered, relay_stopped) and reachable, and a failing registration logs WARN verdict=tunnel_register_failed (first failure, then every 120th). A public MCP endpoint needs the owner: route cloud.amux.io's /mcp, OAuth and /tunnel paths from the Worker to the gateway, or move the connector to another host.
+
+## amux order still filled nothing on Stripe's hosted checkout after the AF-1617 fix: its Card control is a div role=button
+AREA: payments
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mixpeek-funnel
+CARD: AF-1617
+SYMPTOM: supersedes the 2026-12-05 entry's FIX. After 5250479a6 the flagship PAY=card run (02:50Z) still answered "no payment field on this page took a value", and vault_fill_frames logged revealed=[]. On pay.mixpeek.com every payment field, the email included, is in the js.stripe.com elements-inner-habanero frame; the top page holds only the promo code input. Its Card method is <div role="button" data-value="card" aria-expanded="false"> whose text is "Card Visa Mastercard American Express Discover". The opener looked for a radio, tab or role=radio with value card, or an exact "Card" text, so it matched nothing. The fixture had a radio and a plain button, never the real shape.
+COST: the owner's flagship card test failed a second time after the fix was reported live; one more round trip for mixpeek-funnel.
+FIX: the opener also accepts [role="button"][data-value="card"]. Checked on the live session through the logged CDP proxy: the selector finds Stripe's p-AccordionButton and clicking it mounts cc-number, cc-exp, cc-csc and cc-name (nothing typed, nothing submitted). e2e/vault-fill-script.test.mjs gains that exact control as a fixture; removing the selector fails it.
+
+## A detached land waiter exits rc 1 with no line when a holder's batch replays its commit under a new sha
+AREA: land
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mixpeek-frustrations
+CARD: AF-1639
+SYMPTOM: holder backend landed batch bf4612912c4 on mixpeek main at 04:55Z, its own line naming all four waiting tickets. The waiters at positions 3 and 4 logged "landed in a batch"; the waiters at 1 and 2 (mixpeek-frustrations abef081a7f5, mxp-namespace-templates becfecab5f2) ended rc 1 after "still waiting ... verdict=land_waiting" with no further line. Both commits are on main, replayed by the batch: abef081a7f5 as 2bd55a800a0, becfecab5f2 as 672ed70f237. The waiter's already-landed check was an ancestry test, which cannot see a replay, and its EXIT trap only cleaned up, so whatever failed under set -e left no trace. Same shape twice on 12-06 for 88959fb47d0.
+COST: each silent exit read as a commit dropped from the queue; the lane ran a daily check to find them a day later, and requeued one that had landed.
+FIX: _land_ticket_on_remote counts a ticket as landed when it is an ancestor or every commit it has beyond the branch is there as the same patch; the waiter's already-landed check uses it (verdict=land_already_on_remote). The waiter's EXIT trap now logs "WARN the waiter ended with rc N; last command: ...; ticket X: its change IS (or is not) on <branch> verdict=land_waiter_exit". LAND_BEHAVIOR_VERSION 2026-12-07.72 so queued waiters re-exec onto it. scripts/test-land-waiter-replayed.sh: 8 checks; dropping the patch test fails 2, reverting the call site fails 1. Which command failed in the 12-07 waiters is not recoverable from their logs; the next one will name it.
+
+## amux order --auto-submit filled Stripe's checkout, then exited 1 with no reason and never pressed Subscribe
+AREA: payments
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mixpeek-funnel
+CARD: AF-1617
+SYMPTOM: flagship run 26 (04:23Z): the fill worked (revealed=[js.stripe.com:card], number, exp, cvc, name, zip filled, verdict=order_completed), but amux order exited 1 after printing only "order form filled by the harness". The submit step searched the top page alone, for a button reading "place order", "complete", "pay now", "submit order" or "confirm". Stripe's hosted checkout keeps <button type="submit" data-testid="payment-form-submit-button">Subscribe</button> inside the js.stripe.com frame, so nothing was clicked, and cmd_order ended on `[[ "$submitted" == "yes" ]] && echo`, whose false test became the function's silent rc 1. e2e/vault-fill-script.test.mjs, the only test of the fill script, was not in any CI workflow.
+COST: a third flagship run with no payment, and a round trip for mixpeek-funnel to ask why.
+FIX: when the page has no submit button, the server runs FRAME_SUBMIT_JS in each payment frame: Stripe's test id first, else a submit button whose text starts with a pay verb ("Pay with", a plain button, is never pressed); it logs verdict=order_submit with where it clicked. cmd_order prints "filled but NOT submitted: <reason> (verdict=order_submit_missing)" and returns 1. Tests: scripts/test-order-submit-missing.sh (4 checks), a frame-submit case in e2e/vault-fill-script.test.mjs that mutating either rule fails by name, and both now run in the checks catalogue.
+
+## amux order's submit found no payment frame because Chrome reports each frame's attach only once
+AREA: payments
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mixpeek-funnel
+CARD: AF-1617
+SYMPTOM: flagship run 28 (05:53Z, after 265b2515a) filled the card in the js.stripe.com frame, then answered "filled but NOT submitted: no submit button found"; the server logged verdict=order_submit place=- n_considered=1, so the frame step tried no frame. CdpClient::attach_frames read the frames from Target.attachedToTarget events after Target.setAutoAttach. Chrome sends those once per frame, on the first setAutoAttach of a connection: the fill's call took them, and the submit's second call on the same connection got an empty list. The 265b2515a tests stubbed frames, so they could not see it.
+COST: a fourth flagship run with no payment.
+FIX: CdpClient keeps the iframe sessions it has attached (added on attachedToTarget, dropped on detachedFromTarget) and attach_frames returns all of them. attached_frames_tests: a second attach with no new events still returns the first attach's frame, and a detached one is dropped; returning nothing from the merge fails it.
+
+## amux browser for google.com says to start route on ethan, which always stops at Google's password page
+AREA: browser
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mxp-brand-a-day
+CARD: AF-1640
+SYMPTOM: troubleshooting Google sign-in for the owner, the lane followed `amux browser for https://drive.google.com`, whose "start it:" line read `amux browser route start {"profile":"ethan"}`. Every attempt stopped at "Enter your password". The same output's why line said google.com binds its session to the browser that signed in and named `amux cdp open`, and profile-for returned session_bound=true, but the actionable line ignored both. What worked: CDP into the owner's Chrome, and for Studio's Drive OAuth (state bound to an HttpOnly mxp_oauth_state cookie, MS-1378) setting that cookie in the tab with `amux cdp evalraw <tab> Network.setCookie` before `amux cdp nav` to the consent URL.
+COST: several failed sign-in attempts before the lane found the CDP path on its own.
+FIX: for a session_bound site the start line is `amux cdp open <url>` with verdict=browser_for_session_bound, followed by the state-cookie step. scripts/test-browser-for-session-bound.sh: 4 checks; dropping the branch fails 3. The CUA Docker half of the report is AF-1641.
+
+## amux order said "order submitted" while Stripe kept the checkout open: the billing address never reached its frame
+AREA: payments
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mixpeek-funnel
+CARD: AF-1617
+SYMPTOM: flagship run 29 (06:40Z, after b5c0a925b): verdict=order_submit submitted=true place=js.stripe.com, amux order rc 0 "order submitted", yet no subscription appeared, and the checkout session (cs_live_bgW2...) still showed the open form when reopened read-only. Stripe's card frame also holds the billing address (addressLine1, locality, postalCode), which this checkout requires. FRAME_KEYS sent only card fields and zip into payment frames, and the address and city matchers wanted an exact autocomplete="address-line1" where Stripe writes "billing address-line1" and names the city input locality. The submit step returned after 2 s without reading the form, so a refused click read as submitted.
+COST: a fifth flagship run with no payment, a false "order submitted", and mixpeek-finances asked to check Stripe for a charge.
+FIX: FRAME_KEYS adds address, city, state and country; the address fields match autocomplete by token (~=), and city also by locality. After the click, FRAME_SUBMIT_JS reads the frame's alerts and field errors for up to 6 s and returns them; the server logs form_errors on verdict=order_submit, and amux order prints "submit was clicked, but the payment form shows: ... (verdict=order_submit_rejected)" with rc 1. Tests: billing-address fixture, post-click error fixture, CLI case; mutating each rule fails its test by name.

@@ -692,7 +692,10 @@ pub(crate) fn payment_frame_host(url: &str, allowed: &[String]) -> Option<String
 }
 
 /// The card keys a payment frame may hold. Address and email stay on the page.
-const FRAME_KEYS: [&str; 7] = ["number", "exp", "exp_month", "exp_year", "cvc", "name", "zip"];
+// The billing address goes into a payment frame too: Stripe's hosted checkout
+// asks for it inside its card frame, and a click on Subscribe with it empty
+// was refused by the form (flagship run 29, AF-1617).
+const FRAME_KEYS: [&str; 11] = ["number", "exp", "exp_month", "exp_year", "cvc", "name", "zip", "address", "city", "state", "country"];
 
 fn keys_of(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect()
@@ -807,6 +810,50 @@ pub(crate) async fn fill_with_frames(
         filled = %merged["filled"], revealed = ?revealed, measured = true, n_considered = attached.len(),
         verdict = "vault_fill_frames", "filled card fields inside payment iframes (values not logged)");
     Ok(merged)
+}
+
+/// The submit button inside a payment provider's frame: a real submit button,
+/// named by Stripe's test id or by a pay verb. "Pay with" (Link) is a plain
+/// button and is never clicked.
+pub(crate) const FRAME_SUBMIT_JS: &str = r#"(async () => {
+  const btn = document.querySelector('button[type="submit"][data-testid="payment-form-submit-button"]')
+    || [...document.querySelectorAll('button[type="submit"]')].find(
+      b => !b.disabled && /^\s*(subscribe|pay\b|place order|complete|confirm|start trial|submit)/i.test(b.innerText || b.textContent || ''));
+  if (!btn) return { submitted: false, reason: "no submit button found in the payment frame" };
+  if (btn.disabled) return { submitted: false, reason: "the payment frame's submit button is disabled" };
+  btn.click();
+  // What the form says after the click: a refused field or a decline shows
+  // as an alert or a field error inside this frame (AF-1617, run 29 read
+  // "order submitted" while the session stayed open).
+  const seen = () => [...new Set([...document.querySelectorAll('[role="alert"], .p-FieldError, .p-Error, .Error')]
+    .map(e => (e.innerText || e.textContent || '').trim()).filter(t => t))].slice(0, 6);
+  let errors = [];
+  for (let i = 0; i < 12; i++) { await new Promise(r => setTimeout(r, 500)); errors = seen(); if (errors.length) break; }
+  return { submitted: true, errors };
+})()"#;
+
+/// Click the submit button inside the first payment-provider frame that has
+/// one (AF-1617). Returns the answer (None when no payment frame answered) and
+/// how many payment frames it tried, for the log's n_considered.
+async fn submit_in_payment_frames(
+    cdp: &mut crate::integrations::browser::CdpClient,
+    allowed: &[String],
+) -> (Option<Value>, usize) {
+    let Ok(attached) = cdp.attach_frames(std::time::Duration::from_millis(600)).await else {
+        return (None, 0);
+    };
+    let (mut last, mut tried) = (None, 0usize);
+    for (sid, url) in &attached {
+        let Some(host) = payment_frame_host(url, allowed) else { continue };
+        tried += 1;
+        let Ok(mut r) = cdp.eval_in(sid, FRAME_SUBMIT_JS, 30).await else { continue };
+        r["where"] = json!(host);
+        if r["submitted"].as_bool() == Some(true) {
+            return (Some(r), tried);
+        }
+        last = Some(r);
+    }
+    (last, tried)
 }
 
 /// What a fill result says about the form, read the same way by both callers.
@@ -1300,7 +1347,27 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
   await sleep(2000);
   return { submitted: true, url: location.href };
 })()"#;
-            cdp.eval(submit_js, 30).await.ok()
+            let top = cdp.eval(submit_js, 30).await.ok();
+            let mut tried = 1usize;
+            let r = if top.as_ref().and_then(|t| t["submitted"].as_bool()) == Some(true) {
+                top.map(|mut t| {
+                    t["where"] = json!("page");
+                    t
+                })
+            } else {
+                // AF-1617: Stripe's hosted checkout keeps its Subscribe button
+                // inside the js.stripe.com payment frame, out of the page's reach.
+                let (f, n) = submit_in_payment_frames(&mut cdp, &payment_frame_hosts()).await;
+                tried += n;
+                f.or(top)
+            };
+            let r = r.unwrap_or_else(|| json!({"submitted": false, "reason": "the submit step did not run"}));
+            tracing::info!(item = %id, session = %session, submitted = r["submitted"].as_bool().unwrap_or(false),
+                place = %r["where"].as_str().unwrap_or("-"), reason = %r["reason"].as_str().unwrap_or(""),
+                form_errors = %r["errors"],
+                measured = true, n_considered = tried, verdict = "order_submit",
+                "order auto-submit (values not logged)");
+            Some(r)
         } else {
             None
         }

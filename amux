@@ -7383,7 +7383,16 @@ if d.get("alternatives"):
 import shlex
 target = os.environ["TARGET"]
 url = target if "://" in target else "https://" + target
-print("  start it: amux browser route start " + shlex.quote(json.dumps({"url":url,"profile":d["profile"]})), file=sys.stderr)
+if d.get("session_bound"):
+    # mxp-brand-a-day, 12-07: route start on this profile always stopped at
+    # Google's password page, because a device-bound session never syncs. The
+    # owner's Chrome holds the live session, so that is where to act.
+    print("  start it: amux cdp open " + shlex.quote(url) + "   (the owner's Chrome holds the live session; "
+          "route start on " + d["profile"] + " stops at the sign-in page) verdict=browser_for_session_bound", file=sys.stderr)
+    print("  an OAuth consent whose state is bound to a cookie: set that cookie in the same tab first, "
+          "amux cdp evalraw <tab> Network.setCookie '<cookie json>', then amux cdp nav <tab> <consent url>", file=sys.stderr)
+else:
+    print("  start it: amux browser route start " + shlex.quote(json.dumps({"url":url,"profile":d["profile"]})), file=sys.stderr)
 sys.exit(0 if d.get("signed_in") else 3)
 PYEOF
       return $?
@@ -8474,7 +8483,22 @@ print(json.dumps(d))' 2>/dev/null) || die "amux order: bad --amount (must be a n
     echo "order form filled by the harness (fields: $filled)"
     local submitted
     submitted=$(echo "$result" | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d.get("submit",{}); print("yes" if s.get("submitted") else "no")' 2>/dev/null || echo "?")
-    [[ "$submitted" == "yes" ]] && echo "order submitted"
+    local form_errors
+    form_errors=$(echo "$result" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("; ".join((d.get("submit") or {}).get("errors") or []))' 2>/dev/null || true)
+    if [[ "$submitted" == "yes" && -n "$form_errors" ]]; then
+      # AF-1617: run 29 printed "order submitted" while Stripe refused the form.
+      echo "amux order: submit was clicked, but the payment form shows: $form_errors (verdict=order_submit_rejected)" >&2
+      return 1
+    elif [[ "$submitted" == "yes" ]]; then
+      echo "order submitted"
+    elif [[ -n "$auto_submit" ]]; then
+      # AF-1617: this used to end on `[[ ... ]] && echo`, so a fill whose submit
+      # did not happen returned 1 with no word about why.
+      local why
+      why=$(echo "$result" | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("submit") or {}).get("reason") or "the server ran no submit step")' 2>/dev/null || echo "unknown")
+      echo "amux order: filled but NOT submitted: $why (verdict=order_submit_missing)" >&2
+      return 1
+    fi
   else
     local emsg
     emsg=$(echo "$result" | python3 -c '
@@ -9508,7 +9532,9 @@ _land_precheck() {
       AMUX_LAND_UNJUDGED="unmeasured: rc $rc after $(( $(date +%s) - t0 ))s"; export AMUX_LAND_UNJUDGED
       printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck unmeasured (rc $rc after $(( $(date +%s) - t0 ))s: timed out, killed or could not run, no verdict in its output); the ticket waits out of batches until a recheck judges it (verdict=land_precheck_unjudged). Output: $full" >> "$log"; return 0 ;;
   esac
-  printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck refused (rc $rc, $(( $(date +%s) - t0 ))s); not queued. Output: $full" >> "$log"
+  local _after="not queued"
+  [ "$phase" = skip-recheck ] && _after="the skip stands and the ticket stays queued"
+  printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck refused (rc $rc, $(( $(date +%s) - t0 ))s); $_after. Output: $full" >> "$log"
   printf '%s\n' "$out" | tail -30 >&2
   local _fx; _fx="$(_land_inflight_fixes "$remote" "$branch" "$out" "$me")"
   if [ -n "$_fx" ]; then
@@ -9517,6 +9543,8 @@ _land_precheck() {
   fi
   if [ "$phase" = enqueue ]; then
     echo "amux land: refused before queueing: the repository's land precheck failed on this range (full output $full). Fix the commits and run amux land again." >&2
+  elif [ "$phase" = skip-recheck ]; then
+    echo "amux land: $(git rev-parse --short "$_pc_tip") queued with gate(s) skipped by LAND_PRECHECK_SKIP, and the recheck that ran them refused it (full output $full). The skip stands, as asked: it keeps its place and lands alone." >&2
   elif [ "$phase" = recheck ]; then
     echo "amux land: $(git rev-parse --short "$_pc_tip") queued with part of its range unjudged, and the recheck's land precheck refused it (full output $full); it left the queue unlanded. Fix the commits and run amux land again." >&2
   else
@@ -10827,7 +10855,7 @@ _land_cancel() {
 # install moved that time, and on 2026-10-01 a lint-only install (b6a1172f)
 # had eight waiters flagged for a cancel-and-requeue that would have cost
 # each its place for nothing.
-LAND_BEHAVIOR_VERSION="2026-12-06.70"
+LAND_BEHAVIOR_VERSION="2026-12-07.72"
 
 # SYNC-CHECKOUT (Ethan, 2026-10-17). `amux land` replays a lane's commits onto
 # origin and never moves the checkout's branch, so a shared checkout only drifts:
@@ -12760,6 +12788,29 @@ _land_exit_note() { # <rc> <last command>
   _land_ahead_say "verdict=land_exit_status rc=$1: the land ended here; last command: $(printf '%s' "$2" | tr '\n' ' ' | cut -c1-200)"
   echo "amux land: ended with rc $1; last command: $(printf '%s' "$2" | tr '\n' ' ' | cut -c1-200) (verdict=land_exit_status)" >&2
 }
+# _land_ticket_on_remote <sha> <remote/branch>: is a ticket's change on the
+# remote branch? An ancestor is; so is a commit a holder's batch REPLAYED
+# under a new sha, which no ancestry test can see (mixpeek-frustrations,
+# 12-07: abef081a7f5 landed as 2bd55a800a0 in backend's batch bf4612912c4
+# while its waiter exited rc 1 with no line). Patch-equivalent means every
+# commit the ticket has beyond the branch is already there as the same patch.
+_land_ticket_on_remote() {
+  [ -n "$1" ] || return 1
+  git merge-base --is-ancestor "$1" "$2" 2>/dev/null && return 0
+  local _left
+  _left="$(git log --format=%H --cherry-pick --right-only --no-merges "$2...$1" 2>/dev/null)" || return 1
+  [ -z "$_left" ]
+}
+# A WAITER THAT ENDS ON AN ERROR SAYS SO (mixpeek-frustrations, 12-07: two
+# detached waiters at the head of the queue ended rc 1 after "still waiting"
+# with no further line, under set -e). From the waiter's EXIT trap: the rc,
+# the last command, and whether its change is on the remote branch anyway.
+_land_waiter_exit_note() { # <rc> <last command> <ticket sha> <remote/branch>
+  [ "$1" = 0 ] && return 0
+  local _on="not on $4"
+  if _land_ticket_on_remote "$3" "$4"; then _on="its change IS on $4 (landed in a batch under another sha)"; fi
+  _land_log "WARN the waiter ended with rc $1; last command: $(printf '%s' "$2" | tr '\n' ' ' | cut -c1-200); ticket ${3:0:11}: $_on verdict=land_waiter_exit"
+}
 # A HOLDER THAT ENDS WITHOUT LANDING PUTS ITS TICKET BACK (mixpeek-meta-worker,
 # 12-04: mvs-infra's priority 8fd49d00498, queued 14:19Z, and ef1b449b5e9
 # vanished with holder 78172 at 15:31Z). A holder takes its ticket out of the
@@ -13155,12 +13206,28 @@ _land_mq_finish() { # <batch id> <base> <tip> [what] -> "green|red|unmeasured <r
 # then stop with nothing pushed. A running check is never killed: the bound
 # only limits reruns. Verdicts land_fast_verdict (rc, secs) and
 # land_fast_verdict_unknown.
+#
+# AN UNKNOWN VERDICT DOES NOT HOLD MAIN (mixpeek-meta-worker for mixpeek-cicd,
+# 12-06: a land held the lease 978 s with nothing pushed while prejudge could
+# not read members.yaml). With _LAND_FAST_HOLD_BOUND set (the holder's first
+# judge), exit 2 past amux.landFastUnknownHoldS / AMUX_LAND_FAST_UNKNOWN_HOLD_S
+# (default 180 s) answers "unknown_hold <secs> mq/<id>" and keeps the mq ref:
+# the holder releases the remote lease, asks again off it for the rest of the
+# wait, and takes the lease back before a green push or a red bisect.
 _land_fast_check() { printf '%s' "${AMUX_LAND_FAST_VERDICT_CHECK:-$(_land_cfg --get amux.landFastVerdictCheck 2>/dev/null || true)}"; }
-_land_fast_judge() { # <batch id> <base> <tip> [what] -> "green|red|unmeasured - <ref> [why]"
-  local cmd wait t0 rc out tok
+_land_fast_wait_s() {
+  local w="${AMUX_LAND_FAST_VERDICT_WAIT_S:-$(_land_cfg --get amux.landFastVerdictWaitS 2>/dev/null || echo 960)}"
+  case "$w" in ''|*[!0-9]*) w=960 ;; esac; echo "$w"
+}
+_land_fast_hold_s() {
+  local h="${AMUX_LAND_FAST_UNKNOWN_HOLD_S:-$(_land_cfg --get amux.landFastUnknownHoldS 2>/dev/null || echo 180)}"
+  case "$h" in ''|*[!0-9]*) h=180 ;; esac; echo "$h"
+}
+_land_fast_judge() { # <batch id> <base> <tip> [what] -> "green|red|unmeasured - <ref> [why]" or "unknown_hold <secs> mq/<id>"
+  local cmd wait t0 rc out tok hold=""
   cmd="$(_land_fast_check)"
-  wait="${AMUX_LAND_FAST_VERDICT_WAIT_S:-$(_land_cfg --get amux.landFastVerdictWaitS 2>/dev/null || echo 960)}"
-  case "$wait" in ''|*[!0-9]*) wait=960 ;; esac
+  wait="$(_land_fast_wait_s)"
+  [ -z "${_LAND_FAST_HOLD_BOUND:-}" ] || hold="$(_land_fast_hold_s)"
   _land_mq_push_ref "$3" "$1" || { echo "unmeasured - - candidate_push_failed"; return 0; }
   _land_log "fast check: candidate $(git rev-parse --short "$3") on mq/$1 (base $(git rev-parse --short "$2")${4:+; $4}); asking: $cmd"
   t0=$(date +%s)
@@ -13190,6 +13257,9 @@ _land_fast_judge() { # <batch id> <base> <tip> [what] -> "green|red|unmeasured -
          _land_log "WARN fast check: exit $rc is neither a verdict (0 green, 1 red) nor 2 (ask again): the check did not run; nothing pushed (verdict=land_fast_verdict_check_broken rc=$rc)"
          echo "unmeasured - mq/$1 fast_check_broken"; return 0 ;;
     esac
+    if [ -n "$hold" ] && [ $(( $(date +%s) - t0 )) -ge "$hold" ] && [ $(( $(date +%s) - t0 )) -lt "$wait" ]; then
+      echo "unknown_hold $(( $(date +%s) - t0 )) mq/$1"; return 0
+    fi
     if [ $(( $(date +%s) - t0 )) -ge "$wait" ]; then
       _land_mq_drop_ref "$1" || true
       _land_mq_ledger phase=judge batch="$1" base="$2" candidate="$3" verdict=unmeasured run=fast what="${4:-}"
@@ -13711,8 +13781,12 @@ cmd_land() {
   # tests). Its ticket is never batched by another holder and it batches no
   # one, so a red it carries bisects nobody else's commits. The repository's
   # precheck reads LAND_PRECHECK_SKIP; amux only keeps the skip out of batches.
+  # Until a recheck runs the skipped gates and they pass: then the skip no
+  # longer applies and the land batches as any other (_land_recheck_unjudged).
+  # _land_skip_alone says the skip, not --no-batch, turned batching off.
+  local _land_skip_alone=0
   if [ -n "${LAND_PRECHECK_SKIP:-}" ] && [ "$batch" = 1 ]; then
-    batch=0
+    batch=0; _land_skip_alone=1
     mkdir -p "$HOME/.amux/logs"
     printf '%s %s %s\n' "$(date -u +%FT%TZ)" "${AMUX_WORKER:-${AMUX_SESSION:-$(whoami)}}" "verdict=land_skip_lands_alone: LAND_PRECHECK_SKIP=$LAND_PRECHECK_SKIP, so this land joins no batch and batches no one" >> "$HOME/.amux/logs/land.log"
     echo "amux land: LAND_PRECHECK_SKIP=$LAND_PRECHECK_SKIP: this land joins no batch and batches no one (verdict=land_skip_lands_alone)" >&2
@@ -14775,13 +14849,75 @@ p.communicate(msg.encode())
   # twice as long after each recheck that still leaves it unjudged, up to
   # AMUX_LAND_UNJUDGED_RECHECK_MAX_S (default 900), so a loaded box is not
   # loaded further. Each runs outside any hold with AMUX_LAND_RECHECK_TIMEOUT_S
-  # (default the precheck's own budget). A full pass clears line 7: the ticket
+  # (default 1800 s, or the precheck's own budget when that is longer: a
+  # recheck holds nothing, and the gate that ran out of time at enqueue gets
+  # twice the time). A full pass clears line 7: the ticket
   # leads and joins batches from its old place. A refusal takes it out of the
   # queue unlanded (rc 1). Past AMUX_LAND_UNJUDGED_MAX_S (default 3600) it
   # rides unjudged, logged, so a box too loaded to judge never parks a lane.
-  _uj_since=""; _uj_last=0; _uj_n=0; _uj_gap=0
+  #
+  # A land run with LAND_PRECHECK_SKIP rechecks without it, so the gates the
+  # skip named are judged too (mixpeek-cicd, 12-06: a Mac lane set
+  # LAND_PRECHECK_SKIP=frontend on every Studio land because the gate ran out
+  # of time there, so each ticket waited out of batches until it rode alone,
+  # and at 20:5xZ its tickets held places 1 to 4 and 8 of 11 plus the lease
+  # while every lane behind them waited 30 to 60 min). At most
+  # AMUX_LAND_SKIP_RECHECK_SLOTS (default 1) of these run at once per queue, so
+  # a row of such tickets doesn't run the skipped gate all together on the box
+  # it didn't fit; a waiter that finds them held tries again in
+  # AMUX_LAND_SKIP_RECHECK_POLL_S (60). A pass that judged everything lifts the
+  # skip: the waiter drops LAND_PRECHECK_SKIP for the rest of the land and,
+  # when the skip alone turned batching off (not --no-batch), batches and is
+  # batched again (result=pass skip=lifted). A refusal keeps the skip, as its
+  # lander asked: the ticket keeps its place, later rechecks of that commit
+  # run with the skip, and it lands alone as before (verdict=
+  # land_skip_rechecked result=refused). AMUX_LAND_RECHECK_SKIPPED=0 keeps the
+  # skip in every recheck.
+  _uj_since=""; _uj_last=0; _uj_n=0; _uj_gap=0; _uj_keep_skip=""; _uj_slot_said=0
+  # _land_skip_slot take|drop: one of AMUX_LAND_SKIP_RECHECK_SLOTS slots beside
+  # the queue, a symlink naming this waiter's pid, made in one step; a gone
+  # waiter's slot is taken back. take: rc 1 while live waiters hold every slot.
+  # A slot names its waiter as <pid>@<process start time>. It is held only
+  # while that pid is alive with that start time, so a waiter killed without
+  # its EXIT trap (SIGKILL) never holds a slot through a reused pid (land
+  # review F2, 12-06); a bare <pid> (older amux) is held while the pid lives.
+  _land_pstart() { ps -o lstart= -p "$1" 2>/dev/null | tr -dc '0-9A-Za-z'; }
+  _land_slot_live() { # <slot target>: 0 while the waiter it names runs
+    local _pid="${1%%@*}" _st=""
+    case "$1" in *@*) _st="${1#*@}" ;; esac
+    case "$_pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$_pid" 2>/dev/null || return 1
+    [ -z "$_st" ] || [ "$(_land_pstart "$_pid")" = "$_st" ]
+  }
+  _land_skip_slot() {
+    local _i=1 _p _f _n="${AMUX_LAND_SKIP_RECHECK_SLOTS:-1}" _me
+    case "$_n" in ''|*[!0-9]*|0) _n=1 ;; esac
+    _me="$$@$(_land_pstart $$)"
+    if [ "$1" = drop ]; then
+      for _f in "${q:?}"/.skip-recheck-*; do
+        [ -L "$_f" ] && [ "$(readlink "$_f" 2>/dev/null)" = "$_me" ] && rm -f -- "$_f"
+      done
+      return 0
+    fi
+    while [ "$_i" -le "$_n" ]; do
+      _f="${q:?}/.skip-recheck-$_i"
+      ln -s "$_me" "$_f" 2>/dev/null && return 0
+      _p="$(readlink "$_f" 2>/dev/null)"
+      [ "$_p" = "$_me" ] && return 0
+      # Taken back by rename, so of two waiters that both find the holder
+      # gone only one moves the slot aside and takes it (land review F1).
+      if [ -n "$_p" ] && ! _land_slot_live "$_p" && mv "$_f" "$_f.gone.$$" 2>/dev/null; then
+        rm -f -- "$_f.gone.$$"
+        _land_log "took back recheck slot ${_f##*/} from waiter ${_p%%@*}, which is gone (verdict=land_skip_recheck_slot_reclaimed)"
+        ln -s "$_me" "$_f" 2>/dev/null && return 0
+      fi
+      _i=$((_i + 1))
+    done
+    return 1
+  }
   _land_recheck_unjudged() {
     local _s _t0 _was="${AMUX_LAND_UNJUDGED:-}" _gmax="${AMUX_LAND_UNJUDGED_RECHECK_MAX_S:-900}"
+    local _rb="${AMUX_LAND_RECHECK_TIMEOUT_S:-}" _skip="${LAND_PRECHECK_SKIP:-}" _rc=0 _lift
     [ -n "$_was" ] && [ -f "${q:?}/${tname:?}" ] || return 0
     _s="$(sed -n 2p "${q:?}/${tname:?}" 2>/dev/null)"; [ -n "$_s" ] || return 0
     if [ -z "$_uj_since" ]; then
@@ -14792,8 +14928,46 @@ p.communicate(msg.encode())
       AMUX_LAND_UNJUDGED=""; export AMUX_LAND_UNJUDGED; _land_ticket; _uj_since=""; return 0
     fi
     [ $(( $(date +%s) - _uj_last )) -ge "$_uj_gap" ] || return 0
+    if [ -z "$_rb" ]; then
+      _rb=1800
+      [ "${AMUX_LAND_PRECHECK_TIMEOUT_S:-900}" -gt "$_rb" ] 2>/dev/null && _rb="$AMUX_LAND_PRECHECK_TIMEOUT_S"
+    fi
+    if [ -n "$_skip" ] && [ "$_uj_keep_skip" != "$_s" ] && [ "${AMUX_LAND_RECHECK_SKIPPED:-1}" != 0 ]; then
+      if ! _land_skip_slot take; then
+        [ "$_uj_slot_said" = 1 ] || _land_log "the recheck of $(git rev-parse --short "$_s") that runs the gate(s) LAND_PRECHECK_SKIP=$_skip skipped waits: all ${AMUX_LAND_SKIP_RECHECK_SLOTS:-1} slot(s) for such rechecks are held, by waiter pid(s)$(for _x in "${q:?}"/.skip-recheck-*; do [ -L "$_x" ] && _x="$(readlink "$_x")" && printf ' %s' "${_x%%@*}"; done) verdict=land_skip_recheck_slot_wait"
+        _uj_slot_said=1
+        _uj_last=$(( $(date +%s) - _uj_gap + ${AMUX_LAND_SKIP_RECHECK_POLL_S:-60} ))
+        return 0
+      fi
+      _uj_slot_said=0
+      _t0=$(date +%s); _uj_n=$((_uj_n + 1))
+      unset LAND_PRECHECK_SKIP
+      AMUX_LAND_PRECHECK_TIMEOUT_S="$_rb" _land_precheck "$remote" "$branch" "$_s" "$me" "$log" skip-recheck || _rc=$?
+      LAND_PRECHECK_SKIP="$_skip"; export LAND_PRECHECK_SKIP
+      _land_skip_slot drop
+      _uj_last=$(date +%s)
+      if [ "$_rc" != 0 ]; then
+        _uj_keep_skip="$_s"
+        AMUX_LAND_UNJUDGED="$_was"; export AMUX_LAND_UNJUDGED
+        _land_log "the recheck ran the gate(s) LAND_PRECHECK_SKIP=$_skip skipped on $(git rev-parse --short "$_s") and the precheck refused (recheck $_uj_n, $(( _uj_last - _t0 ))s of ${_rb}s); the skip stands, as its lander asked: the ticket keeps its place, rechecks of this commit keep the skip, and it lands alone verdict=land_skip_rechecked result=refused"
+      elif [ -z "${AMUX_LAND_UNJUDGED:-}" ]; then
+        unset LAND_PRECHECK_SKIP
+        _lift="it leads and joins batches from its place"
+        if [ "$_land_skip_alone" = 1 ]; then
+          batch=1; batchable=1; _land_skip_alone=0
+        else
+          _lift="it leads from its place and still lands alone (queued with --no-batch)"
+        fi
+        _land_log "the recheck ran the gate(s) LAND_PRECHECK_SKIP=$_skip skipped and judged $(git rev-parse --short "$_s") in $(( _uj_last - _t0 ))s (recheck $_uj_n, $(( _uj_last - _uj_since ))s after it queued with $_was); the skip no longer applies to this land: $_lift verdict=land_unjudged_rechecked result=pass skip=lifted"
+        _uj_since=""
+      else
+        _uj_gap=$(( _uj_gap * 2 )); [ "$_uj_gap" -le "$_gmax" ] || _uj_gap="$_gmax"
+        _land_log "the recheck ran the gate(s) LAND_PRECHECK_SKIP=$_skip skipped and still left $(git rev-parse --short "$_s") unjudged ($AMUX_LAND_UNJUDGED; recheck $_uj_n, budget ${_rb}s); out of batches, next recheck in ${_uj_gap}s verdict=land_unjudged_rechecked result=unjudged"
+      fi
+      _land_ticket; return 0
+    fi
     _t0=$(date +%s); _uj_n=$((_uj_n + 1))
-    if AMUX_LAND_PRECHECK_TIMEOUT_S="${AMUX_LAND_RECHECK_TIMEOUT_S:-${AMUX_LAND_PRECHECK_TIMEOUT_S:-900}}" \
+    if AMUX_LAND_PRECHECK_TIMEOUT_S="$_rb" \
          _land_precheck "$remote" "$branch" "$_s" "$me" "$log" recheck; then
       _uj_last=$(date +%s)
       if [ -z "${AMUX_LAND_UNJUDGED:-}" ]; then
@@ -14836,7 +15010,9 @@ p.communicate(msg.encode())
   # Expanded NOW: these are locals, gone by the time an EXIT trap runs, and a
   # `${x:?}` guard on an unset name fails the exit status (rc 1 on success).
   # shellcheck disable=SC2064  # expanded now on purpose, see the comment above
-  trap "rm -f -- '${q:?}/${tname:?}' '${rdir:?}/${tname:?}'" EXIT
+  # A waiter killed during a skip-recheck gives its slot back here: left
+  # behind, a reused pid would keep it held for good (land review F2, 12-06).
+  trap "_LAND_EXIT_RC=\$?; _land_waiter_exit_note \$_LAND_EXIT_RC \"\$BASH_COMMAND\" \"\$(sed -n 2p '${q:?}/${tname:?}' 2>/dev/null)\" '$remote/$branch' || true; rm -f -- '${q:?}/${tname:?}' '${rdir:?}/${tname:?}'; for _sf in '${q:?}'/.skip-recheck-*; do [ -L \"\$_sf\" ] || continue; case \"\$(readlink \"\$_sf\")\" in $$|$$@*) rm -f -- \"\$_sf\" ;; esac; done; true" EXIT
   # INT/TERM must END the process, then EXIT cleans up. A trap that only ran
   # the cleanup let a cancelled waiter live on, and its HEAD refresh rewrote
   # the ticket: gs12-mvs's 13730 survived `--cancel` and took main at 14:46:01Z
@@ -14936,9 +15112,9 @@ p.communicate(msg.encode())
     # every land in the repository keeps fresh; no fetch per poll.
     local _tk_sha
     _tk_sha="$(sed -n 2p "${q:?}/${tname:?}" 2>/dev/null || true)"
-    if [ -n "$_tk_sha" ] && git merge-base --is-ancestor "$_tk_sha" "$remote/$branch" 2>/dev/null; then
+    if [ -n "$_tk_sha" ] && _land_ticket_on_remote "$_tk_sha" "$remote/$branch"; then
       rm -f -- "${q:?}/${tname:?}"
-      _land_log "already on $remote/$branch ($(git rev-parse --short "$_tk_sha") landed in another holder's batch); leaving the queue, nothing left to land"
+      _land_log "already on $remote/$branch ($(git rev-parse --short "$_tk_sha") landed in another holder's batch, as itself or replayed); leaving the queue, nothing left to land verdict=land_already_on_remote"
       return 0
     fi
     # Its working directory is gone (L9): a land cannot run git there, so it
@@ -15995,7 +16171,26 @@ $f"
           _AHEAD_START="$stack_tip"; _AHEAD_CREF="mq/$_mq_id"; _AHEAD_FP=""
           _AHEAD_SKIP="$(printf '%s' "$stack_in" | awk 'NF {printf "%s ", $1}')"
           _land_ahead_tick
-          _mq_v="$(_LAND_MQ_YIELDABLE=1 _land_mq_judge "$_mq_id" "$_mq_base" "$stack_tip" "${lanes:+with $lanes}")"
+          _mq_v="$(_LAND_MQ_YIELDABLE=1 _LAND_FAST_HOLD_BOUND=1 _land_mq_judge "$_mq_id" "$_mq_base" "$stack_tip" "${lanes:+with $lanes}")"
+          if [ "${_mq_v%% *}" = unknown_hold ]; then
+            local _fu_spent _fu_traps _fu_off=0
+            _fu_spent="$(printf '%s' "$_mq_v" | cut -d' ' -f2)"
+            if [ "${AMUX_LAND_REMOTE_LEASE:-on}" != off ] && [ -n "${_LAND_RL_DIR:-}" ] && [ -s "$_LAND_RL_DIR/rl-sha" ]; then
+              _land_log "fast check: no verdict after ${_fu_spent}s; releasing the lease on $branch and asking again off it, so main is not held while the check cannot answer (verdict=land_fast_unknown_off_lease)"
+              _fu_traps="$(trap -p TERM INT HUP)"
+              _land_rl_release "$remote" "$branch"
+              trap - TERM INT HUP; eval "$_fu_traps"
+              _fu_off=1
+            fi
+            _mq_v="$(_LAND_MQ_YIELDABLE=1 AMUX_LAND_FAST_VERDICT_WAIT_S=$(( $(_land_fast_wait_s) - _fu_spent )) _land_mq_judge "$_mq_id" "$_mq_base" "$stack_tip" "${lanes:+with $lanes}")"
+            if [ "$_fu_off" = 1 ]; then
+              case "${_mq_v%% *}" in
+                green|red)
+                  _land_log "fast check: ${_mq_v%% *} off the lease; taking the lease on $branch again (verdict=land_fast_unknown_lease_retake)"
+                  _land_rl_take "$remote" "$branch" "$lock" || return 7 ;;
+              esac
+            fi
+          fi
         fi
         _mq_url="$(printf '%s' "$_mq_v" | cut -d' ' -f3)"
         case "${_mq_v%% *}" in

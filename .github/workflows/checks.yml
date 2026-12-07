@@ -775,7 +775,11 @@ jobs:
       - name: verbs the docs and access ladder name exist in the shipped CLI
         run: |
           set -uo pipefail
-          bash scripts/test-cli-verbs-present.sh
+          bash scripts/test-cli-verbs-present.sh && bash scripts/test-browser-for-session-bound.sh
+      - name: amux order fills and submits a fixture checkout, payment frames included (AF-1617)
+        run: |
+          set -uo pipefail
+          bash scripts/test-order-submit-missing.sh && npx playwright install --only-shell chromium && node --test e2e/vault-fill-script.test.mjs
       - name: a regenerable replay re-renders derived files before the push
         run: |
           set -uo pipefail
@@ -790,7 +794,7 @@ jobs:
       - name: land precheck verdict and attributed cancel (1/8)
         run: |
           set -uo pipefail
-          python3 scripts/test-land-gate-revert-first.py && python3 scripts/test-land-gate-rust-classify.py && bash scripts/test-land-gate-capped.sh && python3 scripts/test-land-gate-rank.py && bash scripts/test-land-precheck-verdict.sh && bash scripts/test-land-requeue.sh && bash scripts/test-land-cancel-for.sh && bash scripts/test-land-blame.sh && bash scripts/test-land-cancel-holder.sh && bash scripts/test-land-cancel-in-batch.sh && bash scripts/test-land-batch-other-clone.sh
+          python3 scripts/test-land-gate-revert-first.py && bash scripts/test-land-waiter-replayed.sh && python3 scripts/test-land-gate-rust-classify.py && bash scripts/test-land-gate-capped.sh && python3 scripts/test-land-gate-rank.py && bash scripts/test-land-precheck-verdict.sh && bash scripts/test-land-requeue.sh && bash scripts/test-land-cancel-for.sh && bash scripts/test-land-blame.sh && bash scripts/test-land-cancel-holder.sh && bash scripts/test-land-cancel-in-batch.sh && bash scripts/test-land-batch-other-clone.sh
       - name: land precheck verdict and attributed cancel (2/8)
         run: |
           set -uo pipefail
@@ -822,7 +826,7 @@ jobs:
       - name: land precheck verdict and attributed cancel (5/8)
         run: |
           set -uo pipefail
-          bash scripts/test-land-leg-summary.sh && bash scripts/test-land-window.sh && bash scripts/test-land-wait-report.sh && bash scripts/test-land-wait-poll-scaled.sh && bash scripts/test-land-precheck-grace.sh && bash scripts/test-land-prio-loan.sh && bash scripts/test-land-gate-siblings.sh && bash scripts/test-land-inflight-fixes.sh && bash scripts/test-lane-efficiency.sh && bash scripts/test-land-precheck-base.sh && bash scripts/test-land-precheck-first.sh && bash scripts/test-land-sha-gate.sh && bash scripts/test-land-recheck-head.sh && bash scripts/test-land-unjudged-wait.sh && bash scripts/test-land-timeline.sh && bash scripts/test-land-skip-alone.sh
+          bash scripts/test-land-leg-summary.sh && bash scripts/test-land-window.sh && bash scripts/test-land-wait-report.sh && bash scripts/test-land-wait-poll-scaled.sh && bash scripts/test-land-precheck-grace.sh && bash scripts/test-land-prio-loan.sh && bash scripts/test-land-gate-siblings.sh && bash scripts/test-land-inflight-fixes.sh && bash scripts/test-lane-efficiency.sh && bash scripts/test-land-precheck-base.sh && bash scripts/test-land-precheck-first.sh && bash scripts/test-land-sha-gate.sh && bash scripts/test-land-recheck-head.sh && bash scripts/test-land-unjudged-wait.sh && bash scripts/test-land-timeline.sh && bash scripts/test-land-skip-alone.sh && bash scripts/test-land-skip-recheck.sh && bash scripts/test-land-skip-recheck-slots.sh
       - name: land precheck verdict and attributed cancel (6/8)
         run: |
           set -uo pipefail
