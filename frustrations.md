@@ -6891,3 +6891,36 @@ CARD: AF-1617
 SYMPTOM: flagship run 29 (06:40Z, after b5c0a925b): verdict=order_submit submitted=true place=js.stripe.com, amux order rc 0 "order submitted", yet no subscription appeared, and the checkout session (cs_live_bgW2...) still showed the open form when reopened read-only. Stripe's card frame also holds the billing address (addressLine1, locality, postalCode), which this checkout requires. FRAME_KEYS sent only card fields and zip into payment frames, and the address and city matchers wanted an exact autocomplete="address-line1" where Stripe writes "billing address-line1" and names the city input locality. The submit step returned after 2 s without reading the form, so a refused click read as submitted.
 COST: a fifth flagship run with no payment, a false "order submitted", and mixpeek-finances asked to check Stripe for a charge.
 FIX: FRAME_KEYS adds address, city, state and country; the address fields match autocomplete by token (~=), and city also by locality. After the click, FRAME_SUBMIT_JS reads the frame's alerts and field errors for up to 6 s and returns them; the server logs form_errors on verdict=order_submit, and amux order prints "submit was clicked, but the payment form shows: ... (verdict=order_submit_rejected)" with rc 1. Tests: billing-address fixture, post-click error fixture, CLI case; mutating each rule fails its test by name.
+
+## amux order's submit answered "no submit button found in the payment frame" for every frame, and could not say why
+AREA: payments
+SEVERITY: blocks-work
+STATUS: open
+DATE: 2026-12-07
+SESSION: mixpeek-funnel
+CARD: AF-1617
+SYMPTOM: flagship run 30 (07:30Z, after f274263e6) filled all nine fields in Stripe's frame, then logged verdict=order_submit submitted=false reason="no submit button found in the payment frame" n_considered=12, 0.6 s after the fill. Run 29 found and clicked the same button. A payment frame whose submit script failed to run counted as tried and logged nothing, so the line could not tell a frame without the button from one that never answered. A check on an open session through the logged CDP proxy ruled out one cause: setting the billing country does not re-mount Stripe's card frame (same target id, button present).
+COST: a sixth flagship run with no payment; the mechanism is still unknown.
+FIX: partial, for evidence and resilience. The submit opens a fresh CDP connection per attempt (CdpClient::reopen), so every frame is reported as it is at that moment, and tries 3 times 2 s apart. A frame whose script fails logs verdict=order_submit_frame_unreachable, and the order_submit line carries frames=[<frame>: <answer>] for every frame tried. The next run names which frame said what.
+
+## The waiter exit note I added in 18e1fb118 turned a waiter's rc 7 into rc 1 and redded main
+AREA: land
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: amux-frustrations
+CARD: AF-1639
+SYMPTOM: from 265b2515a on, checks shard 2 failed scripts/test-land-remote-lease.sh case 31 ("rcw=1 rca=0", a waiter whose worktree is deleted must end rc 7). It passes on 18e1fb118^ and fails after. The waiter's EXIT trap runs after cmd_land has returned, when its locals me, log and key are gone; _land_waiter_exit_note logged through _land_log, which reads $me, so set -u stopped the trap with "me: unbound variable" and the process ended rc 1. The comment beside that trap warned of exactly this. My test called the note directly, with those names set, so it could not see it; 18e1fb118's own checks run never executed shard 2 ("ran nowhere").
+COST: main's checks red on 6 pushes alongside two other reds; a waiter with a deleted checkout reported rc 1 instead of 7.
+FIX: the trap passes log, me and key expanded when it is set, and the note writes its line itself. test-land-waiter-replayed.sh adds "the note runs with no cmd_land locals set" and "an exit through the note keeps its status" (rc 7); reading $me again fails both. test-land-remote-lease.sh passes in full locally. LAND_BEHAVIOR_VERSION 2026-12-07.73.
+
+## amux send reports send_delivery_unknown for sends the server delivered, so senders resend the same instruction
+AREA: messaging
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mxp-brand-a-day
+CARD: AF-1663
+SYMPTOM: 12-07 13:40-14:00 ET, `amux send gtm-engine` returned send_delivery_unknown three times while /api/health answered 200, and the sender saw nothing in gtm-engine's pane. gtm-engine's message history holds all four copies (18:39, 18:40, 18:43, 18:43Z), each submit_verdict=confirmed, and the server logged client_left_mid_send for them: the sends outlasted the CLI and the server finished them detached (AMUX-4589). The CLI gave a send one try plus two 5 s retries, about 12 s, then printed UNCONFIRMED. 62 send_delivery_unknown rows in ~/.amux/logs/send-failures.jsonl in 24 h, 55 of them 15:00-18:00Z under host load.
+COST: duplicate instructions to a working lane and hand resends; the sender had no way to confirm delivery short of reading the recipient's pane, which is the wrong instrument.
+FIX: transport failures retry the same message ID on a time budget (AMUX_SEND_SETTLE_S, default 90 s) instead of after two tries; the server answers "pending" for a send still in flight and then its settled outcome, so the CLI prints the real result. To confirm a send by hand: the recipient's GET /api/history entry for that message shows submit_verdict. scripts/test-send-settle-budget.sh: 3 checks; restoring the two-try break fails the recovery case.

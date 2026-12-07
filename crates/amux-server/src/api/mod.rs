@@ -57,6 +57,7 @@ pub mod browser_routing;
 pub mod cdp_proxy;
 pub mod browser_scope;
 pub mod calendar;
+pub mod calendar_upcoming;
 pub mod chat_stream;
 pub mod chat_delegate;
 pub mod chat_context;
@@ -1678,6 +1679,9 @@ async fn global_memory_post(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    if let Some(r) = session_verbs::context_write_refused(&headers, "global", "", "memory (global scope)") {
+        return r;
+    }
     let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
     let path = global_memory_path();
     if let Some(parent) = path.parent() {

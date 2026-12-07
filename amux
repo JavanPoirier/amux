@@ -1242,6 +1242,15 @@ cmd_start() {
   load_defaults
   load_session "$name"
 
+  # Refuse to start an archived worker. The tmux watchdog already skips
+  # CC_ARCHIVED workers, but it calls `amux start` which previously did not
+  # check, so a direct invocation or a race with the archive flow could
+  # resurrect a session that was just retired.
+  if ! $dry_run && [[ "${CC_ARCHIVED:-}" == "1" ]]; then
+    echo "${YELLOW}refused:${RESET} $name is archived -- wake it first (amux wake $name)" >&2
+    return 1
+  fi
+
   local tname
   tname=$(tmux_name "$name")
 
@@ -3008,7 +3017,15 @@ PYEOF
     else
       rc=1
     fi
-    [[ $_transport -ge 2 ]] && break
+    # A TRANSPORT FAILURE IS RETRIED ON A TIME BUDGET, not a count (AF-1663).
+    # Under host load a send outlasts the 5 s attempt; the server keeps it
+    # running detached and settles its message ID (AMUX-4589), so another try
+    # with the same ID reads "pending" and then the real outcome. Two tries,
+    # ~12 s, gave up first: on 12-07 a lane read four confirmed deliveries as
+    # send_delivery_unknown and resent the instruction three times.
+    # At least the old two retries, then more only while the budget lasts.
+    [[ $_transport -ge 2 && $_waited -ge "${AMUX_SEND_SETTLE_S:-90}" ]] && break
+    [[ $_transport -ge 2 ]] && { sleep 3; _waited=$((_waited + 3)); }
   done
   # A missing response is not proof that the request failed. The server may
   # already have queued it. Retrying with the same msg_id is safe; typing an
@@ -3016,11 +3033,13 @@ PYEOF
   # into an existing draft (TubeScience's stacked collapsed-paste incident).
   # Keep the terminal untouched and leave a local diagnostic when the server
   # cannot acknowledge any attempt. Historical fallback ledgers still flush.
-  TARGET="$name" BODY="$body" SEND_HOME="$CC_HOME" python3 - <<'PYEOF'
+  TARGET="$name" BODY="$body" SEND_HOME="$CC_HOME" SEND_ATTEMPTS="$((_retry + 1))" SEND_WAITED="$_waited" python3 - <<'PYEOF'
 import json, os, time
 from pathlib import Path
 row = {"ts": time.time(), "verdict": "send_delivery_unknown", "target": os.environ["TARGET"],
-       "msg_id": json.loads(os.environ["BODY"])["msg_id"], "attempts": 3, "raw_fallback": False}
+       "msg_id": json.loads(os.environ["BODY"])["msg_id"], "raw_fallback": False,
+       # The real count and wait: the retry loop runs on a time budget (AF-1663).
+       "attempts": int(os.environ["SEND_ATTEMPTS"]), "waited_s": int(os.environ["SEND_WAITED"])}
 try:
     path = Path(os.environ["SEND_HOME"]) / "logs" / "send-failures.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -9476,6 +9495,121 @@ _land_regen_streak() { # <lock> fail|ok -> prints the streak after the update
 # seconds, and each cost a batch a full gate (mixpeek-override, MO-4104). A
 # check that times out (AMUX_LAND_PRECHECK_TIMEOUT_S, default 180) or cannot
 # run is logged as unmeasured and the ticket queues: the gate still runs.
+# A slot names its holder as <pid>@<process start time>. It is held only
+# while that pid is alive with that start time, so a holder killed without its
+# EXIT trap (SIGKILL) never holds a slot through a reused pid (land review F2,
+# 12-06); a bare <pid> (older amux) is held while the pid lives.
+_land_pstart() { ps -o lstart= -p "$1" 2>/dev/null | tr -dc '0-9A-Za-z'; }
+_land_slot_live() { # <slot target>: 0 while the process it names runs
+  local _pid="${1%%@*}" _st=""
+  case "$1" in *@*) _st="${1#*@}" ;; esac
+  case "$_pid" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$_pid" 2>/dev/null || return 1
+  [ -z "$_st" ] || [ "$(_land_pstart "$_pid")" = "$_st" ]
+}
+
+# PRECHECK BOUNDS (mixpeek-meta-worker, 12-07). Every lane's enqueue precheck
+# ran at once: a dozen mixpeek prechecks (pytest, tsc, node) at a time pushed
+# the Mac to load 80 on 28 cores with memory 99% used and swap 6.8 of 8 GB.
+# Three bounds, each logged:
+#  1. AMUX_LAND_PRECHECK_SLOTS (default 3) prechecks run at once on this
+#     machine, across repositories; the rest wait (verdict=land_precheck_slot_wait).
+#  2. While the boundary guard's own classify reads the machine critical, a
+#     precheck waits up to AMUX_LAND_PRECHECK_MEM_WAIT_S (default 600), then
+#     runs anyway (land_precheck_mem_wait, land_precheck_mem_bound_passed).
+#  3. AMUX_LAND_PRECHECK_MAX_RSS_MB (default 16384, 0 off): a precheck whose
+#     process group passes it is stopped and the ticket is left unjudged
+#     (land_precheck_rss_stopped), so a recheck judges it later.
+# The holder's batch precheck runs while it holds main, so it takes no slot
+# and waits on no memory (that would stall the whole queue); bound 3 applies.
+_land_guard_level() { # ok | strained | critical | unknown, from the installed guard
+  if [ -n "${AMUX_LAND_GUARD_LEVEL_CMD:-}" ]; then
+    bash -c "$AMUX_LAND_GUARD_LEVEL_CMD" 2>/dev/null | head -1; return 0
+  fi
+  # $HOME, like the land locks: a test that isolates HOME must not read the
+  # machine's guard through an exported AMUX_HOME (it waited 600 s on a real
+  # critical reading and timed the slot test out).
+  local g="$HOME/.amux/hooks/boundary-guard.py"
+  [ -f "$g" ] || { echo unknown; return 0; }
+  AMUX_GUARD_PATH="$g" python3 - <<'PY' 2>/dev/null || echo unknown
+import importlib.util, os
+spec = importlib.util.spec_from_file_location('amux_boundary_guard', os.environ['AMUX_GUARD_PATH'])
+g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+bs, _ = g.load_registry()
+b = next((x for x in bs if x.get('kind') == 'resources'), None)
+print(g.classify(g.host_sample(), (b or {}).get('resources') or {})[0] if b else 'ok')
+PY
+}
+
+_land_pc_slot_dir() { printf '%s\n' "$HOME/.amux/locks/precheck-slots"; }
+# _land_pc_is_head: 0 when this process is a queued waiter whose ticket heads
+# its queue (cmd_land's q and tname, read through bash's dynamic scope). The
+# head takes the lock next, so it never waits for a slot or memory: on 12-07
+# from 17:37Z mvs-infra's --priority ticket headed mixpeek's queue from inside
+# a slot wait while three rechecks of waiters behind it held the slots for
+# 17-85 min, and the queue read "holder none" with 43 waiting for 25+ min.
+_land_pc_is_head() {
+  [ -n "${q:-}" ] && [ -n "${tname:-}" ] && [ -f "$q/$tname" ] || return 1
+  [ "$(_land_queue_head "$q")" = "$tname" ]
+}
+
+# _land_precheck_admit <me> <log> <phase>: wait out a critical machine (to a
+# bound), then take one of the machine's precheck slots. Sets _LAND_PC_SLOT.
+_land_precheck_admit() {
+  local me="$1" log="$2" phase="$3" n="${AMUX_LAND_PRECHECK_SLOTS:-3}" mw="${AMUX_LAND_PRECHECK_MEM_WAIT_S:-600}"
+  local poll="${AMUX_LAND_PRECHECK_POLL_S:-5}" d i f t0 lvl said="" mine
+  case "$n" in ''|*[!0-9]*) n=3 ;; esac
+  case "$mw" in ''|*[!0-9]*) mw=600 ;; esac
+  case "$poll" in ''|*[!0-9]*|0) poll=5 ;; esac
+  _LAND_PC_SLOT=""
+  t0=$(date +%s)
+  if _land_pc_is_head; then
+    printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck runs at once: this ticket heads the queue, so it takes no slot and waits on no memory (verdict=land_precheck_head_runs)" >> "$log"
+    return 0
+  fi
+  while [ "$mw" -gt 0 ]; do
+    if _land_pc_is_head; then
+      printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck stops waiting: this ticket now heads the queue (verdict=land_precheck_head_runs)" >> "$log"
+      return 0
+    fi
+    lvl="$(_land_guard_level)"
+    [ "$lvl" = critical ] || break
+    if [ $(( $(date +%s) - t0 )) -ge "$mw" ]; then
+      printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck waited ${mw}s for the machine to leave critical and runs anyway (verdict=land_precheck_mem_bound_passed)" >> "$log"
+      break
+    fi
+    [ -n "$said" ] || printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck waits: the boundary guard reads this machine critical; it runs when that clears or after ${mw}s (verdict=land_precheck_mem_wait)" >> "$log"
+    said=1; sleep "$poll"
+  done
+  [ "$n" -gt 0 ] || return 0
+  d="$(_land_pc_slot_dir)"; mkdir -p "$d" 2>/dev/null || return 0
+  mine="$$@$(_land_pstart $$)"; said=""
+  while :; do
+    for i in $(seq 1 "$n"); do
+      f="$d/slot-$i"
+      if [ -L "$f" ] && ! _land_slot_live "$(readlink "$f" 2>/dev/null)"; then
+        mv -f -- "$f" "$f.gone.$$" 2>/dev/null && rm -f -- "$f.gone.$$"
+      fi
+      if ln -s "$mine" "$f" 2>/dev/null; then
+        _LAND_PC_SLOT="$f"
+        [ -z "$said" ] || printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck took slot $i of $n after $(( $(date +%s) - t0 ))s" >> "$log"
+        return 0
+      fi
+    done
+    if _land_pc_is_head; then
+      printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck stops waiting for a slot: this ticket now heads the queue (verdict=land_precheck_head_runs)" >> "$log"
+      return 0
+    fi
+    [ -n "$said" ] || printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck waits: all $n precheck slot(s) on this machine are held, by pid(s)$(for f in "$d"/slot-*; do [ -L "$f" ] && f="$(readlink "$f")" && printf ' %s' "${f%%@*}"; done) (verdict=land_precheck_slot_wait)" >> "$log"
+    said=1; sleep "$poll"
+  done
+}
+_land_precheck_release() {
+  [ -n "${_LAND_PC_SLOT:-}" ] || return 0
+  case "$(readlink "$_LAND_PC_SLOT" 2>/dev/null)" in $$|$$@*) rm -f -- "$_LAND_PC_SLOT" ;; esac
+  _LAND_PC_SLOT=""
+}
+
 _land_precheck() {
   local remote="$1" branch="$2" tip="$3" me="$4" log="$5" phase="${6:-enqueue}" chk top out rc t0 full budget="${AMUX_LAND_PRECHECK_TIMEOUT_S:-900}"
   top="$(git rev-parse --show-toplevel 2>/dev/null)" || return 0
@@ -9500,9 +9634,14 @@ _land_precheck() {
     printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "WARN $phase precheck unmeasured: the range $(git rev-parse --short "$_pc_base")..$(git rev-parse --short "$_pc_tip") is $_pc_n commits (over ${AMUX_LAND_PRECHECK_MAX_RANGE:-300}); the base is suspect, so nothing is refused on it and the gate still runs" >> "$log"
     return 0
   fi
+  _land_precheck_admit "$me" "$log" "$phase"
   t0=$(date +%s); rc=0
   out="$(cd "$top" && AMUX_LAND_PRECHECK_TIMEOUT_S="$budget" AMUX_LAND_PRECHECK_MODE="enqueue" nice -n "$(_land_work_nice)" perl -e "$_LAND_PC_TIMEOUT_PL" "$budget" $chk "$_pc_base" "$_pc_tip" 2>&1)" || rc=$?
+  _land_precheck_release
   [ -n "$_pc_tmp" ] && rm -rf -- "${_pc_tmp:?}"
+  if printf '%s\n' "$out" | _grep_all -q 'verdict=land_precheck_rss_stopped'; then
+    printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$(printf '%s\n' "$out" | _grep_all -m1 'verdict=land_precheck_rss_stopped' | sed 's/^amux land: //')" >> "$log"
+  fi
   full="$HOME/.amux/logs/land/$(date -u +%Y%m%dT%H%M%SZ)-$me-$$-precheck.log"
   mkdir -p "${full%/*}"; printf '%s\n' "$out" > "$full"
   case "$(_land_precheck_verdict "$rc" "$out")" in
@@ -9596,7 +9735,17 @@ $SIG{ALRM} = sub {
   waitpid($pid, 0); exit 142 };
 alarm $t;
 my $p = $ENV{AMUX_LAND_PROGRESS_FILE};
-while (1) { my $r = waitpid($pid, 1); last if $r == $pid || $r == -1; utime(undef, undef, $p) if $p; sleep 5 }
+my $cap = $ENV{AMUX_LAND_PRECHECK_MAX_RSS_MB}; $cap = 16384 unless defined $cap && $cap =~ /^\d+$/;
+my $every = $ENV{AMUX_LAND_PRECHECK_RSS_POLL_S}; $every = 5 unless defined $every && $every =~ /^\d+$/ && $every > 0;
+while (1) { my $r = waitpid($pid, 1); last if $r == $pid || $r == -1; utime(undef, undef, $p) if $p;
+  if ($cap > 0) { my $kb = 0;
+    for (`ps -axo pgid=,rss= 2>/dev/null`) { my ($g, $k) = split; $kb += $k if defined $k && $g == $pid }
+    if ($kb > $cap * 1024) { alarm 0; my $mb = int($kb / 1024);
+      print STDERR "amux land: the precheck group used ${mb} MB, over AMUX_LAND_PRECHECK_MAX_RSS_MB=$cap; stopped it, and the ticket is left unjudged for a recheck (verdict=land_precheck_rss_stopped rss_mb=$mb cap_mb=$cap)\n";
+      my $g = $ENV{AMUX_LAND_PC_KILL_GRACE_S}; $g = 30 unless defined $g && $g =~ /^\d+$/;
+      kill "TERM", -$pid; for (1 .. $g) { waitpid($pid, 1); last unless kill 0, -$pid; sleep 1 }
+      kill "KILL", -$pid if kill 0, -$pid; waitpid($pid, 0); exit 144 } }
+  sleep $every }
 alarm 0;
 exit(($? & 127) ? 128 + ($? & 127) : ($? >> 8));'
 
@@ -9640,9 +9789,13 @@ _land_precheck_unjudged() {
 # (_land_recheck_unjudged). With every ticket unjudged it prints nothing.
 # Builtins only past ls and sort: every waiter calls it on every poll.
 _land_queue_head() {
-  local t l7 _x
+  local t l7 _x _lender=""
+  # During a bisect's loan the lender's own batch is not in line for the lent
+  # lock: the head is the first ticket outside it (see PRIORITY LOAN below).
+  _lender="$(_land_loan_live "${1%.q}" 2>/dev/null)" || _lender=""
   for t in $(ls "$1" 2>/dev/null | sort); do
     [ -f "$1/$t" ] || continue
+    [ -z "$_lender" ] || ! _land_inbatch_of "$1" "$t" "$_lender" || continue
     l7=""
     { read -r _x; read -r _x; read -r _x; read -r _x; read -r _x; read -r _x; read -r l7; } 2>/dev/null < "$1/$t" || true
     [ -z "$l7" ] || continue
@@ -9699,6 +9852,8 @@ _land_precheck_verdict() {
     0) if printf '%s\n' "$out" | _grep_all -qiE '^land-precheck: .*nothing checked'; then echo unmeasured; else echo pass; fi; return ;;
   esac
   if [ "$killed" = 1 ]; then
+      # Stopped for its memory: never judged, whatever a leg printed before.
+      if printf '%s\n' "$out" | _grep_all -q 'verdict=land_precheck_rss_stopped'; then echo unmeasured; return; fi
       # UNMEASURED before "passed": the check's own kill line reads "UNMEASURED:
       # stopped by SIGTERM after 419s ... (the legs before it passed)", and the
       # pass test matched it, so killed checks were logged as passes and their
@@ -10855,7 +11010,7 @@ _land_cancel() {
 # install moved that time, and on 2026-10-01 a lint-only install (b6a1172f)
 # had eight waiters flagged for a cancel-and-requeue that would have cost
 # each its place for nothing.
-LAND_BEHAVIOR_VERSION="2026-12-07.72"
+LAND_BEHAVIOR_VERSION="2026-12-07.76"
 
 # SYNC-CHECKOUT (Ethan, 2026-10-17). `amux land` replays a lane's commits onto
 # origin and never moves the checkout's branch, so a shared checkout only drifts:
@@ -12805,11 +12960,17 @@ _land_ticket_on_remote() {
 # detached waiters at the head of the queue ended rc 1 after "still waiting"
 # with no further line, under set -e). From the waiter's EXIT trap: the rc,
 # the last command, and whether its change is on the remote branch anyway.
-_land_waiter_exit_note() { # <rc> <last command> <ticket sha> <remote/branch>
+# It runs from the EXIT trap, after cmd_land returned, so cmd_land's locals
+# (me, log, key) are gone: they come in as arguments, expanded when the trap
+# was set. Reading them through _land_log failed `set -u` and turned a
+# waiter's rc 7 into rc 1 (test-land-remote-lease.sh case 31, 12-07).
+_land_waiter_exit_note() { # <rc> <last command> <ticket sha> <remote/branch> <log> <me> <key>
   [ "$1" = 0 ] && return 0
-  local _on="not on $4"
+  local _on="not on $4" _line
   if _land_ticket_on_remote "$3" "$4"; then _on="its change IS on $4 (landed in a batch under another sha)"; fi
-  _land_log "WARN the waiter ended with rc $1; last command: $(printf '%s' "$2" | tr '\n' ' ' | cut -c1-200); ticket ${3:0:11}: $_on verdict=land_waiter_exit"
+  _line="WARN the waiter ended with rc $1; last command: $(printf '%s' "$2" | tr '\n' ' ' | cut -c1-200); ticket ${3:0:11}: $_on verdict=land_waiter_exit"
+  [ -n "${5:-}" ] && printf '%s %s %s [%s]\n' "$(date -u +%FT%TZ)" "${6:-?}" "$_line" "${7:-}" >> "$5"
+  echo "amux land: $_line" >&2
 }
 # A HOLDER THAT ENDS WITHOUT LANDING PUTS ITS TICKET BACK (mixpeek-meta-worker,
 # 12-04: mvs-infra's priority 8fd49d00498, queued 14:19Z, and ef1b449b5e9
@@ -12960,17 +13121,44 @@ _land_ahead_exit() {
 # ordinary waiters to stay out. It takes the lock back once no priority ticket
 # heads the queue, and before the bisect's result needs the lease.
 # AMUX_LAND_PRIO_LOAN=0 turns it off.
-_land_loan_blocks() { # <lock> <ticket>: 0 when a bisecting holder lent its lock and this ticket is not --priority
+# ANY TICKET OUTSIDE THE BATCH (mixpeek-meta-worker, 12-07): a bisect holds
+# the local lock for up to an hour, and an ordinary ticket that is not in the
+# red batch has nothing to wait for. The loan now goes to the first queued
+# ticket outside the lender's batch (its .inbatch markers), --priority ones
+# first as the queue already sorts them. The lender's batch members never
+# borrow, and a borrower never batches them. AMUX_LAND_LOAN_SCOPE=priority
+# keeps the old rule (only --priority tickets borrow).
+_land_inbatch_other() { # <queue dir> <ticket>: 0 when a live holder other than this one has it in a batch
+  local f="$1/.inbatch-$2" hp=""
+  [ -f "$f" ] || return 1
+  hp="$(sed -n 2p "$f" 2>/dev/null)"
+  case "$hp" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$hp" != "$$" ] && kill -0 "$hp" 2>/dev/null
+}
+_land_loan_live() { # <lock>: 0 while a live holder lends this lock; prints its pid
+  local p
+  p="$(cat "$1.loan" 2>/dev/null)" || return 1
+  case "$p" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$p" 2>/dev/null && echo "$p"
+}
+_land_inbatch_of() { # <queue dir> <ticket> <holder pid>: 0 when that holder has the ticket in its batch
+  [ "$(sed -n 2p "$1/.inbatch-$2" 2>/dev/null)" = "$3" ]
+}
+_land_loan_blocks() { # <lock> <ticket>: 0 when a bisecting holder lent its lock and this ticket may not borrow it
   local p
   p="$(cat "$1.loan" 2>/dev/null)" || return 1
   case "$p" in ''|*[!0-9]*) return 1 ;; esac
   if ! kill -0 "$p" 2>/dev/null; then
-    rm -f -- "$1.loan"; rm -rf -- "${1:?}.lent-$p"
+    rm -f -- "$1.loan" "$1.loan-back"; rm -rf -- "${1:?}.lent-$p"
     _land_log "WARN merge queue: a lock loan's holder (pid $p) is gone; cleared its loan marker (verdict=land_prio_loan_orphaned)"
     return 1
   fi
+  # The bisect is done and wants its lock back: nobody new borrows it, or
+  # waiters polling every second would starve the lender's take.
+  [ "$(cat "$1.loan-back" 2>/dev/null)" = "$p" ] && return 0
   case "$2" in 000*) return 1 ;; esac
-  return 0
+  [ "${AMUX_LAND_LOAN_SCOPE:-queue}" = priority ] && return 0
+  _land_inbatch_of "$1.q" "$2" "$p"
 }
 _land_prio_loan_back() { # <lock>: 0 once the lock is this holder's again
   local lk="$1" lent="$1.lent-$$" bp
@@ -12993,12 +13181,16 @@ _land_prio_loan_step() { # <lock>: lend when a priority ticket heads the queue; 
   local lk="$1" head
   head="$(_land_queue_head "$lk.q")"
   if [ ! -d "$lk.lent-$$" ]; then
-    case "$head" in 000*) ;; *) return 0 ;; esac
+    [ -n "$head" ] || return 0
+    case "$head" in 000*) ;; *) [ "${AMUX_LAND_LOAN_SCOPE:-queue}" != priority ] || return 0 ;; esac
     [ "$(cat "$lk/pid" 2>/dev/null)" = "$$" ] || return 0
     mv "$lk" "$lk.lent-$$" 2>/dev/null || return 0
-    _land_log "merge queue: bisecting off the lease, so this machine's lock is lent to the --priority ticket of $(head -1 "$lk.q/$head" 2>/dev/null || echo ?) while the bisect runs (verdict=land_prio_loan_out)"
+    case "$head" in
+      000*) _land_log "merge queue: bisecting off the lease, so this machine's lock is lent to the --priority ticket of $(head -1 "$lk.q/$head" 2>/dev/null || echo ?) while the bisect runs (verdict=land_prio_loan_out)" ;;
+      *) _land_log "merge queue: bisecting off the lease, so this machine's lock is lent to $(head -1 "$lk.q/$head" 2>/dev/null || echo ?), queued outside the batch, while the bisect runs (verdict=land_bisect_loan_out)" ;;
+    esac
   else
-    case "$head" in 000*) return 0 ;; esac
+    [ -z "$head" ] || return 0
     _land_prio_loan_back "$lk" || true
   fi
 }
@@ -13021,8 +13213,9 @@ _land_prio_loan_end() { # <lock>: stop lending; wait for a lent lock to come bac
   # `wait` on the killed helper returns 143; under errexit that ended the
   # holder itself right after every off-lease bisect (found 12-04 18:1xZ).
   kill "$_LAND_LOAN_PID" 2>/dev/null || true; wait "$_LAND_LOAN_PID" 2>/dev/null || true; _LAND_LOAN_PID=""
+  echo "$$" > "$lk.loan-back" 2>/dev/null || true
   until _land_prio_loan_back "$lk"; do sleep "${AMUX_LAND_PRIO_LOAN_POLL_S:-5}"; done
-  rm -f -- "$lk.loan"
+  rm -f -- "$lk.loan" "$lk.loan-back"
 }
 _land_mq_keep() { # <batch id>
   echo "$1" >> "$lock.mq-kept"
@@ -14877,18 +15070,7 @@ p.communicate(msg.encode())
   # _land_skip_slot take|drop: one of AMUX_LAND_SKIP_RECHECK_SLOTS slots beside
   # the queue, a symlink naming this waiter's pid, made in one step; a gone
   # waiter's slot is taken back. take: rc 1 while live waiters hold every slot.
-  # A slot names its waiter as <pid>@<process start time>. It is held only
-  # while that pid is alive with that start time, so a waiter killed without
-  # its EXIT trap (SIGKILL) never holds a slot through a reused pid (land
-  # review F2, 12-06); a bare <pid> (older amux) is held while the pid lives.
-  _land_pstart() { ps -o lstart= -p "$1" 2>/dev/null | tr -dc '0-9A-Za-z'; }
-  _land_slot_live() { # <slot target>: 0 while the waiter it names runs
-    local _pid="${1%%@*}" _st=""
-    case "$1" in *@*) _st="${1#*@}" ;; esac
-    case "$_pid" in ''|*[!0-9]*) return 1 ;; esac
-    kill -0 "$_pid" 2>/dev/null || return 1
-    [ -z "$_st" ] || [ "$(_land_pstart "$_pid")" = "$_st" ]
-  }
+  # Slots name their holder as <pid>@<start>: _land_slot_live (top level).
   _land_skip_slot() {
     local _i=1 _p _f _n="${AMUX_LAND_SKIP_RECHECK_SLOTS:-1}" _me
     case "$_n" in ''|*[!0-9]*|0) _n=1 ;; esac
@@ -15009,10 +15191,10 @@ p.communicate(msg.encode())
   fi
   # Expanded NOW: these are locals, gone by the time an EXIT trap runs, and a
   # `${x:?}` guard on an unset name fails the exit status (rc 1 on success).
-  # shellcheck disable=SC2064  # expanded now on purpose, see the comment above
+  # shellcheck disable=SC2064,SC2154  # expanded now on purpose, see the comment above; _sf is the trap's own loop variable
   # A waiter killed during a skip-recheck gives its slot back here: left
   # behind, a reused pid would keep it held for good (land review F2, 12-06).
-  trap "_LAND_EXIT_RC=\$?; _land_waiter_exit_note \$_LAND_EXIT_RC \"\$BASH_COMMAND\" \"\$(sed -n 2p '${q:?}/${tname:?}' 2>/dev/null)\" '$remote/$branch' || true; rm -f -- '${q:?}/${tname:?}' '${rdir:?}/${tname:?}'; for _sf in '${q:?}'/.skip-recheck-*; do [ -L \"\$_sf\" ] || continue; case \"\$(readlink \"\$_sf\")\" in $$|$$@*) rm -f -- \"\$_sf\" ;; esac; done; true" EXIT
+  trap "_LAND_EXIT_RC=\$?; _land_waiter_exit_note \$_LAND_EXIT_RC \"\$BASH_COMMAND\" \"\$(sed -n 2p '${q:?}/${tname:?}' 2>/dev/null)\" '$remote/$branch' '${log:-}' '${me:-}' '${key:-}' || true; rm -f -- '${q:?}/${tname:?}' '${rdir:?}/${tname:?}'; for _sf in '${q:?}'/.skip-recheck-*; do [ -L \"\$_sf\" ] || continue; case \"\$(readlink \"\$_sf\")\" in $$|$$@*) rm -f -- \"\$_sf\" ;; esac; done; true" EXIT
   # INT/TERM must END the process, then EXIT cleans up. A trap that only ran
   # the cleanup let a cancelled waiter live on, and its HEAD refresh rewrote
   # the ticket: gs12-mvs's 13730 survived `--cancel` and took main at 14:46:01Z
@@ -15464,6 +15646,7 @@ p.communicate(msg.encode())
       # 2026-10-02 14:35Z).
       case "$tk" in 000*) [ -n "$(sed -n 6p "$q/$tk" 2>/dev/null || true)" ] && continue ;; esac
       case "$batch_skip" in *" $tk "*) continue ;; esac
+      _land_inbatch_other "$q" "$tk" && { _sk "$tk" "it is in the batch a lending holder is bisecting verdict=land_batch_skip_lender_batch"; continue; }
       kill -0 "${tk##*-}" 2>/dev/null || { _sk "$tk" "its waiter is gone"; continue; }
       who=""; wsha=""; wcommon=""; wbatch=""
       { read -r who; read -r wsha; read -r wcommon; read -r wbatch; } < "$q/$tk" 2>/dev/null || true
@@ -15535,7 +15718,13 @@ p.communicate(msg.encode())
     # 3109689's five commits landed in 9accd0304a ten minutes after it).
     # Rewritten on every build; a stale one names a holder that is gone.
     [ "${_LAND_STACK_DRY:-0}" = 1 ] && return 0
-    rm -f -- "$q"/.inbatch-* 2>/dev/null || true
+    # Only this holder's own markers and dead holders' go: a land on a lent
+    # lock keeps the lender's, which say what its bisect carries.
+    local _mf
+    for _mf in "$q"/.inbatch-*; do
+      [ -f "$_mf" ] || continue
+      _land_inbatch_other "$q" "${_mf##*/.inbatch-}" || rm -f -- "$_mf"
+    done
     if [ -n "$stack_in" ]; then
       _land_log "stack built in $(( $(date +%s) - _st0 ))s ($(printf '%s' "$stack_in" | grep -c .) waiter(s))"
       local _ib _ibw

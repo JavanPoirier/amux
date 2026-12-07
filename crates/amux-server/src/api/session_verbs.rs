@@ -17068,6 +17068,12 @@ pub(crate) async fn start_session(
     if !f.exists() {
         return (false, format!("session '{name}' not found"));
     }
+    if parse_env(name).get("CC_ARCHIVED").is_some_and(|v| v == "1") {
+        tracing::info!(session = name, caller, measured = true, n_considered = 1,
+            verdict = "archived_start_refused",
+            "start refused: session is archived; wake it first");
+        return (false, "session is archived; wake it first".into());
+    }
     // ACW-6: the worker type's adapter starts it, or hands back to the
     // terminal pipeline below (coding).
     let adapter = crate::api::worker_exec::adapter_for_session(name);
@@ -20057,6 +20063,9 @@ mod intent_helper_archive_tests {
     }
 }
 
+/// CC_ARCHIVED is set BEFORE the stop so the tmux watchdog (which checks the
+/// flag before restarting a dead worker) cannot race and re-create the session
+/// during the window between stop and kill.
 async fn archive_session(state: &AppState, name: &str) -> (bool, String) {
     let f = env_path(name);
     if !f.exists() {
@@ -20085,7 +20094,23 @@ async fn archive_session(state: &AppState, name: &str) -> (bool, String) {
             return (false, format!("session '{name}' not found"));
         }
     }
+    // Set CC_ARCHIVED=1 FIRST, before stopping or killing anything. The tmux
+    // watchdog (scripts/tmux-watchdog.sh) runs on a 30s interval and restarts
+    // any non-archived worker whose Claude process has exited. Without this
+    // early write, stop_session kills the Claude process, the watchdog fires
+    // before kill_tmux_session runs, sees no CC_ARCHIVED flag, and restarts
+    // the worker into a fresh tmux session that the subsequent kill misses.
+    // Confirmed live on page-mtp: watchdog restart at 19:11:49, archive env
+    // write at 19:12:00, 11s gap.
     let cfg = parse_env(name);
+    {
+        let mut early = parse_env(name);
+        early.set("CC_ARCHIVED", "1");
+        if early.write(&f).is_err() {
+            return (false, "could not write session env".into());
+        }
+        crate::api::sessions_legacy::invalidate_sessions_cache();
+    }
     if is_running(name).await {
         let raw = if backend_of_cfg(&cfg) == "herdr" {
             herdr_capture(name, 50000).await
@@ -20111,11 +20136,6 @@ async fn archive_session(state: &AppState, name: &str) -> (bool, String) {
         let _ = stop_session(state, name).await;
     }
     kill_tmux_session(name).await;
-    let mut cfg = parse_env(name);
-    cfg.set("CC_ARCHIVED", "1");
-    if cfg.write(&f).is_err() {
-        return (false, "could not write session env".into());
-    }
     sync_worker_row_archived(state, name, true).await;
     archive_session_issues(state, name, 1).await;
     let paused = pause_retired_worker_schedules(state, name, "archived").await;
@@ -22902,6 +22922,36 @@ pub(crate) fn owner_ui_proof(state: &AppState, headers: &HeaderMap) -> bool {
         .get("x-amux-ui-token")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v == ui_token(state))
+}
+
+/// Memory and instructions are composed into a worker's context, and a
+/// change to them is announced to the running worker as its owner's. So who
+/// may write them follows the scope layers' rule (`scope::scope_write_allowed`):
+/// the owner (proven as `is_owner_request` proves it, admin-group workers
+/// included), or a worker writing its own. A worker rewriting a peer's, the
+/// global layer every worker reads, or a write that names nobody and proves
+/// nothing, is refused and logged. Returns the refusal, or None when the write
+/// may go ahead.
+pub(crate) fn context_write_refused(headers: &HeaderMap, level: &str, name: &str, what: &str) -> Option<Response> {
+    if super::standing_approvals::is_owner_request(headers) {
+        return None;
+    }
+    let origin = hdr_worker(headers);
+    let (ok, why) = if origin.is_empty() {
+        (false, format!("changing {what} needs the owner's proof; this request carried neither a worker name nor that proof"))
+    } else {
+        super::scope::scope_write_allowed(level, name, &origin)
+    };
+    if ok {
+        return None;
+    }
+    tracing::warn!(origin = %origin, level, target = %name, what, measured = true, n_considered = 1,
+        verdict = "context_write_refused",
+        "a worker tried to rewrite memory or instructions that are not its own");
+    Some(jresp(
+        StatusCode::FORBIDDEN,
+        json!({"error": why, "code": "context_write_owner_only", "what": what}),
+    ))
 }
 
 /// Origin header, py:15208 _hdr_worker precedence (X-Amux-Worker first,
@@ -29857,7 +29907,12 @@ async fn post_dispatch(
             None => j200(json!({"ok": false, "message": "nothing to backup"})),
         },
         "send" => send_post_detached(state, name, headers, body).await,
-        "instructions" => instructions_post_verb(state, name, body).await,
+        "instructions" => {
+            if let Some(r) = context_write_refused(headers, "worker", name, "instructions") {
+                return r;
+            }
+            instructions_post_verb(state, name, body).await
+        }
         "keys" => keys_verb(name, body).await,
         "resize" => resize_verb(name, body).await,
         // "agent-nav" DELETED (ARE-7): it drove Claude Code's subagents panel
@@ -29866,6 +29921,9 @@ async fn post_dispatch(
         // end-to-end and reached nobody. The durable replacement is
         // GET .../subagents (AMUX-2635). Resurrection: git log -S agent_nav.
         "memory" => {
+            if let Some(r) = context_write_refused(headers, "worker", name, "memory (worker scope)") {
+                return r;
+            }
             let resp = memory_post_verb(name, body);
             // The OWNER changing a worker's memory reaches the running worker
             // now; a worker writing its own memory needs no notice of it.
@@ -51747,6 +51805,44 @@ mod steer_boundary_tests {
     /// RR-0052: the shipped report handler is the lease heartbeat. Driven through
     /// `report_post` (not the store helper) because the bug this closes was a
     /// reaper whose liveness signal nothing on the real path ever produced.
+    #[tokio::test]
+    async fn only_the_owner_or_the_worker_itself_rewrites_its_memory_and_instructions() {
+        let (state, _d) = tstate();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        std::fs::write(home.path().join("sessions/ctxw-target.env"), "CC_DIR=\"\"\n").unwrap();
+        let stamped = |who: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-amux-session", who.parse().unwrap());
+            h
+        };
+        let refused = |r: &Response| r.status() == StatusCode::FORBIDDEN;
+        let mem = json!({"append": "note"});
+        let instr = json!({"instructions": "do the thing"});
+        // A peer may not rewrite another worker's memory or instructions.
+        assert!(refused(&post_dispatch(&state, "ctxw-target", "memory", &stamped("ctxw-peer"), &mem).await));
+        assert!(refused(&post_dispatch(&state, "ctxw-target", "instructions", &stamped("ctxw-peer"), &instr).await));
+        // Nor the global layer every worker is composed from.
+        assert!(context_write_refused(&stamped("ctxw-peer"), "global", "", "memory (global scope)").is_some());
+        // The worker itself and the owner (no worker header) still may.
+        assert!(!refused(&post_dispatch(&state, "ctxw-target", "memory", &stamped("ctxw-target"), &mem).await));
+        assert!(!refused(&post_dispatch(&state, "ctxw-target", "memory", &HeaderMap::new(), &mem).await));
+        assert!(context_write_refused(&HeaderMap::new(), "global", "", "memory (global scope)").is_none());
+        // The refused writes left nothing behind: only the two allowed appends.
+        let saved = std::fs::read_to_string(home.path().join("memory/ctxw-target.md")).unwrap();
+        assert_eq!(saved.matches("note").count(), 2, "{saved}");
+        // Where the owner has a credential, leaving the worker name off does not
+        // make a write the owner's: it needs the owner's proof.
+        use crate::api::human_proof::{test_override, Mode, OWNER_PROOF_HEADER};
+        let _o = test_override::set(Mode::Report, true);
+        assert!(context_write_refused(&HeaderMap::new(), "global", "", "memory (global scope)").is_some());
+        let mut owner = HeaderMap::new();
+        owner.insert(OWNER_PROOF_HEADER, axum::http::HeaderValue::from_static("1"));
+        assert!(context_write_refused(&owner, "global", "", "memory (global scope)").is_none());
+        test_override::clear();
+    }
+
     #[tokio::test]
     async fn a_renamed_worker_may_report_under_its_old_name_and_no_one_else_may() {
         let (state, _d) = tstate();
