@@ -488,7 +488,12 @@ LSOF_BIN=${AMUX_CLEANUP_LSOF_BIN:-$(command -v lsof 2>/dev/null || echo /usr/sbi
 # entries and its depth-2 find took 45-60s, so the scan deadline ran out inside
 # it and 15 of 23 ticks never reached the three real worktree roots after it
 # ("found 0 under 1 root(s), scan complete=no").
-WORKTREE_ROOTS=${AMUX_CLEANUP_WORKTREE_ROOTS:-$HOME/Dev/amux-worktrees@1:$HOME/.amux/worktrees@1:$HOME/.ao/data/worktrees@1:${USER_TMP%/}@2}
+# ~/.amux/tmp at depth 3 (<lane>/<checkout>/.git), before the user temp dir
+# (disk RCA 20261206-224133): each lane lands from a detached checkout in its
+# own scratch, ~3.3 GB of mixpeek apiece, and none removes it. 110 GB of them
+# were written in 8.5 h (12.2 GB/h burn), while the lane-tmp arm waits 12-24 h
+# of idleness and reached under 1% of that tree per tick.
+WORKTREE_ROOTS=${AMUX_CLEANUP_WORKTREE_ROOTS:-$HOME/Dev/amux-worktrees@1:$HOME/.amux/worktrees@1:$HOME/.ao/data/worktrees@1:$HOME/.amux/tmp@3:${USER_TMP%/}@2}
 # Short idle floor on purpose: the tick runs every 30 minutes and this class
 # accumulates on a 10-90 minute cadence, so a 24h floor (right for a cargo
 # target, rebuilt in minutes) would let dozens pile up before the first one
@@ -500,8 +505,14 @@ WORKTREE_ROOTS=${AMUX_CLEANUP_WORKTREE_ROOTS:-$HOME/Dev/amux-worktrees@1:$HOME/.
 WORKTREE_IDLE_H=${AMUX_CLEANUP_WORKTREE_IDLE_H:-2}
 WORKTREE_SCAN_S=${AMUX_CLEANUP_WORKTREE_SCAN_S:-60}
 WORKTREE_WALK_S=${AMUX_CLEANUP_WORKTREE_WALK_S:-30}
+# Repositories whose git worktree registry (.git/worktrees/*/gitdir) names
+# candidates before the find walk runs (glob, colon-separated).
+WORKTREE_REPOS=${AMUX_CLEANUP_WORKTREE_REPOS:-$HOME/Dev/*}
 WORKTREE_BUDGET_S=${AMUX_CLEANUP_WORKTREE_BUDGET_S:-120}
 WORKTREE_DEPTH=${AMUX_CLEANUP_WORKTREE_DEPTH:-2}
+# `git cherry` bound for the landed-by-patch check below; past it the worktree
+# is kept and counted unmeasured.
+WORKTREE_CHERRY_S=${AMUX_CLEANUP_WORKTREE_CHERRY_S:-20}
 # Assessment (DESKT-57). A disk is constrained under DISK_FLOOR_GB, or when the
 # burn since the previous tick would fill it within HOURS_TO_FULL. Memory is
 # constrained when the kernel still reports pressure after the purge arm ran,
@@ -573,7 +584,7 @@ TICK_SKIPPED=""
 # (Mac self RCA 20261108-050521), once taking worktrees with it. Its weight is
 # what it took on those ticks (3-23s). When fseventsd is quiet the census does
 # not run and its share goes back to whatever runs after.
-TICK_ARM_PLAN=${AMUX_CLEANUP_TICK_ARM_PLAN:-"cargo_targets:75 superseded_artifacts:75 claude_tmp:100 lane_tmp:30 worktrees:20 fseventsd_churn_census:20"}
+TICK_ARM_PLAN=${AMUX_CLEANUP_TICK_ARM_PLAN:-"cargo_targets:75 superseded_artifacts:75 claude_tmp:100 lane_tmp:30 worktrees:50 fseventsd_churn_census:20"}
 TICK_ARM_SHARE=0     # the running arm's cap, for an arm that sizes its own phases
 
 # Claude Code session temp dirs (DESKT-77). Claude Code gives every session
@@ -2124,7 +2135,7 @@ system_health() { # <dry:0|1>
 # active target costs almost nothing and only a truly idle one is walked in full.
 dir_idle() { # <dir> <hours> <walk_budget_s>
   local d=$1 mins=$(( $2 * 60 )) budget=$3 out rc=0
-  out=$(perl -e 'alarm shift; exec @ARGV' "$budget" find "$d" -type f -mmin "-$mins" -print -quit 2>/dev/null) || rc=$?
+  out=$(perl -e 'alarm shift; exec @ARGV' "$budget" find "$d" ${WORKTREE_WALK_DEPTH:+-maxdepth "$WORKTREE_WALK_DEPTH"} -type f -mmin "-$mins" -print -quit 2>/dev/null) || rc=$?
   if [ "$rc" = 142 ]; then return 2; fi
   [ -z "$out" ]
 }
@@ -2381,9 +2392,39 @@ find_detached_worktrees() { # <colon-roots> <maxdepth> <budget_s>
   local roots=$1 depth=$2 budget=$3 deadline left rc tag d r rdepth
   local -a rootarr
   WORKTREE_SCAN_COMPLETE=yes
+  WORKTREES_FROM_REGISTRY=0
   WORKTREE_ROOTS_SCANNED=0
   deadline=$(( $(date +%s) + budget ))
   IFS=':' read -r -a rootarr <<< "$roots"
+  # GIT'S OWN REGISTRY FIRST (desktop disk RCA 20261207-143710). Every `git
+  # worktree add` records the checkout in <repo>/.git/worktrees/<name>/gitdir,
+  # so reading those costs nothing, where the find walk below took 17 s of the
+  # arm's 59 s share at load 70 and left time to judge one checkout a tick
+  # while lanes made ten an hour. A registered checkout under one of the roots
+  # is a candidate; the walk still runs for what no registry names.
+  local rg rp rr g pat
+  local -a repoarr
+  IFS=':' read -r -a repoarr <<< "${WORKTREE_REPOS:-}"
+  for pat in ${repoarr[@]+"${repoarr[@]}"}; do
+    for g in $pat/.git/worktrees/*/gitdir; do
+      [ -f "$g" ] || continue
+      rp=$(head -1 "$g" 2>/dev/null); rp=${rp%/.git}
+      [ -n "$rp" ] && [ -f "$rp/.git" ] || continue
+      rp=$(cd "$rp" 2>/dev/null && pwd -P) || continue
+      for rr in ${rootarr[@]+"${rootarr[@]}"}; do
+        rr=${rr%@*}; rr=${rr%/}
+        [ -n "$rr" ] || continue
+        # Both sides resolved: macOS spells one directory /var and /private/var.
+        rr=$(cd "$rr" 2>/dev/null && pwd -P) || continue
+        case "/$rr/" in */claude-[0-9]*/*) continue ;; esac
+        case "/$rp/" in */claude-[0-9]*/*) continue ;; esac
+        case "$rp" in "$rr"/*) printf '%s\n' "$rp"; WORKTREES_FROM_REGISTRY=$((WORKTREES_FROM_REGISTRY+1)); break ;; esac
+      done
+    done
+  done
+  # With the registry answering, the walk gets a quarter of the scan budget,
+  # so the share goes to judging.
+  [ "$WORKTREES_FROM_REGISTRY" -gt 0 ] && deadline=$(( $(date +%s) + budget / 4 ))
   for r in ${rootarr[@]+"${rootarr[@]}"}; do
     rdepth=$depth
     case "$r" in *@[0-9]*) rdepth=${r##*@}; r=${r%@*} ;; esac
@@ -2426,29 +2467,67 @@ find_detached_worktrees() { # <colon-roots> <maxdepth> <budget_s>
 #     default branch. No unique commit is ever at risk: removing a worktree
 #     never deletes the branch or the commit, only the checked-out copy, but
 #     this still refuses to guess about a commit that exists NOWHERE else.
+#     A commit that LANDED under another sha counts too: `amux land` replays a
+#     checkout's commits onto origin/main, so the checkout's own HEAD is on no
+#     remote while every patch in it is (52 of 60 "unmerged" lane checkouts in
+#     disk RCA 20261206-224133). It is merged when `git cherry <remote HEAD>`
+#     lists its commits and marks every one `-` (an equivalent patch upstream);
+#     any `+`, no remote default branch, or a cherry past WORKTREE_CHERRY_S
+#     keeps it.
 #  4. idle >= WORKTREE_IDLE_H (dir_idle, the same helper and the same
 #     "unknown means keep" contract the cargo-target arm already relies on).
 #  5. no open file handle (same lsof snapshot convention).
+# Checked cheapest first (registration, merged, idle, then the full status
+# walk). Order: never-judged checkouts first, then the least recently judged
+# (STATE_DIR/worktree-judged.tsv), oldest first within each (their .git file's
+# mtime is when `git worktree add` made them). Oldest-first alone re-judged the
+# same kept checkouts every tick: the first live tick after 4ba7a2dc3 judged 12
+# of 35, kept all 12 (a unique commit, dirty, active, open) and never reached
+# the other 23 (over budget 23), and the next tick would have done the same.
 # Removal is `git worktree remove`, never `rm -rf`: git itself re-checks
 # cleanliness at removal time and refuses on anything this scan raced past.
+# One mtime in epoch seconds, or 9999999999 when unreadable. GNU first, and a
+# value is used only when it is a number: GNU `stat -f` is --file-system and
+# prints several lines before it fails, which split each worktree candidate
+# into six lines on CI's Linux runner (found 24 of 4, runs 47771104166 and
+# 47765509968).
+wt_mtime() { # <path>
+  local t
+  t=$(stat -c %Y "$1" 2>/dev/null) || t=""
+  case "$t" in ''|*[!0-9]*) t=$(stat -f %m "$1" 2>/dev/null) || t="" ;; esac
+  case "$t" in ''|*[!0-9]*) t=9999999999 ;; esac
+  printf '%s' "$t"
+}
+
 reap_idle_worktrees() { # <roots> <idle_hours> <dry:0|1>
   local roots=$1 idle_h=$2 dry=${3:-0}
   local cands eligible lsofsnap t0 d rc n_notreal=0 n_dirty=0 n_unmerged=0 n_active=0 n_open=0 n_unk=0 n_over=0 n_fail=0 handles=measured
-  local gitdir toplevel head remote_hit real_d wt_line wt_path real_wt found_self
+  local gitdir toplevel head remote_hit real_d wt_line wt_path real_wt found_self up cherry crc n_landed=0 how
+  local judged_db="${STATE_DIR:-${TMPDIR:-/tmp}}/worktree-judged.tsv" judged_now
   WORKTREES_FOUND=0; WORKTREES_ELIGIBLE=0; WORKTREES_REAPED=0
   t0=$(date +%s)
   cands=$(mktemp "${TMPDIR:-/tmp}/wt-cands.XXXXXX"); eligible=$(mktemp "${TMPDIR:-/tmp}/wt-elig.XXXXXX"); lsofsnap=$(mktemp "${TMPDIR:-/tmp}/wt-lsof.XXXXXX")
   find_detached_worktrees "$roots" "$WORKTREE_DEPTH" "$WORKTREE_SCAN_S" > "$cands"
   sort -u "$cands" -o "$cands"
+  judged_now=$(mktemp "${TMPDIR:-/tmp}/wt-judged.XXXXXX")
+  # Least recently judged first (never judged reads 0), then oldest. GNU stat
+  # first: GNU `stat -f` means --file-system and prints several lines before it
+  # fails, which split each candidate into six on CI's Linux runner (found 24
+  # of 4). A candidate stat cannot read sorts last within its group.
+  while IFS= read -r d; do
+    printf '%s\t%s\t%s\n' "$(awk -F'\t' -v p="$d" '$2==p { print $1; f=1; exit } END { if (!f) print 0 }' "$judged_db" 2>/dev/null || echo 0)" \
+      "$(wt_mtime "$d/.git")" "$d"
+  done < "$cands" | sort -t$'\t' -k1,1n -k2,2n | cut -f3- > "$cands.o" && mv -f "$cands.o" "$cands"
   WORKTREES_FOUND=$(grep -c . "$cands" || true)
   if $LSOF_CMD > "$lsofsnap" 2>/dev/null && [ -s "$lsofsnap" ]; then :; else handles=UNMEASURED; fi
   if [ "$handles" = UNMEASURED ]; then
     echo "mac-cleanup: scratch worktrees: found ${WORKTREES_FOUND} under ${WORKTREE_ROOTS_SCANNED} root(s), scan complete=${WORKTREE_SCAN_COMPLETE}, open handles UNMEASURED (lsof produced nothing): reaped 0, nothing is deleted without it"
-    rm -f -- "${cands:?}" "${eligible:?}" "${lsofsnap:?}"; return 0
+    rm -f -- "${cands:?}" "${eligible:?}" "${lsofsnap:?}" "${judged_now:-}"; return 0
   fi
   while IFS= read -r d; do
     [ -d "$d" ] || continue
     if [ $(( $(date +%s) - t0 )) -ge "$WORKTREE_BUDGET_S" ]; then n_over=$((n_over+1)); continue; fi
+    printf '%s\t%s\n' "$(date +%s)" "$d" >> "$judged_now"
     gitdir=$(sed -n 's/^gitdir: //p' "$d/.git" 2>/dev/null)
     [ -n "$gitdir" ] && [ -d "$gitdir" ] || { n_notreal=$((n_notreal+1)); continue; }
     # The worktree's own admin dir names the real repo toplevel two levels up
@@ -2472,35 +2551,66 @@ reap_idle_worktrees() { # <roots> <idle_hours> <dry:0|1>
       if [ "$real_wt" = "$real_d" ]; then found_self=yes; break; fi
     done < <(git -C "$toplevel" worktree list --porcelain 2>/dev/null)
     [ "$found_self" = yes ] || { n_notreal=$((n_notreal+1)); continue; }
-    if [ -n "$(git -C "$d" status --porcelain --untracked-files=all 2>/dev/null)" ]; then n_dirty=$((n_dirty+1)); continue; fi
     head=$(git -C "$d" rev-parse HEAD 2>/dev/null)
     [ -n "$head" ] || { n_dirty=$((n_dirty+1)); continue; }
+    how=merged
     remote_hit=$(git -C "$toplevel" for-each-ref refs/remotes --contains "$head" 2>/dev/null)
-    [ -n "$remote_hit" ] || { n_unmerged=$((n_unmerged+1)); continue; }
-    rc=0; dir_idle "$d" "$idle_h" "$WORKTREE_WALK_S" || rc=$?
+    if [ -z "$remote_hit" ]; then
+      up=$(git -C "$toplevel" symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null) || up=""
+      [ -n "$up" ] || { git -C "$toplevel" show-ref -q --verify refs/remotes/origin/main 2>/dev/null && up=refs/remotes/origin/main; }
+      [ -n "$up" ] || { n_unmerged=$((n_unmerged+1)); continue; }
+      crc=0; cherry=$(perl -e 'alarm shift; exec @ARGV' "$WORKTREE_CHERRY_S" git -C "$d" cherry "$up" "$head" 2>/dev/null) || crc=$?
+      if [ "$crc" != 0 ]; then n_unk=$((n_unk+1)); continue; fi
+      if [ -z "$cherry" ] || printf '%s\n' "$cherry" | grep -q '^+'; then n_unmerged=$((n_unmerged+1)); continue; fi
+      how="landed under new shas"
+    fi
+    # Idle from the checkout's git admin files (HEAD and its reflog: every
+    # commit, checkout, reset or rebase writes one; not the index, which any
+    # status refresh rewrites, this arm's own included) and a walk three
+    # levels deep, where build output lands. The full walk took 15 s on an
+    # 80,906-file mixpeek checkout at load 70; edits deeper down show up as
+    # dirty in the status check below, so the deep walk bought nothing.
+    rc=0
+    if [ -n "$(find "$gitdir/HEAD" "$gitdir/logs/HEAD" -mmin "-$(( idle_h * 60 ))" -print 2>/dev/null | head -1)" ]; then rc=1
+    else WORKTREE_WALK_DEPTH=3 dir_idle "$d" "$idle_h" "$WORKTREE_WALK_S" || rc=$?; fi
     if [ "$rc" = 1 ]; then n_active=$((n_active+1)); continue; fi
     if [ "$rc" = 2 ]; then n_unk=$((n_unk+1)); continue; fi
+    # normal, not all: an untracked directory is listed once either way, and
+    # all walks into each one to name every file (10 s here at load 70).
+    if [ -n "$(git -C "$d" status --porcelain --untracked-files=normal 2>/dev/null)" ]; then n_dirty=$((n_dirty+1)); continue; fi
     if has_open_handle "$d" "$lsofsnap"; then n_open=$((n_open+1)); continue; fi
-    printf '%s\t%s\n' "$toplevel" "$d" >> "$eligible"
+    printf '%s\t%s\t%s\n' "$toplevel" "$d" "$how" >> "$eligible"
+    [ "$how" = merged ] || n_landed=$((n_landed+1))
     WORKTREES_ELIGIBLE=$((WORKTREES_ELIGIBLE+1))
   done < "$cands"
-  while IFS=$'\t' read -r toplevel d; do
+  while IFS=$'\t' read -r toplevel d how; do
     if [ $(( $(date +%s) - t0 )) -ge "$WORKTREE_BUDGET_S" ]; then n_over=$((n_over+1)); continue; fi
     if [ "$dry" = 1 ]; then
-      echo "mac-cleanup:   would reap worktree $d (idle >= ${idle_h}h, merged, clean, dry run)"
+      echo "mac-cleanup:   would reap worktree $d (idle >= ${idle_h}h, ${how}, clean, dry run)"
       continue
     fi
     $LSOF_CMD > "$lsofsnap" 2>/dev/null || true
     if [ ! -s "$lsofsnap" ] || has_open_handle "$d" "$lsofsnap"; then n_open=$((n_open+1)); continue; fi
     if git -C "$toplevel" worktree remove "$d" >/dev/null 2>&1; then
       WORKTREES_REAPED=$((WORKTREES_REAPED+1))
-      echo "mac-cleanup:   reaped worktree $d (idle >= ${idle_h}h, merged, clean)"
+      echo "mac-cleanup:   reaped worktree $d (idle >= ${idle_h}h, ${how}, clean)$([ "$how" = merged ] || echo ' (verdict=worktree_landed_reaped)')"
     else
       n_fail=$((n_fail+1)); echo "mac-cleanup:   FAILED to remove worktree $d (git worktree remove refused -- left in place)"
     fi
   done < "$eligible"
-  echo "mac-cleanup: scratch worktrees: found ${WORKTREES_FOUND} under ${WORKTREE_ROOTS_SCANNED} root(s), scan complete=${WORKTREE_SCAN_COMPLETE}, eligible ${WORKTREES_ELIGIBLE}, reaped ${WORKTREES_REAPED}, kept: not-a-real-worktree ${n_notreal}, dirty ${n_dirty}, unmerged ${n_unmerged}, active ${n_active}, open ${n_open}, unmeasured ${n_unk}, over budget ${n_over}, failed ${n_fail}"
-  rm -f -- "${cands:?}" "${eligible:?}" "${lsofsnap:?}"
+  echo "mac-cleanup: scratch worktrees: found ${WORKTREES_FOUND} under ${WORKTREE_ROOTS_SCANNED} root(s), scan complete=${WORKTREE_SCAN_COMPLETE} (${WORKTREES_FROM_REGISTRY:-0} from git's worktree registry), eligible ${WORKTREES_ELIGIBLE}, reaped ${WORKTREES_REAPED}, kept: not-a-real-worktree ${n_notreal}, dirty ${n_dirty}, unmerged ${n_unmerged}, active ${n_active}, open ${n_open}, unmeasured ${n_unk}, over budget ${n_over}, failed ${n_fail}; eligible because their commits landed under new shas ${n_landed}$([ "$n_over" -gt 0 ] && echo "; the ${n_over} not judged go first next tick (verdict=worktree_judged_rotated)")"
+  # The ledger keeps this pass's judgements and the earlier ones of candidates
+  # still present; a removed or vanished checkout drops out. getline in BEGIN,
+  # never NR==FNR: an empty first file would make that hold for every line.
+  if mkdir -p "$(dirname "$judged_db")" 2>/dev/null; then
+    { cat "$judged_now"
+      [ ! -f "$judged_db" ] || awk -F'\t' -v nf="$judged_now" -v cf="$cands" '
+        BEGIN { while ((getline l < nf) > 0) { split(l, a, "\t"); now[a[2]]=1 }
+                while ((getline l < cf) > 0) cur[l]=1 }
+        !($2 in now) && ($2 in cur)' "$judged_db"
+    } > "$judged_db.tmp.$$" && mv -f "$judged_db.tmp.$$" "$judged_db"
+  fi
+  rm -f -- "${cands:?}" "${eligible:?}" "${lsofsnap:?}" "${judged_now:?}"
 }
 
 # ── Claude Code session temp dirs (DESKT-77) ────────────────────────────────
@@ -3269,6 +3379,21 @@ reap_lane_tmp() { # <dry:0|1>
     echo "mac-cleanup: lane tmp: WARN in-use directories UNMEASURED ($lsof_bin gave nothing), reaped nothing this tick (verdict=lane_tmp_cwd_unmeasured)"
     return 0
   fi
+  # Reading changes no mtime and APFS does not update atime on a read, so a
+  # directory only read looks idle (mxp-decomp, 2026-12-05: matrix-data was held
+  # at 23:17 while agent trials read it, and a venv was deleted between two runs
+  # that used it). An entry a running process has any file open in (lsof, every
+  # fd, the executable included) or names on its command line (ps) is in use.
+  # An lsof that ran out of time or gave nothing reaps nothing, as above.
+  local refs="" rrc=0 lsall root_c; root_c=$( (cd "$root" && pwd -P) || printf '%s' "$root"); root_c=${root_c#/private}
+  lsall=$(perl -e 'alarm shift; exec @ARGV' "${LANE_TMP_REFS_S:-30}" "$lsof_bin" -nP -Fn 2>/dev/null) || rrc=$?
+  if [ "$rrc" = 142 ] || [ -z "$lsall" ]; then
+    echo "mac-cleanup: lane tmp: WARN open files UNMEASURED ($lsof_bin rc=$rrc), reaped nothing this tick (verdict=lane_tmp_open_files_unmeasured)"
+    return 0
+  fi
+  refs=$( { printf '%s\n' "$lsall" | sed -n 's/^n//p'; ps -axww -o args= 2>/dev/null | tr -s " \t=:,;'\"" '\n\n\n\n\n\n\n\n'; } \
+    | sed -e 's|^/private||' -e "s|^$root/|$root_c/|" | grep -F "$root_c/" | sort -u)
+  local n_open=0
   # Resumes where the last pass ran out of time or hit the cap, as reap_claude_tmp
   # does, so the same front entries cannot use up every tick's budget.
   local -a ents=(); local j nall start=0 stopped="" t0=$SECONDS rc out n_unk=0 n_unsized=0 n_over=0
@@ -3340,6 +3465,7 @@ reap_lane_tmp() { # <dry:0|1>
     fi
     ce=$( (cd "$e" 2>/dev/null && pwd -P) || printf '%s' "$e"); ce=${ce#/private}
     printf '%s\n' "$inuse" | awk -v p="$ce" '$0==p || index($0, p "/")==1 {f=1} END{exit !f}' && continue
+    if printf '%s\n' "$refs" | awk -v p="$ce" '$0==p || index($0, p "/")==1 {f=1} END{exit !f}'; then n_open=$((n_open+1)); continue; fi
     _lt_wl
     k=$(perl -e 'alarm shift; exec @ARGV' "$wl" du -sk "$e" 2>/dev/null | cut -f1)
     # An entry that could not be sized is kept: an unknown size read as 0 would
@@ -3418,7 +3544,7 @@ reap_lane_tmp() { # <dry:0|1>
   if [ "$dry" != 1 ] && [ -n "$cursor_file" ]; then
     if [ -n "$stopped" ]; then mkdir -p "$STATE_DIR" && printf '%s\n' "$stopped" > "$cursor_file"; else rm -f "$cursor_file"; fi
   fi
-  echo "mac-cleanup: lane tmp: $([ "$dry" = 1 ] && echo 'would remove' || echo removed) $n entr$([ "$n" = 1 ] && echo y || echo ies) idle over ${LANE_TMP_IDLE_MIN} min, $(awk -v k="$kb" 'BEGIN{printf "%.1fG", k/1048576}') ($root); kept $n_named named by an enabled schedule, $n_small small file(s) under ${small_kb}K, $n_small_dir small dir(s) (<= ${keep_dir_files} files, under ${keep_dir_kb}K in all), $n_marked marked .amux-keep, $n_unsaved git checkout(s) with unsaved work$([ "$n_held" -gt 0 ] && echo "; $n_held of them held in $held_root for ${hold_h} h")$([ "$n_purged" -gt 0 ] && echo "; deleted $n_purged held past ${hold_h} h")$([ "$n_notice" -gt 0 ] && echo "; gave notice for $n_notice large entr(ies)")$([ "$n_notice_wait" -gt 0 ] && echo "; $n_notice_wait large entr(ies) inside their ${notice_min} min notice")$([ "$capped" = 1 ] && echo "; capped at $LANE_TMP_MAX this tick, the rest next tick")$([ "$n_unk" -gt 0 ] && echo "; kept $n_unk whose idle walk ran past ${walk}s (idleness unknown)")$([ "$n_unsized" -gt 0 ] && echo "; kept $n_unsized idle whose size could not be read (verdict=lane_tmp_size_unmeasured)")$([ "$n_over" -gt 0 ] && echo "; $n_over not reached inside the ${budget}s budget")$([ -n "$stopped" ] && [ "$dry" != 1 ] && echo ", the next tick starts at ${stopped#"$root"/}")"
+  echo "mac-cleanup: lane tmp: $([ "$dry" = 1 ] && echo 'would remove' || echo removed) $n entr$([ "$n" = 1 ] && echo y || echo ies) idle over ${LANE_TMP_IDLE_MIN} min, $(awk -v k="$kb" 'BEGIN{printf "%.1fG", k/1048576}') ($root); kept $n_named named by an enabled schedule, $n_small small file(s) under ${small_kb}K, $n_small_dir small dir(s) (<= ${keep_dir_files} files, under ${keep_dir_kb}K in all), $n_marked marked .amux-keep, $n_unsaved git checkout(s) with unsaved work, $n_open open or named by a running process (verdict=lane_tmp_in_use_kept)$([ "$n_held" -gt 0 ] && echo "; $n_held of them held in $held_root for ${hold_h} h")$([ "$n_purged" -gt 0 ] && echo "; deleted $n_purged held past ${hold_h} h")$([ "$n_notice" -gt 0 ] && echo "; gave notice for $n_notice large entr(ies)")$([ "$n_notice_wait" -gt 0 ] && echo "; $n_notice_wait large entr(ies) inside their ${notice_min} min notice")$([ "$capped" = 1 ] && echo "; capped at $LANE_TMP_MAX this tick, the rest next tick")$([ "$n_unk" -gt 0 ] && echo "; kept $n_unk whose idle walk ran past ${walk}s (idleness unknown)")$([ "$n_unsized" -gt 0 ] && echo "; kept $n_unsized idle whose size could not be read (verdict=lane_tmp_size_unmeasured)")$([ "$n_over" -gt 0 ] && echo "; $n_over not reached inside the ${budget}s budget")$([ -n "$stopped" ] && [ "$dry" != 1 ] && echo ", the next tick starts at ${stopped#"$root"/}")"
 }
 
 reap_user_tmp() { # <dry:0|1>

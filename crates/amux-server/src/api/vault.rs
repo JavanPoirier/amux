@@ -692,7 +692,10 @@ pub(crate) fn payment_frame_host(url: &str, allowed: &[String]) -> Option<String
 }
 
 /// The card keys a payment frame may hold. Address and email stay on the page.
-const FRAME_KEYS: [&str; 7] = ["number", "exp", "exp_month", "exp_year", "cvc", "name", "zip"];
+// The billing address goes into a payment frame too: Stripe's hosted checkout
+// asks for it inside its card frame, and a click on Subscribe with it empty
+// was refused by the form (flagship run 29, AF-1617).
+const FRAME_KEYS: [&str; 11] = ["number", "exp", "exp_month", "exp_year", "cvc", "name", "zip", "address", "city", "state", "country"];
 
 fn keys_of(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect()
@@ -727,7 +730,7 @@ pub(crate) fn merge_frame_fills(top: &Value, frames: &[(String, Value)], skipped
     out["filled"] = json!(filled);
     out["mismatched"] = json!(mismatched);
     out["not_found"] = json!(not_found);
-    out["frames"] = json!(frames.iter().map(|(h, r)| json!({"host": h, "filled": r["filled"]})).collect::<Vec<_>>());
+    out["frames"] = json!(frames.iter().map(|(h, r)| json!({"host": h, "filled": r["filled"], "revealed": r["revealed"]})).collect::<Vec<_>>());
     out["frames_skipped"] = json!(skipped);
     out
 }
@@ -798,10 +801,78 @@ pub(crate) async fn fill_with_frames(
         frames.push((host, r));
     }
     let merged = merge_frame_fills(&top, &frames, &skipped);
+    // AF-1617: which frame had to choose its card payment method first.
+    let revealed: Vec<String> = std::iter::once(("page".to_string(), &top))
+        .chain(frames.iter().map(|(h, r)| (h.clone(), r)))
+        .filter_map(|(h, r)| r["revealed"].as_str().map(|x| format!("{h}:{x}")))
+        .collect();
     tracing::info!(attached = attached.len(), reached = frames.len(), skipped = ?skipped,
-        filled = %merged["filled"], measured = true, n_considered = attached.len(),
+        filled = %merged["filled"], revealed = ?revealed, measured = true, n_considered = attached.len(),
         verdict = "vault_fill_frames", "filled card fields inside payment iframes (values not logged)");
     Ok(merged)
+}
+
+/// The submit button inside a payment provider's frame: a real submit button,
+/// named by Stripe's test id or by a pay verb. "Pay with" (Link) is a plain
+/// button and is never clicked.
+pub(crate) const FRAME_SUBMIT_JS: &str = r#"(async () => {
+  const btn = document.querySelector('button[type="submit"][data-testid="payment-form-submit-button"]')
+    || [...document.querySelectorAll('button[type="submit"]')].find(
+      b => !b.disabled && /^\s*(subscribe|pay\b|place order|complete|confirm|start trial|submit)/i.test(b.innerText || b.textContent || ''));
+  if (!btn) return { submitted: false, reason: "no submit button found in the payment frame" };
+  if (btn.disabled) return { submitted: false, reason: "the payment frame's submit button is disabled" };
+  btn.click();
+  // What the form says after the click: a refused field or a decline shows
+  // as an alert or a field error inside this frame (AF-1617, run 29 read
+  // "order submitted" while the session stayed open).
+  const seen = () => [...new Set([...document.querySelectorAll('[role="alert"], .p-FieldError, .p-Error, .Error')]
+    .map(e => (e.innerText || e.textContent || '').trim()).filter(t => t))].slice(0, 6);
+  let errors = [];
+  for (let i = 0; i < 12; i++) { await new Promise(r => setTimeout(r, 500)); errors = seen(); if (errors.length) break; }
+  return { submitted: true, errors };
+})()"#;
+
+/// Click the submit button inside the first payment-provider frame that has
+/// one (AF-1617). Returns the answer (None when no payment frame answered) and
+/// how many payment frames it tried, for the log's n_considered.
+async fn submit_in_payment_frames(
+    cdp: &mut crate::integrations::browser::CdpClient,
+    allowed: &[String],
+) -> (Option<Value>, usize) {
+    let Ok(attached) = cdp.attach_frames(std::time::Duration::from_millis(600)).await else {
+        return (None, 0);
+    };
+    let (mut last, mut tried) = (None, 0usize);
+    // One entry per payment frame tried: which frame, and what it answered.
+    // Run 30 logged only "no submit button found" for 11 frames, which could
+    // not tell a frame with no button from one whose script never ran.
+    let mut answers: Vec<String> = Vec::new();
+    for (sid, url) in &attached {
+        let Some(host) = payment_frame_host(url, allowed) else { continue };
+        tried += 1;
+        let page = url.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("").split('-').take(3).collect::<Vec<_>>().join("-");
+        let mut r = match cdp.eval_in(sid, FRAME_SUBMIT_JS, 30).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(host = %host, error = %e, verdict = "order_submit_frame_unreachable",
+                    "submit: a payment frame did not run the submit script");
+                answers.push(format!("{page}: unreachable"));
+                continue;
+            }
+        };
+        r["where"] = json!(host);
+        answers.push(format!("{page}: {}", if r["submitted"].as_bool() == Some(true) { "submitted" }
+            else { r["reason"].as_str().unwrap_or("no answer") }));
+        if r["submitted"].as_bool() == Some(true) {
+            r["frames"] = json!(answers);
+            return (Some(r), tried);
+        }
+        last = Some(r);
+    }
+    if let Some(l) = last.as_mut() {
+        l["frames"] = json!(answers);
+    }
+    (last, tried)
 }
 
 /// What a fill result says about the form, read the same way by both callers.
@@ -1295,7 +1366,57 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
   await sleep(2000);
   return { submitted: true, url: location.href };
 })()"#;
-            cdp.eval(submit_js, 30).await.ok()
+            let top = cdp.eval(submit_js, 30).await.ok();
+            let mut tried = 1usize;
+            let r = if top.as_ref().and_then(|t| t["submitted"].as_bool()) == Some(true) {
+                top.map(|mut t| {
+                    t["where"] = json!("page");
+                    t
+                })
+            } else {
+                // AF-1617: Stripe's hosted checkout keeps its Subscribe button
+                // inside the js.stripe.com payment frame, out of the page's reach.
+                // A fresh connection per attempt: the fill's frames may have
+                // been rebuilt since (run 30: Stripe re-mounted its card frame
+                // after the country was set, and every cached frame answered
+                // "no submit button"). Up to 3 attempts, 2 s apart.
+                let mut found: Option<Value> = None;
+                // Every attempt's per-frame answers, so the list covers the
+                // same population as n_considered (land review F1).
+                let mut all_frames: Vec<Value> = Vec::new();
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    let (f, n) = match cdp.reopen().await {
+                        Ok(mut fresh) => submit_in_payment_frames(&mut fresh, &payment_frame_hosts()).await,
+                        Err(e) => {
+                            tracing::warn!(error = %e, verdict = "order_submit_reopen_failed", "submit: could not open a fresh connection; using the fill's");
+                            submit_in_payment_frames(&mut cdp, &payment_frame_hosts()).await
+                        }
+                    };
+                    tried += n;
+                    if let Some(fs) = f.as_ref().and_then(|v| v["frames"].as_array()) {
+                        all_frames.extend(fs.iter().map(|x| json!(format!("attempt {}: {}", attempt + 1, x.as_str().unwrap_or("?")))));
+                    }
+                    let done = f.as_ref().and_then(|v| v["submitted"].as_bool()) == Some(true);
+                    found = f.or(found);
+                    if done {
+                        break;
+                    }
+                }
+                if let Some(v) = found.as_mut() {
+                    v["frames"] = json!(all_frames);
+                }
+                found.or(top)
+            };
+            let r = r.unwrap_or_else(|| json!({"submitted": false, "reason": "the submit step did not run"}));
+            tracing::info!(item = %id, session = %session, submitted = r["submitted"].as_bool().unwrap_or(false),
+                place = %r["where"].as_str().unwrap_or("-"), reason = %r["reason"].as_str().unwrap_or(""),
+                form_errors = %r["errors"], frames = %r["frames"],
+                measured = true, n_considered = tried, verdict = "order_submit",
+                "order auto-submit (values not logged)");
+            Some(r)
         } else {
             None
         }

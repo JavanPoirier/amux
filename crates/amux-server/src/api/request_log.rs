@@ -2445,6 +2445,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET", "POST"],
     },
     RouteEntry {
+        path: "/api/cal-events/upcoming",
+        methods: &["GET"],
+    },
+    RouteEntry {
         path: "/api/cal-events/{id}",
         methods: &["PATCH", "DELETE"],
     },
@@ -3162,6 +3166,22 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/social/analytics",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/social/{platform}/analytics",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/social/tokens",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/social/tokens/refresh",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/social/{platform}/{verb}",
+        methods: &["POST"],
     },
     // -- New Worker / Connect modals (api/worker_create.rs, AMUX-2871)
     RouteEntry {
@@ -4715,11 +4735,35 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/outbound/text-gate",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/outbound/{id}/approve",
         methods: &["POST"],
     },
     RouteEntry {
         path: "/api/outbound/{id}/reject",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/cancel",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/status",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/link",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/link/qr.svg",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/send",
         methods: &["POST"],
     },
     RouteEntry {

@@ -42,6 +42,12 @@
 #   regen store  the ahead composition's render is stored at
 #             refs/amux/land-regen/<tree>; a holder composing that tree uses
 #             the stored render instead of running its own
+#   revert handover  a --priority revert queued while the holder's candidate
+#             runs: the run is cancelled, the revert lands first on the lent
+#             lock, and the holder re-composes on it and lands
+#   fast check  amux.landFastVerdictCheck judges the candidate instead of a CI
+#             run: green lands with no dispatch, red pushes nothing, unknown
+#             past the bound pushes nothing, a slow check is never killed
 #   flake check  a bisect's red read as unrelated reruns that prefix: green
 #             lands with nobody ejected; red again ejects; read as related
 #             ejects at once; with no check set nothing changes
@@ -72,6 +78,8 @@ if [ "$1 $2" = "workflow run" ]; then
   ref=""; prev=""; for a in "$@"; do [ "$prev" = --ref ] && ref="$a"; prev="$a"; done
   sha="$(git --git-dir="$O" rev-parse -q --verify "refs/heads/$ref")" || { echo "no ref $ref" >&2; exit 1; }
   echo "$ref $sha" >> "$H/dispatched"
+  # Something that happens on this machine once the candidate is dispatched.
+  if [ -f "$H/on-dispatch" ]; then mv "$H/on-dispatch" "$H/on-dispatch.run"; bash "$H/on-dispatch.run" > "$H/on-dispatch.out" 2>&1 & fi
   # Whether main's lease was held when this candidate was dispatched.
   if git --git-dir="$O" rev-parse -q --verify refs/amux/land-lock/main >/dev/null; then echo held; else echo free; fi > "$H/lease-${ref##*/}"
   # A stand-in deployd: the candidates it could boot ahead while this one runs.
@@ -154,6 +162,10 @@ queue_on() { # [mode]
   git config amux.landMergeQueueLostJob 'retry after a lost runner'
 }
 land() { # extra args...
+  # A fake waiter never takes the lease, so a yield to it lasts its whole cap:
+  # keep the cap these cases were written against (POLL_S x 15), not the
+  # 900 s default, unless a case sets one.
+  AMUX_LAND_REMOTE_LEASE_YIELD_MAX_S="${AMUX_LAND_REMOTE_LEASE_YIELD_MAX_S:-15}" \
   HOME="$H" FAKE_GH_HOME="$H" AMUX_LAND_MQ_GH="$H/bin/gh" AMUX_LAND_MQ_POLL_S=0 AMUX_LAND_NET_BACKOFF_S=0 \
     AMUX_LAND_NOTIFY=0 AMUX_WORKER=lmq bash "$AM" land --tries 6 "$@" > "$H/out" 2>&1
 }
@@ -176,6 +188,24 @@ setup; commit_file g1 x
 land; rc=$?
 { [ "$rc" = 0 ] && main_has g1 && [ ! -f "$H/gh.log" ]; } && ok "off: lands directly and never calls gh" || bad "off rc=$rc gh=$(cat "$H/gh.log" 2>/dev/null)"
 done_case
+
+# --- a --priority holder batches the ordinary waiters behind it, unless
+# AMUX_LAND_PRIORITY_BATCH=0 (mixpeek-cicd, 12-05: 12 of 14 holds landed alone).
+for pb in 1 0; do
+  setup; commit_file h x
+  key="$(printf '%s %s' "$(git remote get-url origin)" main | shasum | cut -c1-16)"
+  q="$H/.amux/locks/land-$key.q"; mkdir -p "$q"; PIDS=""
+  plant w1 w1
+  AMUX_LAND_PRIORITY_PATHS="h" AMUX_LAND_PRIORITY_BATCH=$([ "$pb" = 1 ] && echo 1 || echo 0) land --priority --reason "grant: test"; rc=$?
+  if [ "$pb" = 1 ]; then
+    { [ "$rc" = 0 ] && main_has h && main_has w1 && grep -q 'verdict=land_priority_batches' "$H/.amux/logs/land.log"; } \
+      && ok "priority: the holder batches the ordinary waiter behind it" || bad "priority batch rc=$rc w1=$(main_has w1 && echo y): $(tail -3 "$H/out")"
+  else
+    { [ "$rc" = 0 ] && main_has h && ! main_has w1; } \
+      && ok "priority: AMUX_LAND_PRIORITY_BATCH=0 lands the holder alone" || bad "priority alone rc=$rc w1=$(main_has w1 && echo y): $(tail -3 "$H/out")"
+  fi
+  kill $PIDS 2>/dev/null; wait 2>/dev/null; done_case
+done
 
 # --- AMUX_LAND_MERGE_QUEUE=off on a repository that runs the queue: the holder
 # lands alone and the waiter keeps its ticket (mixpeek, 2026-12-02: such a
@@ -732,11 +762,30 @@ AMUX_LAND_REMOTE_LEASE_POLL_S=1 AMUX_LAND_REMOTE_LEASE_YIELD_S=1 land; rc=$?
 not_symref && ok "per-host ahead: still a plain ref after the deletes" || bad "land-ahead/main became a symref"
 done_case
 
+# Another host's composition with no lease and no waiter behind it, older than
+# the bound: main does not follow it (verdict=land_ahead_host_stale); a fresh
+# one is still followed.
+setup; queue_on; commit_file g2 x; LL="$H/.amux/logs/land.log"
+OC="$(other_ahead)"
+AMUX_LAND_AHEAD_HOST_STALE_S=600 land; rc=$?
+{ [ "$rc" = 0 ] && [ "$(oref refs/amux/land-ahead/main)" != "$OC" ] && grep -q 'verdict=land_ahead_host_stale host=othermac age_s=[0-9]* bound_s=600' "$LL"; } \
+  && ok "per-host ahead: another host's leftover composition past the bound is skipped (land_ahead_host_stale)" || bad "stale host rc=$rc main=$(oref refs/amux/land-ahead/main) other=$OC: $(grep -a 'ahead' "$LL" | tail -3)"
+done_case
+setup; queue_on; commit_file g3 x; LL="$H/.amux/logs/land.log"
+FC="$(printf 'amux land ahead\n\nbase=x\ncandidate=\ncandidate_sha=\ncomposed_at=%s\ntickets=\nlanes=other-machine\nhost=othermac\n' "$(date +%s)" | git commit-tree "$(git mktree </dev/null)")"
+git push -q origin "$FC:refs/amux/land-ahead/main@othermac" 2>/dev/null
+AMUX_LAND_AHEAD_HOST_STALE_S=600 land; rc=$?
+{ [ "$rc" = 0 ] && [ "$(oref refs/amux/land-ahead/main)" = "$FC" ] && ! grep -q 'verdict=land_ahead_host_stale' "$LL"; } \
+  && ok "per-host ahead: a fresh composition from another host is still followed" || bad "fresh host rc=$rc main=$(oref refs/amux/land-ahead/main) want $FC: $(grep -a 'ahead' "$LL" | tail -3)"
+done_case
+
 # While this land waits for othermac's lease, main@$ME is published (the
 # branch plus this land's commit) and main stays at the holder's (othermac).
 setup; queue_on; commit_file h x; LL="$H/.amux/logs/land.log"
 OC="$(other_ahead)"
-lc="$(printf 'amux land lease\n\nholder=othermac:4242\nholder_start=x\nlane=other-machine\nhead=abc\ntaken_at=%s\nexpires_at=%s\n' "$(date +%s)" $(( $(date +%s) + 15 )) | git commit-tree "$(git mktree </dev/null)")"
+# 45 s, not 15: the holder now prepares (announced) before it reaches the
+# lease, and on a loaded box that outlasted a 15 s lease, so it never waited.
+lc="$(printf 'amux land lease\n\nholder=othermac:4242\nholder_start=x\nlane=other-machine\nhead=abc\ntaken_at=%s\nexpires_at=%s\n' "$(date +%s)" $(( $(date +%s) + 45 )) | git commit-tree "$(git mktree </dev/null)")"
 git push -q origin "$lc:refs/amux/land-lock/main" 2>/dev/null
 AMUX_LAND_REMOTE_LEASE_POLL_S=1 AMUX_LAND_REMOTE_LEASE_SKEW_S=0 land; rc=$?
 lw="$(grep -n "verdict=land_ahead_pushed host=$ME .*candidate= " "$LL" | head -1 | cut -d: -f1)"
@@ -826,6 +875,102 @@ kill $PIDS 2>/dev/null; wait 2>/dev/null; done_case
 flake_case '' flaky
 { ! main_has flaky && ! grep -q 'flake' "$H/.amux/logs/land.log" && ! grep -q -- '-f ' "$H/dispatched"; } && ok "flake check unset: ejected as before, no check, no rerun" || bad "unset changed behaviour; $(grep -a 'flake' "$H/.amux/logs/land.log" | tail -3)"
 kill $PIDS 2>/dev/null; wait 2>/dev/null; done_case
+# --- revert handover (promised to mixpeek-meta-worker 11-30): a --priority
+# land whose reason names a revert, queued while the holder's candidate runs,
+# makes the holder cancel that run and go after the revert.
+setup; queue_on; commit_file h2 x
+key="$(printf '%s %s' "$(git remote get-url origin)" main | shasum | cut -c1-16)"
+lock="$H/.amux/locks/land-$key"; q="$lock.q"; mkdir -p "$q"; PIDS=""
+cat > "$H/on-dispatch" <<REV
+sleep 300 > /dev/null 2>&1 & p=\$!
+t="$q/000000000001-\$p"
+printf 'reverter\nx\nx\n0\nx\nrevert of a red landing (post-land CI)\n' > "\$t"
+for _ in \$(seq 1 240); do [ ! -d "$lock" ] && ls -d "$lock".lent-* > /dev/null 2>&1 && break; sleep 0.25; done
+mkdir "$lock" && echo \$\$ > "$lock/pid" && rm -f "\$t"
+W="\$(mktemp -d)"; git clone -q "$H/origin.git" "\$W" 2>/dev/null
+( cd "\$W" && git config user.email r@r && git config user.name r && echo r > reverted && git add reverted && git commit -qm "revert" && git push -q origin HEAD:main ) 2>/dev/null
+rm -rf -- "\$W" "$lock"; kill \$p; touch "$H/revert-done"
+REV
+AMUX_LAND_PRIO_LOAN_POLL_S=1 land; rc=$?
+L="$H/.amux/logs/land.log"
+{ [ "$rc" = 0 ] && [ -e "$H/revert-done" ] && main_has h2 && main_has reverted; } \
+  && ok "revert handover: the revert lands first and the holder's change lands on top of it" || bad "revert handover rc=$rc done=$([ -e "$H/revert-done" ] && echo y); $(grep -a 'merge queue\|revert' "$L" | tail -5); $(cat "$H/on-dispatch.out" 2>/dev/null | tail -3)"
+grep -q 'verdict=land_revert_handover' "$L" && grep -q 'verdict=land_revert_handback' "$L" && ok "revert handover: the yield and the hand-back are logged" || bad "no land_revert_handover/handback lines"
+grep -q '^run cancel' "$H/gh.log" && ok "revert handover: the holder's candidate run is cancelled" || bad "the candidate run was not cancelled: $(cat "$H/gh.log" | head -5)"
+[ "$(git --git-dir="$H/origin.git" log --format=%s main | head -2 | tail -1)" = revert ] && ok "revert handover: the revert is under the holder's change on main" || bad "main order: $(git --git-dir="$H/origin.git" log --format=%s main | head -3 | tr '\n' ' ')"
+kill $PIDS 2>/dev/null; wait 2>/dev/null; done_case
+# --- fast check (SA-9, cicd-p90's contract): the repository's verdict command
+# judges the candidate on its mq ref; no CI run is dispatched before the land.
+fast_case() { # <exit code or script body> -> rc in $rc, the check's env in $H/fast-env
+  setup; queue_on; commit_file fc x
+  cat > "$H/check.sh" <<CHK
+#!/usr/bin/env bash
+git --git-dir="$H/origin.git" rev-parse -q --verify "\$AMUX_LAND_MQ_REF" >/dev/null && ok=ref || ok=noref
+printf 'base=%s tip=%s ref=%s %s\n' "\$AMUX_LAND_BASE" "\$AMUX_LAND_TIP" "\$AMUX_LAND_MQ_REF" "\$ok" >> "$H/fast-env"
+$1
+CHK
+  chmod +x "$H/check.sh"
+  git config amux.landFastVerdictCheck "$H/check.sh"
+  AMUX_LAND_FAST_VERDICT_POLL_S=1 land; rc=$?
+}
+fast_case 'exit 0'
+{ [ "$rc" = 0 ] && main_has fc && [ "$(dispatches)" = 0 ] && grep -q ' ref$' "$H/fast-env" && grep -q "tip=$(git --git-dir="$H/origin.git" rev-parse main) " "$H/fast-env"; } \
+  && ok "fast check 0: lands with no CI dispatch; the check saw its mq ref, and main is the tip it judged" || bad "fast green rc=$rc; $(cat "$H/fast-env" 2>/dev/null); $(tail -3 "$H/out")"
+grep -q 'verdict=land_fast_verdict rc=0' "$H/.amux/logs/land.log" && ok "fast check: its verdict is logged" || bad "no land_fast_verdict line"
+done_case
+
+fast_case 'exit 1'
+{ [ "$rc" != 0 ] && ! main_has fc && [ "$(dispatches)" = 0 ]; } && ok "fast check 1: red, nothing pushed" || bad "fast red rc=$rc main_has=$(main_has fc && echo y)"
+done_case
+
+AMUX_LAND_FAST_VERDICT_WAIT_S=2 fast_case 'exit 2'
+{ ! main_has fc && grep -q 'verdict=land_fast_verdict_unknown' "$H/.amux/logs/land.log"; } && ok "fast check 2: unknown past the bound, nothing pushed" || bad "fast unknown rc=$rc; $(grep -a 'fast check' "$H/.amux/logs/land.log" | tail -2)"
+done_case
+
+AMUX_LAND_FAST_VERDICT_WAIT_S=600 fast_case '/no/such/verdict-check'
+{ ! main_has fc && grep -q 'verdict=land_fast_verdict_check_broken rc=127' "$H/.amux/logs/land.log" \
+  && [ "$(grep -c 'verdict=land_fast_verdict rc=127' "$H/.amux/logs/land.log")" = 1 ]; } \
+  && ok "fast check 127: a check that cannot run is unmeasured at once, not retried for the wait" || bad "broken check rc=$rc; $(grep -a 'fast check' "$H/.amux/logs/land.log" | tail -2)"
+done_case
+
+AMUX_LAND_FAST_VERDICT_WAIT_S=1 fast_case 'sleep 3; exit 0'
+{ [ "$rc" = 0 ] && main_has fc; } && ok "fast check: a check still running at the bound finishes, and its exit is followed" || bad "slow check rc=$rc; $(tail -3 "$H/out")"
+done_case
+
+# An unknown verdict does not hold main (mixpeek-meta-worker for cicd, 12-06:
+# 978 s on the lease with nothing pushed). Past the hold bound the lease goes,
+# the check is asked again off it, and the lease is taken back for the push.
+# Each ask records whether the lease was held while it ran.
+# The check finds the test home from its own path ($H/check.sh), since fast_case
+# makes a new home after these bodies are written.
+LEASE_PROBE='D="$(dirname "$0")"; git --git-dir="$D/origin.git" rev-parse -q --verify refs/amux/land-lock/main >/dev/null && echo held >> "$D/lease-seen" || echo free >> "$D/lease-seen"'
+unknown_then() { # <final exit> -> the check answers 2 for its first 4 s, then the final exit
+  echo "$LEASE_PROBE"
+  echo '[ -e "$D/t0" ] || date +%s > "$D/t0"'
+  echo '[ $(( $(date +%s) - $(cat "$D/t0") )) -ge 4 ] || exit 2'
+  echo "exit $1"
+}
+AMUX_LAND_FAST_UNKNOWN_HOLD_S=2 AMUX_LAND_FAST_VERDICT_WAIT_S=60 fast_case "$(unknown_then 0)"
+L="$H/.amux/logs/land.log"
+{ [ "$rc" = 0 ] && main_has fc; } && ok "fast unknown hold: lands once the check answers green off the lease" || bad "unknown-hold green rc=$rc; $(grep -a 'fast check' "$L" | tail -4)"
+{ head -1 "$H/lease-seen" | grep -q held && grep -q free "$H/lease-seen"; } \
+  && ok "fast unknown hold: the lease is held for the first asks and free once the bound passes" || bad "lease seen: $(tr '\n' ' ' < "$H/lease-seen" 2>/dev/null)"
+grep -q 'verdict=land_fast_unknown_off_lease' "$L" && grep -q 'verdict=land_fast_unknown_lease_retake' "$L" \
+  && ok "fast unknown hold: the release and the retake are logged" || bad "no off_lease/retake lines: $(grep -a 'fast check' "$L" | tail -3)"
+! git --git-dir="$H/origin.git" rev-parse -q --verify refs/amux/land-lock/main >/dev/null \
+  && ok "fast unknown hold: no lease is left behind after the land" || bad "a lease ref is left on origin"
+done_case
+
+AMUX_LAND_FAST_UNKNOWN_HOLD_S=2 AMUX_LAND_FAST_VERDICT_WAIT_S=60 fast_case "$(unknown_then 1)"
+{ [ "$rc" != 0 ] && ! main_has fc && grep -q 'verdict=land_fast_unknown_off_lease' "$H/.amux/logs/land.log"; } \
+  && ok "fast unknown hold: a red answer off the lease pushes nothing" || bad "unknown-hold red rc=$rc main_has=$(main_has fc && echo y)"
+done_case
+
+# Unset, the bound is 180 s, so a 2 s unknown never leaves the lease.
+AMUX_LAND_FAST_VERDICT_WAIT_S=2 fast_case "$LEASE_PROBE; exit 2"
+{ ! grep -q free "$H/lease-seen" && ! grep -q 'verdict=land_fast_unknown_off_lease' "$H/.amux/logs/land.log"; } \
+  && ok "fast unknown hold: under the bound the lease stays with the holder" || bad "lease seen: $(tr '\n' ' ' < "$H/lease-seen" 2>/dev/null)"
+done_case
 fi
 
 exit $fail

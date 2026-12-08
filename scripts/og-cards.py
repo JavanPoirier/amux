@@ -4,8 +4,8 @@
 Every indexable site/**/index.html gets a 1200x630 card at site/og/<slug>.jpg
 showing the page's own headline, in the style of the concierge card
 (site/concierge/og-concierge.png), and its <head> is pointed at it: og:image
-with width, height and alt, twitter:image, any JSON-LD "image" that named the
-retired shared /og-image.png, plus any of og:title,
+with width, height and alt, twitter:image, any JSON-LD "image" naming the retired
+shared /og-image.png or another page's card, plus any of og:title,
 og:description, og:url, og:type, og:site_name, twitter:card, twitter:title and
 twitter:description that were missing, and a WebPage JSON-LD on pages with
 none.
@@ -16,8 +16,9 @@ none.
   python3 scripts/og-cards.py site/compare/amux-vs-x/index.html   # just these
 
 Run it after adding a page. A page copied from another one carries that page's
-card, and --check names it. Pages with noindex, a meta refresh, or a card
-under site/concierge/ (the hand-made concierge card) are left alone.
+card, and --check names it. Pages with noindex or a meta refresh are left alone.
+Business pages (Concierge, the industry pages, problems) get the same card with
+"Concierge" and the software they work in as tags, not the coding agents.
 Needs Playwright with Chrome (channel="chrome").
 """
 import glob, html, json, os, re, sys
@@ -71,7 +72,7 @@ p.sub{margin-top:24px;font:400 26px/1.35 Inter,sans-serif;color:#4a453e;max-widt
 <div class="wrap">
   <div class="top"><div class="logo"><i></i></div><div class="name">amux</div><div class="chip" id="chip"></div></div>
   <div class="main"><h1 id="h"></h1><p class="sub" id="sub"></p></div>
-  <div class="foot"><div class="tags"><span>Claude Code</span><span>Codex</span><span>Gemini CLI</span></div><div class="url" id="url"></div></div>
+  <div class="foot"><div class="tags" id="tags"></div><div class="url" id="url"></div></div>
 </div>
 <div class="phone"><div class="screen">
   <div class="bar"><i></i>amux<b></b></div>
@@ -83,8 +84,10 @@ p.sub{margin-top:24px;font:400 26px/1.35 Inter,sans-serif;color:#4a453e;max-widt
 </div></div>
 </body></html>"""
 
-FILL = """([chip, head, acc, sub, url]) => {
+FILL = """([chip, head, acc, sub, url, tags]) => {
   document.getElementById('chip').textContent = chip;
+  const t = document.getElementById('tags'); t.textContent = '';
+  for (const x of tags) { const s = document.createElement('span'); s.textContent = x; t.appendChild(s); }
   const h = document.getElementById('h');
   h.textContent = head;
   if (acc) { const s = document.createElement('span'); s.className = 'acc'; s.textContent = acc; h.appendChild(s); }
@@ -170,7 +173,36 @@ def card_text(path, src, head):
     if acc and len(head_txt) + len(acc) > 110:
         first = ""
     shown = "amux.io" + (url_path if url_path != "/" else "")
-    return chip, head_txt, acc, first, shown.rstrip("/"), title, url_path
+    if is_business(url_path, src):
+        chip = "Concierge"
+    return chip, head_txt, acc, first, shown.rstrip("/"), tags_for(url_path, src), title, url_path
+
+
+# Cards for business buyers (Concierge, the industry pages, problems) name the
+# software they already use, not the coding agents a developer page names. The
+# hand-made concierge card that used to cover all of them said "Dental, Skilled
+# nursing" on every industry page and "HIPAA-compliant", a claim the site does
+# not make (Ethan, 2026-12-07: "fix all preview images across every page").
+DEV_TAGS = ["Claude Code", "Codex", "Gemini CLI"]
+BUSINESS_TAGS = ["Done for you", "Your own logins", "You approve"]
+
+
+def is_business(url_path, src):
+    return url_path.startswith(("/concierge/", "/problems/")) or url_path in ("/solutions/", "/solutions/by-team/") \
+        or 'class="lchips"' in src
+
+
+def tags_for(url_path, src):
+    if not is_business(url_path, src):
+        return DEV_TAGS
+    m = re.search(r'<ul class="lchips"[^>]*>(.*?)</ul>', src, re.S)
+    names = []
+    for li in (re.findall(r"<li[^>]*>(.*?)</li>", m.group(1), re.S) if m else []):
+        alt = re.search(r'alt="([^"]+)"', li)
+        name = html.unescape(alt.group(1)) if alt else ""
+        if name and len(name) <= 18 and name not in names:
+            names.append(name)
+    return names[:3] if len(names) >= 2 else BUSINESS_TAGS
 
 
 def slug(url_path):
@@ -190,12 +222,13 @@ def set_meta(head, attr, key, value, after=None):
     return head[:i] + "  " + tag + "\n" + head[i:]
 
 
-# JSON-LD "image" values naming the retired shared card; each page's card replaces them.
-OLD_IMAGE = re.compile(r'("image"\s*:\s*)"https://amux\.io/og-image\.png"')
+# JSON-LD "image" values naming the retired shared card or any page's card. On a
+# page copied from another one they name the source page's card.
+CARD_IMAGE = re.compile(r'("image"\s*:\s*)"(https://amux\.io/(?:og-image\.png|og/[^"]+\.jpg))"')
 
 
 def patch_head(src, url_path, img, alt):
-    src = OLD_IMAGE.sub(lambda m: m.group(1) + json.dumps(img), src)
+    src = CARD_IMAGE.sub(lambda m: m.group(1) + json.dumps(img), src)
     i = src.find("</head>")
     head, rest = src[: i + 7], src[i + 7:]
     canon = re.search(r'<link\s+rel="canonical"\s+href="([^"]+)"', head)
@@ -242,8 +275,6 @@ def pages(args):
         head = src.split("</head>")[0]
         if re.search(r'name="robots"\s+content="[^"]*noindex', head) or 'http-equiv="refresh"' in head:
             continue
-        if "/concierge/og-concierge.png" in head:
-            continue
         out.append((f, src, head))
     return out
 
@@ -252,15 +283,15 @@ def main(argv):
     redo, check = "--all" in argv, "--check" in argv
     todo, missing = [], []
     for f, src, head in pages(argv):
-        chip, h, acc, sub, shown, alt, url_path = card_text(f, src, head)
+        chip, h, acc, sub, shown, tags, alt, url_path = card_text(f, src, head)
         name = slug(url_path) + ".jpg"
         img = "https://amux.io/og/" + name
         own = (meta(head, "property", "og:image") == img and os.path.exists(os.path.join(OGDIR, name))
-               and not OLD_IMAGE.search(src))
+               and all(m.group(2) == img for m in CARD_IMAGE.finditer(src)))
         if not own:
             missing.append(url_path)
         if redo or not own:
-            todo.append((f, src, (chip, h, acc, sub, shown), alt, url_path, img, name))
+            todo.append((f, src, (chip, h, acc, sub, shown, tags), alt, url_path, img, name))
     if check:
         for u in missing:
             print("no own social card:", u)

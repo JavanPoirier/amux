@@ -7716,6 +7716,43 @@ function _refreshOpenPeekOnSessions() {
     }
   } catch (e) {}
 }
+// THE SAVED WORKER LIST IS WRITTEN AT MOST EVERY 30s (desktop, 2026-12-04).
+// It is ~1.7 MB at 57 workers and changes on nearly every SSE event. One
+// synchronous localStorage write per change, in every window, grew the Mac
+// app's localStorage WAL to 583 MB; its storage then stalled, IndexedDB reads
+// hit cache_read_timeout every few seconds and the app crawled. Offline
+// startup only needs a recent copy, so changes coalesce here and pagehide or
+// hiding the window flushes the newest one. `amux_sessions_cache_at` is when
+// the data was read, not when it was saved. A write slower than 50 ms is
+// reported (kind=sessions-cache verdict=sessions_cache_write_slow).
+var _SESSIONS_CACHE_MS = 30000;
+var _sessionsCachePending = null, _sessionsCacheSavedAt = 0, _sessionsCacheTimer = null, _sessionsCacheBound = false;
+function _flushSessionsCache() {
+  clearTimeout(_sessionsCacheTimer); _sessionsCacheTimer = null;
+  const p = _sessionsCachePending;
+  if (!p) return;
+  _sessionsCachePending = null;
+  _sessionsCacheSavedAt = Date.now();
+  const t0 = performance.now();
+  try { localStorage.setItem('amux_sessions_cache', p.json); localStorage.setItem('amux_sessions_cache_at', String(p.at)); }
+  catch (e2) { try { localStorage.removeItem('amux_sessions_cache'); } catch (e3) {} }
+  const ms = Math.round(performance.now() - t0);
+  if (ms > 50) {
+    try { fetch('/api/client-debug', {method: 'POST', headers: {'Content-Type': 'application/json'}, keepalive: true,
+      body: JSON.stringify({kind: 'sessions-cache', verdict: 'sessions_cache_write_slow', ms, bytes: p.json.length, measured: true, n_considered: 1})}).catch(() => {}); } catch (_) {}
+  }
+}
+function _saveSessionsCache(json) {
+  _sessionsCachePending = {json, at: Date.now()};
+  if (!_sessionsCacheBound) {
+    _sessionsCacheBound = true;
+    addEventListener('pagehide', _flushSessionsCache);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) _flushSessionsCache(); });
+  }
+  const due = _sessionsCacheSavedAt + _SESSIONS_CACHE_MS - Date.now();
+  if (due <= 0) _flushSessionsCache();
+  else if (!_sessionsCacheTimer) _sessionsCacheTimer = setTimeout(_flushSessionsCache, due);
+}
 function fetchSessions() {
   // Focus, SSE invalidation, reconnect and the fallback poll can all ask for
   // the same list at once. One browser tab should never contribute its own
@@ -7788,11 +7825,10 @@ async function _fetchSessionsOnce() {
       _peekChatStateSync();
       _stateQuery.set(['sessions'], data);
       _sessionsSnapshotEpoch++;
-      // Quota-full store: drop the cache rather than let the throw break rendering.
-      // IDB is the durable fallback (no 5MB cap), so a quota eviction here still
-      // leaves sessions recoverable on offline startup.
-      try { localStorage.setItem('amux_sessions_cache', j); localStorage.setItem('amux_sessions_cache_at', String(Date.now())); }
-      catch (e2) { try { localStorage.removeItem('amux_sessions_cache'); } catch (e3) {} }
+      // Saved at most every 30s, and a quota-full store drops it (see
+      // _saveSessionsCache). IDB is the durable fallback (no 5MB cap), so a
+      // quota eviction still leaves sessions recoverable on offline startup.
+      _saveSessionsCache(j);
       if (typeof _idb !== 'undefined') _idb.set('sessions_cache', data);
       render();
       _refreshOpenPeekOnSessions();   // list AND details update from the one event
@@ -10371,7 +10407,7 @@ async function _fhRead(path) {
 // Every file link: a markdown link carries the full path; a path in worker
 // output (Messages, Chat, a peek) is relative to the worker, so it is resolved
 // the way its context menu resolves it.
-const _FH_LINKS = '.md-file-link[data-file]:not([data-dir]), .file-link[data-path], .md-link[data-path]';
+const _FH_LINKS = '.md-file-link[data-file]:not([data-dir]), .file-link[data-path]:not([data-dir]), .md-link[data-path]';
 async function _fhPath(a) {
   if (a.classList.contains('md-file-link')) return a.dataset.file || '';
   const raw = (a.dataset.path || '').replace(/(?::\d+){1,2}$/, '');
@@ -20075,6 +20111,18 @@ function _offlineCacheInfo() {
   return { n, kb };
 }
 
+// The server answered something in the last 25 s: its event stream pings
+// every 10 s, so silence that long means the connection, not one request.
+function _peekServerAlive() {
+  return typeof _lastDataTime === 'number' && _lastDataTime > 0 && Date.now() - _lastDataTime < 25000;
+}
+function _peekSlowText(alive) {
+  return alive
+    ? 'No saved copy of this worker on this device yet. The server is up but slow to send it '
+      + '(the machine is busy); still trying. Messages you send now go through as usual.'
+    : 'No saved copy of this worker on this device yet (a worker is saved each time you open it online). '
+      + 'The server is unreachable and retrying; messages you send now are kept and delivered in order when it returns.';
+}
 function _paintCachedPeek(cached) {
   if (!cached || (!cached.output && !cached.history)) return false;
   // A saved TERMINAL frame. The chat renderer keeps its own history, and it
@@ -22770,6 +22818,22 @@ function stripAnsi(text) {
 // paths, and repo-relative paths (a/b/c.md, crates/x/y.rs:12). Returns sorted,
 // non-overlapping {start,end,type,value} over the PLAIN text.
 const _LINK_TLDS = 'com|org|net|io|ai|app|dev|co|so|us|me|xyz|cloud|tech|site|page|info|biz|tv|gg|ly|build|tools|systems';
+// A FOLDER IN WORKER OUTPUT IS A LINK TOO (owner, 2026-12-05: a worker answered
+// with "/Users/…/2026-12-05-app-v2/screenshots/" and it was plain text; "I
+// should be able to open this and have it directly bring me into the file
+// explorer"). Every output linkifier needed an extension, so only files linked.
+// A folder is an absolute or ~/ path of two or more parts that ends in "/", or
+// one under a home-like root (/Users, /home, ~/…), where an extensionless path
+// is almost always a folder. Elsewhere (/api/fs/resolve, /dev/null) it needs
+// the slash. A click asks the server which it is (_openPathFromOutput).
+function _isOutputFolderPath(p) {
+  p = String(p || '');
+  if (!/^(?:\/|~\/)/.test(p)) return false;
+  if (p.replace(/^~/, '').split('/').filter(Boolean).length < 2) return false;
+  if (p.endsWith('/')) return true;
+  // Without the slash, a last part with a dot (v22.22.0, .zshrc) may be a file.
+  return /^(?:~|\/(?:Users|home|Volumes|private|tmp|opt|mnt|srv))\//.test(p) && !p.slice(p.lastIndexOf('/') + 1).includes('.');
+}
 function _detectTextLinks(plain) {
   const out = [];
   const add = (start, end, type, value) => {
@@ -22828,6 +22892,16 @@ function _detectTextLinks(plain) {
     }
     add(st, en, 'file', m[2]);
   }
+  const folder = /(^|[\s(\x60'"=:\[@])((?:\/|~\/)(?:[\w.@+-]+\/)+(?:[\w.@+-]*\w)?)(?![\w\/@+-])/g;
+  while ((m = folder.exec(plain))) {
+    const st = m.index + m[1].length, en = st + m[2].length;
+    if (!notCall(en) || !_isOutputFolderPath(m[2])) continue;
+    // A hard wrap is not the end of a path: a line that stops mid-path and a
+    // next line that carries on with path text means this is the head
+    // of a wrapped path (usually a file), not a folder.
+    if (plain[en] === '\n' && !m[2].endsWith('/') && /^[\w.@+-]+[\/.]/.test(plain.slice(en + 1))) continue;
+    add(st, en, 'dir', m[2]);
+  }
   // Bare domains: lowercase only; a one-label host (x.com) only on the common
   // TLDs, anything else needs two labels (flawless-footage.ts.app).
   const dom = new RegExp('(^|[^\\w@/.:-])((?:[a-z0-9-]+\\.)+(?:' + _LINK_TLDS + ')(?:/[^\\s<>"\'`)\\]]*)?)(?![\\w.-]*\\w)', 'g');
@@ -22851,6 +22925,7 @@ function _linkWrap(L, htmlText) {
     return '<a href="' + ea(L.value) + '" target="_blank" rel="noopener noreferrer"' + (fp ? ' class="own-file-link" title="' + ea(L.value) + '"' : '') + '>'
       + (fp ? ea(fp) : htmlText) + '</a>';
   }
+  if (L.type === 'dir') return _outputFileLink('file-link', L.value, ' data-dir="1" title="Open in Files: ' + ea(L.value) + '"', htmlText);
   const cls = /\.md(?::\d+)*$/i.test(L.value) ? 'md-link' : 'file-link';
   const title = typeof _resolveOutputPath === 'function' ? ' title="Open: ' + ea(_resolveOutputPath(L.value.replace(/(?::\d+){1,2}$/, ''))) + '"' : '';
   return _outputFileLink(cls, L.value, title, htmlText);
@@ -22875,8 +22950,9 @@ function _outputFileHref(p) {
   if (typeof _resolveOutputPath !== 'function' || typeof _encodeHashPath !== 'function') return '';
   const raw = String(p || '').replace(/(?::\d+){1,2}$/, '');
   const cwd = (typeof peekSessionDir === 'string' && peekSessionDir) || '';
-  const full = _outputHrefCache.get(cwd + '\n' + raw) || _resolveOutputPath(raw);
+  let full = _outputHrefCache.get(cwd + '\n' + raw) || _resolveOutputPath(raw);
   if (!full.startsWith('/') && !full.startsWith('~/')) return '';
+  if (full.length > 1) full = full.replace(/\/+$/, '');
   return location.origin + location.pathname + (typeof _linkViewerQuery === 'function' ? _linkViewerQuery() : '') + '#path=' + _encodeHashPath(full);
 }
 // labelHtml is already-escaped HTML (the visible path, possibly coloured).
@@ -23190,7 +23266,7 @@ function _fileCtxMenu(e, link) {
   _fileCtx = ctx;
   const item = (act, icon, label) => '<div class="card-menu-item" role="menuitem" data-act="' + act + '"><span class="mi">' + icon + '</span> ' + label + '</div>';
   let h = item('open', '&#x2197;', 'Open');
-  if (_fileCtxCanSplit()) h += item('split', '&#x25EB;', 'Open in split pane');
+  if (_fileCtxCanSplit() && !link.dataset.dir) h += item('split', '&#x25EB;', 'Open in split pane');
   h += item('window', '&#x29C9;', 'Open in new window');
   h += '<div class="card-menu-sep"></div>' + item('copy', '&#x2398;', 'Copy path');
   const m = document.createElement('div');
@@ -23278,7 +23354,26 @@ async function _openPathFromOutput(p) {
     } catch (e) {}
     return;
   }
-  openExplore(full, (typeof peekSession !== 'undefined' && peekSession) ? peekSession : null);
+  const dir = full.length > 1 ? full.replace(/\/+$/, '') : full;
+  let verdict = 'folder';
+  if (!/\/$/.test(full)) {
+    // No extension and no slash: a Makefile or a binary is a file, not a folder.
+    // /api/ls answers "not a directory" for a file and a missing path alike, so
+    // the parent's listing says which; a missing path goes to Files as before.
+    try {
+      const ls = async q => (await fetch(API + '/api/ls?path=' + encodeURIComponent(q), { headers: _authHeaders() })).json();
+      const d = await ls(dir);
+      if (d && d.error) {
+        const cut = dir.lastIndexOf('/');
+        const up = await ls(dir.slice(0, cut) || '/');
+        const name = dir.slice(cut + 1);
+        verdict = ((up && up.entries) || []).some(e => e.name === name && e.type === 'file') ? 'file' : 'missing';
+      }
+    } catch (e) { verdict = 'unchecked'; console.warn('[amux] output link: could not check the folder', e); }
+  }
+  try { amuxTrack('output_folder_link', { verdict, measured: verdict !== 'unchecked', n_considered: 1 }); } catch (e) { console.warn('[links] output_folder_link not tracked', e); }
+  if (verdict === 'file') return openFilePreview(dir);
+  openExplore(dir, (typeof peekSession !== 'undefined' && peekSession) ? peekSession : null);
 }
 
 // Turn file paths in ALREADY-ESCAPED peek HTML into links to the file browser.
@@ -23313,7 +23408,7 @@ function _linkifyPaths(safeHtml) {
     // part of the path (Ethan, 2026-09-24: `@/Users/ethan/.amux/uploads/x.png`
     // opened /Users/ethan/Dev/amux/@/Users/…). Consumed as its own group and
     // re-emitted as plain text, so the link carries the real path.
-    const RE = /(^|[\s(\[>"'`,;=])(@?)((?:~\/|\.?\/)?(?:[\w.@-]+\/)+[\w.@-]+\.[A-Za-z0-9]{1,8})(:\d+)?(?![^<]*>)/gm;
+    const RE = /(^|[\s(\[>"'`,;=])(@?)((?:~\/|\.?\/)?(?:[\w.@-]+\/)+[\w.@-]+\.[A-Za-z0-9]{1,8}|(?:~\/|\/)(?:[\w.@-]+\/)+[\w.@-]*)(:\d+)?(?![^<]*>)/gm;
     return String(safeHtml).replace(RE, (m, pre, at, path, line, offset, whole) => {
       // Already a link: ansiToHtml now links paths on the plain text (so a path
       // split by syntax colours still links). Do not wrap it a second time.
@@ -23344,7 +23439,10 @@ function _linkifyPaths(safeHtml) {
       let p = path, tail = line || '';
       const dot = p.match(/\.$/);
       if (dot) { p = p.slice(0, -1); tail = '.' + tail; }
-      if (!/\.[A-Za-z0-9]{1,8}$/.test(p)) return m;
+      // A folder (see _isOutputFolderPath) opens the Files view at it.
+      const isDir = !/\.[A-Za-z0-9]{1,8}$/.test(p);
+      if (isDir && !_isOutputFolderPath(p)) return m;
+      if (isDir) return pre + at + _outputFileLink('file-link', p, ' data-dir="1" title="Open in Files: ' + esc(p) + '"', esc(p + (line || ''))) + (dot ? '.' : '');
       // A RELATIVE path is only meaningful against the session's cwd. With no
       // cwd we cannot resolve it, and linking it anyway would render text that
       // looks clickable and does nothing — the precise failure this file already
@@ -24929,7 +25027,11 @@ async function _refreshPeekFrame(liveOnly, request) {
   const _peekAc = request.controller;
   // Headers are not a completed frame. Keep the deadline armed through body
   // consumption; otherwise a half-open response strands the awaited poll loop.
-  const _peekTimeout = setTimeout(() => _peekAc.abort(), liveOnly ? 3000 : 15000);
+  // A worker this device has never shown waits longer for its first frame: on
+  // a loaded Mac the peek route answered in 15-200 s while everything else
+  // still answered (12-05, 18:33Z), and a 15 s abort left an empty view.
+  const _peekFirstFrame = !liveOnly && (!lastPeekHTML || lastPeekHTML.includes('Loading...'));
+  const _peekTimeout = setTimeout(() => _peekAc.abort(), liveOnly ? 3000 : _peekFirstFrame ? 45000 : 15000);
   let phase = 'headers';
   try {
     // Codex history comes from its rollout, not tmux scrollback. Match the
@@ -25154,10 +25256,16 @@ async function _refreshPeekFrame(liveOnly, request) {
         // ~11s). Say so — the poll keeps retrying and heals within seconds; a
         // silent EMPTY terminal here read as a broken peek.
         // Offline-first: say what this device holds, and that sending works.
-        body.innerHTML = '<span style="color:var(--dim)">No saved copy of this worker on this device yet '
-          + '(a worker is saved each time you open it online). The server is unreachable and retrying; '
-          + 'messages you send now are kept and delivered in order when it returns.</span>';
-        statusEl.textContent = 'Reconnecting…';
+        // UNREACHABLE ONLY WHEN IT IS (owner, 12-05: "This keeps happening fix
+        // it"). The server's event stream pings every 10 s; if it spoke in the
+        // last 25 s the server is up and this one request was slow, which the
+        // old text called unreachable. _peekSlowText says which, and the
+        // beacon carries it so a sweep can count both.
+        const slow = _peekServerAlive();
+        body.innerHTML = '<span style="color:var(--dim)">' + _peekSlowText(slow) + '</span>';
+        statusEl.textContent = slow ? 'Loading… the server is busy' : 'Reconnecting…';
+        _peekPollBeacon('first-frame-missing', name, { phase, verdict: slow ? 'peek_slow_server_alive' : 'peek_server_unreachable',
+          reason: _peekAc.signal.aborted ? 'timeout' : 'request_or_render_error', measured: true, n_considered: 1 });
       }
     }
   } finally { clearTimeout(_peekTimeout); }
@@ -28189,7 +28297,13 @@ async function _approvalsRefresh() {
     //
     // The preference is per-device (localStorage), because "I have seen these"
     // is a property of the person looking, not of the server's queue.
-    const collapsed = localStorage.getItem('amuxApprCollapsed') === '1';
+    //
+    // FOLDED UNTIL OPENED (Ethan, 2026-12-06: "maximize usable screen real
+    // estate ... progressive disclosure"). Open by default, one held draft took
+    // 45% of an iPhone 13 screen and 44% of a 1440x900 desktop on every view.
+    // Folded, it is one 44px line that still names the count; a tap opens the
+    // drafts and the device remembers that ('0').
+    const collapsed = _apprCollapsed();
     // COLLAPSING THE ROWS IS NOT COLLAPSING THE BANNER (Ethan: "its still taking
     // up space"). The first version folded the CONTENT and left the container's
     // padding and the header's 6px margin, so one line of text still sat in a
@@ -28212,7 +28326,7 @@ async function _approvalsRefresh() {
       + 'transform:rotate(' + (collapsed ? '-90' : '0') + 'deg);">&#x25BE;</span>'
       + '<span>' + _apprHeadline(pending.length, grants.length) + '</span>'
       // Every channel's held messages, emails among them, in one tab.
-      + (pending.length ? '<button class="appr-btn-outline appr-open-outbound" onclick="event.stopPropagation();switchView(\'outbound\')">Open in Outbound</button>' : '')
+      + (pending.length ? '<button class="appr-btn-outline appr-open-outbound" aria-label="Open in Outbound" onclick="event.stopPropagation();switchView(\'outbound\')"><span class="appr-long">Open in </span>Outbound</button>' : '')
       + '<button class="appr-dismiss' + (pending.length ? '' : ' appr-dismiss-solo') + '" onclick="event.stopPropagation();_apprDismiss()" '
       + 'aria-label="Hide this banner" title="Hide until something new is held">&#x2715;</button>'
       + '</div>';
@@ -28432,11 +28546,13 @@ function _apprHeaders(pv) {
 }
 // Says what is waiting WITHOUT flattening two different asks into one noun. An
 // email draft and a permission grant need different decisions from the reader.
+// The words in .appr-long fold away on a phone (app.css), so the folded banner
+// is one line there: "✉️ 6 emails held". The full sentence stays in the DOM.
 function _apprHeadline(emails, grants) {
   const parts = [];
   if (grants) parts.push('\u{1F511} ' + grants + ' permission request' + (grants === 1 ? '' : 's'));
-  if (emails) parts.push('\u2709\uFE0F ' + emails + ' external email' + (emails === 1 ? '' : 's'));
-  return parts.join(' \u00B7 ') + ' held for your approval';
+  if (emails) parts.push('\u2709\uFE0F ' + emails + '<span class="appr-long"> external</span> email' + (emails === 1 ? '' : 's'));
+  return parts.join(' \u00B7 ') + ' held<span class="appr-long"> for your approval</span>';
 }
 
 async function _grantApprove(id, btn) {
@@ -28481,9 +28597,12 @@ function _apprDismiss() {
   showToast('Hidden until something new is held. Outbound still lists them.');
 }
 
+function _apprCollapsed() {
+  try { return localStorage.getItem('amuxApprCollapsed') !== '0'; } catch (e) { return true; }
+}
 function _apprToggle() {
-  const now = localStorage.getItem('amuxApprCollapsed') === '1' ? '0' : '1';
-  localStorage.setItem('amuxApprCollapsed', now);
+  const now = _apprCollapsed() ? '0' : '1';
+  try { localStorage.setItem('amuxApprCollapsed', now); } catch (e) { console.warn('amux: banner fold not saved (private mode?); this page only', e); }
   _approvalsRefresh();
 }
 // `opts` (optional): {plain: true} words the toast without machinery names,
@@ -33655,7 +33774,9 @@ function clearPeekSearch() {
 }
 
 // ── File preview ──
-function _csvEsc(s) { return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+// Cells land in title="..." as well as in text, so " is escaped too: a cell such
+// as x" onmouseover="..." must stay text, not become a handler (mixpeek/amux#523 review).
+function _csvEsc(s) { return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 let _csvRows = [], _csvHeader = [], _csvSort = { col: -1, asc: true }, _csvColWidths = [], _csvFrozen = false;
 
 function renderCsvTable(csv) {
@@ -33825,10 +33946,29 @@ let _fileViewMode = 'preview';
 // (ctrl+wheel on Chrome, gesture events on Safari), wheel-pan when zoomed, and
 // double-tap/click to toggle. Element-level transform (the PWA viewport locks
 // page zoom, so we can't rely on the browser's own pinch).
-function _attachImageZoom(wrap, img) {
+// opts.full (the Files viewer and its drawer, owner 2026-12-05: "intuitive
+// zoom", and no visible controls over the preview): the plain scroll wheel
+// zooms around the cursor too, a mouse drags to pan when zoomed, a "150%"
+// label shows for a second while the zoom changes and never at rest, and
+// wrap._zoom takes the + − 0 keys. Without it (split pane, diagrams) the wheel
+// zooms only with Ctrl, as before.
+function _attachImageZoom(wrap, img, opts) {
+  opts = opts || {};
   let scale = 1, tx = 0, ty = 0;
   const MIN = 1, MAX = 8, clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-  function apply() { img.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')'; wrap.classList.toggle('zoomed', scale > 1.01); }
+  let label = null, labelTimer = 0, shown = 1;
+  function apply() {
+    img.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+    wrap.classList.toggle('zoomed', scale > 1.01);
+    // The level, briefly, only when it changed: not a control, never at rest.
+    if (label && Math.abs(scale - shown) > 0.001) {
+      shown = scale;
+      label.textContent = Math.round(scale * 100) + '%';
+      label.classList.add('show');
+      clearTimeout(labelTimer);
+      labelTimer = setTimeout(() => label.classList.remove('show'), 1000);
+    }
+  }
   function clampPan() {
     const r = wrap.getBoundingClientRect();
     const maxX = Math.max(0, (img.offsetWidth * scale - r.width) / 2);
@@ -33845,12 +33985,48 @@ function _attachImageZoom(wrap, img) {
     clampPan(); apply();
   }
   const reset = () => { scale = 1; tx = 0; ty = 0; apply(); };
-  // Desktop: trackpad pinch (ctrl+wheel) zooms; plain wheel pans when zoomed.
-  wrap.addEventListener('wheel', e => {
+  const center = () => { const r = wrap.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  const zoomBy = (f) => { const [cx, cy] = center(); zoomAt(f, cx, cy); };
+  // Desktop: trackpad pinch (ctrl+wheel) zooms; plain wheel pans when zoomed,
+  // or zooms too with opts.full. A mouse notch is ~100px of delta (or 3 lines):
+  // unclamped it jumped ~2.7x per notch with Ctrl, which read as the browser
+  // zooming. Each event is clamped so a notch is one ~20% step, while a
+  // trackpad's small pinch deltas pass through as before.
+  const onWheel = e => {
     e.preventDefault();
-    if (e.ctrlKey) zoomAt(Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY);
+    const dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+    if (e.ctrlKey) zoomAt(Math.exp(-clamp(dy, -25, 25) * 0.01), e.clientX, e.clientY);
+    else if (opts.full) zoomAt(Math.exp(-clamp(dy, -100, 100) * 0.002), e.clientX, e.clientY);
     else if (scale > 1) { tx -= e.deltaX; ty -= e.deltaY; clampPan(); apply(); }
-  }, { passive: false });
+  };
+  wrap.addEventListener('wheel', onWheel, { passive: false });
+  if (opts.full) {
+    // A mouse drags the zoomed image. Touch keeps its own pan below.
+    let drag = null;
+    wrap.addEventListener('pointerdown', e => {
+      if (e.pointerType !== 'mouse' || e.button !== 0 || scale <= 1) return;
+      e.preventDefault();
+      drag = { x: e.clientX, y: e.clientY, id: e.pointerId };
+      try { wrap.setPointerCapture(e.pointerId); } catch (err) { /* the pointer is gone already */ }
+      wrap.classList.add('panning');
+    });
+    wrap.addEventListener('pointermove', e => {
+      if (!drag || e.pointerId !== drag.id) return;
+      tx += e.clientX - drag.x; ty += e.clientY - drag.y;
+      drag.x = e.clientX; drag.y = e.clientY;
+      clampPan(); apply();
+    });
+    const endDrag = e => { if (!drag || e.pointerId !== drag.id) return; drag = null; wrap.classList.remove('panning'); };
+    wrap.addEventListener('pointerup', endDrag);
+    wrap.addEventListener('pointercancel', endDrag);
+    label = document.createElement('div');
+    label.className = 'img-zoom-level';
+    label.setAttribute('role', 'status');
+    label.setAttribute('aria-live', 'polite');
+    wrap.appendChild(label);
+    wrap.classList.add('img-zoom-full');
+    apply();
+  }
   // Safari desktop trackpad pinch (non-standard gesture events).
   let gScale = 1;
   wrap.addEventListener('gesturestart', e => { e.preventDefault(); gScale = scale; }, { passive: false });
@@ -33883,7 +34059,24 @@ function _attachImageZoom(wrap, img) {
     }
   }, { passive: false });
   wrap.addEventListener('touchend', e => { if (e.touches.length < 2) { lastDist = 0; lastMid = null; } });
-  return { zoomAt, reset };
+  const api = { zoomAt, reset, zoomBy, wheel: onWheel, scale: () => scale };
+  wrap._zoom = api;
+  return api;
+}
+// The + − 0 keys for a zoomable image in `root` (the viewer body or the drawer).
+// True when the key was a zoom key and there was an image to zoom.
+function _imgZoomKey(e, root) {
+  if (e.metaKey || e.ctrlKey || e.altKey) return false;
+  const wrap = root && root.querySelector('.img-zoom-wrap.img-zoom-full');
+  const z = wrap && wrap._zoom;
+  if (!z) return false;
+  const k = e.key;
+  if (k === '+' || k === '=') z.zoomBy(1.5);
+  else if (k === '-' || k === '_') z.zoomBy(1 / 1.5);
+  else if (k === '0') z.reset();
+  else return false;
+  e.preventDefault();
+  return true;
 }
 
 // Mobile file-preview header: collapse all actions into a ⋮ dropdown so the title
@@ -34605,6 +34798,52 @@ function _fileHighlightHTML(data) {
     + '</div>';
 }
 
+// ONE TEXT PREVIEW for the viewer and the Files drawer (owner, 2026-12-05:
+// "Markdown, JSON, .txt and generally any text file should open in the
+// preview, nicely formatted"). Returns { kind, cls, html }: cls goes on a
+// .file-overlay-body. Markdown is rendered with its frontmatter, CSV is a table,
+// JSON is pretty-printed and highlighted (with a note when it does not parse),
+// code is highlighted. Options for the drawer: `plain` shows .txt, .log and
+// text with no known grammar as wrapped monospace rather than letting
+// highlightAuto guess colours; `cut` says only the head of the file is here,
+// so a JSON parse error means nothing; `readOnly` renders CSV as a plain table,
+// because renderCsvTable is the viewer's one interactive table (fixed ids and
+// module state for sort, filter and freeze) and a second copy would take them.
+const _PLAIN_TEXT_EXT = /^(txt|text|log|out|err)$/;
+function _fileTextPreviewHtml(data, opts) {
+  opts = opts || {};
+  const content = data.content || '';
+  const { name, ext } = _fileExtName(data);
+  if (data.is_csv) {
+    return { kind: 'csv', cls: 'file-csv', html: opts.readOnly ? _csvStaticTable(content, opts.cut) : renderCsvTable(content) };
+  }
+  if (data.is_markdown) {
+    const fm = _parseFrontmatter(content);
+    return { kind: 'markdown', cls: 'markdown md-content', html: _renderFrontmatterBlock(fm.meta) + renderMarkdown(fm.body, data.path, { workers: true }) };
+  }
+  if (opts.plain && (_PLAIN_TEXT_EXT.test(ext) || !(_HLJS_EXT[ext] || _HLJS_EXT[name]))) {
+    return { kind: 'text', cls: 'file-raw', html: esc(content) };
+  }
+  let note = '';
+  if (!opts.cut && !data.truncated && (ext === 'json' || ext === 'geojson') && content.trim() && content.length <= _HL_MAX) {
+    try { JSON.parse(content); }
+    catch (e) { note = '<div class="file-json-invalid" role="note">Not valid JSON: ' + esc(e.message) + '</div>'; }
+  }
+  return { kind: 'code', cls: 'file-code', html: note + _fileHighlightHTML(data) };
+}
+// A read-only CSV/TSV table in the viewer's table style, for the drawer.
+function _csvStaticTable(text, cut) {
+  if (cut) { const nl = text.lastIndexOf('\n'); if (nl > 0) text = text.slice(0, nl); }   // the last row may be half a row
+  const parsed = (window.Papa ? Papa.parse(text, { header: false, skipEmptyLines: true, dynamicTyping: false }) : { data: [] });
+  if (!parsed.data.length) return '<div class="fe-drawer-empty">Empty file</div>';
+  const MAX = 500, head = parsed.data[0], rows = parsed.data.slice(1), shown = rows.slice(0, MAX);
+  const more = rows.length > MAX ? '<div class="csv-toolbar"><span class="csv-meta">First ' + MAX + ' of ' + rows.length.toLocaleString() + (cut ? '+' : '') + ' rows</span></div>' : '';
+  return more + '<div class="csv-wrap"><table class="csv-table"><thead><tr><th class="csv-rownum">#</th>'
+    + head.map(h => '<th><span class="csv-th-text" title="' + _csvEsc(h) + '">' + _csvEsc(h) + '</span></th>').join('') + '</tr></thead><tbody>'
+    + shown.map((r, ri) => '<tr><td class="csv-rownum">' + (ri + 1) + '</td>' + head.map((_, ci) => '<td title="' + _csvEsc(r[ci]) + '">' + _csvEsc(r[ci]) + '</td>').join('') + '</tr>').join('')
+    + '</tbody></table></div>';
+}
+
 // AMUX-3068: render PDFs with pdf.js so agent-produced reports preview on iOS.
 // The native <embed type=application/pdf> shows a blank box on iOS Safari / the
 // iOS PWA (mobile WebKit won't render inline PDFs), and amux is mobile-first, so
@@ -35108,7 +35347,7 @@ async function _renderBinaryPreview(data, body) {
         const img = document.createElement('img');
         img.className = 'img-zoomable';
         img.alt = fname;
-        img.onload = () => { if (!live()) return ok(); main.replaceChildren(wrap); _attachImageZoom(wrap, img); ok(); };
+        img.onload = () => { if (!live()) return ok(); main.replaceChildren(wrap); _attachImageZoom(wrap, img, { full: true }); ok(); };
         img.onerror = () => fail(new Error(kind === 'quicklook' ? 'Quick Look could not draw it' : 'no tool here could convert it'));
         wrap.appendChild(img);
         img.src = _authUrl(_binPrevUrl('preview-image', data));
@@ -35408,7 +35647,7 @@ function _renderFileBody(data, mode) {
     img.className = 'img-zoomable';
     wrap.appendChild(img);
     body.appendChild(wrap);
-    _attachImageZoom(wrap, img);
+    _attachImageZoom(wrap, img, { full: true });
     return;
   }
   if (data.is_pdf) {
@@ -35548,19 +35787,7 @@ function _renderFileBody(data, mode) {
     return;
   }
   // Preview
-  if (data.is_csv) {
-    body.className = 'file-overlay-body file-csv';
-    body.innerHTML = renderCsvTable(data.content);
-    _bindReadPosDiv(body, data.path);
-  } else if (data.is_markdown) {
-    body.className = 'file-overlay-body markdown md-content';
-    const fm = _parseFrontmatter(data.content);
-    body.innerHTML = _renderFrontmatterBlock(fm.meta) + renderMarkdown(fm.body, data.path, { workers: true });
-    _bindMdFileLinks(body);
-    _fileBindAnchors(body);
-    _bindReadPosDiv(body, data.path);
-    _mdAskPaint();
-  } else if (data.is_html) {
+  if (data.is_html && !data.is_csv && !data.is_markdown) {
     body.className = 'file-overlay-body file-html-preview';
     const iframe = document.createElement('iframe');
     // allow-scripts (NOT allow-same-origin) → the page's own JS runs so it's
@@ -35598,11 +35825,19 @@ function _renderFileBody(data, mode) {
         });
       } catch(e) {}
     };
+  } else if (data.is_csv || data.is_markdown) {
+    const v = _fileTextPreviewHtml(data);
+    body.className = 'file-overlay-body ' + v.cls;
+    body.innerHTML = v.html;
+    if (v.kind === 'markdown') { _bindMdFileLinks(body); _fileBindAnchors(body); }
+    _bindReadPosDiv(body, data.path);
+    if (v.kind === 'markdown') _mdAskPaint();
   } else {
     // Code / plain text — syntax-highlighted preview (JSON/JSONL pretty-printed).
     // The Raw tab still shows unformatted text (mode==='raw' above).
-    body.className = 'file-overlay-body file-code';
-    body.innerHTML = _fileHighlightHTML(data);
+    const v = _fileTextPreviewHtml(data);
+    body.className = 'file-overlay-body ' + v.cls;
+    body.innerHTML = v.html;
     _bindReadPosDiv(body, data.path);
     // If this file's grammar is not in the common bundle, fetch it and re-render
     // once. Render-then-upgrade rather than await-then-render so the file is on
@@ -35613,7 +35848,7 @@ function _renderFileBody(data, mode) {
         if (!ok) return;
         const b2 = document.getElementById('file-body');
         if (!b2 || !b2.classList.contains('file-code')) return;   // user moved on
-        b2.innerHTML = _fileHighlightHTML(data);
+        b2.innerHTML = _fileTextPreviewHtml(data).html;
         _bindReadPosDiv(b2, data.path);
       });
     }
@@ -36198,6 +36433,8 @@ const _MDX_BLOCKS = [
   { k: 'callout', icon: 'callout', label: 'Callout', sub: _MDX_CALLOUTS.map(([t, l]) => ({ k: 'callout:' + t, icon: 'callout', label: l })) },
   { k: 'details', icon: 'details', label: 'Collapsible section' },
   { k: 'worker', icon: 'worker', label: 'Tag a worker' },
+  '|',
+  { k: 'shortcuts', mark: '⚡', label: 'Shortcuts…' },
 ];
 // A block on its own lines: a blank line before it unless the caret already starts one.
 function _mdxBlock(text, selOff, selLen) {
@@ -36245,6 +36482,8 @@ Object.assign(_mdxTools, {
 });
 // Run a block key from either menu: h1..h6, callout:KIND, or a tool name.
 function _mdxRunBlock(k) {
+  if (k.startsWith('sc:')) { _mdxScInsert(+k.slice(3)); return; }
+  if (k === 'shortcuts') { _mdxScEdit(); return; }
   const h = /^h([1-6])$/.exec(k);
   if (h) _mdxSetLevel(+h[1]);
   else if (k.startsWith('callout:')) _mdxTools.callout(k.slice(8));
@@ -36354,7 +36593,10 @@ function _mdxSlashItems(q) {
   for (const it of _mdxFlat(_MDX_BLOCKS)) { if (it.sub) all.push(...it.sub.map(s => it.k === 'callout' ? Object.assign({}, s, { label: 'Callout: ' + s.label }) : s)); else all.push(it); }
   q = q.toLowerCase();
   if (!q) return _MDX_BLOCKS;
-  return all.filter(it => it.label.toLowerCase().split(/[\s:]+/).some(w => w.startsWith(q)) || it.label.toLowerCase().startsWith(q) || it.k === q);
+  // Your shortcuts come first: /today puts in today's date.
+  const sc = (_mdxSc || []).map((x, i) => ({ k: 'sc:' + i, mark: '⚡', label: x.trigger + ' → ' + _mdxScExpand(x.text).text, trigger: String(x.trigger || '').toLowerCase() }))
+    .filter(x => x.trigger.startsWith(q));
+  return sc.concat(all.filter(it => it.label.toLowerCase().split(/[\s:]+/).some(w => w.startsWith(q)) || it.label.toLowerCase().startsWith(q) || it.k === q));
 }
 function _mdxSlashRender() {
   const ta = document.getElementById('file-edit-ta');
@@ -36432,11 +36674,151 @@ function _mdxSlashKey(e) {
   return false;
 }
 
+// ── Shortcuts (owner, 2026-12-05: "make it so that I can create shortcuts ...
+// I can type in Today, and I press enter, and it puts in the date, like I have
+// on the To-Do.md file in the vault") ──
+// A shortcut is a word and the text it becomes. Typing the word on its own
+// (at a line start or after a space) shows what it becomes at the caret;
+// Enter or Tab puts it in, Esc or carrying on typing leaves the word alone, so
+// a sentence that ends in "today" never changes by itself. /word in the block
+// menu does the same. Kept in the server's prefs (md_shortcuts), so every
+// device has the same list; managed from the + menu's "Shortcuts…".
+// Tokens: {YYYY} {YY} {M} {MM} {MMM} {MMMM} {D} {DD} {ddd} {dddd} {H} {HH}
+// {h} {mm} {A}, and {cursor} for where the caret lands.
+const _MDX_SC_PREF = 'md_shortcuts';
+// The vault's daily heading: [[2026-12-5]] (To-Do.md).
+const _MDX_SC_DEFAULT = [{ trigger: 'today', text: '[[{YYYY}-{M}-{D}]]' }];
+let _mdxSc = null;       // the list, once loaded
+let _mdxScOpen = null;   // { start, end, i }: a shortcut word before the caret, offered
+let _mdxScSkip = -1;     // the word's start the owner dismissed with Esc
+async function _mdxScLoad() {
+  try {
+    const r = await fetch(API + '/api/prefs?key=' + _MDX_SC_PREF, { headers: _authHeaders() });
+    const d = r.ok ? await r.json() : null;
+    const v = d && d.value ? JSON.parse(d.value) : null;
+    _mdxSc = Array.isArray(v) ? v.filter(x => x && x.trigger) : _MDX_SC_DEFAULT.slice();
+  } catch (e) {
+    if (!_mdxSc) _mdxSc = _MDX_SC_DEFAULT.slice();
+    _mdxBeacon('shortcuts_load_failed', { error: String(e && e.message || e) });
+  }
+  return _mdxSc;
+}
+function _mdxScExpand(tpl, now) {
+  const d = now || new Date(), z = n => String(n).padStart(2, '0');
+  const mon = d.toLocaleString(undefined, { month: 'long' }), wd = d.toLocaleString(undefined, { weekday: 'long' });
+  const h12 = d.getHours() % 12 || 12;
+  const map = { YYYY: d.getFullYear(), YY: z(d.getFullYear() % 100), MMMM: mon, MMM: mon.slice(0, 3), MM: z(d.getMonth() + 1), M: d.getMonth() + 1,
+    DD: z(d.getDate()), D: d.getDate(), dddd: wd, ddd: wd.slice(0, 3), HH: z(d.getHours()), H: d.getHours(), hh: z(h12), h: h12,
+    mm: z(d.getMinutes()), A: d.getHours() < 12 ? 'AM' : 'PM' };
+  let caret = -1;
+  const text = String(tpl || '').replace(/\{(YYYY|YY|MMMM|MMM|MM|M|DD|D|dddd|ddd|HH|H|hh|h|mm|A|cursor)\}/g, (m, k, off) => k === 'cursor' ? '\u0000' : String(map[k]));
+  const i = text.indexOf('\u0000');
+  if (i >= 0) caret = i;
+  return { text: text.replace(/\u0000/g, ''), caret };
+}
+// The shortcut whose word sits right before the caret, alone.
+function _mdxScAt(ta) {
+  if (!_mdxSc || !_mdxSc.length || ta.selectionStart !== ta.selectionEnd) return null;
+  const a = ta.selectionStart, v = ta.value;
+  const m = /(^|\s)(\S+)$/.exec(v.slice(v.lastIndexOf('\n', a - 1) + 1, a));
+  if (!m) return null;
+  const word = m[2].toLowerCase();
+  const i = _mdxSc.findIndex(x => String(x.trigger).toLowerCase() === word);
+  return i < 0 ? null : { start: a - m[2].length, end: a, i };
+}
+function _mdxScClose() { _mdxScOpen = null; if (_mdxMenu && _mdxMenu.el.classList.contains('mdx-sc')) _mdxMenuClose(); }
+function _mdxScInput() {
+  const ta = document.getElementById('file-edit-ta');
+  if (_mdxSlash || ta.readOnly) return;
+  if (_mdxSc === null) { _mdxSc = []; _mdxScLoad(); return; }
+  const hit = _mdxScAt(ta);
+  if (!hit || hit.start === _mdxScSkip) { _mdxScClose(); return; }
+  _mdxScOpen = hit;
+  const c = _caretXY(ta), tr = _cssRect(ta), z = _uiZoomFactor();
+  const box = { left: tr.left + c.x / z, right: tr.left + c.x / z, top: tr.top + c.y / z, bottom: tr.top + (c.y + c.h) / z };
+  const x = _mdxSc[hit.i];
+  const m = _mdxMenuOpen([{ k: 'sc:' + hit.i, mark: '⚡', label: _mdxScExpand(x.text).text + '   ↵' }], box, { keepOn: ta, onPick: () => _mdxScPick() });
+  m.classList.add('mdx-slash', 'mdx-sc');
+  m.querySelector('[data-k]')?.classList.add('on');
+}
+// Put the offered shortcut in place of its word.
+function _mdxScPick() {
+  const s = _mdxScOpen;
+  _mdxScClose();
+  if (!s) return;
+  const x = (_mdxSc || [])[s.i];
+  if (!x) return;
+  const out = _mdxScExpand(x.text);
+  _mdxReplace(s.start, s.end, out.text, s.start + (out.caret >= 0 ? out.caret : out.text.length));
+  _mdxBeacon('shortcut', { trigger: x.trigger });
+}
+// From the + menu or /word: insert at the caret.
+function _mdxScInsert(i) {
+  const ta = document.getElementById('file-edit-ta');
+  const x = (_mdxSc || [])[i];
+  if (!ta || !x) return;
+  const out = _mdxScExpand(x.text), a = ta.selectionStart;
+  _mdxReplace(a, ta.selectionEnd, out.text, a + (out.caret >= 0 ? out.caret : out.text.length));
+  _mdxBeacon('shortcut', { trigger: x.trigger, via: 'menu' });
+}
+// From keydown; true when the offer took the key.
+function _mdxScKey(e) {
+  if (!_mdxScOpen) return false;
+  const ta = e.target;
+  const now = _mdxScAt(ta);
+  if (!now || now.start !== _mdxScOpen.start) { _mdxScClose(); return false; }
+  if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); _mdxScPick(); return true; }
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); _mdxScSkip = _mdxScOpen.start; _mdxScClose(); return true; }
+  return false;
+}
+// Create, change and remove shortcuts.
+async function _mdxScEdit() {
+  const list = (await _mdxScLoad()).map(x => ({ trigger: x.trigger, text: x.text }));
+  const row = (x) => '<div class="mdx-sc-row"><input class="input mdx-sc-trig" aria-label="Type this" placeholder="today" value="' + esc(x.trigger || '') + '">'
+    + '<input class="input mdx-sc-text" aria-label="To put in" placeholder="[[{YYYY}-{M}-{D}]]" value="' + esc(x.text || '') + '">'
+    + '<button type="button" class="btn mdx-sc-del" aria-label="Remove shortcut">✕</button></div>';
+  const done = showConfirm('', 'Save shortcuts');
+  const msg = document.getElementById('modal-msg');
+  msg.classList.remove('modal-text');
+  document.querySelector('#modal-backdrop .modal-box')?.classList.add('modal-form');
+  msg.innerHTML = '<div class="mdx-sc-edit"><div class="mdx-sc-h">Shortcuts</div>'
+    + '<div class="mdx-sc-help">Type the word in a markdown file and press Enter to put in its text. '
+    + 'Dates: {YYYY} {M} {MM} {D} {DD} {MMM} {ddd}; time: {H}:{mm} or {h}:{mm} {A}; {cursor} is where the caret goes.</div>'
+    + '<div id="mdx-sc-rows">' + list.map(row).join('') + '</div>'
+    + '<button type="button" class="btn mdx-sc-add">Add shortcut</button></div>';
+  msg.querySelector('.mdx-sc-edit').addEventListener('click', e => {
+    const del = e.target.closest('.mdx-sc-del');
+    if (del) { del.closest('.mdx-sc-row').remove(); return; }
+    if (e.target.closest('.mdx-sc-add')) {
+      document.getElementById('mdx-sc-rows').insertAdjacentHTML('beforeend', row({}));
+      document.querySelector('#mdx-sc-rows .mdx-sc-row:last-child .mdx-sc-trig')?.focus();
+    }
+  });
+  if (!(await done)) return;
+  const next = [], seen = new Set();
+  for (const r of msg.querySelectorAll('.mdx-sc-row')) {
+    const trigger = r.querySelector('.mdx-sc-trig').value.trim(), text = r.querySelector('.mdx-sc-text').value;
+    if (!trigger && !text.trim()) continue;
+    if (!trigger || /\s/.test(trigger)) { showToast('A shortcut is one word with no spaces: "' + trigger + '"'); return; }
+    if (seen.has(trigger.toLowerCase())) { showToast('"' + trigger + '" is listed twice'); return; }
+    seen.add(trigger.toLowerCase());
+    next.push({ trigger, text });
+  }
+  try {
+    const r = await fetch(API + '/api/prefs', { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: _MDX_SC_PREF, value: JSON.stringify(next) }) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    _mdxSc = next;
+    showToast(next.length + ' shortcut' + (next.length === 1 ? '' : 's') + ' saved');
+  } catch (e) { showToast('Shortcuts not saved: ' + e.message); }
+}
+
 // Enter carries a list on; Enter on an empty item ends it. Tab and ⇧Tab indent.
 function _mdxKeydown(e) {
   const ta = e.target;
   if (ta.readOnly) return;
   if (_mdxSlashKey(e)) return;
+  if (_mdxScKey(e)) return;
   const mod = e.metaKey || e.ctrlKey;
   if (mod && !e.altKey && e.key.toLowerCase() === 'z') { e.preventDefault(); _mdxHistStep(e.shiftKey ? 1 : -1); return; }
   if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'y') { e.preventDefault(); _mdxHistStep(1); return; }
@@ -36699,7 +37081,7 @@ function _mdxBind() {
   if (_mdxBound) return;
   _mdxBound = true;
   const ta = document.getElementById('file-edit-ta');
-  ta.addEventListener('input', e => { if (_mdxActive()) { if (e.isTrusted) _mdx.tickSaving = false; _mdxHistRecord(ta, e); _mdxChanged(); _mdxSlashInput(); } });
+  ta.addEventListener('input', e => { if (_mdxActive()) { if (e.isTrusted) _mdx.tickSaving = false; _mdxHistRecord(ta, e); _mdxChanged(); _mdxSlashInput(); _mdxScInput(); } });
   // The Mac app's Edit menu and a context menu's Undo reach the page as these.
   ta.addEventListener('beforeinput', e => {
     if (!_mdxActive() || (e.inputType !== 'historyUndo' && e.inputType !== 'historyRedo')) return;
@@ -36708,7 +37090,8 @@ function _mdxBind() {
   });
   ta.addEventListener('scroll', () => { if (_mdxActive()) _mdxSyncScroll(); });
   ['keyup', 'click', 'select'].forEach(ev => ta.addEventListener(ev, () => { if (_mdxActive()) { _mdxStatus(); _mdxLevelSync(); } }));
-  ta.addEventListener('blur', () => { if (_mdxSlash) _mdxSlashClose(); });
+  ta.addEventListener('blur', () => { if (_mdxSlash) _mdxSlashClose(); if (_mdxScOpen) _mdxScClose(); });
+  _mdxScLoad();
   _mdxToolbar();
   ta.addEventListener('keydown', e => { if (_mdxActive()) _mdxKeydown(e); });
   _atAttach(ta);   // @ offers the workers
@@ -38043,6 +38426,7 @@ async function _openXlsxPreview(path) {
   const subEl = document.getElementById('file-subpath');
   if (subEl) { const dir = path.slice(0, path.lastIndexOf('/')) || '/'; subEl.textContent = dir; subEl.title = path; }
   document.getElementById('file-overlay').dataset.path = path;
+  _fnavRender(path);
   _fvAnnOpen(path);
   _fileHashSync(path);
   _fileFresh(null);
@@ -38210,7 +38594,19 @@ function _fileHashSync(path) {
     // Closed while the address moved elsewhere: what the file covered is
     // gone already, and it must not be put back by a later close (land review F1).
     if (!path && !own) { _fileHashUnder = null; return; }
-    if (h !== want) history.replaceState(history.state, '', location.pathname + location.search + want);
+    // WHO OPENED THE FILE travels with the address (owner, 2026-12-05: "pressing X
+    // takes me back to the terminal"). After a reload (a deploy, a trial rebuild,
+    // an iOS resume) the boot could not tell this #path=<file> from a link pasted
+    // from outside, so its close cleared the address and went to the worker view.
+    // history.state survives a reload and a pasted link has none, so a file opened
+    // over the Files view says so here and its close goes back to its folder.
+    let st = history.state;
+    if (path) {
+      const from = activeView === 'files' ? 'files' : 'other';
+      const m = st && st.amuxFileFrom;
+      if (!m || m.path !== path || m.from !== from) st = Object.assign({}, st, { amuxFileFrom: { path, from } });
+    }
+    if (h !== want || st !== history.state) history.replaceState(st, '', location.pathname + location.search + want);
   } catch (e) {}
 }
 async function openFilePreview(path, options = {}) {
@@ -38260,6 +38656,8 @@ async function openFilePreview(path, options = {}) {
   // The path the open file is saved under (Mac app restore, tab URLs): the
   // title can read as the markdown heading or carry a "cached" suffix.
   document.getElementById('file-overlay').dataset.path = path;
+  _fnavRender(path);
+  _fnavPrefetchAround(path, false);
   _fvAnnOpen(path);
   _fileHashSync(path);
   _fileFresh(null);   // the last file's label is not this one's
@@ -38274,10 +38672,11 @@ async function openFilePreview(path, options = {}) {
   // saved-offline sat on "Loading..." while the server was unreachable,
   // because a hung request never reached the cache in the catch below).
   const gen = ++_filePreviewGen;
-  let fresh = false;
+  let fresh = false, cachedShown = null;
   if (!options.readOnly) {
     _idb.getFile(path).then(cached => {
       if (gen !== _filePreviewGen || fresh || !cached || cached.type !== 'file') return;
+      cachedShown = cached.data;
       _fileShowCached(path, cached);
     }).catch(() => {});
   }
@@ -38350,7 +38749,10 @@ async function openFilePreview(path, options = {}) {
     dlBtn.dataset.url = API + '/api/file/raw?path=' + encodeURIComponent(data.path);
     dlBtn.dataset.filename = data.path.split('/').pop();
     dlBtn.style.display = '';
-    _renderFileBody(data, _fileViewMode);
+    // The same picture already shown from this device's copy (a prefetched
+    // neighbour) is not drawn again: that would reset a zoom begun meanwhile.
+    const sameImage = data.is_image && data.data_url && cachedShown && cachedShown.data_url === data.data_url;
+    if (!sameImage) _renderFileBody(data, _fileViewMode);
     _spSetupEditableTitle(path, data);
     if (data.source === 'git') {
       const banner = document.createElement('div');
@@ -38521,6 +38923,7 @@ function closeFilePreview() {
   _cTitleEl.onkeydown = null;
   delete _cTitleEl.dataset.spEditable;
   document.getElementById('file-overlay').classList.remove('active');
+  _fnavRender(null);
   _fileHashSync(null);
   _fileFresh(null);
   document.getElementById('file-download-btn').style.display = 'none'; _presentSetup(null);
@@ -38532,6 +38935,9 @@ function closeFilePreview() {
   document.getElementById('file-edit-wrap').style.display = 'none';
   document.getElementById('file-body').style.display = '';
   const closingPath = (_fileData && _fileData.path) || null;
+  // The drawer follows the viewer: after stepping there, it shows the last image viewed.
+  const viewed = document.getElementById('file-overlay').dataset.path || '';
+  if (_fd.path && viewed && viewed !== _fd.path && _fnavList(viewed, _FNAV_ANY).length) _fdShow(viewed);
   _fileData = null;
   _fileViewMode = 'preview';
   // A load still in flight belongs to a viewer that is gone: without this its
@@ -38564,6 +38970,449 @@ function _fileBootLinkClose() {
   amuxTrack('file_link_close', { verdict: 'address_cleared', measured: true, n_considered: 1 });
   switchView('sessions');
 }
+
+// ── PREVIOUS / NEXT IN THE FOLDER (owner, 2026-12-05: "after opening an image,
+// Left and Right should go to the previous and next item in the folder, so I
+// can sort through them"). The list is the Files view's rows as shown, read
+// when the key is pressed, so it follows the current sort, filter and search.
+// Only images and videos step: text, PDF and the editor keep their arrow keys.
+const _FNAV_MEDIA = /\.(png|jpe?g|gif|webp|bmp|avif|svg|ico|heic|heif|tiff?|mp4|m4v|mov|webm|ogv)$/i;
+const _FNAV_IMAGE = /\.(png|jpe?g|gif|webp|bmp|avif|svg|ico|heic|heif|tiff?)$/i;
+const _FNAV_ANY = /[^/]$/;   // every file: the drawer steps through them all
+function _fnavDir(p) { return String(p || '').slice(0, String(p || '').lastIndexOf('/')); }
+// The media files beside `path` in the Files list, in the order shown. Empty
+// when the file did not come from the list that is showing.
+function _fnavList(path, re) {
+  re = re || _FNAV_MEDIA;
+  if (!path || !re.test(path) || activeView !== 'files') return [];
+  const body = document.getElementById('files-body');
+  if (!body) return [];
+  const dir = _fnavDir(path), out = [];
+  for (const r of body.querySelectorAll('.fe-row[data-type="file"]')) {
+    const p = r.dataset.path || '';
+    if (_fnavDir(p) === dir && re.test(p)) out.push(p);
+  }
+  return out.includes(path) ? out : [];
+}
+function _fnavCurrent() {
+  const ov = document.getElementById('file-overlay');
+  return ov && ov.classList.contains('active') ? (ov.dataset.path || '') : '';
+}
+// The ‹ › buttons and the "3 / 40" count for the open file (null: hide them).
+function _fnavRender(path) {
+  const list = path ? _fnavList(path) : [];
+  const i = list.indexOf(path), on = list.length > 1;
+  const prev = document.getElementById('file-nav-prev'), next = document.getElementById('file-nav-next');
+  const count = document.getElementById('file-nav-count');
+  if (prev) { prev.hidden = !on; prev.disabled = i <= 0; }
+  if (next) { next.hidden = !on; next.disabled = i < 0 || i >= list.length - 1; }
+  if (count) { count.hidden = !on; count.textContent = on ? (i + 1) + ' / ' + list.length : ''; }
+}
+// LOAD THE NEIGHBOURS AHEAD (owner, 2026-12-05: "Left and Right should feel
+// instant"). The viewer opens cache-first from this device's file store, so the
+// previous and next images are fetched into it (and decoded) while the current
+// one is looked at; the drawer, which shows the raw image, warms the browser's
+// image cache the same way. One fetch per file a minute, images only.
+const _fnavPrefetched = new Map();
+function _fnavPrefetchAround(path, forDrawer) {
+  const list = _fnavList(path, _FNAV_IMAGE), i = list.indexOf(path);
+  if (i < 0) return;
+  if (_fnavPrefetched.size > 500) _fnavPrefetched.clear();
+  for (const p of [list[i + 1], list[i - 1]]) {
+    if (!p) continue;
+    const key = (forDrawer ? 'raw:' : 'file:') + p, t = _fnavPrefetched.get(key);
+    if (t && Date.now() - t < 60000) continue;
+    _fnavPrefetched.set(key, Date.now());
+    if (forDrawer) { const im = new Image(); im.decoding = 'async'; im.src = _authUrl(API + '/api/file/raw?path=' + encodeURIComponent(p)); continue; }
+    fetch(API + '/api/file?path=' + encodeURIComponent(p), { signal: AbortSignal.timeout(15000) })
+      .then(r => r.json())
+      .then(data => {
+        if (!data || data.error || !data.is_image) return;
+        const n = data.data_url ? data.data_url.length : 0;
+        if (n > 0 && n <= _FILE_CACHE_MAX) { _idb.setFile(p, { type: 'file', data }); const im = new Image(); im.src = data.data_url; }
+        else if (data.raw_url) { const im = new Image(); im.src = _authUrl(API + data.raw_url); }
+      })
+      .catch(e => { _fnavPrefetched.delete(key); console.warn('[files] prefetch of the next image failed', e); });
+  }
+}
+// Step the viewer by `delta` through the folder. True when the step was ours
+// to take (it may sit at an end). It stops at either end rather than wrapping,
+// as Quick Look does.
+function _fnavStep(delta) {
+  const cur = _fnavCurrent();
+  const list = _fnavList(cur), i = list.indexOf(cur);
+  if (i < 0 || list.length < 2) return false;
+  const j = i + delta;
+  if (j < 0 || j >= list.length) {
+    amuxTrack('file_step', { verdict: 'at_end', measured: true, n_considered: list.length });
+    return true;
+  }
+  const next = list[j];
+  // The row follows the file when the opened file was the one selection (a
+  // double-click selects it), so closing lands on the last file viewed. A
+  // multi-selection is left alone; a tap on a phone selects nothing.
+  const body = document.getElementById('files-body');
+  if (_fsel.root === body && _fsel.paths.size === 1 && _fsel.paths.has(cur)) {
+    _fsel.paths = new Set([next]); _fsel.anchor = next; _fselApply();
+  }
+  const row = body && Array.from(body.querySelectorAll('.fe-row')).find(r => r.dataset.path === next);
+  if (row) row.scrollIntoView({ block: 'nearest' });
+  const prefetched = _fnavPrefetched.has('file:' + next);
+  openFilePreview(next);
+  amuxTrack('file_step', { verdict: delta < 0 ? 'prev' : 'next', prefetched, measured: true, n_considered: list.length });
+  return true;
+}
+
+// ── THE PREVIEW DRAWER (owner, 2026-12-05: "when an image is clicked, keep the
+// selection, but also open a preview in a drawer that slides in from the side,
+// inside the page; resizable, especially on desktop"). Desktop pointer only: a
+// single click on an image row selects it (as before) and shows it here, beside
+// the list, which stays usable. Left/Right step through the folder's images,
+// Enter opens the full viewer, Escape closes the drawer before it clears the
+// selection. A phone has no room for it: a tap opens the full viewer, which
+// swipes (_fnavStep). The width is this device's, in localStorage.
+const _FD_WIDTH_KEY = 'amux_files_drawer_w';
+const _FD_MIN = 280;
+const _fd = { path: '', gen: 0 };
+function _fdAvailable() {
+  return !_feTouchDevice() && !(window.matchMedia && window.matchMedia('(max-width: 600px)').matches);
+}
+function _fdMaxWidth() {
+  const split = document.getElementById('fe-split');
+  return Math.max(_FD_MIN, Math.round((split ? split.clientWidth : innerWidth) * 0.7));
+}
+function _fdDefaultWidth() {
+  const split = document.getElementById('fe-split');
+  return Math.round((split ? split.clientWidth : innerWidth) * 0.4);
+}
+// From the drawer's top (or the sticky line once scrolled) to the window's bottom.
+// The Files view ends at the bottom of the window on desktop, so the list
+// scrolls inside it and the drawer beside it is the list's height: one scroll,
+// not the page's and the preview's (owner, 2026-12-06). CSS reads --files-top
+// (where the view starts with the page at the top) and --files-pad (the body's
+// bottom padding). A phone keeps the page scroll, so nothing is measured there
+// (and the page is never scrolled to the top under the person's thumb).
+const _FILES_ONE_SCROLL = '(min-width: 601px)';
+let _filesFitRaf = 0;
+function _filesFit() {
+  const view = document.getElementById('files-view');
+  if (!view || view.style.display === 'none' || _filesFitRaf || !window.matchMedia(_FILES_ONE_SCROLL).matches) return;
+  _filesFitRaf = requestAnimationFrame(() => {
+    _filesFitRaf = 0;
+    if (view.style.display === 'none') return;
+    if (scrollY) window.scrollTo(0, 0);
+    const top = Math.max(0, Math.round(view.getBoundingClientRect().top)) + 'px';
+    const pad = (parseFloat(getComputedStyle(document.body).paddingBottom) || 0) + 'px';
+    if (view.style.getPropertyValue('--files-top') !== top) view.style.setProperty('--files-top', top);
+    if (view.style.getPropertyValue('--files-pad') !== pad) view.style.setProperty('--files-pad', pad);
+  });
+}
+// Measured again when the view is shown (switchView), and whenever the body
+// changes size: a resize of the window, or a banner appearing above the view
+// (the page grows past the window). Showing the view from a short page can leave
+// the body's size unchanged, so switchView's call is not redundant.
+if (window.ResizeObserver) new ResizeObserver(_filesFit).observe(document.body);
+function _fdApplyWidth(w, save) {
+  const el = document.getElementById('fe-drawer');
+  if (!el) return;
+  const px = Math.min(_fdMaxWidth(), Math.max(_FD_MIN, Math.round(w)));
+  el.style.width = px + 'px';
+  if (save) { try { localStorage.setItem(_FD_WIDTH_KEY, String(px)); } catch (e) { console.warn('[files] drawer width not saved', e); } }
+}
+function _fdSavedWidth() {
+  let w = 0;
+  try { w = parseInt(localStorage.getItem(_FD_WIDTH_KEY) || '', 10) || 0; } catch (e) { w = 0; }
+  return w || _fdDefaultWidth();
+}
+// A single click on a file row shows it in the drawer: an image, a text file
+// formatted, anything else as a card. Folders never reach here (they open on
+// click).
+function _fdOnRowClick(row, ev) {
+  if (!row || !row.closest('#files-body') || !_fdAvailable()) return;
+  // A modifier click builds a multi-selection; the drawer stays on what it shows.
+  // (The capture-phase selection listener usually takes these first.)
+  if (ev && (ev.metaKey || ev.ctrlKey || ev.shiftKey)) return;
+  const p = row.dataset.path || '';
+  if (row.dataset.type === 'file' && p) _fdShow(p);
+  else if (_fd.path) _fdClose();
+}
+// What the drawer shows for a file. An image as itself; a known non-text kind
+// (archives, media, office, PDF, and HTML, which opens as a site in the viewer)
+// as a card; anything else is fetched and shown as text unless its first bytes
+// say it is binary.
+const _FD_CARD_EXT = /\.(html?|xhtml|pdf|zip|gz|tgz|bz2|xz|zst|tar|7z|rar|dmg|pkg|iso|exe|bin|so|dylib|dll|o|a|class|jar|wasm|mp3|wav|m4a|flac|ogg|oga|aac|opus|mp4|m4v|mov|webm|ogv|mkv|avi|docx?|xlsx?|xlsm|pptx?|odt|ods|odp|key|numbers|pages|sqlite3?|db|psd|ai|sketch|fig|ttf|otf|woff2?|eot|parquet|pkl|pickle|npy|npz|pt|pth|onnx|safetensors|gguf|epub|mobi|mdai)$/i;
+function _fdKind(path) {
+  if (_FNAV_IMAGE.test(path)) return 'image';
+  if (_FD_CARD_EXT.test(path)) return 'card';
+  return 'text';
+}
+function _fdRow(path) {
+  return Array.from(document.querySelectorAll('#files-body .fe-row')).find(r => r.dataset.path === path) || null;
+}
+// The keys, said where they are used (owner, 2026-12-05): in the footer and on ‹ ›.
+const _FD_KEYS_STEP = '← → ↑ ↓ step';
+function _fdFooter(path, kind) {
+  const row = _fdRow(path);
+  const size = row ? ((row.querySelector('.fe-cell-size') || {}).textContent || '').trim() : '';
+  const mod = row ? ((row.querySelector('.fe-cell-date') || {}).textContent || '').trim() : '';
+  const keys = kind === 'text' ? _FD_KEYS_STEP + ' · Space, PgUp/PgDn, Home/End scroll · Enter opens'
+    : kind === 'image' ? _FD_KEYS_STEP + ' · wheel zooms · Enter opens'
+    : _FD_KEYS_STEP + ' · Enter opens';
+  const meta = document.getElementById('fe-drawer-meta');
+  meta.innerHTML = '<span class="fe-drawer-facts">' + esc([size, mod && ('modified ' + mod)].filter(Boolean).join(' · ')) + '</span>'
+    + '<span class="fe-drawer-keys" title="' + esc(keys) + '">' + esc(keys) + '</span>';
+  return { size, mod };
+}
+// THE HEAD OF A TEXT FILE, not all of it: the drawer asks /api/file/raw for
+// the first 256 KB with a Range header, so a 5 MB log costs 256 KB and the
+// list never waits on it. Cut at the last whole line. Answers are kept 30 s
+// so stepping back is instant and the neighbours can load ahead.
+const _FD_TEXT_MAX = 256 * 1024;
+const _fdTextCache = new Map();
+function _fdFetchText(path) {
+  const hit = _fdTextCache.get(path);
+  if (hit && Date.now() - hit.at < 30000) return hit.p;
+  const p = (async () => {
+    const r = await fetch(API + '/api/file/raw?path=' + encodeURIComponent(path),
+      { headers: _authHeaders({ Range: 'bytes=0-' + (_FD_TEXT_MAX - 1) }), signal: AbortSignal.timeout(15000) });
+    if (r.status === 416) return { text: '', total: 0, shown: 0, cut: false };   // an empty file has no byte 0
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    let bytes = new Uint8Array(await r.arrayBuffer());
+    const m = /\/(\d+)\s*$/.exec(r.headers.get('content-range') || '');
+    const total = m ? Number(m[1]) : bytes.length;
+    if (bytes.length > _FD_TEXT_MAX) bytes = bytes.subarray(0, _FD_TEXT_MAX);   // a server that ignored the Range
+    if (bytes.subarray(0, 8192).includes(0)) return { binary: true, total };
+    let text = new TextDecoder('utf-8').decode(bytes);
+    const cut = total > bytes.length;
+    if (cut) {
+      const nl = text.lastIndexOf('\n');
+      text = nl > text.length / 2 ? text.slice(0, nl + 1) : text.replace(/�+$/, '');
+    }
+    return { text, total, shown: bytes.length, cut };
+  })();
+  if (_fdTextCache.size > 40) _fdTextCache.clear();
+  _fdTextCache.set(path, { at: Date.now(), p });
+  p.catch(() => _fdTextCache.delete(path));
+  return p;
+}
+function _fdShow(path) {
+  const el = document.getElementById('fe-drawer');
+  if (!el || !path) return;
+  const opening = el.hidden;
+  _fd.path = path;
+  const gen = ++_fd.gen;
+  if (opening) { _fdApplyWidth(_fdSavedWidth(), false); el.hidden = false; el.classList.add('fe-drawer-in'); }
+  document.getElementById('fe-drawer-name').textContent = path.split('/').pop();
+  document.getElementById('fe-drawer-name').title = path;
+  const list = _fnavList(path, _FNAV_ANY), i = list.indexOf(path);
+  const count = document.getElementById('fe-drawer-count');
+  count.textContent = list.length > 1 ? (i + 1) + ' / ' + list.length : '';
+  document.getElementById('fe-drawer-prev').disabled = i <= 0;
+  document.getElementById('fe-drawer-next').disabled = i < 0 || i >= list.length - 1;
+  const body = document.getElementById('fe-drawer-body');
+  body.innerHTML = '';
+  const kind = _fdKind(path);
+  body.className = 'fe-drawer-body fe-drawer-body-' + kind;
+  _fdFooter(path, kind);
+  if (kind === 'image') _fdShowImage(path, gen, body);
+  else if (kind === 'card') _fdShowCard(path, gen, '');
+  else _fdShowText(path, gen, body);
+  _fnavPrefetchAround(path, true);
+  for (const q of [list[i + 1], list[i - 1]]) if (q && _fdKind(q) === 'text') _fdFetchText(q).catch(() => {});
+  if (opening) amuxTrack('files_drawer', { verdict: 'opened', kind, measured: true, n_considered: list.length });
+}
+function _fdShowImage(path, gen, body) {
+  const wrap = document.createElement('div');
+  wrap.className = 'img-zoom-wrap';
+  const img = document.createElement('img');
+  img.className = 'img-zoomable fe-drawer-img';
+  img.alt = path.split('/').pop();
+  img.decoding = 'async';
+  // Offline, or the server gone: the copy saved on this device, if there is one.
+  img.onerror = () => {
+    if (gen !== _fd.gen) return;
+    _idb.getFile(path).then(c => {
+      if (gen !== _fd.gen) return;
+      const d = c && c.type === 'file' ? c.data : null;
+      const src = d && (d.data_url || (d.blob ? URL.createObjectURL(d.blob) : ''));
+      if (src) { img.onerror = null; img.src = src; return; }
+      body.innerHTML = '<div class="fe-drawer-empty">Could not load this image, and it has no saved copy on this device.</div>';
+      amuxTrack('files_drawer', { verdict: 'image_unavailable', measured: true, n_considered: 1 });
+    }).catch(() => {});
+  };
+  img.src = _authUrl(API + '/api/file/raw?path=' + encodeURIComponent(path));
+  wrap.appendChild(img);
+  body.appendChild(wrap);
+  _attachImageZoom(wrap, img, { full: true });
+}
+// A file the drawer does not draw: what it is, and the way to open it.
+function _fdShowCard(path, gen, why) {
+  if (gen !== _fd.gen) return;
+  const body = document.getElementById('fe-drawer-body');
+  body.className = 'fe-drawer-body fe-drawer-body-card';
+  const row = _fdRow(path);
+  const name = path.split('/').pop(), ext = name.includes('.') ? name.split('.').pop().toUpperCase() : '';
+  const type = why === 'binary' ? 'Binary file' + (ext ? ' (' + ext + ')' : '')
+    : /^X?HTML?$/.test(ext) ? 'Web page: opens as a site'
+    : ext ? ext + ' file' : 'File';
+  const f = _fdFooter(path, 'card');
+  const icon = row && row.querySelector('.fe-cell-name .fe-icon, .fe-cell-name svg, .fe-cell-name img');
+  const fact = (k, v) => v ? '<div class="fe-drawer-card-fact"><span>' + k + '</span><span>' + esc(v) + '</span></div>' : '';
+  body.innerHTML = '<div class="fe-drawer-card">'
+    + '<div class="fe-drawer-card-icon" aria-hidden="true">' + (icon ? icon.outerHTML : '&#x1F4C4;') + '</div>'
+    + '<div class="fe-drawer-card-name">' + esc(name) + '</div>'
+    + fact('Type', type) + fact('Size', f.size) + fact('Modified', f.mod)
+    + '<button type="button" class="btn btn-primary fe-drawer-card-open" onclick="_fdOpenFull()">Open</button>'
+    + '</div>';
+}
+// A text file: plain at once, then formatted after the frame paints (a big
+// file is highlighted off the click), with a bar when only its head is here.
+function _fdShowText(path, gen, body) {
+  body.innerHTML = '<div class="fe-drawer-empty">Loading…</div>';
+  _fdFetchText(path).then(res => {
+    if (gen !== _fd.gen) return;
+    if (res.binary) { _fdShowCard(path, gen, 'binary'); return; }
+    const ext = (path.split('/').pop().split('.').pop() || '').toLowerCase();
+    const data = { path, content: res.text, is_markdown: /^(md|markdown|mdx)$/.test(ext), is_csv: /^(csv|tsv)$/.test(ext) };
+    const box = document.createElement('div');
+    box.className = 'file-overlay-body file-raw fe-drawer-text';
+    box.textContent = res.text;
+    const parts = [];
+    if (res.cut) {
+      const bar = document.createElement('div');
+      bar.className = 'fe-drawer-cut';
+      bar.innerHTML = 'Showing the first ' + esc(_fmtBytes(res.shown)) + ' of ' + esc(_fmtBytes(res.total))
+        + ' · <button type="button" class="fe-drawer-cut-open" onclick="_fdOpenFull()">Open for all</button>';
+      parts.push(bar);
+    }
+    parts.push(box);
+    body.replaceChildren(...parts);
+    const format = () => {
+      if (gen !== _fd.gen) return;
+      const v = _fileTextPreviewHtml(data, { plain: true, cut: res.cut, readOnly: true });
+      box.className = 'file-overlay-body fe-drawer-text ' + v.cls;
+      box.innerHTML = v.html;
+      if (v.kind === 'markdown') _bindMdFileLinks(box);
+      const lang = v.kind === 'code' && (_HLJS_EXT[ext] || '');
+      if (lang && window.hljs && !hljs.getLanguage(lang)) {
+        _hljsEnsureLang(lang).then(ok => { if (ok && gen === _fd.gen) box.innerHTML = _fileTextPreviewHtml(data, { plain: true, cut: res.cut, readOnly: true }).html; });
+      }
+    };
+    if (res.text.length <= 32 * 1024) format(); else requestAnimationFrame(() => setTimeout(format, 0));
+    amuxTrack('files_drawer', { verdict: 'text_shown', cut: !!res.cut, bytes: res.shown, total: res.total, measured: true, n_considered: 1 });
+  }).catch(e => {
+    if (gen !== _fd.gen) return;
+    body.innerHTML = '<div class="fe-drawer-empty">Could not load this file.</div>';
+    console.warn('[files] drawer: text not loaded', path, e);
+    amuxTrack('files_drawer', { verdict: 'text_unavailable', measured: true, n_considered: 1 });
+  });
+}
+function _fdClose() {
+  const el = document.getElementById('fe-drawer');
+  if (!el || el.hidden) { _fd.path = ''; return; }
+  _fd.path = ''; _fd.gen++;
+  el.hidden = true; el.classList.remove('fe-drawer-in');
+  document.getElementById('fe-drawer-body').innerHTML = '';
+}
+// Step the drawer through the folder's files in list order (Up/Down and
+// Left/Right alike, as Quick Look does). A single selection follows it, as
+// Finder's arrow keys do; a multi-selection stays.
+function _fdStep(delta) {
+  const list = _fnavList(_fd.path, _FNAV_ANY), i = list.indexOf(_fd.path);
+  if (i < 0) return false;
+  const j = i + delta;
+  if (j < 0 || j >= list.length) return true;
+  const next = list[j], body = document.getElementById('files-body');
+  if (_fsel.paths.size <= 1) {
+    _fsel.root = body; _fsel.paths = new Set([next]); _fsel.anchor = next; _fselApply();
+  }
+  const row = Array.from(body.querySelectorAll('.fe-row')).find(r => r.dataset.path === next);
+  if (row) row.scrollIntoView({ block: 'nearest' });
+  _fdShow(next);
+  return true;
+}
+function _fdOpenFull() { if (_fd.path) openFilePreview(_fd.path); }
+document.addEventListener('keydown', (e) => {
+  if (!_fd.path || activeView !== 'files' || e.defaultPrevented) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const fo = document.getElementById('file-overlay');
+  if (fo && fo.classList.contains('active')) return;
+  if (document.querySelector('.modal-overlay.open, #modal-backdrop.open')) return;
+  const t = e.target;
+  if (t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) return;
+  if (t && t.id === 'fe-drawer-grip') return;   // the grip's own arrows resize
+  if (_imgZoomKey(e, document.getElementById('fe-drawer-body'))) return;
+  const k = e.key;
+  // A text preview scrolls with the page keys; the arrows always step
+  // (owner, 2026-12-05), so holding Down never stalls on a long file.
+  const box = document.querySelector('#fe-drawer-body .fe-drawer-text');
+  if (box && !(t && /^(BUTTON|A)$/.test(t.tagName))) {
+    const page = Math.max(40, box.clientHeight * 0.9);
+    let dy = null;
+    if (k === ' ' || k === 'PageDown') dy = (k === ' ' && e.shiftKey) ? -page : page;
+    else if (k === 'PageUp') dy = -page;
+    if (dy !== null) { e.preventDefault(); box.scrollBy({ top: dy }); return; }
+    if (k === 'Home' || k === 'End') { e.preventDefault(); box.scrollTop = k === 'Home' ? 0 : box.scrollHeight; return; }
+  }
+  if (k === 'ArrowLeft' || k === 'ArrowUp') { e.preventDefault(); _fdStep(-1); }
+  else if (k === 'ArrowRight' || k === 'ArrowDown') { e.preventDefault(); _fdStep(1); }
+  else if (k === 'Enter') { e.preventDefault(); _fdOpenFull(); }
+});
+// Ctrl+wheel (a trackpad pinch) anywhere over the viewer or the drawer zooms
+// the image, never the page: past the image's own frame (the header, the
+// margins) the browser used to take it as page zoom.
+['file-overlay', 'fe-drawer'].forEach(id => {
+  const host = document.getElementById(id);
+  if (!host) return;
+  host.addEventListener('wheel', e => {
+    if (!e.ctrlKey) return;
+    const w = host.querySelector('.img-zoom-wrap.img-zoom-full');
+    if (!w || !w._zoom || w.contains(e.target)) return;
+    w._zoom.wheel(e);
+  }, { passive: false });
+});
+// Resize by dragging the left edge; double-click resets; arrows on the focused
+// grip move it by 24px for keyboard users.
+(function () {
+  const grip = document.getElementById('fe-drawer-grip');
+  if (!grip) return;
+  let startX = 0, startW = 0, dragging = false;
+  grip.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const el = document.getElementById('fe-drawer');
+    dragging = true; startX = e.clientX; startW = el.getBoundingClientRect().width;
+    grip.setPointerCapture(e.pointerId);
+    document.body.classList.add('fe-drawer-resizing');
+    e.preventDefault();
+  });
+  grip.addEventListener('pointermove', (e) => { if (dragging) _fdApplyWidth(startW + (startX - e.clientX), false); });
+  const end = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove('fe-drawer-resizing');
+    try { grip.releasePointerCapture(e.pointerId); } catch (err) { /* already released */ }
+    _fdApplyWidth(document.getElementById('fe-drawer').getBoundingClientRect().width, true);
+  };
+  grip.addEventListener('pointerup', end);
+  grip.addEventListener('pointercancel', end);
+  grip.addEventListener('dblclick', () => {
+    try { localStorage.removeItem(_FD_WIDTH_KEY); } catch (e) { console.warn('[files] drawer width not reset', e); }
+    _fdApplyWidth(_fdDefaultWidth(), false);
+  });
+  grip.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const w = document.getElementById('fe-drawer').getBoundingClientRect().width;
+    _fdApplyWidth(w + (e.key === 'ArrowLeft' ? 24 : -24), true);
+  });
+  // A narrower window keeps the drawer within its 70% cap; a phone-sized one closes it.
+  window.addEventListener('resize', () => {
+    if (!_fd.path) return;
+    if (!_fdAvailable()) { _fdClose(); return; }
+    const el = document.getElementById('fe-drawer');
+    _fdApplyWidth(el.getBoundingClientRect().width, false);
+  });
+})();
 
 async function _downloadFileBytes(url, filename) {
   try {
@@ -39382,7 +40231,8 @@ async function _libOpen() {
     _libBuildFacet('lib-format', d.facets.formats, 'All formats');
     _libBuildFacet('lib-tag', d.facets.tags, 'All groups');
     document.getElementById('files-library').style.display = 'flex';
-    document.getElementById('fe-scroll').style.display = 'none';
+    _fdClose();
+    document.getElementById('fe-split').style.display = 'none';
     document.getElementById('fe-status').style.display = 'none';
     const searchWrap = document.getElementById('files-search').parentElement;
     if (searchWrap) searchWrap.style.display = 'none';
@@ -39392,7 +40242,7 @@ async function _libOpen() {
 }
 function _libClose() {
   document.getElementById('files-library').style.display = 'none';
-  document.getElementById('fe-scroll').style.display = '';
+  document.getElementById('fe-split').style.display = '';
   document.getElementById('fe-status').style.display = '';
   const searchWrap = document.getElementById('files-search').parentElement;
   if (searchWrap) searchWrap.style.display = '';
@@ -39530,6 +40380,7 @@ function _filesOverflowToggle() {
   if (!menu) return;
   menu.classList.toggle('open');
   if (menu.classList.contains('open')) {
+    _filesPinsIntoMenu();
     // Refresh the "Clear downloaded files" label with the live count + size.
     _idb.cacheStats().then(s => {
       const lbl = document.getElementById('files-clearcache-label');
@@ -39540,6 +40391,38 @@ function _filesOverflowToggle() {
     const close = (e) => { if (!document.getElementById('files-overflow-wrap')?.contains(e.target)) { menu.classList.remove('open'); document.removeEventListener('click', close, true); } };
     setTimeout(() => document.addEventListener('click', close, true), 0);
   }
+}
+// On a phone the pinned-folder chips have no row of their own: the More menu
+// lists them, each one clicking the chip it stands for, so a chip's own
+// behaviour (open, recent, shared) stays in one place.
+function _filesPinsIntoMenu() {
+  const box = document.getElementById('files-pins-omenu');
+  const chips = document.getElementById('files-bookmarks-list');
+  if (!box || !chips) return;
+  box.innerHTML = '';
+  [...chips.querySelectorAll('button')].forEach(chip => {
+    const it = document.createElement('button');
+    it.className = 'fe-tb-oitem';
+    it.textContent = chip.textContent.trim() || chip.title || 'Pinned folder';
+    it.title = chip.title || '';
+    it.onclick = () => { _filesOverflowClose(); chip.click(); };
+    box.appendChild(it);
+  });
+  const pin = document.createElement('button');
+  pin.className = 'fe-tb-oitem';
+  pin.textContent = 'Pin this folder\u2026';
+  pin.onclick = () => { _filesOverflowClose(); _filesPinMenu(document.getElementById('files-overflow-btn')); };
+  box.appendChild(pin);
+}
+function _filesSearchToggle(force) {
+  const view = document.getElementById('files-view');
+  const btn = document.getElementById('files-search-toggle');
+  const inp = document.getElementById('files-search');
+  if (!view) return;
+  const open = typeof force === 'boolean' ? force : !view.classList.contains('fe-search-open');
+  view.classList.toggle('fe-search-open', open);
+  if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open && inp) inp.focus();
 }
 function _filesOverflowClose() {
   document.getElementById('files-overflow-menu')?.classList.remove('open');
@@ -39598,6 +40481,7 @@ async function loadFiles(path) {
   body.innerHTML = '<div style="padding:var(--space-4);color:var(--dim)">Loading...</div>';
   _filesPath = path;
   _offlineSaveOnNavigate(path);
+  if (_fd.path && _fnavDir(_fd.path) !== String(path || '').replace(/\/$/, '')) _fdClose();
   _filesRecentAdd(path, 'dir');
   // Update URL hash so path is shareable / bookmarkable (hash works in PWA mode).
   // A file open over the listing keeps the address: the listing behind a
@@ -39752,7 +40636,7 @@ function _feBuildRow(entry, parentPath, depth, q, opts) {
       row.onclick = () => openFile(entryPath);
     } else {
       row.title = 'Double-click to open';
-      row.onclick = (ev) => _fselClick(row, ev || {});
+      row.onclick = (ev) => { _fselClick(row, ev || {}); _fdOnRowClick(row, ev || {}); };
       row.ondblclick = () => openFile(entryPath);
     }
   }
@@ -40016,6 +40900,11 @@ document.addEventListener('keydown', (e) => {
   const root = _fsel.root && document.contains(_fsel.root) && _fsel.root.offsetParent ? _fsel.root : null;
   // Esc with a selection only clears it, as in Finder: it used to reach the
   // worker view's own Esc handler too and close the whole view.
+  // A file open over the list takes Escape first: it closes the file and keeps
+  // the selection, so the folder comes back as it was left.
+  const fo = document.getElementById('file-overlay');
+  if (e.key === 'Escape' && fo && fo.classList.contains('active')) return;
+  if (e.key === 'Escape' && _fd.path && activeView === 'files') { e.preventDefault(); e.stopImmediatePropagation(); _fdClose(); return; }
   if (e.key === 'Escape' && _fsel.paths.size) { e.preventDefault(); e.stopImmediatePropagation(); _fselClear(); return; }
   if (root && (e.metaKey || e.ctrlKey) && (e.key === 'a' || e.key === 'A')) { e.preventDefault(); _fselSelectAll(root); }
 }, true);
@@ -43995,6 +44884,14 @@ function _updateFilesSessionBtn() {
   if (backBtn) backBtn.style.display = show ? 'inline-flex' : 'none';
   if (backLbl && _exploreSession) backLbl.textContent = _exploreSession;
   if (olbl && _exploreSession) olbl.textContent = 'Set dir for ' + _exploreSession;
+  const backItem = document.getElementById('files-back-oitem');
+  if (backItem) backItem.style.display = show ? 'flex' : 'none';
+  const backItemLbl = document.getElementById('files-back-oitem-label');
+  if (backItemLbl && _exploreSession) backItemLbl.textContent = 'Back to ' + _exploreSession;
+  const onlyItem = document.getElementById('files-only-oitem');
+  if (onlyItem) onlyItem.style.display = show ? 'flex' : 'none';
+  const onlyItemLbl = document.getElementById('files-only-oitem-label');
+  if (onlyItemLbl) onlyItemLbl.textContent = (_filesWorkerOnlyOn() ? '\u2713 ' : '') + 'Only ' + (_exploreSession || 'this worker') + "'s files";
   const only = document.getElementById('files-worker-only-btn');
   if (only) {
     only.style.display = show ? 'inline-flex' : 'none';
@@ -44591,11 +45488,25 @@ function _exploreSearchFilter(q) {
   const _SWIPE_MIN = 24;      // px before any visual follow starts
   const _SWIPE_CLOSE = 120;   // px of horizontal travel required to dismiss
   const _SWIPE_RATIO = 2;     // dx must be >= 2x dy: clearly sideways, not diagonal
+  const _SWIPE_NAV = 60;      // px of sideways travel that steps to the next image
   let sx = 0, sy = 0, tracking = false;
+  // PHOTO MODE (owner, 2026-12-05: sort through a folder's images on the
+  // phone). An unzoomed image in a folder with more than one: sideways swipes
+  // step through them (_fnavStep) and a swipe DOWN closes, as in a photo app.
+  // Every other file keeps swipe-right-to-close.
+  let photo = false;
+  const body = () => document.getElementById('file-body');
+  const _photoMode = () => {
+    const cur = _fnavCurrent();
+    if (!_FNAV_IMAGE.test(cur) || _fnavList(cur).length < 2) return false;
+    const wrap = document.querySelector('#file-body .img-zoom-wrap');
+    return !!wrap && !wrap.classList.contains('zoomed');
+  };
   const _cancel = () => {
     if (!tracking) return;
     tracking = false;
     el.style.transform = ''; el.style.transition = '';
+    const b = body(); if (b) { b.style.transform = ''; b.style.transition = ''; }
   };
   // True while the page is pinch-zoomed: panning a zoomed image is a pan, not a
   // dismiss, and closing the viewer under it loses the user's zoom.
@@ -44607,6 +45518,8 @@ function _exploreSearchFilter(q) {
     if (e.touches.length > 1 || _zoomed()) { _cancel(); return; }
     sx = e.touches[0].clientX; sy = e.touches[0].clientY; tracking = true;
     el.style.transition = 'none';
+    photo = _photoMode();
+    if (photo) { const b = body(); if (b) b.style.transition = 'none'; }
   }, {passive: true});
   el.addEventListener('touchmove', e => {
     // A second finger landing MID-gesture is the common case: the pinch starts
@@ -44616,6 +45529,14 @@ function _exploreSearchFilter(q) {
     const dx = e.touches[0].clientX - sx;
     const dyRaw = e.touches[0].clientY - sy;
     const dy = Math.abs(dyRaw);
+    if (photo) {
+      if (Math.abs(dx) >= _SWIPE_MIN && Math.abs(dx) >= dy * _SWIPE_RATIO) {
+        const b = body(); if (b) b.style.transform = 'translateX(' + (dx - Math.sign(dx) * _SWIPE_MIN) + 'px)';
+      } else if (dyRaw >= _SWIPE_MIN && dyRaw >= Math.abs(dx) * _SWIPE_RATIO) {
+        el.style.transform = 'translateY(' + (dyRaw - _SWIPE_MIN) + 'px)';
+      }
+      return;
+    }
     if (dy > 30 && dx < 30) { _cancel(); return; }
     // Require the motion to be clearly HORIZONTAL before it looks like a
     // dismiss. Zooming and ordinary scrolling both drift sideways a little, and
@@ -44632,6 +45553,23 @@ function _exploreSearchFilter(q) {
     const dx = e.changedTouches[0].clientX - sx;
     el.style.transition = 'transform 0.25s cubic-bezier(.4,0,.2,1)';
     const dyEnd = Math.abs(e.changedTouches[0].clientY - sy);
+    if (photo) {
+      photo = false;
+      const b = body(), dyDown = e.changedTouches[0].clientY - sy;
+      if (b) { b.style.transition = el.style.transition; b.style.transform = ''; }
+      if (Math.abs(dx) > _SWIPE_NAV && Math.abs(dx) > dyEnd * _SWIPE_RATIO) {
+        el.style.transform = '';
+        _fnavStep(dx < 0 ? 1 : -1);
+      } else if (dyDown > _SWIPE_CLOSE && dyDown > Math.abs(dx) * _SWIPE_RATIO) {
+        el.style.transform = 'translateY(100%)';
+        setTimeout(() => { dismissFilePreview(); el.style.transform = ''; el.style.transition = ''; }, 260);
+        return;
+      } else {
+        el.style.transform = '';
+      }
+      setTimeout(() => { el.style.transition = ''; if (b) b.style.transition = ''; }, 260);
+      return;
+    }
     if (dx > _SWIPE_CLOSE && dx > dyEnd * _SWIPE_RATIO) {
       el.style.transform = 'translateX(100%)';
       setTimeout(() => { dismissFilePreview(); el.style.transform = ''; el.style.transition = ''; }, 260);
@@ -46195,6 +47133,17 @@ document.addEventListener('keydown', (e) => {
       // (closing on Escape threw away a half-typed cell, 2026-10-26). The ✕ closes.
       if (_xlsxEd) return;
       dismissFilePreview();
+      return;
+    }
+    {
+      const t = e.target;
+      if (!(t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) && _imgZoomKey(e, document.getElementById('file-body'))) return;
+    }
+    // Left and Right step through the folder's images and videos (_fnavStep).
+    if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      const t = e.target;
+      const typing = t && (/^(INPUT|TEXTAREA|SELECT|VIDEO|AUDIO)$/.test(t.tagName) || t.isContentEditable);
+      if (!typing && _fnavStep(e.key === 'ArrowLeft' ? -1 : 1)) e.preventDefault();
     }
     return;
   }
@@ -48146,7 +49095,7 @@ function switchView(view) {
   // "Message history" modal reached from inside a peek.
   if (view === 'sessions') { fetchSessions(); _dbgLog('Workers refreshed on navigation'); }
   if (view === 'messages') { _msgsReenter(); _cvEnter(); try { const m = localStorage.getItem('amux_msg_mode'); if (m && ['messages','trends','ask'].includes(m)) _msgSetMode(m); } catch(e) {} }
-  if (view === 'files') { loadFiles(_filesPath); _filesRenderBookmarks(); }
+  if (view === 'files') { loadFiles(_filesPath); _filesRenderBookmarks(); _filesFit(); }
   if (view === 'scratchpad') _scratchpadLoad();
   if (view === 'record') _recorderInit();
   if (view === 'mdai') _mdaiTabLoad();
@@ -57453,6 +58402,36 @@ function exportBoard(fmt) {
   showToast(`Exported ${items.length} issue(s) as ${ext.toUpperCase()}${q.trim() ? ' (filtered)' : ''}`);
 }
 
+// ON A PHONE THE BOARD OPENS ON AN OPEN COLUMN (Ethan, 2026-12-06: "maximize
+// usable screen real estate"). The collapsed Backlog and To Do stubs lead the
+// column order and took 305 of 358px on an iPhone 13, so the first screen was
+// two labels and a 21px sliver of the first open column. Until the person
+// scrolls the row themselves, it starts at the first open column; the stubs
+// stay one swipe to the left, in order. Beaconed once per page so a sweep can
+// see it ran (verdict=board_phone_open_first).
+let _boardColsTouched = false, _boardOpenFirstBeaconed = false;
+function _boardPhoneOpenFirst(container) {
+  if (_boardColsTouched || !container || window.innerWidth > 600) return;
+  if (!container.dataset.touchWatch) {
+    container.dataset.touchWatch = '1';
+    const mark = () => { _boardColsTouched = true; };
+    ['touchstart', 'wheel', 'pointerdown', 'keydown'].forEach(ev => container.addEventListener(ev, mark, { passive: true }));
+  }
+  if (container.scrollLeft > 0) return;
+  const lead = container.querySelector(':scope > .board-col');
+  const first = container.querySelector(':scope > .board-col:not(.col-collapsed)');
+  if (!lead || !first || first === lead) return;
+  const pad = parseFloat(getComputedStyle(container).scrollPaddingLeft) || 0;
+  const x = first.getBoundingClientRect().left - container.getBoundingClientRect().left + container.scrollLeft - pad;
+  if (x <= 0) return;
+  container.scrollLeft = x;
+  if (!_boardOpenFirstBeaconed) {
+    _boardOpenFirstBeaconed = true;
+    try { fetch(API + '/api/client-debug', { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'board-layout', verdict: 'board_phone_open_first', scrolled_px: Math.round(x), first_col: first.dataset.col || '', ver: APP_VER }) })
+      .catch(e => console.warn('amux: board layout beacon not sent', e)); } catch (e) { console.warn('amux: board layout beacon not sent', e); }
+  }
+}
 function renderBoard() {
   _boardEnsureFull();
   // Skip re-render while a drag is in progress — queue it for when drag ends
@@ -57670,6 +58649,7 @@ function renderBoard() {
   // remembered too, or its counter re-fires the bump animation on every single
   // render because `prev` is permanently 0.
   bucket.renderCols.forEach(stObj => { _prevCardRects[stObj.id] = (cols[stObj.id] || []).length; });
+  _boardPhoneOpenFirst(container);
   // An open peek Board tab reads the same boardItems this render just consumed,
   // but nothing re-rendered IT when data arrived through the normal path
   // (fetchBoard/SSE both end here) — so a peek opened before the board loaded
@@ -61959,9 +62939,8 @@ function connectSSE() {
           _sessionsReadAt = Date.now();
           _peekChatStateSync();
           _sessionsSnapshotEpoch++;
-          // Quota-full store: drop the cache rather than let the throw break SSE handling
-          try { localStorage.setItem('amux_sessions_cache', j); localStorage.setItem('amux_sessions_cache_at', String(Date.now())); }
-          catch (e2) { try { localStorage.removeItem('amux_sessions_cache'); } catch (e3) {} }
+          // Throttled; a quota-full store drops the cache (see _saveSessionsCache)
+          _saveSessionsCache(j);
           render();
           // Keep an OPEN peek/worker view live on a session event, not only the
           // card/list. render() above refreshed the list; the open detail view
@@ -66052,6 +67031,11 @@ function _navGo(i) { if (i >= 0 && i < _nav.list.length && i !== _nav.pos) histo
     if (cur && typeof cur.amuxNav === 'number' && !(state && typeof state.amuxNav === 'number')) {
       state = Object.assign({}, state && typeof state === 'object' ? state : {}, { amuxNav: cur.amuxNav });
     }
+    // Who opened the file at #path= (_fileHashSync) survives the same writes. It
+    // names its path, so a marker left on an entry that moved on never applies.
+    if (cur && cur.amuxFileFrom && !(state && 'amuxFileFrom' in state)) {
+      state = Object.assign({}, state && typeof state === 'object' ? state : {}, { amuxFileFrom: cur.amuxFileFrom });
+    }
     return rs(state, title, url);
   };
 })();
@@ -66443,8 +67427,20 @@ async function _handleDeeplink(hash) {
       const parent = dpath.split('/').slice(0, -1).join('/') || '/';
       _filesPath = parent;
       switchView('files');
+      // A file the Files view opened before the reload is not a link: closing it
+      // returns to its folder like any file opened there (see _fileHashSync).
+      const mark = history.state && history.state.amuxFileFrom;
+      const fromFiles = !!(mark && mark.from === 'files' && mark.path === dpath);
       await openFilePreview(dpath);
-      _fileBootLinkPath = (_fileData && _fileData.path) || null;
+      _fileBootLinkPath = fromFiles ? null : ((_fileData && _fileData.path) || null);
+      if (!fromFiles && _fileBootLinkPath) {
+        // Still a link after another reload: the open above wrote 'files'.
+        try { history.replaceState(Object.assign({}, history.state, { amuxFileFrom: { path: _fileBootLinkPath, from: 'link' } }), '', location.href); } catch (e) { console.warn('[amux] file link: state not kept', e); }
+      }
+      if (fromFiles) {
+        console.info('[amux] file_link_close', { verdict: 'reopened_from_files' });
+        amuxTrack('file_link_close', { verdict: 'reopened_from_files', measured: true, n_considered: 1 });
+      }
       if (edit) {
         const ok = !!(_fileData && _fileData.path && _fileEditable(_fileData));
         if (ok) setFileViewMode('edit');
@@ -84704,7 +85700,12 @@ function _obEnter() {
 }
 function _obLeave() { if (_obTimer) { clearInterval(_obTimer); _obTimer = null; } }
 
+// Whether amux is linked to the owner's WhatsApp (GET /api/whatsapp/status).
+let _obWa = null;
+
 async function _obLoad(quiet) {
+  if (!quiet || !_obWa) fetch(API + '/api/whatsapp/status', { headers: _authHeaders() })
+    .then(r => r.ok ? r.json() : null).then(w => { _obWa = w; if (w && !_obEditing && activeView === 'outbound') _obRender(); }).catch(() => {});
   try {
     const [r, rc] = await Promise.all([
       fetch(API + '/api/outbound/feed', { headers: _authHeaders() }),
@@ -84768,6 +85769,13 @@ function _obWhen(it) {
 function _obRoute(it) {
   if (it.via === 'browser') return { ok: true, text: 'Typed by ' + (it.worker || 'the worker') + ' in the amux browser after you approve (the site has no API)', kind: 'browser' };
   if (it.via === 'mac_app') return { ok: true, text: 'Sent through ' + (it.connector_label || 'the app on this Mac'), kind: 'mac_app' };
+  if (it.connector === 'whatsapp-native') {
+    const w = _obWa;
+    const linked = !!(w && (w.logged_in || (w.linked_on_disk && !w.logged_out)));
+    return { ok: w ? linked : null, kind: 'whatsapp',
+      text: linked ? 'Sent by amux from your WhatsApp account (a linked device), so it goes out while the Mac is locked'
+        : 'amux is not linked to your WhatsApp yet, so this would be typed into the WhatsApp app, which cannot happen while the Mac is locked' };
+  }
   if (!it.connector) return { ok: true, text: 'Sent by API', kind: 'api' };
   const c = _obConnectors[it.connector];
   if (!c) return { ok: null, text: 'Sent with the ' + (it.connector_label || it.connector) + ' connector', kind: 'api' };
@@ -84850,7 +85858,7 @@ function _obRenderList() {
       + '<span class="ob-row-when">' + esc(_obWhen(it)) + '</span></div>'
       + '<div class="ob-row-title">' + esc((it.action ? it.action.charAt(0).toUpperCase() + it.action.slice(1) + ': ' : '') + _obTitle(it)) + '</div>'
       + '<div class="ob-row-to">' + esc((it.account ? it.account + ' → ' : '') + _obWho(it))
-      + (route.ok === false ? ' <span class="ob-warn" title="' + esc(route.text) + '">connector missing</span>' : '')
+      + (route.ok === false ? ' <span class="ob-warn" title="' + esc(route.text) + '">' + (route.kind === 'whatsapp' ? 'not linked' : 'connector missing') + '</span>' : '')
       + (it.state !== 'needs' && _obState === 'all' ? ' <span class="cx-pill ' + pill[0] + '">' + esc(pill[1]) + '</span>' : '')
       + '</div></div></div>';
   }).join('');
@@ -84903,9 +85911,13 @@ function _obRenderDetail() {
   if (it.decidable) {
     actions = '<button class="btn primary ob-approve" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'approve\')">'
         + (_obBusy.has(it.ref) ? 'Working…' : (editing ? 'Approve edited' : 'Approve')) + '</button>'
-      + (it.kind === 'email' ? '<button class="btn ob-schedule" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obSchedule(this.dataset.ref)">Schedule</button>'
+      + (it.kind === 'email' || it.editable ? '<button class="btn ob-schedule" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obSchedule(this.dataset.ref)">Schedule</button>'
         + '<button class="btn ob-edit-btn" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obEdit(this.dataset.ref)">' + (editing ? 'Cancel edit' : 'Edit') + '</button>' : '')
       + '<button class="btn ob-discard" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'reject\')">Discard</button>';
+  } else if (it.cancellable) {
+    // A WhatsApp, iMessage or SMS message amux sends itself, approved or
+    // scheduled and not yet out: the owner can still call it off.
+    actions = '<button class="btn ob-discard ob-cancel" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obCancel(this.dataset.ref)">Cancel send</button>';
   }
   const parent = it.parent && (it.parent.text || it.parent.author) ? it.parent : null;
   const thread = Array.isArray(it.thread) ? it.thread : [];
@@ -84935,6 +85947,7 @@ function _obRenderDetail() {
     + '<div class="ob-tags"><span class="ob-tag">' + esc(ico + ' ' + chName) + '</span>'
       + (it.worker ? '<button class="ob-tag ob-tag-link" data-w="' + esc(it.worker) + '" onclick="openPeek(this.dataset.w)">Worker: ' + esc(it.worker) + '</button>' : '')
       + (it.card ? '<span class="ob-tag">Card ' + esc(it.card) + '</span>' : '') + '</div>'
+    + (it.draft_text ? '<details class="ob-section"><summary class="ob-section-h">' + esc(it.worker || 'The worker') + '\'s draft, before your edit</summary><div class="ob-quote">' + esc(it.draft_text) + '</div></details>' : '')
     + (it.reason ? '<div class="ob-section"><div class="ob-section-h">Why ' + esc(it.worker || 'the worker') + ' is sending it</div><div class="ob-section-b">' + esc(it.reason) + '</div></div>' : '')
     + (parent ? '<div class="ob-section"><div class="ob-section-h">What it answers</div><div class="ob-quote">'
         + (parent.author ? '<div class="ob-quote-who">' + esc(parent.author) + (parent.subject ? ' · ' + esc(parent.subject) : '') + '</div>' : '')
@@ -84982,7 +85995,8 @@ function _obRenderSide(it) {
   }
   html += '<div class="ob-card"><div class="ob-card-h">How it goes out</div>'
     + '<div class="ob-route' + (route.ok === false ? ' bad' : '') + '">' + esc(route.text) + '</div>'
-    + (route.ok === false ? '<button class="btn ob-card-btn" onclick="switchView(\'connectors\')">Connect it</button>' : '')
+    + (route.ok === false && route.kind === 'whatsapp' ? '<button class="btn ob-card-btn" onclick="_obWaLink()">Link WhatsApp</button>'
+      : (route.ok === false ? '<button class="btn ob-card-btn" onclick="switchView(\'connectors\')">Connect it</button>' : ''))
     + (it.via === 'browser' && it.state === 'approved' && it.window_until ? '<div class="ob-dim">The worker may post until ' + esc(new Date(it.window_until * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })) + '</div>' : '')
     + '</div>';
   html += '<div class="ob-card"><div class="ob-card-h">Worker</div>'
@@ -85032,6 +86046,14 @@ async function _obScheduleConfirm(ref, btn) {
   if (btn) { btn.disabled = true; btn.textContent = 'Scheduling…'; }
   const body = { send_at: when.getTime() / 1000 };
   if (_obEditing === ref) body.body = _obEditText;
+  if (it.kind !== 'email') {
+    // A message amux sends itself: the approval carries the time and any edit.
+    const err = await _obDecideOne(it, 'approve', '', body);
+    if (!err) { _obEditing = ''; showToast('Scheduled: sends ' + _apprWhenText(body.send_at)); }
+    else showToast('Not scheduled: ' + err);
+    await _obLoad();
+    return;
+  }
   const r = await _obEmailRelease(it.id, body);
   if (r.ok && r.d.scheduled) { _obEditing = ''; showToast('Scheduled: sends ' + _apprWhenText(r.d.send_at)); }
   else showToast('Not scheduled: ' + (r.d.error || ('HTTP ' + r.status)));
@@ -85048,7 +86070,7 @@ async function _obEmailRelease(id, body) {
 }
 
 // One decision through the item's own path. Returns '' on success, else why not.
-async function _obDecideOne(it, verb, reason) {
+async function _obDecideOne(it, verb, reason, extra) {
   // A CRM touch is decided with the CRM's own approve and skip, the same calls
   // the CRM tab's Outbound view makes (owner, 2026-11-30: drafted touches were
   // missing from this flow).
@@ -85072,9 +86094,13 @@ async function _obDecideOne(it, verb, reason) {
     const d = await r.json().catch(() => ({}));
     return r.ok ? '' : (d.error || ('HTTP ' + r.status));
   }
+  // A message amux sends itself takes the owner's edit (and a time, from
+  // Schedule) with the approval; outbound.rs decide_with applies them.
+  const edit = verb === 'approve' && it.editable ? { ...(_obEditing === it.ref ? { body: _obEditText } : {}), ...(extra || {}) } : {};
   const r = await fetch(API + '/api/approvals/decide', {
     method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ approval_ref: it.ref, decision: verb, reason: reason || undefined }),
+    // The kind's own fields travel in `body` (approval_cards DecideBody).
+    body: JSON.stringify({ approval_ref: it.ref, decision: verb, reason: reason || undefined, body: Object.keys(edit).length ? edit : undefined }),
   });
   const d = await r.json().catch(() => ({}));
   return r.ok && d.ok !== false ? '' : (d.error || d.code || ('HTTP ' + r.status));
@@ -85110,6 +86136,36 @@ async function _obDecide(ref, verb) {
     _obSettleUntil = Date.now() + _OB_SETTLE_MS;
     setTimeout(() => { if (activeView === 'outbound' && !_obEditing) _obRenderDetail(); }, _OB_SETTLE_MS + 30);
   }
+  await _obLoad();
+}
+
+// Link amux to the owner's WhatsApp as a device: WhatsApp issues a code the
+// owner types on the phone (Linked devices > Link with phone number instead).
+async function _obWaLink() {
+  const phone = await showPrompt('Your WhatsApp phone number, with country code. WhatsApp will give you a code to type on your phone.', '+1 555 123 4567');
+  if (phone === null || !String(phone).trim()) return;
+  const r = await fetch(API + '/api/whatsapp/link', { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: String(phone).trim() }) });
+  const d = await r.json().catch(() => ({}));
+  const code = d.status && d.status.pair_code;
+  if (code) await showConfirm('On your phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead, then type ' + code + '.', 'Done', false);
+  else showToast('No code yet: ' + ((d.status && d.status.pair_error) || d.error || ('HTTP ' + r.status)));
+  _obWa = null; await _obLoad();
+}
+
+// Call off a scheduled (or approved, not yet sent) WhatsApp, iMessage or SMS
+// message. Nothing goes out and the worker is told.
+async function _obCancel(ref) {
+  const it = _obItem(ref);
+  if (!it || _obBusy.has(ref)) return;
+  const ok = await showConfirm('Cancel this ' + _obChan(it.channel)[1] + ' message? Nothing is sent.', 'Cancel send', true);
+  if (!ok) return;
+  _obBusy.add(ref); _obRenderDetail();
+  const r = await fetch(API + '/api/outbound/' + encodeURIComponent(it.id) + '/cancel', {
+    method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: '{}',
+  });
+  const d = await r.json().catch(() => ({}));
+  _obBusy.delete(ref);
+  showToast(r.ok ? 'Cancelled. Nothing was sent.' : 'Not cancelled: ' + (d.error || d.code || ('HTTP ' + r.status)));
   await _obLoad();
 }
 

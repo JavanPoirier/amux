@@ -17068,6 +17068,12 @@ pub(crate) async fn start_session(
     if !f.exists() {
         return (false, format!("session '{name}' not found"));
     }
+    if parse_env(name).get("CC_ARCHIVED").is_some_and(|v| v == "1") {
+        tracing::info!(session = name, caller, measured = true, n_considered = 1,
+            verdict = "archived_start_refused",
+            "start refused: session is archived; wake it first");
+        return (false, "session is archived; wake it first".into());
+    }
     // ACW-6: the worker type's adapter starts it, or hands back to the
     // terminal pipeline below (coding).
     let adapter = crate::api::worker_exec::adapter_for_session(name);
@@ -20057,6 +20063,9 @@ mod intent_helper_archive_tests {
     }
 }
 
+/// CC_ARCHIVED is set BEFORE the stop so the tmux watchdog (which checks the
+/// flag before restarting a dead worker) cannot race and re-create the session
+/// during the window between stop and kill.
 async fn archive_session(state: &AppState, name: &str) -> (bool, String) {
     let f = env_path(name);
     if !f.exists() {
@@ -20085,7 +20094,23 @@ async fn archive_session(state: &AppState, name: &str) -> (bool, String) {
             return (false, format!("session '{name}' not found"));
         }
     }
+    // Set CC_ARCHIVED=1 FIRST, before stopping or killing anything. The tmux
+    // watchdog (scripts/tmux-watchdog.sh) runs on a 30s interval and restarts
+    // any non-archived worker whose Claude process has exited. Without this
+    // early write, stop_session kills the Claude process, the watchdog fires
+    // before kill_tmux_session runs, sees no CC_ARCHIVED flag, and restarts
+    // the worker into a fresh tmux session that the subsequent kill misses.
+    // Confirmed live on page-mtp: watchdog restart at 19:11:49, archive env
+    // write at 19:12:00, 11s gap.
     let cfg = parse_env(name);
+    {
+        let mut early = parse_env(name);
+        early.set("CC_ARCHIVED", "1");
+        if early.write(&f).is_err() {
+            return (false, "could not write session env".into());
+        }
+        crate::api::sessions_legacy::invalidate_sessions_cache();
+    }
     if is_running(name).await {
         let raw = if backend_of_cfg(&cfg) == "herdr" {
             herdr_capture(name, 50000).await
@@ -20111,11 +20136,6 @@ async fn archive_session(state: &AppState, name: &str) -> (bool, String) {
         let _ = stop_session(state, name).await;
     }
     kill_tmux_session(name).await;
-    let mut cfg = parse_env(name);
-    cfg.set("CC_ARCHIVED", "1");
-    if cfg.write(&f).is_err() {
-        return (false, "could not write session env".into());
-    }
     sync_worker_row_archived(state, name, true).await;
     archive_session_issues(state, name, 1).await;
     let paused = pause_retired_worker_schedules(state, name, "archived").await;
@@ -22902,6 +22922,36 @@ pub(crate) fn owner_ui_proof(state: &AppState, headers: &HeaderMap) -> bool {
         .get("x-amux-ui-token")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v == ui_token(state))
+}
+
+/// Memory and instructions are composed into a worker's context, and a
+/// change to them is announced to the running worker as its owner's. So who
+/// may write them follows the scope layers' rule (`scope::scope_write_allowed`):
+/// the owner (proven as `is_owner_request` proves it, admin-group workers
+/// included), or a worker writing its own. A worker rewriting a peer's, the
+/// global layer every worker reads, or a write that names nobody and proves
+/// nothing, is refused and logged. Returns the refusal, or None when the write
+/// may go ahead.
+pub(crate) fn context_write_refused(headers: &HeaderMap, level: &str, name: &str, what: &str) -> Option<Response> {
+    if super::standing_approvals::is_owner_request(headers) {
+        return None;
+    }
+    let origin = hdr_worker(headers);
+    let (ok, why) = if origin.is_empty() {
+        (false, format!("changing {what} needs the owner's proof; this request carried neither a worker name nor that proof"))
+    } else {
+        super::scope::scope_write_allowed(level, name, &origin)
+    };
+    if ok {
+        return None;
+    }
+    tracing::warn!(origin = %origin, level, target = %name, what, measured = true, n_considered = 1,
+        verdict = "context_write_refused",
+        "a worker tried to rewrite memory or instructions that are not its own");
+    Some(jresp(
+        StatusCode::FORBIDDEN,
+        json!({"error": why, "code": "context_write_owner_only", "what": what}),
+    ))
 }
 
 /// Origin header, py:15208 _hdr_worker precedence (X-Amux-Worker first,
@@ -29857,7 +29907,12 @@ async fn post_dispatch(
             None => j200(json!({"ok": false, "message": "nothing to backup"})),
         },
         "send" => send_post_detached(state, name, headers, body).await,
-        "instructions" => instructions_post_verb(state, name, body).await,
+        "instructions" => {
+            if let Some(r) = context_write_refused(headers, "worker", name, "instructions") {
+                return r;
+            }
+            instructions_post_verb(state, name, body).await
+        }
         "keys" => keys_verb(name, body).await,
         "resize" => resize_verb(name, body).await,
         // "agent-nav" DELETED (ARE-7): it drove Claude Code's subagents panel
@@ -29866,6 +29921,9 @@ async fn post_dispatch(
         // end-to-end and reached nobody. The durable replacement is
         // GET .../subagents (AMUX-2635). Resurrection: git log -S agent_nav.
         "memory" => {
+            if let Some(r) = context_write_refused(headers, "worker", name, "memory (worker scope)") {
+                return r;
+            }
             let resp = memory_post_verb(name, body);
             // The OWNER changing a worker's memory reaches the running worker
             // now; a worker writing its own memory needs no notice of it.
@@ -30639,6 +30697,66 @@ pub(crate) fn peer_input_refusal(origin: &str, target: &str) -> Option<PeerInput
 pub(crate) fn ask_owner_for_refused_message(origin: &str, target: &str, refusal: &PeerInputRefusal) {
     if refusal.code == "worker_group_boundary" {
         super::capabilities::existing_refusal(&crate::config::amux_home(), origin, "message", &format!("worker {target}"), target);
+    }
+}
+
+/// AF-1621 (2026-12-05): an admin-group worker messages any worker, but the
+/// answer back crosses the same group boundary the other way and is refused.
+/// mixpeek-studio, mxp-tubescience and mxp-canvas-apps each answered
+/// mixpeek-meta-worker's 18:00Z sweep at 18:47Z; every answer was refused and
+/// sat on its own screen until meta read the panes three hours later.
+///
+/// The refused text stays refused. The admin worker is told, in a fixed
+/// sentence with none of the sender's words, that the sender tried and where to
+/// read it. An admin worker already reads any pane with owner reach, so the
+/// notice adds no information it could not reach; it only says when to look.
+/// One notice per sender and target per hour.
+pub(crate) fn refused_reply_notice(
+    origin: &str, target: &str, code: &str,
+    origin_groups: &std::collections::BTreeSet<String>,
+    target_groups: &std::collections::BTreeSet<String>,
+    at_unix: i64,
+) -> Option<(String, String)> {
+    if code != "worker_group_boundary" || origin.is_empty() || origin == target
+        || !target_groups.contains(ADMIN_GROUP) || origin_groups.contains(ADMIN_GROUP)
+    {
+        return None;
+    }
+    let when = chrono::DateTime::from_timestamp(at_unix, 0)
+        .map(|t| t.format("%H:%MZ").to_string())
+        .unwrap_or_default();
+    let text = format!(
+        "[amux] {origin} tried to message you at {when}, and the worker group boundary refused it \
+         (you share no group). Its words were not delivered. You have owner reach: read its pane \
+         with `amux peek {origin}` and answer it there. (verdict=admin_reply_refused)"
+    );
+    Some((text, format!("admin-reply-refused-{origin}-{target}-{}", at_unix / 3600)))
+}
+
+#[cfg(test)]
+mod admin_reply_notice_tests {
+    use super::refused_reply_notice;
+    fn g(xs: &[&str]) -> std::collections::BTreeSet<String> { xs.iter().map(|x| x.to_string()).collect() }
+
+    #[test]
+    fn a_refused_answer_to_an_admin_worker_names_the_sender_and_never_its_words() {
+        let (text, key) = refused_reply_notice("mixpeek-studio", "mixpeek-meta-worker", "worker_group_boundary",
+            &g(&["plg"]), &g(&["admin", "infra"]), 1_796_496_420).expect("admin target is told");
+        assert!(text.contains("mixpeek-studio tried to message you at 18:47Z"), "{text}");
+        assert!(text.contains("amux peek mixpeek-studio") && text.contains("verdict=admin_reply_refused"), "{text}");
+        assert_eq!(key, format!("admin-reply-refused-mixpeek-studio-mixpeek-meta-worker-{}", 1_796_496_420 / 3600));
+        let (_, same_hour) = refused_reply_notice("mixpeek-studio", "mixpeek-meta-worker", "worker_group_boundary",
+            &g(&["plg"]), &g(&["admin"]), 1_796_496_420 + 60).unwrap();
+        assert_eq!(key, same_hour, "a second try in the same hour is the same notice");
+    }
+
+    #[test]
+    fn nobody_else_is_told() {
+        let (plg, admin, ops) = (g(&["plg"]), g(&["admin"]), g(&["ops"]));
+        assert!(refused_reply_notice("a", "b", "worker_group_boundary", &plg, &ops, 0).is_none(), "target not admin");
+        assert!(refused_reply_notice("a", "b", "peer_receive_denied", &plg, &admin, 0).is_none(), "the receiver's own deny stays silent");
+        assert!(refused_reply_notice("", "b", "worker_group_boundary", &plg, &admin, 0).is_none(), "no origin");
+        assert!(refused_reply_notice("a", "b", "worker_group_boundary", &admin, &admin, 0).is_none(), "an admin sender is never refused this way");
     }
 }
 
@@ -31417,6 +31535,14 @@ pub(crate) async fn send_post(state: &AppState, name: &str, headers: &HeaderMap,
         if let Some(refusal) = peer_input_refusal(&origin, name) {
             ask_owner_for_refused_message(&origin, name, &refusal);
             emit_event(state, name, "send.peer_input_refused", Some(json!({"origin":origin,"target":name,"code":refusal.code})), None, "group-scope").await;
+            if let Some((note, key)) = refused_reply_notice(&origin, name, refusal.code,
+                &lane_groups(&origin), &lane_groups(name), now_i64())
+            {
+                let told = steer_enqueue_idempotent(state, name, &note, "", "harness:admin-reply", &key).await;
+                tracing::info!(origin = %origin, target = name, told = told.is_ok(), verdict = "admin_reply_refused",
+                    measured = true, n_considered = 1,
+                    "a worker's message to an admin-group worker was refused; the admin worker was told who tried, without the text");
+            }
             return jresp(StatusCode::FORBIDDEN, json!({"ok":false,"code":refusal.code,"error":refusal.reason,"submitted":false}));
         }
     }
@@ -51679,6 +51805,44 @@ mod steer_boundary_tests {
     /// RR-0052: the shipped report handler is the lease heartbeat. Driven through
     /// `report_post` (not the store helper) because the bug this closes was a
     /// reaper whose liveness signal nothing on the real path ever produced.
+    #[tokio::test]
+    async fn only_the_owner_or_the_worker_itself_rewrites_its_memory_and_instructions() {
+        let (state, _d) = tstate();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        std::fs::write(home.path().join("sessions/ctxw-target.env"), "CC_DIR=\"\"\n").unwrap();
+        let stamped = |who: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-amux-session", who.parse().unwrap());
+            h
+        };
+        let refused = |r: &Response| r.status() == StatusCode::FORBIDDEN;
+        let mem = json!({"append": "note"});
+        let instr = json!({"instructions": "do the thing"});
+        // A peer may not rewrite another worker's memory or instructions.
+        assert!(refused(&post_dispatch(&state, "ctxw-target", "memory", &stamped("ctxw-peer"), &mem).await));
+        assert!(refused(&post_dispatch(&state, "ctxw-target", "instructions", &stamped("ctxw-peer"), &instr).await));
+        // Nor the global layer every worker is composed from.
+        assert!(context_write_refused(&stamped("ctxw-peer"), "global", "", "memory (global scope)").is_some());
+        // The worker itself and the owner (no worker header) still may.
+        assert!(!refused(&post_dispatch(&state, "ctxw-target", "memory", &stamped("ctxw-target"), &mem).await));
+        assert!(!refused(&post_dispatch(&state, "ctxw-target", "memory", &HeaderMap::new(), &mem).await));
+        assert!(context_write_refused(&HeaderMap::new(), "global", "", "memory (global scope)").is_none());
+        // The refused writes left nothing behind: only the two allowed appends.
+        let saved = std::fs::read_to_string(home.path().join("memory/ctxw-target.md")).unwrap();
+        assert_eq!(saved.matches("note").count(), 2, "{saved}");
+        // Where the owner has a credential, leaving the worker name off does not
+        // make a write the owner's: it needs the owner's proof.
+        use crate::api::human_proof::{test_override, Mode, OWNER_PROOF_HEADER};
+        let _o = test_override::set(Mode::Report, true);
+        assert!(context_write_refused(&HeaderMap::new(), "global", "", "memory (global scope)").is_some());
+        let mut owner = HeaderMap::new();
+        owner.insert(OWNER_PROOF_HEADER, axum::http::HeaderValue::from_static("1"));
+        assert!(context_write_refused(&owner, "global", "", "memory (global scope)").is_none());
+        test_override::clear();
+    }
+
     #[tokio::test]
     async fn a_renamed_worker_may_report_under_its_old_name_and_no_one_else_may() {
         let (state, _d) = tstate();

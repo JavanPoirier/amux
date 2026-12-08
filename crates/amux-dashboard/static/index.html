@@ -1207,6 +1207,10 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
       <span class="fe-worker-only-dot"></span><span class="fe-worker-only-lbl">Only this worker</span><span class="fe-worker-only-lbl-short">This worker</span>
     </button>
     <div id="files-breadcrumb" class="fe-breadcrumb"></div>
+    <!-- Phone only: search opens from here, so the folder keeps one row of controls -->
+    <button class="fe-tb-btn fe-search-toggle" id="files-search-toggle" onclick="_filesSearchToggle()" title="Search in this folder" aria-label="Search in this folder" aria-expanded="false">
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="6" cy="6" r="4.2" stroke="currentColor" stroke-width="1.4"/><path d="M9.2 9.2 12.5 12.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+    </button>
     <!-- Primary labeled actions (hidden on mobile, where they move into the More menu) -->
     <div class="fe-tb-actions">
       <button class="fe-tb-btn" onclick="loadFiles(_filesCwd)" title="Go to your home folder">
@@ -1246,6 +1250,11 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><circle cx="7" cy="3" r="1.1" fill="currentColor"/><circle cx="7" cy="7" r="1.1" fill="currentColor"/><circle cx="7" cy="11" r="1.1" fill="currentColor"/></svg>
       </button>
       <div id="files-overflow-menu" class="fe-tb-overflow-menu">
+        <!-- Phone only: what sits in its own chips and rows on a wide screen -->
+        <button class="fe-tb-oitem fe-mobile-only" id="files-back-oitem" onclick="closeExplore();_filesOverflowClose()" style="display:none;">&#x2190; <span id="files-back-oitem-label">Back</span></button>
+        <button class="fe-tb-oitem fe-mobile-only" id="files-only-oitem" onclick="_filesToggleWorkerOnly();_filesOverflowClose()" style="display:none;"><span id="files-only-oitem-label">Only this worker's files</span></button>
+        <div class="fe-mobile-only" id="files-pins-omenu"></div>
+        <div class="fe-tb-odivider fe-mobile-only"></div>
         <button class="fe-tb-oitem" onclick="loadFiles(_filesCwd);_filesOverflowClose()">
           <svg width="13" height="13" viewBox="0 0 13 13" fill="none"><path d="M1 6.5 6.5 1 12 6.5M2.5 5v6.5h3V8.5h2v3h3V5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
           Go to home directory
@@ -1329,6 +1338,8 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
   <!-- Header + rows share ONE horizontal-scroll container so on a narrow
        (mobile) screen you scroll sideways to reveal Size/Modified with the
        header staying aligned, instead of those columns being hidden. -->
+  <!-- The list and, on desktop, the image preview drawer beside it (app.js _fd*). -->
+  <div id="fe-split" class="fe-split">
   <div id="fe-scroll" class="fe-scroll">
     <div id="fe-col-headers" class="fe-col-headers" style="display:none;">
       <div class="fe-col-hdr" id="fe-hdr-name" data-sort-col="name" onclick="_filesSetSort('name')"><input type="checkbox" class="fe-check-all" data-fsel-body="#files-body" title="Select all" aria-label="Select all" onclick="event.stopPropagation()">Name</div>
@@ -1339,6 +1350,19 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
     </div>
     <div id="files-body"></div>
   </div>
+  <aside id="fe-drawer" class="fe-drawer" aria-label="File preview" hidden>
+    <div id="fe-drawer-grip" class="fe-drawer-grip" role="separator" aria-orientation="vertical" aria-label="Resize the preview" title="Drag to resize; double-click to reset" tabindex="0"></div>
+    <div class="fe-drawer-head">
+      <div class="fe-drawer-title"><span id="fe-drawer-name" class="fe-drawer-name"></span><span id="fe-drawer-count" class="fe-drawer-count"></span></div>
+      <button id="fe-drawer-prev" class="btn fe-drawer-btn" type="button" onclick="_fdStep(-1)" aria-label="Previous file" title="Previous file (&#x2190; or &#x2191;)">&#x2039;</button>
+      <button id="fe-drawer-next" class="btn fe-drawer-btn" type="button" onclick="_fdStep(1)" aria-label="Next file" title="Next file (&#x2192; or &#x2193;). In text: Space, PgUp/PgDn, Home/End scroll">&#x203A;</button>
+      <button id="fe-drawer-open" class="btn fe-drawer-btn" type="button" onclick="_fdOpenFull()" title="Open in the viewer (Enter)">Open</button>
+      <button id="fe-drawer-close" class="btn fe-drawer-btn" type="button" onclick="_fdClose()" aria-label="Close the preview" title="Close the preview (Esc)">&#x2715;</button>
+    </div>
+    <div id="fe-drawer-body" class="fe-drawer-body"></div>
+    <div id="fe-drawer-meta" class="fe-drawer-meta"></div>
+  </aside>
+  </div><!-- /fe-split -->
   <div id="fe-status" class="fe-status"></div>
   <!-- Library view: flat, searchable, faceted cover grid (ebook folders) -->
   <div id="files-library" style="display:none;flex-direction:column;flex:1;min-height:0;">
@@ -4347,7 +4371,7 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
     <button class="nav-back-btn" type="button" aria-label="Back" title="Back" hidden>&#x2039;</button>
     <div class="file-title-wrap">
       <h2 id="file-title">file</h2>
-      <div class="file-meta-row"><div id="file-subpath" class="file-subpath"></div><span id="file-fresh" class="file-fresh" role="status" hidden></span></div>
+      <div class="file-meta-row"><div id="file-subpath" class="file-subpath"></div><span id="file-fresh" class="file-fresh" role="status" hidden></span><span id="file-nav-count" class="file-nav-count" hidden></span></div>
     </div>
     <div class="file-view-tabs" id="file-view-tabs" style="display:none;">
       <button class="file-view-tab active" id="file-tab-preview" onclick="setFileViewMode('preview')">Preview</button>
@@ -4400,6 +4424,9 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
     <button class="btn" onclick="_mdSearchClose()" title="Close search">&#x2715;</button>
   </div>
   <div id="file-body" class="file-overlay-body"></div>
+  <!-- Previous / next image or video in the folder (app.js _fnavStep). -->
+  <button id="file-nav-prev" class="file-nav-btn prev" type="button" onclick="_fnavStep(-1)" aria-label="Previous in folder" title="Previous (&#x2190;)" hidden>&#x2039;</button>
+  <button id="file-nav-next" class="file-nav-btn next" type="button" onclick="_fnavStep(1)" aria-label="Next in folder" title="Next (&#x2192;)" hidden>&#x203A;</button>
   <div id="file-edit-wrap"><textarea id="file-edit-ta" class="file-edit-ta" spellcheck="false" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='s'){event.preventDefault();_fileSave();}"></textarea></div>
   <!-- The markdown editor (owner, 2026-10-29): source on the left with a
        formatting bar, line numbers and a status line; Preview, Diff and

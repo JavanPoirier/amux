@@ -34,6 +34,7 @@ pub mod at_rest;
 pub mod approval_cards;
 pub mod outbound;
 pub mod outbound_feed;
+pub mod whatsapp;
 pub mod schedule_authority;
 pub mod connector_scope;
 pub mod email_scope;
@@ -56,6 +57,7 @@ pub mod browser_routing;
 pub mod cdp_proxy;
 pub mod browser_scope;
 pub mod calendar;
+pub mod calendar_upcoming;
 pub mod chat_stream;
 pub mod chat_delegate;
 pub mod chat_context;
@@ -129,7 +131,9 @@ pub mod launch_context;
 pub mod layout_presets;
 pub mod social;
 pub mod social_browser;
+pub mod social_account;
 pub mod social_api;
+pub mod social_verbs;
 pub mod social_devto;
 pub mod social_native;
 pub mod social_publish;
@@ -531,6 +535,7 @@ pub fn router_with_connector_transport(
         .merge(approval_cards::routes())
         .merge(outbound::routes())
         .merge(outbound_feed::routes())
+        .merge(whatsapp::routes())
         .merge(schedule_authority::routes())
         .merge(mfa::routes())
         .merge(sso::routes())
@@ -1674,6 +1679,9 @@ async fn global_memory_post(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    if let Some(r) = session_verbs::context_write_refused(&headers, "global", "", "memory (global scope)") {
+        return r;
+    }
     let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
     let path = global_memory_path();
     if let Some(parent) = path.parent() {
