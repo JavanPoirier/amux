@@ -1170,6 +1170,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_connDismissOp": {
+      "kind": "command._connDismissOp",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_connPillClick": {
       "kind": "command._connPillClick",
       "feedback_required": true,
@@ -6696,8 +6702,20 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_upqBeacon": {
+      "kind": "command._upqBeacon",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_upqCancel": {
       "kind": "command._upqCancel",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_upqClearAll": {
+      "kind": "command._upqClearAll",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -6732,8 +6750,20 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_upqRemoveFromQueue": {
+      "kind": "command._upqRemoveFromQueue",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_upqRenderBadge": {
       "kind": "command._upqRenderBadge",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_upqRetry": {
+      "kind": "command._upqRetry",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"

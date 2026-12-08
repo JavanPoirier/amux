@@ -154,6 +154,92 @@ fn err(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
 }
 
+/// A write failure that no retry can fix, with the status and `code` the
+/// client keys on. The dashboard treated every 500 as retryable, so a file
+/// dropped into a read-only folder (`/` on macOS) was retried three times per
+/// pass and replayed by every sync pass forever (owner, 2026-12-04). These
+/// codes tell it to stop and ask the person instead.
+///
+/// Classified by `kind()` as well as the raw errno: `tempfile` wraps the OS
+/// error with its path ("Read-only file system (os error 30) at path ..."),
+/// and the wrapper has no `raw_os_error()`, only the kind.
+pub(crate) fn permanent_write_error(e: &std::io::Error) -> Option<(StatusCode, &'static str)> {
+    use std::io::ErrorKind;
+    let code = match (e.raw_os_error(), e.kind()) {
+        (Some(libc::EROFS), _) | (_, ErrorKind::ReadOnlyFilesystem) => "read_only",
+        (Some(libc::EACCES) | Some(libc::EPERM), _) | (_, ErrorKind::PermissionDenied) => {
+            "permission_denied"
+        }
+        (Some(libc::ENOSPC) | Some(libc::EDQUOT), _)
+        | (_, ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => "no_space",
+        _ => return None,
+    };
+    let status = if code == "no_space" {
+        StatusCode::INSUFFICIENT_STORAGE
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    Some((status, code))
+}
+
+/// The response for a failed write: a permanent one carries its `code` and is
+/// logged with it, so a burst of refusals shows in /api/logs/analyze by kind;
+/// anything else stays a 500 the client may retry.
+fn write_error(stage: &'static str, upload: &str, e: &std::io::Error) -> Response {
+    match permanent_write_error(e) {
+        Some((status, code)) => {
+            tracing::warn!(target: "amux::upload", upload = %upload, stage, code, error = %e,
+                "upload refused: the destination cannot be written; not retryable");
+            err(status, json!({"error": e.to_string(), "code": code}))
+        }
+        None => {
+            tracing::warn!(target: "amux::upload", upload = %upload, stage, error = %e,
+                "upload write failed; the client may retry");
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            )
+        }
+    }
+}
+
+/// Resolve a Files/Explore upload destination and check it can take the file.
+/// `start` calls this before any byte is sent and `finish` again before
+/// assembly, so both refuse with the same status and `code`. With `probe`, a
+/// temporary file is created and removed in the folder: `access(2)` can say yes
+/// where a write still fails (a read-only mount seen through ACLs), and the
+/// probe is exactly the write `publish` will do.
+pub(crate) fn check_destination(
+    dir: &str,
+    name: &str,
+    probe: bool,
+) -> Result<(PathBuf, String), (StatusCode, Value)> {
+    let dest = match std::fs::canonicalize(super::fs::expanduser(dir)) {
+        Ok(path) if path.is_dir() => path,
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({"error": "not a directory", "code": "not_a_directory"}),
+            ))
+        }
+    };
+    let name = super::fs::sanitize_upload_name(name);
+    if !super::fs::is_path_allowed(&dest) || super::fs::is_dangerous_write(&dest.join(&name)) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            json!({"error": "upload destination refused", "code": "refused"}),
+        ));
+    }
+    if probe {
+        if let Err(e) = tempfile::NamedTempFile::new_in(&dest) {
+            if let Some((status, code)) = permanent_write_error(&e) {
+                return Err((status, json!({"error": e.to_string(), "code": code})));
+            }
+        }
+    }
+    Ok((dest, name))
+}
+
 pub fn routes() -> Router<AppState> {
     let state: UploadState = Arc::new(Mutex::new(std::collections::HashMap::new()));
     Router::new()
@@ -257,6 +343,10 @@ struct StartReq {
     size: u64,
     #[serde(default = "default_chunks")]
     chunks: usize,
+    /// The folder a Files/Explore upload is for. When present, `start` refuses
+    /// a destination that cannot take the file before any chunk is sent.
+    #[serde(default)]
+    dir: Option<String>,
 }
 
 fn default_size() -> u64 {
@@ -295,14 +385,18 @@ async fn start(state: UploadState, Json(body): Json<StartReq>) -> Response {
                        "upload/start: client asked for chunks larger than {CHUNK_BYTES} bytes; \
                         raised the chunk count so no chunk PUT exceeds the body limit");
     }
+    if let Some(dest) = body.dir.as_deref().filter(|d| !d.is_empty()) {
+        if let Err((status, body)) = check_destination(dest, &raw_name, true) {
+            tracing::warn!(target: "amux::upload", stage = "start", code = %body["code"].as_str().unwrap_or(""),
+                status = status.as_u16(), "upload refused at start: the destination cannot take it");
+            return err(status, body);
+        }
+    }
     let uid = format!("{:012x}", rand_id());
 
     let dir = uploads_dir().join(format!(".chunked-{uid}"));
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error": e.to_string()}),
-        );
+        return write_error("staging", &uid, &e);
     }
 
     let mut map = state.lock().unwrap();
@@ -426,10 +520,7 @@ async fn chunk(state: UploadState, Path((id, n)): Path<(String, usize)>, body: B
     };
 
     if let Err(e) = tokio::fs::write(&chunk_path, &body).await {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error": e.to_string()}),
-        );
+        return write_error("chunk", &id, &e);
     }
 
     {
@@ -507,29 +598,21 @@ async fn finish(state: UploadState, Path(id): Path<String>, RawQuery(query): Raw
     let params = super::fs::parse_qs(query.as_deref().unwrap_or(""));
     let directory = super::fs::qs_get(&params, "dir");
     let (dest_dir, save_name) = if let Some(dir) = directory {
-        let dest = match std::fs::canonicalize(super::fs::expanduser(dir)) {
-            Ok(path) if path.is_dir() => path,
-            _ => return err(StatusCode::BAD_REQUEST, json!({"error":"not a directory"})),
-        };
-        let name = super::fs::sanitize_upload_name(
-            super::fs::qs_get(&params, "name").unwrap_or(&entry.filename),
-        );
-        if !super::fs::is_path_allowed(&dest) || super::fs::is_dangerous_write(&dest.join(&name)) {
-            tracing::warn!(target: "amux::upload", upload = %id, "chunked upload destination refused by file policy");
-            return err(
-                StatusCode::FORBIDDEN,
-                json!({"error":"upload destination refused"}),
-            );
+        // No probe here: `publish` below is the write, and its error is classified.
+        let name = super::fs::qs_get(&params, "name").unwrap_or(&entry.filename);
+        match check_destination(dir, name, false) {
+            Ok(found) => found,
+            Err((status, body)) => {
+                tracing::warn!(target: "amux::upload", upload = %id, stage = "finish",
+                    code = %body["code"].as_str().unwrap_or(""), "chunked upload destination refused");
+                return err(status, body);
+            }
         }
-        (dest, name)
     } else {
         (uploads_dir(), format!("{id}-{}", entry.filename))
     };
     if let Err(e) = std::fs::create_dir_all(&dest_dir) {
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error":e.to_string()}),
-        );
+        return write_error("finish", &id, &e);
     }
     let assemble = tokio::task::spawn_blocking({
         let tmpdir = entry.tmpdir.clone();
@@ -549,11 +632,9 @@ async fn finish(state: UploadState, Path(id): Path<String>, RawQuery(query): Raw
     let save_path = match assemble.await {
         Ok(Ok(path)) => path,
         Ok(Err(e)) => {
-            tracing::warn!(target: "amux::upload", upload = %id, error = %e, "chunked upload assembly failed; chunks retained");
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error":e.to_string()}),
-            );
+            // Chunks are retained either way: a Retry into a folder that became
+            // writable (or after freeing space) reuses them.
+            return write_error("finish", &id, &e);
         }
         Err(e) => {
             return err(
@@ -991,5 +1072,183 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"hello world");
+    }
+
+    /// The OS errors a retry cannot fix map to a 4xx/507 with a `code`; any
+    /// other failure stays a retryable 500 (no code).
+    #[test]
+    fn permanent_write_errors_are_classified() {
+        let os = |n| std::io::Error::from_raw_os_error(n);
+        assert_eq!(
+            permanent_write_error(&os(libc::EROFS)),
+            Some((StatusCode::FORBIDDEN, "read_only"))
+        );
+        assert_eq!(
+            permanent_write_error(&os(libc::EACCES)),
+            Some((StatusCode::FORBIDDEN, "permission_denied"))
+        );
+        assert_eq!(
+            permanent_write_error(&os(libc::EPERM)),
+            Some((StatusCode::FORBIDDEN, "permission_denied"))
+        );
+        assert_eq!(
+            permanent_write_error(&os(libc::ENOSPC)),
+            Some((StatusCode::INSUFFICIENT_STORAGE, "no_space"))
+        );
+        assert_eq!(permanent_write_error(&os(libc::EIO)), None);
+        // The shape `tempfile` returns: the errno wrapped with the path, so
+        // only `kind()` survives. This is the owner's error from 2026-12-04.
+        let wrapped = std::io::Error::new(
+            os(libc::EROFS).kind(),
+            "Read-only file system (os error 30) at path \"/.tmph8uv4N\"",
+        );
+        assert_eq!(wrapped.raw_os_error(), None);
+        assert_eq!(
+            permanent_write_error(&wrapped),
+            Some((StatusCode::FORBIDDEN, "read_only"))
+        );
+        assert_eq!(permanent_write_error(&std::io::Error::other("x")), None);
+        let res = write_error("test", "u", &os(libc::EROFS));
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = write_error("test", "u", &os(libc::EIO));
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    async fn call(app: &Router, method: &str, uri: &str, body: String) -> (StatusCode, Value) {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn running_as_root() -> bool {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// Preflight (owner, 2026-12-04): `start` with a `dir` refuses a folder that
+    /// cannot take the file BEFORE any chunk is sent, with the same code
+    /// `finish` would give, and creates no staging dir for it.
+    #[tokio::test]
+    async fn start_refuses_an_unwritable_or_missing_destination() {
+        if running_as_root() {
+            eprintln!("skipped: root can write a 0555 folder");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let _home = crate::api::settings::test_env::set_home(tmp.path());
+        let app: Router = Router::new()
+            .nest("/api/upload", routes())
+            .with_state(test_state());
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o555);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        let staging_before = std::fs::read_dir(uploads_dir())
+            .map(|d| d.count())
+            .unwrap_or(0);
+
+        let body = json!({"name": "a.txt", "size": 2, "chunks": 1, "dir": locked}).to_string();
+        let (status, v) = call(&app, "POST", "/api/upload/start", body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["code"], "permission_denied", "{v}");
+        assert!(
+            v.get("id").is_none(),
+            "a refused start must not hand out an upload id: {v}"
+        );
+        let staging_after = std::fs::read_dir(uploads_dir())
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(
+            staging_before, staging_after,
+            "a refused start must not create a staging dir"
+        );
+
+        let gone = tmp.path().join("no-such-folder");
+        let body = json!({"name": "a.txt", "size": 2, "dir": gone}).to_string();
+        let (status, v) = call(&app, "POST", "/api/upload/start", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["code"], "not_a_directory", "{v}");
+
+        // A writable folder starts as before, and no probe file is left behind.
+        let open = tmp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        let body = json!({"name": "a.txt", "size": 2, "dir": open}).to_string();
+        let (status, v) = call(&app, "POST", "/api/upload/start", body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(v["id"].as_str().is_some(), "{v}");
+        assert_eq!(
+            std::fs::read_dir(&open).unwrap().count(),
+            0,
+            "the write probe must clean up"
+        );
+
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&locked, perms).unwrap();
+    }
+
+    /// The folder became unwritable between start and finish: finish answers a
+    /// coded 403 (it was a bare 500 the client retried forever), keeps the
+    /// chunks, and a Retry once the folder is writable again publishes them.
+    #[tokio::test]
+    async fn finish_into_an_unwritable_folder_is_permanent_and_keeps_chunks() {
+        if running_as_root() {
+            eprintln!("skipped: root can write a 0555 folder");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let _home = crate::api::settings::test_env::set_home(tmp.path());
+        let app: Router = Router::new()
+            .nest("/api/upload", routes())
+            .with_state(test_state());
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let body = json!({"name": "a.txt", "size": 2, "chunks": 1, "dir": dest}).to_string();
+        let (status, v) = call(&app, "POST", "/api/upload/start", body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/upload/{id}/chunk/0"),
+            "hi".into(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let set_mode = |mode| {
+            let mut perms = std::fs::metadata(&dest).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, mode);
+            std::fs::set_permissions(&dest, perms).unwrap();
+        };
+        set_mode(0o555);
+        // A tempdir path has no characters a query needs escaped.
+        let q = format!("/api/upload/{id}/finish?dir={}&name=a.txt", dest.display());
+        let (status, v) = call(&app, "POST", &q, String::new()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["code"], "permission_denied", "{v}");
+
+        set_mode(0o755);
+        let (status, v) = call(&app, "POST", &q, String::new()).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"hi");
     }
 }
