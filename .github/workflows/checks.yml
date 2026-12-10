@@ -673,6 +673,10 @@ jobs:
         run: |
           set -uo pipefail
           bash scripts/test-cli-memory.sh
+      - name: amux register and exec start a worker's new worker in its groups
+        run: |
+          set -uo pipefail
+          bash scripts/test-cli-spawn-groups.sh
       - name: amux wake creates, lists and cancels the lane's own wakeups
         run: |
           set -uo pipefail

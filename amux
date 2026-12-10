@@ -1094,6 +1094,15 @@ cmd_register() {
   echo "${GREEN}registered${RESET} ${BOLD}$name${RESET} → $resolved_dir"
   if [[ -z "$preserved" && -n "${AMUX_SESSION:-}" && "$AMUX_SESSION" != "$name" ]]; then
     local _g; _g=$(sed -n 's/^CC_TAGS="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$file" | tail -1)
+    # Same verdict names the server logs for POST /api/sessions, so a
+    # worker-created worker announces its groups whichever verb made it.
+    if [[ -n "$_g" ]]; then
+      echo "[amux] verdict=spawn_groups_inherited creator=$AMUX_SESSION worker=$name groups=$_g" >&2
+    elif [[ -n "$no_inherit" ]] || ! _spawn_inherit_on "$AMUX_SESSION"; then
+      echo "[amux] verdict=spawn_groups_inherit_off creator=$AMUX_SESSION worker=$name" >&2
+    else
+      echo "[amux] verdict=spawn_groups_none creator=$AMUX_SESSION worker=$name (the creator is in no group but admin)" >&2
+    fi
     if [[ -n "$_g" ]]; then
       echo "  groups: $_g ${DIM}(inherited from $AMUX_SESSION; --no-inherit-groups to opt out)${RESET}"
     else
@@ -1722,39 +1731,18 @@ sys.exit(0 if any(line.startswith("n/") and os.path.realpath(line[1:].strip().sp
 cmd_exec() {
   # Register + start in one step
   local name="${1:-}"
-  require_worker_name exec "$name" "amux exec <name> [--model opus] [--yolo] [--dir /path] [--provider opencode] [claude flags...]"
+  require_worker_name exec "$name" "amux exec <name> [--model opus] [--yolo] [--dir /path] [--provider opencode] [--worktree] [--no-inherit-groups] [--detach] [claude flags...]"
   shift
 
-  # amux owns --provider; strip it before the rest is parsed as claude flags.
-  local prov="" exec_args=()
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --provider) [[ -n "${2:-}" ]] || die "--provider needs a value (e.g. claude, codex, gemini, opencode)"
-                  prov="$2"; shift 2 ;;
-      --provider=*) prov="${1#*=}"; shift ;;
-      *) exec_args+=("$1"); shift ;;
-    esac
-  done
-  set -- ${exec_args[@]+"${exec_args[@]}"}
-
-  parse_claude_flags "$@"
-
-  local resolved_dir="${CC_DIR:-$(pwd)}"
-  case "$resolved_dir" in
-    /*) ;;
-    *) die "CC_DIR must be absolute, got: $resolved_dir" ;;
-  esac
-
-  # Register if not exists, or update
-  local file="$CC_SESSIONS/$name.env"
-  cat > "$file" <<EOF
-# amux session: $name
-# registered: $(date -Iseconds)
-CC_NAME="$name"
-CC_DIR="$resolved_dir"
-CC_FLAGS="${CC_FLAGS_STR}"
-EOF
-  [[ -n "$prov" ]] && echo "CC_PROVIDER=\"$prov\"" >> "$file"
+  # Register through cmd_register, never a file of exec's own. exec used to
+  # `cat >` the env file itself, so a worker an orchestrator started with
+  # `amux exec` skipped everything register does: it landed in no group and
+  # could not report back (spawn-group-audit, 2026-12-10: backlog-triage's
+  # tv-qr-web-plans), carried no CC_SPAWNED_BY, missed the new-worker Board
+  # defaults, and a re-exec truncated an existing worker's CC_TAGS and CC_DESC
+  # (the AMUX-3117 wipe register already fixed). parse_claude_flags inside
+  # cmd_register leaves exec's own flags (--detach) in CC_EXTRA_ARGS.
+  cmd_register "$name" "$@"
 
   # Start
   cmd_start "$name" "${CC_EXTRA_ARGS[@]+"${CC_EXTRA_ARGS[@]}"}"

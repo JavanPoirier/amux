@@ -343,8 +343,10 @@ helper puts it in its own groups. Then the helper can report back without the
 owner's help (owner, 2026-12-04).
 
 - **Default: inherit.** `POST /api/sessions` from a worker (its `X-Amux-Session`)
-  with no `tags`, and `amux register` run inside a worker, give the new worker
-  the creator's groups, and record `CC_SPAWNED_BY=<creator>` in its env file. Log verdict: `spawn_groups_inherited`.
+  with no `tags`, and `amux register` or `amux exec` run inside a worker, give the new worker
+  the creator's groups, and record `CC_SPAWNED_BY=<creator>` in its env file. Log verdict: `spawn_groups_inherited`
+  (the CLI prints it to stderr). `amux exec` registers through `amux register`;
+  until 2026-12-10 it wrote its own env file and skipped this rule.
 - **Never `admin`.** Owner reach is the owner's to hand out. An admin creator
   that wants an admin child names it explicitly.
 - **Owner switch:** `AMUX_SPAWN_INHERIT_GROUPS=0` in the Scope tab (worker,
@@ -352,7 +354,7 @@ owner's help (owner, 2026-12-04).
   then start in no group unless the request names some. It is read from the
   creator's scope, worker over group over global. Verdict:
   `spawn_groups_inherit_off`.
-- **Per create:** `"tags": []`, or `amux register --no-inherit-groups`.
+- **Per create:** `"tags": []`, or `amux register --no-inherit-groups` (also `amux exec`).
 - **Narrower is fine, wider is refused.** A worker may name a subset of its own
   groups. A group it is not in is refused with 403 `worker_group_membership_refused`
   (verdict `spawn_groups_refused`), the same rule the membership PATCH enforces.
