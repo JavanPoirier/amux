@@ -468,7 +468,7 @@ Interrupt SSE without a clean close, cut network, restore; provoke bad auth and 
 
 Pass requires: Status reflects usable data, zombie stream recovers, auth failure differs from retryable outage, no endless silent spinner.
 
-Supporting coverage: `e2e/golden.spec.ts`, `e2e/conn-history-classify.spec.ts`.
+Supporting coverage: `e2e/golden.spec.ts`, `e2e/conn-modal-minimal.spec.ts`.
 
 ### LC-43 — Service worker and PWA
 

@@ -2390,8 +2390,23 @@ fn ls_read_dir(
     let parent = p.parent().filter(|par| *par != p).map(pystr);
     (
         200,
-        json!({"path": pystr(p), "parent": parent, "entries": entries}),
+        json!({"path": pystr(p), "parent": parent, "entries": entries,
+               "writable": dir_writable(p)}),
     )
+}
+
+/// Whether this server process may create a file in `dir`. The Files view
+/// disables Upload and drop where it is false, so a file dropped into a
+/// read-only folder (`/` on macOS) is refused before it is queued rather than
+/// after every byte is sent. `access(2)`, not a probe write: a listing must not
+/// touch the folder. The upload itself still probes at `/api/upload/start`.
+pub(crate) fn dir_writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
 }
 
 fn first_line_title(path: &Path) -> Option<String> {
@@ -3644,6 +3659,48 @@ mod tests {
             .unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, v)
+    }
+
+    /// The Files view disables Upload and drop where `writable` is false, so
+    /// a file is refused before it is queued (owner, 2026-12-04).
+    #[tokio::test]
+    async fn the_listing_says_whether_the_folder_is_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        let locked = d.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let app = Router::new().route("/api/ls", any(ls)).with_state(state());
+        let (st, v) = call(
+            &app,
+            "GET",
+            &format!("/api/ls?path={}", d.display()),
+            None,
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["writable"], json!(true), "{v}");
+        // SAFETY: geteuid has no preconditions. Root can write a 0555 folder.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let set_mode = |mode| {
+            let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, mode);
+            std::fs::set_permissions(&locked, perms).unwrap();
+        };
+        set_mode(0o555);
+        let (st, v) = call(
+            &app,
+            "GET",
+            &format!("/api/ls?path={}", locked.display()),
+            None,
+            vec![],
+        )
+        .await;
+        set_mode(0o755);
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["writable"], json!(false), "{v}");
     }
 
     // ---- last opened (the "Opened" column) ----
