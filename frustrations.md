@@ -6924,3 +6924,102 @@ CARD: AF-1663
 SYMPTOM: 12-07 13:40-14:00 ET, `amux send gtm-engine` returned send_delivery_unknown three times while /api/health answered 200, and the sender saw nothing in gtm-engine's pane. gtm-engine's message history holds all four copies (18:39, 18:40, 18:43, 18:43Z), each submit_verdict=confirmed, and the server logged client_left_mid_send for them: the sends outlasted the CLI and the server finished them detached (AMUX-4589). The CLI gave a send one try plus two 5 s retries, about 12 s, then printed UNCONFIRMED. 62 send_delivery_unknown rows in ~/.amux/logs/send-failures.jsonl in 24 h, 55 of them 15:00-18:00Z under host load.
 COST: duplicate instructions to a working lane and hand resends; the sender had no way to confirm delivery short of reading the recipient's pane, which is the wrong instrument.
 FIX: transport failures retry the same message ID on a time budget (AMUX_SEND_SETTLE_S, default 90 s) instead of after two tries; the server answers "pending" for a send still in flight and then its settled outcome, so the CLI prints the real result. To confirm a send by hand: the recipient's GET /api/history entry for that message shows submit_verdict. scripts/test-send-settle-budget.sh: 3 checks; restoring the two-try break fails the recovery case.
+
+## A schedule deferred by host pressure shows no reason: it reads enabled, never run, never refused
+AREA: scheduler
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mxp-presales
+CARD: AF-1660
+SYMPTOM: SCHED-3156, a once shell step due 15:55Z, read enabled 1, run_count 0, last_run null, last_refusal_reason null at 16:00Z, and nothing said why. The host was critical: the 15:50Z tick logged due=104 fired=0 dispatched=1 deferred=103, and the starvation floor fires one held schedule per tick, oldest first, after 30 minutes, so this one waited behind about a hundred older ones. A deferral was counted in the tick line with no schedule id and written nowhere on the row, and its creator was not told that critical=1 makes a timed shell schedule fire on time.
+COST: a timed production proof step started six minutes late by hand, found only because the next step looked for its output file.
+FIX: on its first deferral at a given due time a schedule's row gets last_delivery=deferred and a last_refusal_reason naming the host level, the floor, and critical=1 as the way to run on time, logged verdict=schedule_host_deferred with the id; a later fire's record_run overwrites the stamp. scheduler test a_critical_host_defers_a_fire_without_recording_or_advancing_it asserts the stamp and its replacement; removing the stamp fails it.
+
+## The backlog drain hands out the oldest card first, so a lane closes S3s while S1s wait
+AREA: board
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: amux-frustrations
+CARD: AF-1653
+SYMPTOM: auditing mixpeek-frustrations for the owner (AF-1650): in the week to 12-07 it closed 13 S1, 112 S2 and 144 S3 cards while 63 S1/S2 cards older than 24 h sat in its backlog. drainable_backlog_rows returned eligible cards ORDER BY pinned, created ASC, and the drain promoted the first; pickup_score (pins, tag severity, dependents) ran only for cards already in todo. The frustration lanes also write severity as S1/S2, which tag_severity did not read.
+COST: the worst defects on the busiest frustration lane waited behind older minor ones.
+FIX: the drain sorts its eligible cards by pickup_score, so a severity tag, a pin or a card others depend on comes first, logged verdict=backlog_drain_severity_first; tag_severity also reads s1/s2 and sev:s1/sev:s2. board_drive test: a newer S1-tagged card is offered before an older untagged one.
+
+## The CRM files our own mail and vendor robots' mail as a contact's reply
+AREA: crm
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-08
+SESSION: amux-frustrations
+CARD: AF-1693
+SYMPTOM: reported by gtm-engine, forwarded by mixpeek-frustrations: a GTM cockpit email from info@mixpeek.com to ethan@mixpeek.com fired crm.contact.replied on PPL-12889 (email info@mixpeek.com, name "info"), with the digest body as the reply snippet; a Calendly "New Event" notice from notifications@calendly.com did the same on PPL-7873. capture_events attached any email.received to the contact whose email matched the sender, whoever sent it.
+COST: phantom replied events in the engagement stream; any touch or nudge logic keyed on a reply could queue a touch to our own inbox or stop a sequence on a robot's mail. Benign on 12-08 (open and stopped touches 0 on both).
+FIX: mail from the receiving inbox's own domain or from one of the CRM's sending inboxes (crm_mailboxes) is internal and attaches to no one (verdict=crm_capture_internal_skipped); mail from an automated sender (local part no-reply, notifications, mailer-daemon and the like) likewise (verdict=crm_capture_automated_skipped). crm_agent test: both cases produce no interaction and no event; disabling either rule fails it at its own line. The two existing contacts are left for the owner to remove.
+
+## Every Rust land leg is refused target_size although the cleanup sweep has nothing left to take
+AREA: build
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-09
+SESSION: amux-frustrations
+CARD: AF-1714
+SYMPTOM: land gates for 1701, enroll, 505a and the AF-1672 retry each reported rust_unmeasured after 7 to 18 s: cargo_budget_refused reason=target_size, debug 72.4G against the 64G cap. debug/deps held 459 test executables over 154 stems, three per stem, which is what mac-cleanup-tick keeps; its superseded arm pruned 0 executables on the same ticks.
+COST: four lands failed without running a Rust test, and each re-queue waited hours for a gate slot (one waited 4h20m); every lane sharing the target was refused the same way.
+FIX: cargo-budget asks what the sweep would leave. When the sweep cannot bring the target under the cap, the cap grows by the kept test executables past their 60% share and logs verdict=cargo_budget_cap_below_floor; other growth still refuses. scripts/test-cargo-budget.py covers both arms, each mutated red.
+
+## The session header shows a worker's launch folder, not the worktrees it works in, so its file links look missing
+AREA: dashboard
+SEVERITY: costs-correctness
+STATUS: open
+DATE: 2026-12-09
+SESSION: studio-plg
+CARD: AF-1743
+SYMPTOM: Ethan, 10:45: studio-plg's session header read /Users/ethan/Dev/mixpeek/studio with a detached-HEAD warning, while all its work that day was in mixpeek worktrees .worktrees/studio-plg-wt36, -wt37, -wt38 and one Claude agent worktree under .claude/worktrees. A doc path the worker gave existed only in wt38, so the owner opened it and found nothing. Claude returns the shell to the launch cwd after every command, so the cwd amux reads is never the worktree.
+COST: the owner cannot see where a worker's uncommitted work lives, a file link from a worker looks broken, and the launch checkout's HEAD warning reads as a problem with work that is not there.
+FIX: open. The session view should list the worktrees a worker uses (git worktree list filtered by .worktrees/<worker>-* and .claude/worktrees, plus the checkout named in its land logs), each with branch or detached sha, dirty or clean and any queued land, and resolve a file path inside one in the file viewer.
+
+## A scheduled prompt naming a card rewrote that card's title, whole desc and criteria
+AREA: board
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-10
+SESSION: mixpeek-frustrations
+CARD: AF-1768
+SYMPTOM: a tmux schedule's prompt ("MF-4470: read ref-check cargo run <id> ... Green: land <sha> ... Red: read the failure") was captured as MSG-139443 (type schedule, origin [SCHED-3886] ...), decomposed, and intake chose action=update on the card it named. board_lifecycle::apply set the title to the prompt's, replaced the ~10 KB desc (old text only in one log line) and cleared acceptance_criteria with no log at all. MF-4922 lost a criterion a peer had just amended.
+COST: two cards' records (MF-4470, MF-4922) overwritten; restored by hand from the log and memory, the cleared criterion from the peer.
+FIX: apply reads the message's type and origin through conversations::history_author. Only a person's own message to the lane owning the card supersedes, and it first logs the prior title, criteria and desc in full (verdict=intake_update_superseded). A schedule, peer worker, harness, MCP or unknown origin appends "Request MSG-<id>: ..." to desc and adds criteria deduped, title untouched (verdict=intake_update_appended). Tests in board_lifecycle cover schedule, peer, harness and owner; mutating the origin check reds them.
+
+## The scheduling practices taught a field the schedules API refused
+AREA: scheduler
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-12
+SESSION: amux-frustrations
+CARD: AF-1820
+SYMPTOM: ~/.claude/CLAUDE.md's scheduling practice 1 and the server's own practice_notes told every lane to gate a frequent tmux schedule with a `when_check`. POST /api/schedules refused that field with 422 unknown field: the body field is `when`, stored in the when_check column. Reported by mixpeek-meta-worker (SCHED-4243 needed a second try with `when`).
+COST: every lane following the practice got a 422 on its first try, from the same response that told it to add the field.
+FIX: b150cd135: when_check is a serde alias of when, and the practice note says to set `when` (api::schedules 37 passed, including a create with when_check read back as when). ~/.claude/CLAUDE.md now names `when`.
+
+## A launchd job ran a six-week-old script from the shared checkout
+AREA: deploy
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-12
+SESSION: amux-frustrations
+CARD: AF-1826
+SYMPTOM: com.amux.amuxhelper-poll ran /Users/ethan/Dev/amux/scripts/amuxhelper-poll.sh, a shared checkout 1891 commits behind main, every 5 minutes. That copy pulled /api/board?all=1&slim=0; origin/main's has asked ?session=amuxhelper&status=todo since 5f2fa607b (11-02). com.amux.tmux-watchdog ran a stale tmux-watchdog.sh too. Found only by a ps probe of every whole-board caller (MSG-140265); no instrument compared what launchd runs with main.
+COST: about 280 whole-board reads (~73 GB) a day for six weeks, a fix that never deployed, and a day of board-load measuring that blamed unnamed callers.
+FIX: the owner approved reloading both jobs (12-12 12:43); they run ~/.amux/activation-source, the builder's copy of main, and amuxhelper's first tick read only its own cards. Invariant host.launchd_jobs_run_main fails for any com.amux.* job whose program differs from origin/main while its checkout has been behind main for over an hour.
+
+## A one-off schedule waited behind recurring runs, and a hand-run one fired again
+AREA: scheduler
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-12
+SESSION: mixpeek-meta-worker
+CARD: AF-1822
+SYMPTOM: SCHED-4212 (once 10:05Z) and SCHED-4241 (once 13:30Z, the owner's 8:30 AM report) did not fire at their time. Log: 13:30:26Z schedule_waiting_for_slot SCHED-4241 "all 4 shell slots are running" (12 ids listed: critical runs, which pass the cap, were counted against it). 292 slot waits in one log generation. Run by hand at 13:32:47Z, SCHED-4241 stayed due and fired again at 13:35:32Z, posting the report twice (posts 10945, 10946).
+COST: the owner's report 2 min late only because a worker checked by hand, then posted twice; a one-off nobody watches does not run.
+FIX: ONE_OFF_RESERVE (2) slots past the cap that only a once schedule may take; critical runs no longer count against the cap; a wait past 5 min logs schedule_overdue; a once schedule run by hand is consumed (enabled=0, "one-shot: run by hand at ..."), a shell one when it starts and a prompt one when delivered. Tests in runtime_jobs::scheduler; removing the reserve or the consume reds them by name.

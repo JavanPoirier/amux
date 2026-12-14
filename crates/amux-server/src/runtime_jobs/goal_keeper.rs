@@ -514,6 +514,23 @@ pub fn tool_uses_since(records: &[Value], since: f64) -> usize {
         .sum()
 }
 
+/// Shell calls after `since` that commit, land or push: progress toward a
+/// checker-backed goal even before its checker reruns.
+pub fn commits_since(records: &[Value], since: f64) -> usize {
+    const COMMIT: [&str; 3] = ["git commit", "amux land", "git push"];
+    records
+        .iter()
+        .filter(|r| r["type"] == "assistant" && r["isSidechain"] != true && ts_of(r) > since)
+        .map(|r| {
+            r["message"]["content"]
+                .as_array()
+                .map(|c| c.iter().filter(|p| p["type"] == "tool_use" && p["name"] == "Bash"
+                    && p["input"]["command"].as_str().is_some_and(|cmd| COMMIT.iter().any(|w| cmd.contains(w)))).count())
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
 /// Tool calls after `since` that did WORK ([`did_work`]): what counts as
 /// progress after a continue. A read-only check is not progress.
 pub fn work_since(records: &[Value], since: f64) -> usize {
@@ -576,6 +593,10 @@ struct Keep {
     /// may rightly wait on them, so that turn is not a no-progress turn: the
     /// two-strike budget would stop the keeper before the wait ended.
     background_live: bool,
+    /// When the goal's checker last moved (its progress_changed_at), when a
+    /// checker is configured. Set each tick beside `background_live`.
+    #[serde(skip)]
+    checker_moved_at: Option<f64>,
     /// The first-seen time of the permission prompt last reported.
     prompt_reported: f64,
     /// The goal record of the error clear already told about. A cleared goal
@@ -881,6 +902,18 @@ pub enum Decision {
 }
 
 /// The minimum gap between two continuations of one worker, by anyone.
+/// Whether the keeper's decision reads the transcript tail: only for a goal
+/// that is active and not met (decide_with skips the rest before any record).
+fn wants_tail(res: &Resolved) -> bool {
+    res.active && res.state != "met"
+}
+
+/// Transcript tails the keeper parsed (a worker with a goal) and skipped (no
+/// goal), since start: GET /api/debug/goal-keeper's cost line, and the tick's
+/// `goal_keeper_tails` log.
+pub static TAILS_PARSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TAILS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn interval_s() -> f64 {
     env_f64("AMUX_GOAL_CONTINUE_INTERVAL_S", 600.0)
 }
@@ -993,10 +1026,20 @@ fn decide_with(k: &mut Keep, goal: &Goal, res: &Resolved, records: &[Value], now
         k.no_progress = 0;
         k.exhausted_logged = false;
     } else if k.last_sent > 0.0 && limit != LimitGate::Over && !k.background_live && !limit_hit_since(records, k.last_sent) {
-        if work_since(records, k.last_sent) == 0 {
-            k.no_progress += 1;
-        } else {
+        // A goal with a checker progresses when the checker moves or a commit
+        // lands. A status message, a note or a relay answering the continue
+        // is not progress toward it: mongo-migrate, 12-13, answered eight
+        // continues in a row with messages saying every step left was dated
+        // or the owner's, each counted as work, and the two-strike stop never
+        // came while its checker sat at 106 of 322.
+        let progressed = match k.checker_moved_at {
+            Some(moved) => moved > k.last_sent || commits_since(records, k.last_sent) > 0,
+            None => work_since(records, k.last_sent) > 0,
+        };
+        if progressed {
             k.no_progress = 0;
+        } else {
+            k.no_progress += 1;
         }
     }
     if k.no_progress >= 2 {
@@ -1174,11 +1217,16 @@ async fn tick(app: crate::api::AppState) {
         }
         let Some(path) = crate::api::session_verbs::session_jsonl_path(&name) else { continue };
         let n2 = name.clone();
-        let (records, footer, goal) = tokio::task::spawn_blocking(move || {
-            let records = crate::api::session_verbs::iter_jsonl_tail(&path, 6_000_000);
+        // The goal first, from the incremental cache; the transcript tail is
+        // parsed only for a worker that has one. Parsing 6 MB of every idle
+        // worker's JSONL each tick, goal or not, was the server's largest CPU
+        // cost (Mac cpu RCA 20261211-021148: 1382 of ~4000 samples, server at
+        // 286-309%, about 60 idle workers and almost none with a goal).
+        let tail_path = path.clone();
+        let (footer, goal) = tokio::task::spawn_blocking(move || {
             let goal = cached_goal(&path).ok().flatten();
             let footer = footer_goal_active(&n2).unwrap_or(false);
-            (records, footer, goal)
+            (footer, goal)
         })
         .await
         .unwrap_or_default();
@@ -1211,6 +1259,18 @@ async fn tick(app: crate::api::AppState) {
                 continue;
             }
         }
+        // The tail is parsed only when the decision can use it: a met or
+        // inactive goal is skipped by decide_with before it reads a record.
+        // Most idle workers carry an old met or cleared goal, so gating on
+        // "has a goal" alone still parsed nearly all of them (re-measured
+        // after b1c14e8f3: 1239 samples against 1382).
+        let records = if wants_tail(&res) {
+            TAILS_PARSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::task::spawn_blocking(move || crate::api::session_verbs::iter_jsonl_tail(&tail_path, 6_000_000)).await.unwrap_or_default()
+        } else {
+            TAILS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Vec::new()
+        };
         let now_s = now as i64;
         let account_changed_at = crate::api::session_verbs::observe_claude_account_change(now_s);
         let gate = limit_gate(&records, now_s, account_changed_at);
@@ -1218,6 +1278,8 @@ async fn tick(app: crate::api::AppState) {
             let Ok(mut map) = state().lock() else { return };
             let k = map.entry(name.clone()).or_default();
             k.background_live = background_live(s);
+            k.checker_moved_at = (checker["configured"] == true)
+                .then(|| checker["progress_changed_at"].as_f64().unwrap_or(0.0));
             let d = decide_with(k, &goal, &res, &records, now, gate);
             if let LimitGate::Holding { reset_at } = gate {
                 if k.held_for_reset != reset_at {
@@ -1325,7 +1387,10 @@ async fn tick(app: crate::api::AppState) {
     if let Ok(map) = state().lock() {
         save_state(&state_path(), &map);
     }
-    tracing::debug!(target: "amux::goal_keeper", measured = true, n_considered = considered, "goal keeper tick");
+    tracing::debug!(target: "amux::goal_keeper", measured = true, n_considered = considered,
+        tails_parsed = TAILS_PARSED.load(std::sync::atomic::Ordering::Relaxed),
+        tails_skipped = TAILS_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
+        verdict = "goal_keeper_tails", "goal keeper tick (transcript tails parsed only for workers with a goal)");
 }
 
 /// The Messages `origin` of a goal-keeper continue.
@@ -1436,6 +1501,16 @@ mod loop_tests {
 
 #[cfg(test)]
 mod tests {
+    // Mac cpu RCA 20261211-021148: a met or inactive goal costs no tail parse.
+    #[test]
+    fn only_an_active_unmet_goal_reads_the_tail() {
+        let r = |state: &'static str, active: bool| super::Resolved { state, why: String::new(), active, footer: Some(active) };
+        assert!(wants_tail(&r("unmet", true)));
+        assert!(!wants_tail(&r("met", true)));
+        assert!(!wants_tail(&r("cleared", false)));
+        assert!(!wants_tail(&r("unmet", false)));
+    }
+
     /// mixpeek-dev 2026-10-31 21:43-22:01Z: tubescience-parity's turn had
     /// ended with one background shell open, its checker at 4/10, and the
     /// keeper skipped it for 18 min as not idle.
@@ -1492,6 +1567,29 @@ mod tests {
         };
         assert_eq!(run(true), 0);
         assert_eq!(run(false), 1, "with nothing running it still counts");
+    }
+
+    /// mongo-migrate, 12-13: eight continues in a row, each answered by a
+    /// message saying every step left was dated or the owner's. A message is
+    /// work by `did_work`, so the two-strike stop never came. With a checker
+    /// configured, only the checker moving or a commit counts.
+    #[test]
+    fn a_checker_backed_goal_counts_only_the_checker_or_a_commit_as_progress() {
+        use serde_json::json;
+        let goal = super::Goal { met: false, condition: "ship".into(), ts: 1.0, cleared: None };
+        let res = super::Resolved { state: "unmet", why: String::new(), active: true, footer: Some(true) };
+        let bash = |cmd: &str| vec![json!({"type": "assistant", "timestamp": "1970-01-01T00:20:00Z",
+            "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": cmd}}]}})];
+        let run = |moved: Option<f64>, recs: Vec<serde_json::Value>| {
+            let mut k = super::Keep { condition: "ship".into(), last_sent: 1000.0, checker_moved_at: moved, ..Default::default() };
+            let _ = super::decide(&mut k, &goal, &res, &recs, 1000.0 + super::interval_s() + 1.0);
+            k.no_progress
+        };
+        let send = || bash("amux send meta --file /tmp/status.txt");
+        assert_eq!(run(Some(500.0), send()), 1, "a status message does not move a checker-backed goal");
+        assert_eq!(run(Some(1100.0), send()), 0, "the checker moved after the continue");
+        assert_eq!(run(Some(500.0), bash("git commit -m fix && amux land")), 0, "a commit is progress before the checker reruns");
+        assert_eq!(run(None, send()), 0, "without a checker, any work still counts");
     }
 
     #[test]

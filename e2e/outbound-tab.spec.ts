@@ -88,7 +88,7 @@ test('Outbound tab: list every channel, approve one, discard one, edit and sched
     expect(feed.measured).toBe(true);
     // All counts every message on record (the feed's n_considered), not the
     // capped list. Read from the page's own feed: other runs file meanwhile.
-    const shown = await page.evaluate(`({ n: _obData.n_considered, all: document.querySelector('.ob-view[data-v="all"] .ob-count').textContent })`) as { n: number; all: string };
+    const shown = await page.evaluate(`({ n: _ob.main.data.n_considered, all: document.querySelector('.ob-view[data-v="all"] .ob-count').textContent })`) as { n: number; all: string };
     expect(Number(shown.all)).toBe(shown.n);
     expect(Number(await page.locator('.ob-view[data-v="needs"] .ob-count').textContent())).toBeGreaterThanOrEqual(3);
     await page.locator('#ob-worker').selectOption(worker);
@@ -133,9 +133,10 @@ test('Outbound tab: list every channel, approve one, discard one, edit and sched
     await expect(detail).toContainText('When does MVS ship?');
     await expect(page.locator('#ob-side')).toContainText('in the amux browser');
     await page.screenshot({ path: testInfo.outputPath('outbound-detail.png') });
-    // A browser item has no email-only controls.
+    // A browser item takes the owner's edit (AF-1661: the worker posts
+    // exactly what is in the box) but no time: it posts in its window.
     await expect(detail.locator('.ob-schedule')).toHaveCount(0);
-    await expect(detail.locator('.ob-edit-btn')).toHaveCount(0);
+    await expect(detail.locator('.ob-edit-btn')).toHaveCount(1);
 
     // Approve it, double-clicked: one decision, no error.
     const approve = detail.locator('.ob-approve');

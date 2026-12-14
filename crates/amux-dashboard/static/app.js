@@ -1,3 +1,27 @@
+// ── A tab hidden for a minute goes dormant (Ethan, 2026-12-09: "tabs should be
+// more light weight") ─────────────────────────────────────────────────────
+// One Mac app ran ~29 copies of this page (tabs, Workspace tiles, split panes),
+// and a tab out of sight still ran every periodic timer and held its event
+// stream: about 80,000 requests an hour from one device, while workers opened
+// with `amux attach` stayed fast. Every setInterval made after this line skips
+// its tick while the page is dormant; the few that must keep going in the
+// background (uploads, queued dictation, recordings) are marked with
+// _amuxWakeful(fn). Dormancy itself, the stream close and the wake-up live
+// beside _onClientResume, which already reconnects and refreshes a page that
+// comes back into view. window._dormantSkips counts the skipped ticks.
+(function () {
+  const raw = window.setInterval.bind(window);
+  window._amuxDormant = false;
+  window._dormantSkips = 0;
+  window._amuxWakeful = fn => { fn._wakeful = true; return fn; };
+  window.setInterval = function (fn, ms, ...args) {
+    if (typeof fn !== 'function' || fn._wakeful) return raw(fn, ms, ...args);
+    return raw(function () {
+      if (window._amuxDormant) { window._dormantSkips++; return; }
+      return fn.apply(this, arguments);
+    }, ms, ...args);
+  };
+})();
 // ── localStorage write guard (disk RCA 2026-10-14, 2026-10-15) ──────────────
 // WebKit keeps localStorage in SQLite and appends every write to its WAL, which
 // it does not shrink while the app runs. The dashboard rewrote its caches on
@@ -404,6 +428,16 @@ window._syncWorkerRenames = _syncWorkerRenames;
   };
 })();
 
+// Icons (amux.io/brand, Icons): Lucide (ISC), stroke drawn in the current text
+// color so every theme recolors them. A status has its own shape as well as its
+// color. The owner's toolbar symbols are not replaced (docs/ui-style-guide.md).
+const _LUCIDE = {"alarm-clock": "<circle cx=\"12\" cy=\"13\" r=\"8\"/><path d=\"M12 9v4l2 2\"/><path d=\"M5 3 2 6\"/><path d=\"m22 6-3-3\"/><path d=\"M6.38 18.7 4 21\"/><path d=\"M17.64 18.67 20 21\"/>", "arrow-right": "<path d=\"M5 12h14\"/><path d=\"m12 5 7 7-7 7\"/>", "ban": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"m4.9 4.9 14.2 14.2\"/>", "bell": "<path d=\"M10.268 21a2 2 0 0 0 3.464 0\"/><path d=\"M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326\"/>", "bike": "<circle cx=\"18.5\" cy=\"17.5\" r=\"3.5\"/><circle cx=\"5.5\" cy=\"17.5\" r=\"3.5\"/><circle cx=\"15\" cy=\"5\" r=\"1\"/><path d=\"M12 17.5V14l-3-3 4-3 2 3h2\"/>", "book-open": "<path d=\"M12 7v14\"/><path d=\"M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z\"/>", "bot": "<path d=\"M12 8V4H8\"/><rect width=\"16\" height=\"12\" x=\"4\" y=\"8\" rx=\"2\"/><path d=\"M2 14h2\"/><path d=\"M20 14h2\"/><path d=\"M15 13v2\"/><path d=\"M9 13v2\"/>", "brain": "<path d=\"M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z\"/><path d=\"M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z\"/><path d=\"M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4\"/><path d=\"M17.599 6.5a3 3 0 0 0 .399-1.375\"/><path d=\"M6.003 5.125A3 3 0 0 0 6.401 6.5\"/><path d=\"M3.477 10.896a4 4 0 0 1 .585-.396\"/><path d=\"M19.938 10.5a4 4 0 0 1 .585.396\"/><path d=\"M6 18a4 4 0 0 1-1.967-.516\"/><path d=\"M19.967 17.484A4 4 0 0 1 18 18\"/>", "calendar": "<path d=\"M8 2v4\"/><path d=\"M16 2v4\"/><rect width=\"18\" height=\"18\" x=\"3\" y=\"4\" rx=\"2\"/><path d=\"M3 10h18\"/>", "camera": "<path d=\"M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z\"/><circle cx=\"12\" cy=\"13\" r=\"3\"/>", "car": "<path d=\"M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2\"/><circle cx=\"7\" cy=\"17\" r=\"2\"/><path d=\"M9 17h6\"/><circle cx=\"17\" cy=\"17\" r=\"2\"/>", "chart-column": "<path d=\"M3 3v16a2 2 0 0 0 2 2h16\"/><path d=\"M18 17V9\"/><path d=\"M13 17V5\"/><path d=\"M8 17v-3\"/>", "check": "<path d=\"M20 6 9 17l-5-5\"/>", "circle": "<circle cx=\"12\" cy=\"12\" r=\"10\"/>", "circle-alert": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><line x1=\"12\" x2=\"12\" y1=\"8\" y2=\"12\"/><line x1=\"12\" x2=\"12.01\" y1=\"16\" y2=\"16\"/>", "circle-check": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"m9 12 2 2 4-4\"/>", "circle-help": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3\"/><path d=\"M12 17h.01\"/>", "circle-stop": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><rect x=\"9\" y=\"9\" width=\"6\" height=\"6\" rx=\"1\"/>", "clapperboard": "<path d=\"M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3Z\"/><path d=\"m6.2 5.3 3.1 3.9\"/><path d=\"m12.4 3.4 3.1 4\"/><path d=\"M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z\"/>", "clipboard-list": "<rect width=\"8\" height=\"4\" x=\"8\" y=\"2\" rx=\"1\" ry=\"1\"/><path d=\"M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2\"/><path d=\"M12 11h4\"/><path d=\"M12 16h4\"/><path d=\"M8 11h.01\"/><path d=\"M8 16h.01\"/>", "clock": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><polyline points=\"12 6 12 12 16 14\"/>", "clock-3": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><polyline points=\"12 6 12 12 16.5 12\"/>", "download": "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"7 10 12 15 17 10\"/><line x1=\"12\" x2=\"12\" y1=\"15\" y2=\"3\"/>", "eye": "<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/>", "file-text": "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/><path d=\"M10 9H8\"/><path d=\"M16 13H8\"/><path d=\"M16 17H8\"/>", "flag": "<path d=\"M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z\"/><line x1=\"4\" x2=\"4\" y1=\"22\" y2=\"15\"/>", "flame": "<path d=\"M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z\"/>", "folder": "<path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>", "folder-open": "<path d=\"m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2\"/>", "footprints": "<path d=\"M4 16v-2.38C4 11.5 2.97 10.5 3 8c.03-2.72 1.49-6 4.5-6C9.37 2 10 3.8 10 5.5c0 3.11-2 5.66-2 8.68V16a2 2 0 1 1-4 0Z\"/><path d=\"M20 20v-2.38c0-2.12 1.03-3.12 1-5.62-.03-2.72-1.49-6-4.5-6C14.63 6 14 7.8 14 9.5c0 3.11 2 5.66 2 8.68V20a2 2 0 1 0 4 0Z\"/><path d=\"M16 17h4\"/><path d=\"M4 13h4\"/>", "globe": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20\"/><path d=\"M2 12h20\"/>", "hand": "<path d=\"M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2\"/><path d=\"M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2\"/><path d=\"M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8\"/><path d=\"M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15\"/>", "heart": "<path d=\"M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z\"/>", "hotel": "<path d=\"M10 22v-6.57\"/><path d=\"M12 11h.01\"/><path d=\"M12 7h.01\"/><path d=\"M14 15.43V22\"/><path d=\"M15 16a5 5 0 0 0-6 0\"/><path d=\"M16 11h.01\"/><path d=\"M16 7h.01\"/><path d=\"M8 11h.01\"/><path d=\"M8 7h.01\"/><rect x=\"4\" y=\"2\" width=\"16\" height=\"20\" rx=\"2\"/>", "hourglass": "<path d=\"M5 22h14\"/><path d=\"M5 2h14\"/><path d=\"M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22\"/><path d=\"M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2\"/>", "image": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\" ry=\"2\"/><circle cx=\"9\" cy=\"9\" r=\"2\"/><path d=\"m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21\"/>", "inbox": "<polyline points=\"22 12 16 12 14 15 10 15 8 12 2 12\"/><path d=\"M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z\"/>", "key-round": "<path d=\"M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z\"/><circle cx=\"16.5\" cy=\"7.5\" r=\".5\" fill=\"currentColor\"/>", "landmark": "<line x1=\"3\" x2=\"21\" y1=\"22\" y2=\"22\"/><line x1=\"6\" x2=\"6\" y1=\"18\" y2=\"11\"/><line x1=\"10\" x2=\"10\" y1=\"18\" y2=\"11\"/><line x1=\"14\" x2=\"14\" y1=\"18\" y2=\"11\"/><line x1=\"18\" x2=\"18\" y1=\"18\" y2=\"11\"/><polygon points=\"12 2 20 7 4 7\"/>", "laptop": "<path d=\"M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16\"/>", "library": "<path d=\"m16 6 4 14\"/><path d=\"M12 6v14\"/><path d=\"M8 8v12\"/><path d=\"M4 4v16\"/>", "link": "<path d=\"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71\"/><path d=\"M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71\"/>", "lock": "<rect width=\"18\" height=\"11\" x=\"3\" y=\"11\" rx=\"2\" ry=\"2\"/><path d=\"M7 11V7a5 5 0 0 1 10 0v4\"/>", "mail": "<rect width=\"20\" height=\"16\" x=\"2\" y=\"4\" rx=\"2\"/><path d=\"m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7\"/>", "map-pin": "<path d=\"M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0\"/><circle cx=\"12\" cy=\"10\" r=\"3\"/>", "maximize": "<path d=\"M8 3H5a2 2 0 0 0-2 2v3\"/><path d=\"M21 8V5a2 2 0 0 0-2-2h-3\"/><path d=\"M3 16v3a2 2 0 0 0 2 2h3\"/><path d=\"M16 21h3a2 2 0 0 0 2-2v-3\"/>", "menu": "<line x1=\"4\" x2=\"20\" y1=\"12\" y2=\"12\"/><line x1=\"4\" x2=\"20\" y1=\"6\" y2=\"6\"/><line x1=\"4\" x2=\"20\" y1=\"18\" y2=\"18\"/>", "message-circle": "<path d=\"M7.9 20A9 9 0 1 0 4 16.1L2 22Z\"/>", "message-square": "<path d=\"M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z\"/>", "mic": "<path d=\"M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z\"/><path d=\"M19 10v2a7 7 0 0 1-14 0v-2\"/><line x1=\"12\" x2=\"12\" y1=\"19\" y2=\"22\"/>", "monitor": "<rect width=\"20\" height=\"14\" x=\"2\" y=\"3\" rx=\"2\"/><line x1=\"8\" x2=\"16\" y1=\"21\" y2=\"21\"/><line x1=\"12\" x2=\"12\" y1=\"17\" y2=\"21\"/>", "moon": "<path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"/>", "music": "<path d=\"M9 18V5l12-2v13\"/><circle cx=\"6\" cy=\"18\" r=\"3\"/><circle cx=\"18\" cy=\"16\" r=\"3\"/>", "notebook-pen": "<path d=\"M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4\"/><path d=\"M2 6h4\"/><path d=\"M2 10h4\"/><path d=\"M2 14h4\"/><path d=\"M2 18h4\"/><path d=\"M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z\"/>", "octagon-x": "<path d=\"m15 9-6 6\"/><path d=\"M2.586 16.726A2 2 0 0 1 2 15.312V8.688a2 2 0 0 1 .586-1.414l4.688-4.688A2 2 0 0 1 8.688 2h6.624a2 2 0 0 1 1.414.586l4.688 4.688A2 2 0 0 1 22 8.688v6.624a2 2 0 0 1-.586 1.414l-4.688 4.688a2 2 0 0 1-1.414.586H8.688a2 2 0 0 1-1.414-.586z\"/><path d=\"m9 9 6 6\"/>", "package": "<path d=\"M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z\"/><path d=\"M12 22V12\"/><path d=\"m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7\"/><path d=\"m7.5 4.27 9 5.15\"/>", "paperclip": "<path d=\"M13.234 20.252 21 12.3\"/><path d=\"m16 6-8.414 8.586a2 2 0 0 0 0 2.828 2 2 0 0 0 2.828 0l8.414-8.586a4 4 0 0 0 0-5.656 4 4 0 0 0-5.656 0l-8.415 8.585a6 6 0 1 0 8.486 8.486\"/>", "pencil": "<path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\"/><path d=\"m15 5 4 4\"/>", "phone": "<path d=\"M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z\"/>", "phone-off": "<path d=\"M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91\"/><line x1=\"22\" x2=\"2\" y1=\"2\" y2=\"22\"/>", "pin": "<path d=\"M12 17v5\"/><path d=\"M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z\"/>", "plane": "<path d=\"M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z\"/>", "refresh-cw": "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/>", "route": "<circle cx=\"6\" cy=\"19\" r=\"3\"/><path d=\"M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15\"/><circle cx=\"18\" cy=\"5\" r=\"3\"/>", "save": "<path d=\"M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z\"/><path d=\"M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7\"/><path d=\"M7 3v4a1 1 0 0 0 1 1h7\"/>", "search": "<circle cx=\"11\" cy=\"11\" r=\"8\"/><path d=\"m21 21-4.3-4.3\"/>", "send": "<path d=\"M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z\"/><path d=\"m21.854 2.147-10.94 10.939\"/>", "settings": "<path d=\"M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/>", "shopping-bag": "<path d=\"M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z\"/><path d=\"M3 6h18\"/><path d=\"M16 10a4 4 0 0 1-8 0\"/>", "siren": "<path d=\"M7 18v-6a5 5 0 1 1 10 0v6\"/><path d=\"M5 21a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-1a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2z\"/><path d=\"M21 12h1\"/><path d=\"M18.5 4.5 18 5\"/><path d=\"M2 12h1\"/><path d=\"M12 2v1\"/><path d=\"m4.929 4.929.707.707\"/><path d=\"M12 12v6\"/>", "smartphone": "<rect width=\"14\" height=\"20\" x=\"5\" y=\"2\" rx=\"2\" ry=\"2\"/><path d=\"M12 18h.01\"/>", "smile": "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M8 14s1.5 2 4 2 4-2 4-2\"/><line x1=\"9\" x2=\"9.01\" y1=\"9\" y2=\"9\"/><line x1=\"15\" x2=\"15.01\" y1=\"9\" y2=\"9\"/>", "sparkles": "<path d=\"M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z\"/><path d=\"M20 3v4\"/><path d=\"M22 5h-4\"/><path d=\"M4 17v2\"/><path d=\"M5 18H3\"/>", "square": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/>", "square-check": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"m9 12 2 2 4-4\"/>", "square-kanban": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M8 7v7\"/><path d=\"M12 7v4\"/><path d=\"M16 7v9\"/>", "star": "<path d=\"M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z\"/>", "sun": "<circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2\"/><path d=\"M12 20v2\"/><path d=\"m4.93 4.93 1.41 1.41\"/><path d=\"m17.66 17.66 1.41 1.41\"/><path d=\"M2 12h2\"/><path d=\"M20 12h2\"/><path d=\"m6.34 17.66-1.41 1.41\"/><path d=\"m19.07 4.93-1.41 1.41\"/>", "tag": "<path d=\"M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z\"/><circle cx=\"7.5\" cy=\"7.5\" r=\".5\" fill=\"currentColor\"/>", "timer": "<line x1=\"10\" x2=\"14\" y1=\"2\" y2=\"2\"/><line x1=\"12\" x2=\"15\" y1=\"14\" y2=\"11\"/><circle cx=\"12\" cy=\"14\" r=\"8\"/>", "train-front": "<path d=\"M8 3.1V7a4 4 0 0 0 8 0V3.1\"/><path d=\"m9 15-1-1\"/><path d=\"m15 15 1-1\"/><path d=\"M9 19c-2.8 0-5-2.2-5-5v-4a8 8 0 0 1 16 0v4c0 2.8-2.2 5-5 5Z\"/><path d=\"m8 19-2 3\"/><path d=\"m16 19 2 3\"/>", "trash-2": "<path d=\"M3 6h18\"/><path d=\"M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6\"/><path d=\"M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2\"/><line x1=\"10\" x2=\"10\" y1=\"11\" y2=\"17\"/><line x1=\"14\" x2=\"14\" y1=\"11\" y2=\"17\"/>", "trees": "<path d=\"M10 10v.2A3 3 0 0 1 8.9 16H5a3 3 0 0 1-1-5.8V10a3 3 0 0 1 6 0Z\"/><path d=\"M7 16v6\"/><path d=\"M13 19v3\"/><path d=\"M12 19h8.3a1 1 0 0 0 .7-1.7L18 14h.3a1 1 0 0 0 .7-1.7L16 9h.2a1 1 0 0 0 .8-1.7L13 3l-1.4 1.5\"/>", "trending-up": "<polyline points=\"22 7 13.5 15.5 8.5 10.5 2 17\"/><polyline points=\"16 7 22 7 22 13\"/>", "triangle-alert": "<path d=\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3\"/><path d=\"M12 9v4\"/><path d=\"M12 17h.01\"/>", "user": "<path d=\"M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2\"/><circle cx=\"12\" cy=\"7\" r=\"4\"/>", "users": "<path d=\"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2\"/><circle cx=\"9\" cy=\"7\" r=\"4\"/><path d=\"M22 21v-2a4 4 0 0 0-3-3.87\"/><path d=\"M16 3.13a4 4 0 0 1 0 7.75\"/>", "utensils": "<path d=\"M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2\"/><path d=\"M7 2v20\"/><path d=\"M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7\"/>", "video": "<path d=\"m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5\"/><rect x=\"2\" y=\"6\" width=\"14\" height=\"12\" rx=\"2\"/>", "volume-2": "<path d=\"M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z\"/><path d=\"M16 9a5 5 0 0 1 0 6\"/><path d=\"M19.364 18.364a9 9 0 0 0 0-12.728\"/>", "volume-x": "<path d=\"M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z\"/><line x1=\"22\" x2=\"16\" y1=\"9\" y2=\"15\"/><line x1=\"16\" x2=\"22\" y1=\"9\" y2=\"15\"/>", "wrench": "<path d=\"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z\"/>", "x": "<path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/>", "zap": "<path d=\"M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z\"/>"};
+function _icon(name, cls, label) {
+  const body = _LUCIDE[name] || '';
+  const a = label ? ' role="img" aria-label="' + esc(label) + '"' : ' aria-hidden="true"';
+  return '<svg class="ic' + (cls ? ' ' + cls : '') + '" data-ic="' + name + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"' + a + '>' + body + '</svg>';
+}
+
 // ── Theme ──
 // One theme engine (Ethan, 2026-10-26: "unify the entire Amux UI around a
 // single, extensible design system"). A theme is a versioned JSON document
@@ -418,8 +452,8 @@ const THEME_VERSION = 1;
 // in every theme; the rest fall back to the base theme's value.
 const THEME_TOKENS = [
   ['bg', '--bg', 'Background', true], ['bgInset', '--bg-inset', 'Inset background'],
-  ['card', '--card', 'Surface', true], ['border', '--border', 'Border', true],
-  ['text', '--text', 'Text', true], ['dim', '--dim', 'Secondary text', true],
+  ['card', '--card', 'Surface', true], ['border', '--border', 'Border'],
+  ['text', '--text', 'Text'], ['dim', '--dim', 'Secondary text'],
   ['accent', '--accent', 'Accent', true], ['onAccent', '--on-accent', 'Text on accent'],
   ['onSolid', '--on-solid', 'Text on status fills'],
   ['green', '--green', 'Success'], ['red', '--red', 'Danger'], ['yellow', '--yellow', 'Warning'],
@@ -431,6 +465,12 @@ const THEME_TOKENS = [
   ['termYellow', '--term-yellow', 'Terminal yellow'], ['termCyan', '--term-cyan', 'Terminal cyan'],
   ['shade', '--shade', 'Shadow and scrim'],
 ];
+// A theme sets the ground, surfaces, accent, categorical and terminal colors.
+// amux keeps text, lines and status colors (amux.io/brand, "Themes people
+// upload"): they come from amux's palette for the theme's base, so Failed reads
+// red and text stays readable in every theme, built in or uploaded.
+const THEME_KEPT = new Set(['text', 'dim', 'border', 'green', 'red', 'yellow', 'cyan', 'onSolid']);
+const _themeOwnsKept = id => id === 'amux-dark' || id === 'amux-light';
 // ── design tokens: theme palettes ── (the built-in themes ARE token values)
 // The terminal and code views stay dark in light themes; these are their colors there.
 const _TERM_GH = { termDim: '#8b949e', termAccent: '#58a6ff', termBorder: '#30363d', termGreen: '#3fb950', termRed: '#f85149', termYellow: '#d29922', termCyan: '#39d2c0' };
@@ -440,13 +480,24 @@ const _GH_DARK = { bg: '#0d1117', bgInset: '#010409', card: '#161b22', border: '
 const _GH_LIGHT = { bg: '#ffffff', bgInset: '#eaeef2', card: '#f6f8fa', border: '#d0d7de', text: '#1f2328', dim: '#656d76',
   accent: '#0969da', onAccent: '#ffffff', onSolid: '#ffffff', green: '#1a7f37', red: '#cf222e', yellow: '#9a6700',
   cyan: '#0550ae', orange: '#bc4c00', purple: '#8250df', pink: '#bf3989', termBg: '#1c2128', termText: '#cdd9e5', ..._TERM_GH, shade: '#000000' };
+// amux's own palettes (the brand page, amux.io/brand): graphite neutrals, one
+// teal signal, status colors that read on every surface. The terminal stays
+// dark in both.
+const _TERM_AMUX = { termBg: '#171717', termText: '#e6e6e6', termDim: '#a0a0a0', termAccent: '#14ffec', termBorder: '#3f3f3f',
+  termGreen: '#4ade80', termRed: '#ff8a8a', termYellow: '#fbbf24', termCyan: '#67e8f9' };
+const _AMUX_DARK = { bg: '#212121', bgInset: '#1a1a1a', card: '#2a2a2a', border: '#3f3f3f', text: '#eeeeee', dim: '#b0b0b0',
+  accent: '#14ffec', onAccent: '#212121', onSolid: '#212121', green: '#4ade80', red: '#ff8a8a', yellow: '#fbbf24',
+  cyan: '#93c5fd', orange: '#fb923c', purple: '#c4b5fd', pink: '#f9a8d4', ..._TERM_AMUX, shade: '#000000' };
+const _AMUX_LIGHT = { bg: '#fafafa', bgInset: '#e8e8e8', card: '#f1f1f1', border: '#dcdcdc', text: '#212121', dim: '#4d4d4d',
+  accent: '#0d7377', onAccent: '#ffffff', onSolid: '#ffffff', green: '#116b2f', red: '#b91c1c', yellow: '#8a4205',
+  cyan: '#1d4ed8', orange: '#c2410c', purple: '#6d28d9', pink: '#be185d', ..._TERM_AMUX, shade: '#000000' };
 const _th = (id, name, base, colors) => ({ schema: THEME_SCHEMA, version: THEME_VERSION, id, name, base, builtin: true, colors });
-// Amux Dark and Amux Light are the looks amux has always had: GitHub's
-// palettes, with the dark one taking the brand color (Settings > Branding,
-// green unless set) as its accent. Their ids predate the engine.
+// amux Dark and amux Light are the brand's own palettes (amux.io/brand). The
+// dark one takes the Settings > Branding color as its accent when one is set.
+// Their ids predate the engine.
 const BUILTIN_THEMES = [
-  _th('amux-dark', 'Amux Dark', 'dark', { ..._GH_DARK, accent: '#3fb950' }),
-  _th('amux-light', 'Amux Light', 'light', _GH_LIGHT),
+  _th('amux-dark', 'amux Dark', 'dark', _AMUX_DARK),
+  _th('amux-light', 'amux Light', 'light', _AMUX_LIGHT),
   _th('github-dark', 'GitHub Dark', 'dark', _GH_DARK),
   _th('github-light', 'GitHub Light', 'light', _GH_LIGHT),
   _th('github-dark-dimmed', 'GitHub Dark Dimmed', 'dark', { bg: '#22272e', bgInset: '#1c2128', card: '#2d333b', border: '#444c56',
@@ -528,8 +579,14 @@ function themeValidate(doc) {
   if (!colors) errors.push('"colors" must be an object of token: "#rrggbb".');
   const known = new Set(THEME_TOKENS.map(t => t[0]));
   const filled = {};
-  const base = doc.base === 'light' ? _GH_LIGHT : _GH_DARK;
+  const base = doc.base === 'light' ? _AMUX_LIGHT : _AMUX_DARK;
+  const owns = _themeOwnsKept(doc.id);
+  const keptSet = [];
   for (const [key, , label, required] of THEME_TOKENS) {
+    if (THEME_KEPT.has(key) && !owns) {
+      if (colors && colors[key] !== undefined && _themeHex(colors[key]) !== base[key]) keptSet.push(key);   // a completed or exported theme carries amux's own value: no warning
+      filled[key] = base[key]; continue;
+    }
     const raw = colors ? colors[key] : undefined;
     if (raw === undefined) { if (required) errors.push('"colors.' + key + '" (' + label + ') is required.'); filled[key] = base[key]; continue; }
     const hex = _themeHex(raw);
@@ -539,9 +596,14 @@ function themeValidate(doc) {
   // A dark theme's terminal uses the theme's own colors unless it names others.
   if (doc.base === 'dark' && colors) {
     const own = { termBg: 'card', termText: 'text', termDim: 'dim', termAccent: 'accent', termBorder: 'border', termGreen: 'green', termRed: 'red', termYellow: 'yellow', termCyan: 'cyan' };
-    for (const [k, from] of Object.entries(own)) if (colors[k] === undefined && colors[from] !== undefined && _themeHex(colors[from])) filled[k] = _themeHex(colors[from]);
+    for (const [k, from] of Object.entries(own)) {
+      if (colors[k] !== undefined) continue;
+      if (THEME_KEPT.has(from) && !owns) { filled[k] = filled[from]; continue; }   // a kept color: the terminal takes amux's
+      if (colors[from] !== undefined && _themeHex(colors[from])) filled[k] = _themeHex(colors[from]);
+    }
   }
   if (colors) for (const k of Object.keys(colors)) if (!known.has(k)) warnings.push('"colors.' + k + '" is not a theme token and is ignored.');
+  if (keptSet.length) warnings.push('Text, lines and status colors come from amux, so ' + keptSet.map(k => '"colors.' + k + '"').join(', ') + (keptSet.length > 1 ? ' are' : ' is') + ' not used.');
   if (!errors.length) {
     const c = filled, need = (a, b, min, what, hard) => {
       const r = _themeContrast(c[a], c[b]);
@@ -586,12 +648,12 @@ function themeCss(t) {
   const decl = THEME_TOKENS.map(([k, prop]) => prop + ':' + v.theme.colors[k]).join(';');
   return 'html body,html body.light{' + decl + ';color-scheme:' + v.theme.base + '}';
 }
-// Settings > Branding's color is Amux Dark's accent (applyBranding sets it).
+// Settings > Branding's color is amux Dark's accent (applyBranding sets it).
 let _themeBrandAccent = '';
 function _themeFullCss(th) {
   let css = themeCss(th);
   const b = _themeHex(_themeBrandAccent);
-  if (b && th.id === 'amux-dark') css += 'html body{--accent:' + b + ';--green:' + b + '}';
+  if (b && th.id === 'amux-dark') css += 'html body{--accent:' + b + '}';   // the accent only: green means Done
   return css;
 }
 function themeSetBrandAccent(color) {
@@ -745,7 +807,15 @@ function toggleTheme(checked) {
       } catch (e) {}
     }
     themeSyncPending();
-    if (p.ui_theme && !saved && themeById(p.ui_theme)) themeActivate(p.ui_theme, { local: true });
+    // The account's theme wins on every device. It used to apply only where
+    // the device had none saved, so a Mac app window kept an old amux Light
+    // while the browser showed the chosen Ayu Light: two terminal colors for
+    // one owner (2026-12-14, "why are these colors different").
+    const local = localStorage.getItem(_THEME_KEY);
+    if (p.ui_theme && p.ui_theme !== local && _themePreviewing === null && themeById(p.ui_theme)) {
+      console.info('[theme] adopted the account theme', p.ui_theme, 'over this device\'s', local || '(none)', '(verdict=theme_account_adopted)');
+      themeActivate(p.ui_theme, { local: true });
+    }
   }).catch(() => {});
 })();
 
@@ -1047,7 +1117,7 @@ function _showUpgradeModal(d) {
          'A dedicated, isolated machine for your workloads',
          'Support and maintenance from the amux team',
          'Ongoing workflow creation, tuning, and teaching'].map(f =>
-          '<div style="color:var(--dim);font-size:var(--fs-md);padding:var(--space-0-5) 0 var(--space-0-5) var(--space-5);position:relative;"><span style="position:absolute;left:2px;color:var(--green);font-weight:700;">✓</span>' + f + '</div>').join('') +
+          ('<div style="color:var(--dim);font-size:var(--fs-md);padding:var(--space-0-5) 0 var(--space-0-5) var(--space-5);position:relative;"><span style="position:absolute;left:2px;color:var(--green);font-weight:700;">' + _icon('check') + '</span>') + f + '</div>').join('') +
       '</div>' +
       '<div style="font-size:var(--fs-3xl);font-weight:700;color:color-mix(in srgb, var(--purple) 47%, var(--text));margin-bottom:var(--space-0-5);">$5,000/month</div>' +
       '<div style="color:var(--dim);font-size:var(--fs-sm);margin-bottom:var(--space-3-5);">amux Platform · includes implementation &amp; enablement</div>' +
@@ -1230,7 +1300,30 @@ const _LIST_VIEW_TAB_KEY = 'amux_list_view_v1:tab:';
 // tab with no default copies it. Both hold filters only, never search text.
 const _LIST_DEFAULT_KEY = 'amux_list_default_v1';
 const _LIST_LAST_TAB_KEY = 'amux_list_last_tab_key';
-const _listViewTabId = (() => { try { return new URLSearchParams(location.search).get('_tab'); } catch (e) { return null; } })();
+// WHICH TAB OF THE IN-PAGE BAR THIS PAGE IS, null for the page itself (owner,
+// 2026-12-04: after a server restart or a trial rebuild "all tabs get reset to
+// the last open worker"). A tab was known only by ?_tab=N in its address, and
+// half a dozen address writes rebuild the URL from location.pathname alone
+// (Files, leaving Files, board search, an issue link), which dropped it. The
+// next reload of that iframe (a deploy's version reload) then booted as the
+// whole app: it read the bar's state, which it shares with the page, and showed
+// a nested copy of the open tab, so every such tab showed the last selected
+// worker. The tab's iframe (#chrome-tab-frames iframe[data-tab-id]) now names
+// it when the address does not, the address gets ?_tab= back, and every later
+// history write in a tab keeps it. A tab that had lost it says so in
+// server-rs.log (kind=chrome-tab-identity), so a new path that drops it shows.
+function _chromeTabIdentity() {
+  let q = null;
+  try { q = new URLSearchParams(location.search).get('_tab'); } catch (e) { q = null; }
+  let f = null;
+  try {
+    const fe = window.frameElement;
+    if (fe && fe.dataset && fe.dataset.tabId && fe.parentElement && fe.parentElement.id === 'chrome-tab-frames') f = fe.dataset.tabId;
+  } catch (e) { f = null; }   // a cross-origin parent: not the tab bar
+  return { id: q || f || null, query: q, frame: f };
+}
+const _chromeTabWho = _chromeTabIdentity();
+const _listViewTabId = _chromeTabWho.id;
 // EVERY PAGE IS A TAB, NOT ONLY THE IN-PAGE BAR'S IFRAMES (owner, 2026-11-21:
 // "a tab should be a representation of a current work stream ... the fact that
 // filters change across tabs can make you very distraught when you pull out").
@@ -1374,6 +1467,32 @@ function _applyRestoredSearchInput() {
   if (logSearchMode) inp.placeholder = 'Search worker logs...';
 }
 _restoreListView();
+// A tab keeps ?_tab= in its address (see _chromeTabIdentity above). Here, past
+// the list view's restore, so that block stays free of history and fetch.
+function _chromeTabKeepQuery(url) {
+  if (!_listViewTabId || url === undefined || url === null) return url;
+  try {
+    const u = new URL(String(url), location.href);
+    if (u.origin !== location.origin || u.searchParams.get('_tab') === _listViewTabId) return url;
+    u.searchParams.set('_tab', _listViewTabId);
+    return u.pathname + u.search + u.hash;
+  } catch (e) { return url; }
+}
+if (_listViewTabId) {
+  for (const fn of ['replaceState', 'pushState']) {
+    const orig = history[fn].bind(history);
+    history[fn] = function (state, title, url) { return orig(state, title, _chromeTabKeepQuery(url)); };
+  }
+  if (_chromeTabWho.query !== _listViewTabId) {
+    try { history.replaceState(history.state, '', location.href); } catch (e) { console.warn('[tabs] could not put the tab id back in the address', e); }
+    console.warn('[amux] chrome_tab_identity: this tab\'s address had lost ?_tab=' + _listViewTabId + '; its iframe named it');
+    try {
+      fetch('/api/client-debug', { method: 'POST', _skipOutbox: true, keepalive: true, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'chrome-tab-identity', verdict: 'tab_query_lost_named_by_frame', measured: true, n_considered: 1,
+          query: _chromeTabWho.query || '', frame: _chromeTabWho.frame || '', hash: location.hash.slice(0, 40) }) }).catch(() => {});
+    } catch (e) { console.warn('[tabs] chrome_tab_identity beacon not sent', e); }
+  }
+}
 if (typeof document !== 'undefined' && document.addEventListener) {
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', _applyRestoredSearchInput);
   else _applyRestoredSearchInput();
@@ -1759,13 +1878,17 @@ function resetZoom() { _zoomLevel = 100; _applyZoom(); }
 // through _applyZoom, which does not share, so nothing echoes.
 // A reset (`all`) reaches every window and tab even with that switch off, so
 // one tab can be zoomed alone and Reset still puts them all back (Ethan,
-// 2026-11-28). The Settings window is a page of its own, so its + and − zoom
-// every window too. An app without amuxZoomAll gets the plain share.
+// 2026-11-28). An app without amuxZoomAll gets the plain share.
+// The Settings window sends the same two: the app puts every tab of the amux
+// window Settings belongs to at the level, and other windows follow the rule
+// above (Ethan, 2026-12-09: "when I change zoom/reset it should change it for
+// all tabs for that window"; amux-desktop.swift zoomFromSettings).
 function _zoomShare(all) {
   const h = window.webkit && window.webkit.messageHandlers;
   if (!h) return;
-  const wide = all || (typeof _settingsWindowMode === 'function' && _settingsWindowMode());
-  try { ((wide && h.amuxZoomAll) || h.amuxZoom).postMessage(_zoomLevel); } catch (e) {}
+  const to = (all && h.amuxZoomAll) || h.amuxZoom;
+  if (!to) { console.warn('zoom: this app has no amuxZoom handler here; only this page changed'); return; }
+  try { to.postMessage(_zoomLevel); } catch (e) { console.warn('zoom share failed', e); }
 }
 if (_zoomLevel !== 100) _applyZoom();
 // Keyboard shortcuts: Cmd/Ctrl +/- for zoom.
@@ -1989,8 +2112,36 @@ function _syncBannerBeacon(phase, items) {
   } catch (e) {}
 }
 
+// REPEAT BEACONS ARE COUNTED, NOT EACH SENT (Ethan, 2026-12-09: the Mac app
+// "is slow" next to amux attach). One Mac app posted 2,400 diagnostics in ten
+// minutes, the same few verdicts over and over (a hidden window's outbox lock
+// wait, a muted notification), and each POST waited on a busy web view for
+// ~625 ms. The first 5 of one kind/verdict/action/reason in a minute go out
+// as before, so a single event is never held back; past that they are counted,
+// and the next one sent carries `suppressed`, how many it stands for, which
+// the server adds into its counts. The state lives on the function, made on
+// first use: a diagnostic can fire while the script is still evaluating above
+// this line, and the outbox unit sandboxes load functions by name.
+function _beaconGate(body) {
+  const seenAll = _beaconGate.seen || (_beaconGate.seen = new Map());
+  const key = [body.kind, body.verdict, body.action, body.reason, body.notification_kind].join('|');
+  const now = Date.now();
+  let seen = seenAll.get(key);
+  if (!seen || now - seen.at >= 60000) {
+    const held = seen ? seen.held : 0;
+    seen = {at: now, sent: 0, held: 0};
+    seenAll.set(key, seen);
+    if (seenAll.size > 500) seenAll.delete(seenAll.keys().next().value);
+    if (held) { seen.sent++; return {...body, suppressed: held}; }
+  }
+  if (seen.sent >= 5) { seen.held++; return null; }
+  seen.sent++;
+  return body;
+}
 function _outboxDiagnostic(verdict, fields) {
   try {
+    const body = _beaconGate({kind:'outbox-storage', verdict, measured:true, n_considered:1, ver:APP_VER, ...fields});
+    if (!body) return;
     fetch(API + '/api/client-debug', {method:'POST', _skipOutbox:true,
       headers:{'Content-Type':'application/json'},
       // DEFAULTS FIRST, then the caller's fields, so a caller that knows its
@@ -1999,8 +2150,7 @@ function _outboxDiagnostic(verdict, fields) {
       // one — a constant standing where the diagnostic contract asks for a
       // measurement, which is the shape that cannot disagree with the run
       // whatever happened (found while building the banner beacon, AMUX-4682).
-      body:JSON.stringify({kind:'outbox-storage', verdict,
-        measured:true, n_considered:1, ver:APP_VER, ...fields})}).catch(() => {});
+      body:JSON.stringify(body)}).catch(() => {});
   } catch (_) {}
 }
 function _writeUserStorage(key, value) {
@@ -2041,6 +2191,15 @@ function _writeUserStorage(key, value) {
 // window delivered it and its settled record has not arrived, the replay
 // carries the same msg_id and the server answers deduped.
 const _outboxOwned = new Map();
+// DELIVERED IS DELIVERED (Ethan, 2026-12-12 1:15 PM, "Bug": two copies of one
+// message to random sat "Saved on this device · waiting to sync" after the
+// server accepted it once at 13:15:24). Under outbox lock contention a
+// window's settled record arrives late or is lost to another window's write,
+// so the window that queued the entry kept restoring it, the restored copy
+// came back deduped, was removed, and was restored again. A message ID this
+// window has seen acknowledged (deduped included) is never restored: the
+// server holds it, so there is nothing left to deliver.
+const _outboxAckedMsgIds = new Set();
 const _OUTBOX_SETTLED_KEY = 'amux_outbox_settled', _OUTBOX_SETTLED_MAX = 500;
 function _outboxSettledRead() {
   try { const v = JSON.parse(localStorage.getItem(_OUTBOX_SETTLED_KEY) || '[]'); return Array.isArray(v) ? v : []; }
@@ -2054,6 +2213,12 @@ function _outboxRestoreOwned(current) {
   for (const [id, entry] of _outboxOwned) {
     if (settled.has(id)) { _outboxOwned.delete(id); continue; }
     if (have.has(id)) continue;
+    const mid = _outboxMessageId(entry);
+    if (mid && _outboxAckedMsgIds.has(mid)) {
+      _outboxOwned.delete(id);
+      _outboxDiagnostic('outbox_restore_skipped_acknowledged', {id, msg_id:mid});
+      continue;
+    }
     const copy = JSON.parse(JSON.stringify(entry));
     const at = current.findIndex(e => (e.timestamp || 0) > (copy.timestamp || 0));
     current.splice(at < 0 ? current.length : at, 0, copy);
@@ -2069,7 +2234,10 @@ function _outboxOwnedMissing() {
   const have = new Set(offlineQueue.map(e => e.id));
   const settled = new Set(_outboxSettledRead());
   let n = 0;
-  for (const id of _outboxOwned.keys()) if (!have.has(id) && !settled.has(id)) n++;
+  for (const [id, entry] of _outboxOwned) {
+    const mid = _outboxMessageId(entry);
+    if (!have.has(id) && !settled.has(id) && !(mid && _outboxAckedMsgIds.has(mid))) n++;
+  }
   return n;
 }
 async function _mutateQueue(change) {
@@ -2264,9 +2432,9 @@ function showConnHistory() {
   const shown = eps.filter((_, i) => kinds[i] !== 'blip');
   let rows = '';
   if (!eps.length) {
-    rows = '<div style="color:var(--dim);font-size:var(--fs-lg);padding:var(--space-2-5) var(--space-0-5);">No interruptions recorded on this device since ' + _fmtClock(_CONN_SESSION_START) + '. Solid connection. 🟢</div>';
+    rows = '<div style="color:var(--dim);font-size:var(--fs-lg);padding:var(--space-2-5) var(--space-0-5);">No interruptions recorded on this device since ' + _fmtClock(_CONN_SESSION_START) + '. Solid connection. ' + _icon('circle-check', 'ic-ok') + '</div>';
   } else if (!shown.length) {
-    rows = '<div style="color:var(--dim);font-size:var(--fs-lg);padding:var(--space-2-5) var(--space-0-5);">No outages on this device since ' + _fmtClock(_CONN_SESSION_START) + '. Solid connection. 🟢</div>';
+    rows = '<div style="color:var(--dim);font-size:var(--fs-lg);padding:var(--space-2-5) var(--space-0-5);">No outages on this device since ' + _fmtClock(_CONN_SESSION_START) + '. Solid connection. ' + _icon('circle-check', 'ic-ok') + '</div>';
   } else {
     rows = shown.map(ep => {
       const kind = _connEpisodeKind(ep, _now);
@@ -2274,7 +2442,7 @@ function showConnHistory() {
       const dur = _fmtDur((ep.end || _now) - ep.start);
       const isOff = ep.worst === 'offline';
       const sleep = kind === 'sleep';
-      const ico = sleep ? '🌙' : isOff ? '🔴' : '🟡';
+      const ico = sleep ? _icon('moon', 'ic-dim', 'Asleep') : isOff ? _icon('octagon-x', 'ic-err', 'Offline') : _icon('circle-alert', 'ic-warn', 'Degraded');
       const label = ep.worst === 'auth' ? 'Workspace access required'
                   : ep.worst === 'error' ? 'Worker updates unavailable'
                   : sleep ? 'Device asleep or app backgrounded'
@@ -2308,7 +2476,7 @@ function showConnHistory() {
   // that starts flapping should show it as a rising number here.
   const blipHtml = blips.length
     ? '<div style="display:flex;gap:var(--space-2);align-items:baseline;padding:var(--space-1-5) var(--space-0-5);border-top:1px solid var(--border);font-size:var(--fs-md);color:var(--dim);">'
-      + '<span style="flex-shrink:0;">✅</span><div style="flex:1;min-width:0;">'
+      + '<span style="flex-shrink:0;">' + _icon('circle-check', 'ic-ok') + '</span><div style="flex:1;min-width:0;">'
       + blips.length + ' momentary fallback' + (blips.length === 1 ? '' : 's') + ' to polling, under '
       + Math.round(_CONN_BLIP_MS / 1000) + 's each, recovered automatically. Not listed above.</div></div>'
     : '';
@@ -2323,7 +2491,7 @@ function showConnHistory() {
       const timeStr = age < 1 ? 'just now' : age + 'm ago';
       const uncertain = _outboxUncertainMessage(q);
       const blocked = q.state === 'blocked' && !uncertain;
-      const ico = blocked ? '🔴' : uncertain ? '🟡' : '⏳';
+      const ico = blocked ? _icon('octagon-x', 'ic-err', 'Failed') : uncertain ? _icon('circle-alert', 'ic-warn', 'Checking') : _icon('clock', 'ic-dim', 'Queued');
       const status = blocked ? 'failed' : uncertain ? 'checking' : 'queued';
       const dismissId = 'conn-dismiss-' + esc(q.id);
       return '<div style="display:flex;gap:var(--space-2);align-items:baseline;padding:var(--space-1) var(--space-0-5);font-size:var(--fs-md);">'
@@ -2333,12 +2501,12 @@ function showConnHistory() {
         + '</div>'
         + '<span style="color:var(--dim);flex-shrink:0;font-variant-numeric:tabular-nums;font-size:var(--fs-sm);">' + timeStr + '</span>'
         + (_outboxIsMessage(q) && (blocked || uncertain) ? ' <button type="button" class="btn conn-op-retry" onclick="_outboxRetryNow(\'' + escJs(q.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();" title="Send again">Send again</button>' : '')
-        + (blocked ? ' <button type="button" class="conn-op-dismiss" aria-label="Dismiss failed change" onclick="_dismissQueuedOp(\'' + escJs(q.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();showConnHistory();" title="Dismiss">&#x2715;</button>' : '')
+        + (blocked ? ' <button type="button" class="conn-op-dismiss" aria-label="Dismiss failed change" onclick="_dismissQueuedOp(\'' + escJs(q.id) + ('\');document.getElementById(\'conn-hist-modal\')?.remove();showConnHistory();" title="Dismiss">' + _icon('x') + '</button>') : '')
         + '</div>';
     }).join('');
     const draftRows = drafts.map(d =>
       '<div style="display:flex;gap:var(--space-2);align-items:baseline;padding:var(--space-1) var(--space-0-5);font-size:var(--fs-md);">'
-        + '<span style="flex-shrink:0;">📝</span>'
+        + '<span style="flex-shrink:0;">' + _icon('file-text', 'ic-dim') + '</span>'
         + '<div style="flex:1;min-width:0;">Create &amp; start ' + esc(d.name) + '</div>'
         + '<span style="color:var(--dim);flex-shrink:0;font-size:var(--fs-sm);">draft</span></div>'
     ).join('');
@@ -2346,7 +2514,7 @@ function showConnHistory() {
     const clipRows = _dictPendingRows.map(c => {
       const age = Math.floor((Date.now() - (c.last || c.started || Date.now())) / 60000);
       return '<div class="conn-clip-row">'
-        + '<span class="conn-clip-ico">' + (c.error ? '🔴' : '🎙') + '</span>'
+        + '<span class="conn-clip-ico">' + (c.error ? _icon('octagon-x', 'ic-err', 'Failed') : _icon('mic', 'ic-dim')) + '</span>'
         + '<div class="conn-clip-body"><div>' + esc(_dictClipLabel(c)) + '</div>'
         + (c.error ? '<div class="conn-clip-err">' + esc(c.error).substring(0, 100) + '</div>' : '')
         + '</div>'
@@ -2374,7 +2542,7 @@ function showConnHistory() {
   modal.onclick = e => { if (e.target === modal) modal.remove(); };
   modal.innerHTML = '<div class="conn-hist-box" role="dialog" aria-modal="true" aria-labelledby="conn-modal-title" onclick="event.stopPropagation()">'
     + '<div class="conn-hist-head"><b id="conn-modal-title" class="conn-hist-title">Connection</b>'
-    + '<span id="conn-modal-status" class="conn-hist-status" style="color:' + stateColor + ';">' + stateLabel + '</span><button class="btn conn-hist-close" id="conn-modal-close" aria-label="Close connection history" onclick="this.closest(\'#conn-hist-modal\').remove()">&#x2715;</button></div>'
+    + '<span id="conn-modal-status" class="conn-hist-status" style="color:' + stateColor + ';">' + stateLabel + ('</span><button class="btn conn-hist-close" id="conn-modal-close" aria-label="Close connection history" onclick="this.closest(\'#conn-hist-modal\').remove()">' + _icon('x') + '</button></div>')
     + '<div class="conn-hist-subtitle">Connection interruptions on this device (this browser)</div>'
     + _pingWidgetHtml() + _swOfflineNoticeHtml() + '<div id="conn-modal-read-notice">' + _sessionReadNotice() + '</div><div id="conn-modal-write-notice">' + _localWriteNotice() + '</div>' + rows + blipHtml + pendingHtml + clearHtml + '</div>';
   document.body.appendChild(modal);
@@ -3282,7 +3450,7 @@ function _renderInstanceSwitcher() {
             ${isCurr
               ? '<span style="font-size:var(--fs-2xs);color:var(--accent);flex-shrink:0;">current</span>'
               : `<a href="${c.url+'/?_sync='+encodeURIComponent(btoa(JSON.stringify({servers:[...conns,...(conns.some(x=>x.url.replace(/\/+$/,'')===location.origin)?[]:[{name:location.host,url:location.origin}])],deviceName:localStorage.getItem('amux_device_name')||''})))}" onclick="event.stopPropagation();closeSettings();_switchServerUrl(${i},event);" style="background:var(--accent);color:var(--shade);border:none;border-radius:var(--radius-sm);padding:var(--space-0-5) var(--space-2);font-size:var(--fs-xs);cursor:pointer;flex-shrink:0;text-decoration:none;">Open</a>`}
-            <button onclick="_removeConnection(${i})" style="background:none;border:none;color:var(--dim);cursor:pointer;font-size:var(--fs-lg);padding:0 var(--space-0-5);flex-shrink:0;" title="Remove">&#x2715;</button>
+            <button onclick="_removeConnection(${i})" style="background:none;border:none;color:var(--dim);cursor:pointer;font-size:var(--fs-lg);padding:0 var(--space-0-5);flex-shrink:0;" title="Remove">${_icon('x')}</button>
           </div>`;
         }).join('');
   }
@@ -3626,7 +3794,7 @@ function _themeDialogRender() {
       <span class="theme-name">${esc(t.name)}<span class="ui-help"> ${t.base === 'light' ? 'Light' : 'Dark'}${t.builtin ? '' : ' · yours'}${on ? ' · in use' : ''}</span></span>
       <span class="theme-actions">
         <button class="btn" onclick="_themePreviewToggle('${id}')" aria-pressed="${prev}">${prev ? 'End preview' : 'Preview'}</button>
-        <button class="btn${on ? '' : ' primary'}" onclick="_themeUse('${id}')" ${on ? 'disabled' : ''}>${on ? 'In use' : 'Use'}</button>
+        <button class="btn" onclick="_themeUse('${id}')" ${on ? 'disabled' : ''}>${on ? 'In use' : 'Use'}</button>
         <button class="btn" onclick="_themeEdit('${id}')">${t.builtin ? 'Copy' : 'Edit'}</button>
         <button class="btn" onclick="_themeDownload('${id}')">Export</button>
         ${t.builtin ? '' : `<button class="btn danger" onclick="_themeDelete('${id}')">Delete</button>`}
@@ -3693,7 +3861,8 @@ function _themeEditOpen(doc, isNew) {
       <label class="theme-field"><span>Name</span><input class="input" id="theme-edit-name" maxlength="60" value="${esc(doc.name || '')}"></label>
       <label class="theme-field"><span>Base</span><select class="input" id="theme-edit-base"><option value="dark">Dark</option><option value="light">Light</option></select></label>
     </div>
-    <div class="theme-edit-grid">${THEME_TOKENS.map(([k, , label, req]) => `<label class="theme-color" for="theme-c-${k}">
+    <p class="ui-help theme-kept-note">Text, lines and status colors come from amux, so they read the same in every theme.</p>
+    <div class="theme-edit-grid">${THEME_TOKENS.filter(([k]) => !THEME_KEPT.has(k) || _themeOwnsKept(doc.id)).map(([k, , label, req]) => `<label class="theme-color" for="theme-c-${k}">
       <input type="color" id="theme-c-${k}" data-k="${k}" value="${esc(_themeHex(doc.colors[k]) || '#000000')}"><!-- design-tokens: allow (input type=color needs hex) -->
       <span>${esc(label)}${req ? '' : ' <span class="ui-help">(optional)</span>'}</span>
       <input class="input theme-hex" data-k="${k}" aria-label="${esc(label)} hex" value="${esc(doc.colors[k] || '')}" spellcheck="false"></label>`).join('')}</div>
@@ -3767,7 +3936,7 @@ function openStyleGuide() {
       <section class="ui-guide-section"><h4>Color and surfaces</h4><div class="ui-guide-grid">${THEME_TOKENS.map(t=>t[1].slice(2)).map(token=>`<div class="ui-guide-swatch"><i style="background:var(--${token})" aria-hidden="true"></i><code>--${token}</code></div>`).join('')}</div><p class="ui-help">Use surface and text tokens in both themes. Pair accent fills with <code>--on-accent</code>. Status colors always have a text label.</p></section>
       <section class="ui-guide-section"><h4>Actions</h4><div class="ui-guide-row"><button id="ui-guide-primary" class="btn primary" onclick="_uiGuideAction(this)">Primary action</button><button class="btn" onclick="_uiGuideAction(this)">Secondary action</button><button class="btn danger" onclick="_uiGuideAction(this)">Destructive example</button><button class="btn" disabled>Unavailable</button><button class="btn" aria-busy="true" disabled>Working…</button></div><div class="ui-guide-row"><button class="btn" role="switch" aria-checked="true" onclick="this.setAttribute('aria-checked', String(this.getAttribute('aria-checked') !== 'true'));this.textContent=this.getAttribute('aria-checked') === 'true' ? 'On' : 'Off'">On</button><button class="btn" role="switch" aria-checked="false" onclick="this.setAttribute('aria-checked', String(this.getAttribute('aria-checked') !== 'true'));this.textContent=this.getAttribute('aria-checked') === 'true' ? 'On' : 'Off'">Off</button><button class="btn" role="switch" aria-checked="mixed">Partly on</button><span class="ui-help">A setting that is on or off is a switch: <code>.btn role="switch"</code> with <code>aria-checked</code>.</span></div><p class="ui-help">Use one primary action per group. Destructive actions keep a clear label and require confirmation when they affect real data. Examples here change no account or worker data.</p><output id="ui-guide-feedback" class="ui-help" role="status" aria-live="polite">Try an action to preview feedback.</output></section>
       <section class="ui-guide-section"><h4>Fields and validation</h4><div class="ui-guide-grid"><label class="ui-field">Name<input class="input" placeholder="Example name" autocomplete="off"><span class="ui-help">A label stays visible after typing.</span></label><label class="ui-field">Choice<select class="input"><option>First option</option><option>Second option</option></select><span class="ui-help">Use the native picker on mobile.</span></label><label class="ui-field">Invalid example<input class="input" value="Example" aria-invalid="true" aria-describedby="ui-guide-error"><span id="ui-guide-error" class="ui-error">Explain what to change, beside the field.</span></label><label class="ui-field">Notes<textarea class="input" rows="3" placeholder="An example draft"></textarea><span class="ui-help">Long content scrolls without hiding actions.</span></label></div></section>
-      <section class="ui-guide-section"><h4>Icons and status</h4><div class="ui-guide-row"><button class="settings-btn" aria-label="Example settings" onclick="_uiGuideAction(this)">&#x2699;</button><button class="btn" aria-label="Example notifications" onclick="_uiGuideAction(this)">&#x1F514;</button><span class="status-badge active">Working</span><span class="status-badge idle">Idle</span><span class="ui-help"><span style="color:var(--red)">18</span> limited</span></div><p class="ui-help">Keep the original toolbar symbols. Icon-only controls need an accessible label and a 44-pixel touch target. The compact mobile header uses a, a live dot, and counts.</p></section>
+      <section class="ui-guide-section"><h4>Icons and status</h4><div class="ui-guide-row"><button class="settings-btn" aria-label="Example settings" onclick="_uiGuideAction(this)">${_icon('settings')}</button><button class="btn" aria-label="Example notifications" onclick="_uiGuideAction(this)">${_icon('bell')}</button><span class="status-badge active">Working</span><span class="status-badge idle">Idle</span><span class="ui-help"><span style="color:var(--red)">18</span> limited</span></div><p class="ui-help">Keep the original toolbar symbols. Icon-only controls need an accessible label and a 44-pixel touch target. The compact mobile header uses a, a live dot, and counts.</p></section>
       <section class="ui-guide-section"><h4>Dialogs and menus</h4><div class="ui-guide-rule">Use a heading, an obvious Close control, a scrolling body, and an action row that stays reachable above the keyboard. Menus anchor to their trigger and fit inside the viewport.</div><div class="ui-guide-row"><button class="btn" onclick="_uiGuideDialog()">Try confirmation dialog</button><code>.modal-overlay → .modal → .modal-header / .modal-body / .modal-footer</code></div></section>
       <section class="ui-guide-section"><h4>Spacing and interaction</h4><div class="ui-guide-rule">Spacing: 4, 8, 12, 16, 24 pixels. Controls: 8-pixel corners. Dialogs: 12-pixel corners. Controls grow to at least 44 pixels on phones. Inputs use 16-pixel text on phones. Focus is visible; loading and disabled states explain why an action is unavailable.</div><p class="ui-help">Specialized editors, terminal output, maps, and media keep their own content layout. Their surrounding controls follow these same rules.</p></section>
     </div><footer class="modal-footer"><span class="ui-help">Shared styles · live components</span><button class="btn" onclick="closeStyleGuide()">Close</button></footer>
@@ -4221,7 +4390,7 @@ function openBulkActions() {
   }
   if (capped.length) {
     html += `<div style="padding:var(--space-3) var(--space-3-5);border:1px solid var(--border);border-radius:var(--radius-xl);margin-bottom:var(--space-2-5);">`;
-    html += `<div style="font-weight:600;font-size:var(--fs-xl);margin-bottom:var(--space-2);">&#x1F4C5; Usage limit reached</div>`;
+    html += `<div style="font-weight:600;font-size:var(--fs-xl);margin-bottom:var(--space-2);">${_icon('calendar')} Usage limit reached</div>`;
     html += `<div style="font-size:var(--fs-md);color:var(--dim);margin-bottom:var(--space-3);">${capped.length} session${capped.length>1?'s':''} hit a usage cap (weekly or 5-hour session). amux auto-resumes each at the reset time shown — no action needed.</div>`;
     html += `<div style="display:flex;flex-direction:column;gap:var(--space-1);margin-bottom:var(--space-3-5);max-height:180px;overflow-y:auto;">`;
     capped.forEach(s => { html += _rlRow(s, 'var(--yellow)'); });
@@ -4231,7 +4400,7 @@ function openBulkActions() {
   }
   if (creditLimited.length) {
     html += `<div style="padding:var(--space-3) var(--space-3-5);border:1px solid var(--border);border-radius:var(--radius-xl);margin-bottom:var(--space-2-5);">`;
-    html += `<div style="font-weight:600;font-size:var(--fs-xl);margin-bottom:var(--space-2);">&#x26A0;&#xFE0F; Model usage limit reached</div>`;
+    html += `<div style="font-weight:600;font-size:var(--fs-xl);margin-bottom:var(--space-2);">${_icon('triangle-alert', 'ic-warn')} Model usage limit reached</div>`;
     html += `<div style="font-size:var(--fs-md);color:var(--dim);margin-bottom:var(--space-3);">${creditLimited.length} session${creditLimited.length>1?'s':''} hit a per-model credit limit. There's no reset time, so switching the model is what unblocks them — each switch also sends "continue" so the interrupted turn resumes. Or top up at /usage-credits.</div>`;
     html += `<div style="display:flex;flex-direction:column;gap:var(--space-1);margin-bottom:var(--space-3-5);max-height:180px;overflow-y:auto;">`;
     creditLimited.forEach(s => { html += _clRow(s); });
@@ -4246,7 +4415,7 @@ function openBulkActions() {
     const codes = [...new Set(apiErr.map(s => s.api_error_code).filter(Boolean))].join('/');
     const looping = apiErr.filter(s => (s.api_error_count || 0) > 1);
     html += `<div style="padding:var(--space-3) var(--space-3-5);border:1px solid var(--border);border-radius:var(--radius-xl);margin-bottom:var(--space-2-5);">`;
-    html += `<div style="font-weight:600;font-size:var(--fs-xl);margin-bottom:var(--space-2);">&#x26A0;&#xFE0F; API error${codes ? ' ' + esc(codes) : ''} &mdash; server-side</div>`;
+    html += `<div style="font-weight:600;font-size:var(--fs-xl);margin-bottom:var(--space-2);">${_icon('triangle-alert', 'ic-warn')} API error${codes ? ' ' + esc(codes) : ''} &mdash; server-side</div>`;
     html += `<div style="font-size:var(--fs-md);color:var(--dim);margin-bottom:var(--space-3);">`
       + `${apiErr.length} session${apiErr.length>1?'s':''} stopped on a transient API error (Overloaded / 5xx). `
       + `There is no reset time and no model to switch &mdash; it is retryable now, so "continue" is the fix. `
@@ -4309,10 +4478,13 @@ async function bulkSwitchModel(model) {
 // after group pills, hidden groups, search and filters. Reading the DOM rather
 // than re-deriving the filter keeps the action and the eye in agreement.
 function _visibleWorkerNames() {
-  return [...document.querySelectorAll('#cards .card[data-session]')]
-    .filter(c => c.offsetParent !== null && !c.classList.contains('draft-card'))
-    .map(c => c.dataset.session)
-    .filter((n, i, a) => n && a.indexOf(n) === i && sessions.some(s => s.name === n));
+  const known = new Set(sessions.map(s => s.name));
+  const names = new Set();
+  for (const c of document.querySelectorAll('#cards .card[data-session]')) {
+    const n = c.dataset.session;
+    if (n && known.has(n) && !names.has(n) && !c.classList.contains('draft-card') && c.offsetParent !== null) names.add(n);
+  }
+  return [...names];
 }
 function _refreshVisibleBulkButton() {
   const b = document.getElementById('bulk-visible-btn');
@@ -4422,6 +4594,7 @@ function _workerActionEligible(s,key) {
   const lifecycle=s.lifecycle||'active';
   if(key==='start') return !s.running && !s.archived && lifecycle==='active';
   if(key==='pause') return !!s.running && !s.archived && lifecycle==='active';
+  if(key==='stop') return !!s.running;
   if(key==='resume') return lifecycle==='paused'||lifecycle==='expired';
   if(key==='archive') return !s.archived && ['paused','expired'].includes(lifecycle);
   if(key==='wake') return !!s.archived;
@@ -4490,17 +4663,106 @@ function _wselBox(name) {
 }
 function _wselRerender() {
   _renderPausedSection(); _renderExpiredSection(); _renderArchivedSection();
+  _wselPaint();
+}
+// The main cards are not re-rendered for a selection change (a full render()
+// per click would rebuild every card); their class is set in place here, and
+// _renderSessionCard writes the same class so a later render keeps it.
+function _wselPaint() {
+  document.querySelectorAll('#cards .card[data-session]').forEach(c => {
+    const on = _workerSel.has(c.dataset.session);
+    c.classList.toggle('wsel-on', on);
+    c.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+}
+// CTRL/CMD AND SHIFT CLICK SELECT WORKERS (owner, 2026-12-07: "control-select
+// multiple workers and that way I can do a bulk delete of, say, stopped
+// workers ... through a Control and Shift select"). The main cards and the
+// paused/expired/archived rows feed the same _workerSel the row checkboxes do,
+// so the bar below acts on one set with one eligibility predicate. Ctrl or Cmd
+// toggles one worker; Shift adds every shown worker between the last one
+// clicked and this one, in screen order.
+const _WSEL_ITEMS = '#cards .card[data-session], #paused-section .paused-card[data-session], #expired-section .paused-card[data-session], #archived-section .archived-card[data-session]';
+let _wselAnchor = null;
+let _wselLast = null;
+function _wselItemFor(e) {
+  const t = e.target;
+  if (!t || !t.closest) return null;
+  const item = t.closest(_WSEL_ITEMS);
+  if (!item || item.classList.contains('draft-card')) return null;
+  // Typing, menus and the row's own checkbox keep their meaning.
+  // A link keeps the browser's own modified click: Cmd/Ctrl-click on the
+  // worker's name opens it in a new tab (worker-card-open-new-worker.spec).
+  if (t.closest('a[href], input, textarea, select, [contenteditable="true"], .card-menu, .wsel, .worker-group-menu')) return null;
+  return item;
+}
+function _wselShownNames() {
+  return [...document.querySelectorAll(_WSEL_ITEMS)]
+    .filter(c => c.offsetParent !== null && !c.classList.contains('draft-card'))
+    .map(c => c.dataset.session)
+    .filter((n, i, a) => n && a.indexOf(n) === i && _wselWorker(n));
+}
+function _wselClick(name, range) {
+  if (!_wselWorker(name)) return;
+  if (range && _wselAnchor && _wselAnchor !== name) {
+    const shown = _wselShownNames();
+    const a = shown.indexOf(_wselAnchor), b = shown.indexOf(name);
+    if (a >= 0 && b >= 0) {
+      shown.slice(Math.min(a, b), Math.max(a, b) + 1).forEach(n => _workerSel.add(n));
+      _wselRerender();
+      return;
+    }
+  }
+  if (_workerSel.has(name)) _workerSel.delete(name); else _workerSel.add(name);
+  _wselAnchor = name;
+  _wselRerender();
+}
+function _wselToggleOne(name) { closeAllMenus(); _wselClick(name, false); }
+function _wselModifierEvent(e) {
+  if (e.button !== 0 || e.altKey) return;
+  const range = e.shiftKey, toggle = e.ctrlKey || e.metaKey;
+  if (!range && !toggle) return;
+  const item = _wselItemFor(e);
+  if (!item) return;
+  e.preventDefault();
+  e.stopPropagation();
+  // macOS sends Ctrl-click as contextmenu and some browsers also send the
+  // click: the second event of that pair, on the same card, is the same
+  // gesture. Two quick clicks are two gestures and both count.
+  const now = Date.now(), name = item.dataset.session;
+  const prev = _wselLast;
+  _wselLast = { name, type: e.type, ctrl: e.ctrlKey, at: now };
+  if (prev && prev.name === name && prev.ctrl && e.ctrlKey && prev.type !== e.type && now - prev.at < 300) {
+    _wselLast = null;  // the pair is complete; the next event starts a new gesture
+    return;
+  }
+  _wselClick(name, range && !toggle);
+}
+if (typeof window !== 'undefined') {
+  // Window capture runs before the card's own onclick and the document-level
+  // link handlers, so a modified click never also folds the card or opens it.
+  window.addEventListener('click', _wselModifierEvent, true);
+  window.addEventListener('contextmenu', e => { if (e.ctrlKey && !e.metaKey) _wselModifierEvent(e); }, true);
+  // Shift-click would otherwise select the text between the two cards.
+  window.addEventListener('mousedown', e => { if (e.button === 0 && e.shiftKey && _wselItemFor(e)) e.preventDefault(); }, true);
+  window.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || !_workerSel.size || e.defaultPrevented) return;
+    const a = document.activeElement;
+    if (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))) return;
+    if (document.querySelector('#modal-backdrop.open, .modal-overlay.open, #peek-overlay.active, .card-menu.open')) return;
+    _wselClear();
+  });
 }
 function _wselToggle(name,on) { if(on) _workerSel.add(name); else _workerSel.delete(name); _wselRerender(); }
 function _wselGroup(kind,on) { _workerGroupMembers(kind).forEach(s=>{ if(on) _workerSel.add(s.name); else _workerSel.delete(s.name); }); _wselRerender(); }
-function _wselClear() { _workerSel.clear(); _wselRerender(); }
+function _wselClear() { _workerSel.clear(); _wselAnchor = null; _wselRerender(); }
 function _wselWorker(name) {
   const s=sessions.find(x=>x.name===name);
   if(s) return s;
   const w=_expiredWorkerInventory.get(name);
   return w?{...w,name,lifecycle:'expired',archived:false,running:false}:null;
 }
-const _WSEL_ACTIONS=['resume','wake','archive','delete'];
+const _WSEL_ACTIONS=['start','stop','pause','resume','wake','archive','delete'];
 function _renderWorkerSelBar() {
   [..._workerSel].forEach(n=>{ if(!_wselWorker(n)) _workerSel.delete(n); });
   let bar=document.getElementById('worker-selbar');
@@ -4511,7 +4773,7 @@ function _renderWorkerSelBar() {
     const n=picked.filter(s=>_workerActionEligible(s,k)).length;
     return n?'<button type="button" class="btn'+(_VISIBLE_ACTIONS[k].danger?' danger':'')+'" onclick="_wselRun(\''+k+'\')">'+_VISIBLE_ACTIONS[k].label+' '+n+'</button>':'';
   }).join('');
-  const html='<span class="worker-selbar-count">'+picked.length+' selected</span>'+(btns||'<span class="worker-selbar-note">No action applies to these</span>')+'<button type="button" class="btn" onclick="_wselClear()">Clear</button>';
+  const html='<span class="worker-selbar-count">'+picked.length+' selected</span>'+(btns||'<span class="worker-selbar-note">No action applies to these</span>')+'<button type="button" class="btn" onclick="_wselClear()">Clear</button><span class="worker-selbar-hint">Ctrl/&#x2318;-click to add, Shift-click for a range</span>';
   if(bar.innerHTML!==html) bar.innerHTML=html;
 }
 async function _wselRun(key) {
@@ -5381,7 +5643,7 @@ async function _runSyncBanner(quiet = false, token = null) {
     _syncPillText = done < items.length ? 'Syncing ' + done + '/' + items.length + (live ? ' \u00b7 ' + live.pct + '%' : '') : '';
     updateConnectionStatus();
     itemsEl.innerHTML = items.map(i => {
-      const icon = i.status === 'done' ? '&#x2714;' : i.status === 'failed' ? '&#x2718;' : i.status === 'skipped' ? '&mdash;' : '';
+      const icon = i.status === 'done' ? (_icon('check')) : i.status === 'failed' ? (_icon('x')) : i.status === 'skipped' ? '&mdash;' : '';
       const prog = i.status === 'running' && i.progress
         ? '<div class="sync-progress"><div class="sync-progress-text">' + esc(i.progress) + '</div>'
           + '<div class="sync-progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + (i.pct || 0) + '"><span style="width:' + (i.pct || 0) + '%"></span></div></div>'
@@ -5512,6 +5774,7 @@ async function _runSyncBanner(quiet = false, token = null) {
       if (/\/(send|steer)$/.test(q.url.split('?')[0])) {
         _validateMessageAcknowledgement(await r.clone().json(), q.url);
         _outboxMessageProgress(q, 'acknowledged', attemptStarted);
+        { const mid = _outboxMessageId(q); if (mid) _outboxAckedMsgIds.add(mid); }
       }
       await _interactionAcknowledge(interaction.id, r);
       await _mutateQueue(current => { const at = current.findIndex(entry => entry.id === q.id); if (at >= 0) current.splice(at, 1); });
@@ -6358,9 +6621,11 @@ function _interactionDiagnostic(event) {
   console.warn('[amux] interaction', event.verdict, event.interaction_id || '');
   let version = 'initializing';
   try { version = APP_VER; } catch (_) {}
+  const body = _beaconGate({...event, kind:event.kind || 'interaction-receipt', ver:version});
+  if (!body) return;
   _origFetch(API + '/api/client-debug', {method:'POST',
     headers:_authHeaders({'Content-Type':'application/json'}), signal:AbortSignal.timeout(5000),
-    body:JSON.stringify({...event, kind:event.kind || 'interaction-receipt', ver:version})}).catch(() => {});
+    body:JSON.stringify(body)}).catch(() => {});
 }
 let _receiptStorage;
 try { _receiptStorage = localStorage; } catch (_) {}
@@ -7183,36 +7448,36 @@ async function _notifSendTest() {
   // 1. Notification API present? On iOS it only exists in an installed PWA.
   if (typeof Notification === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
     if (isIOS && !standalone) {
-      return report('✗ You are in Safari. iOS only allows notifications for an installed app:\n'
+      return report('You are in Safari. iOS only allows notifications for an installed app:\n'
         + '1. Tap the Share button\n2. "Add to Home Screen"\n3. Open amux from that new icon\n4. Then tap Test again.');
     }
-    return report('✗ This browser has no Web Push support'
+    return report('This browser has no Web Push support'
       + (isIOS ? ' (needs iOS/iPadOS 16.4+, opened from the Home Screen).' : '.'));
   }
-  steps.push('✓ ' + (standalone ? 'installed PWA' : 'notifications supported'));
+  steps.push('OK: ' + (standalone ? 'installed PWA' : 'notifications supported'));
 
   // 2. Permission
   let perm = Notification.permission;
   if (perm === 'default') { try { perm = await Notification.requestPermission(); } catch(e) {} }
   if (perm !== 'granted') {
-    return report('✗ Permission: ' + perm + '. Allow notifications when prompted'
+    return report('Permission: ' + perm + '. Allow notifications when prompted'
       + (isIOS ? ', or enable amux under Settings → Notifications.' : ', or in site settings.'));
   }
-  steps.push('✓ permission granted');
+  steps.push('permission granted');
 
   // 3. Service worker ready (hangs/fails if the TLS cert is not trusted)
   let reg;
-  try { reg = await _swReady(8000); steps.push('✓ service worker active'); }
+  try { reg = await _swReady(8000); steps.push('service worker active'); }
   catch(e) {
-    return report('✗ ' + e.message + '\n→ The amux TLS certificate is probably not trusted on this device. '
+    return report('Failed: ' + e.message + '\n→ The amux TLS certificate is probably not trusted on this device. '
       + 'Install it from ' + location.origin + '/ca and enable Full Trust under '
       + 'Settings → General → About → Certificate Trust Settings, then retry.');
   }
 
   // 4. Subscribe for background push
   const sub = await _pushSubscribe();
-  if (!sub.ok) { return report('✗ Push subscription failed: ' + (sub.reason || 'unknown')); }
-  steps.push('✓ subscribed (' + (sub.endpoint ? new URL(sub.endpoint).host : 'ok') + ')');
+  if (!sub.ok) { return report('Push subscription failed: ' + (sub.reason || 'unknown')); }
+  steps.push('subscribed (' + (sub.endpoint ? new URL(sub.endpoint).host : 'ok') + ')');
   if (!_notifsNative) { _notifsNative = true; localStorage.setItem('amux_notifs', '1'); _notifUpdateNativeBtn(); }
 
   // 5. Trigger a REAL server push and report the push service's response
@@ -7221,14 +7486,14 @@ async function _notifSendTest() {
     const j = await r.json();
     const res = (j.results || [])[0] || {};
     if (j.ok) {
-      steps.push('✓ push service accepted (HTTP ' + res.status + ')');
+      steps.push('push service accepted (HTTP ' + res.status + ')');
       return report('A notification was sent. It should appear shortly — even with amux closed. '
         + 'If you see nothing, check Settings → Notifications → amux (Allow, Lock Screen, Banners).');
     }
-    return report('✗ Push service rejected it: HTTP ' + (res.status || '?')
+    return report('Push service rejected it: HTTP ' + (res.status || '?')
       + (res.detail ? '\n' + res.detail : '') + '\n(VAPID subject can be set via AMUX_VAPID_SUBJECT.)');
   } catch (e) {
-    return report('✗ Server push request failed: ' + e.message);
+    return report('Server push request failed: ' + e.message);
   }
 }
 
@@ -7433,7 +7698,7 @@ function _needsYouRenderPanel() {
       const age = c.age_days >= 1 ? Math.round(c.age_days) + 'd' : Math.round(c.age_days * 24) + 'h';
       const sub = c.ask_question || c.title || '';
       return '<div class="notif-panel-item" onclick="toggleNeedsYouPanel();switchView(\'board\');setTimeout(function(){openBoardDetail(\'' + escJs(c.id) + '\')},250)">'
-        + '<span class="npi-icon">\u{1F64B}</span>'
+        + ('<span class="npi-icon">' + _icon('hand') + '</span>')
         + '<div class="npi-body"><div class="npi-title">' + esc(c.id) + ' — ' + esc((c.title || '').slice(0, 60)) + '</div>'
         + '<div class="npi-text">' + esc(sub.slice(0, 90)) + '</div></div>'
         + '<span class="npi-time">' + age + '</span></div>';
@@ -7462,22 +7727,22 @@ function _fireSessionNotif(name, title, body, kind) {
   // Home speaks in requests and results, not in which worker started what
   // (a "family-admin started working" pop-up confused the second Dana run).
   if (document.body.classList.contains('intent-simple')) return;
-  let icon = '\u{1f535}';
-  if (title.includes('needs input')) icon = '⚠️';
-  else if (title.includes('stopped')) icon = '⏹';
+  let icon = (_icon('circle', 'ic-fill ic-info'));
+  if (title.includes('needs input')) icon = (_icon('triangle-alert', 'ic-warn'));
+  else if (title.includes('stopped')) icon = (_icon('circle-stop'));
   else if (title.includes('started')) icon = '▶️';
-  else if (title.includes('finished')) icon = '✅';
+  else if (title.includes('finished')) icon = (_icon('circle-check', 'ic-ok'));
   _notifPush(icon, title, body || '', name, '', kind);
 }
 
 const _ALERT_LABELS = {
-  scheduler:      (a) => ({ icon: '⏰', title: 'Scheduler ran', body: a.message.replace(/^Ran schedule: /, '') + (a.session ? ' \xb7 ' + a.session : '') }),
-  auto_compact:   (a) => ({ icon: '\u{1f4e6}', title: 'Context compacted', body: a.session }),
-  auto_restart:   (a) => ({ icon: '\u{1f504}', title: 'Agent restarted', body: a.session + ' — ' + a.message }),
-  thinking_reset: (a) => ({ icon: '\u{1f504}', title: 'Thinking reset', body: a.session }),
+  scheduler:      (a) => ({ icon: (_icon('alarm-clock')), title: 'Scheduler ran', body: a.message.replace(/^Ran schedule: /, '') + (a.session ? ' \xb7 ' + a.session : '') }),
+  auto_compact:   (a) => ({ icon: (_icon('package')), title: 'Context compacted', body: a.session }),
+  auto_restart:   (a) => ({ icon: (_icon('refresh-cw')), title: 'Agent restarted', body: a.session + ' — ' + a.message }),
+  thinking_reset: (a) => ({ icon: (_icon('refresh-cw')), title: 'Thinking reset', body: a.session }),
   auto_continue:  (a) => ({ icon: '▶️', title: 'Agent continued', body: a.session }),
-  steering_delivered: (a) => ({ icon: '\u{1f4e8}', title: 'Steering delivered', body: a.session }),
-  task_pickup:      (a) => ({ icon: '\u{1f4cb}', title: 'Task assigned', body: a.session + (a.message ? ' — ' + a.message : '') }),
+  steering_delivered: (a) => ({ icon: (_icon('mail')), title: 'Steering delivered', body: a.session }),
+  task_pickup:      (a) => ({ icon: (_icon('clipboard-list')), title: 'Task assigned', body: a.session + (a.message ? ' — ' + a.message : '') }),
 };
 
 function _fireAmuxAlert(a) {
@@ -8123,7 +8388,7 @@ function _niRender() {
   const { item: it, n } = _niCurrent();
   _niRenderCounter();
   if (!it) {
-    body.innerHTML = '<div class="ni-empty" role="status"><div class="ni-empty-mark" aria-hidden="true">&#10003;</div><p>Nothing needs you.</p>'
+    body.innerHTML = ('<div class="ni-empty" role="status"><div class="ni-empty-mark" aria-hidden="true">' + _icon('check') + '</div><p>Nothing needs you.</p>')
       + (_niOlderCount && !_niShowOlder ? '<button class="btn ni-wide" onclick="_niToggleOlder()">Show ' + _niOlderCount + ' more (decisions workers can make, stale, or stopped)</button>' : '') + '</div>';
     foot.innerHTML = '<button class="btn primary ni-wide" onclick="closeNeedsInput()">Close</button>';
     return;
@@ -8327,6 +8592,8 @@ async function _niApply(it, action, typed, rule, surface = 'needs-input triage')
     if (it.approval && (action === 'approve' || action === 'approve_always' || action === 'decline')) {
       const body = { approval_ref: it.approval.ref, decision: action === 'decline' ? 'reject' : 'approve' };
       if (typed) body.reason = typed;
+      // A held message its worker may still rewrite: approve only the words shown (outbound.rs Edit::seen).
+      if (action !== 'decline' && it.outbound && typeof it.outbound.text === 'string') body.body = { seen: it.outbound.text };
       if (action === 'approve_always') {
         const days = Number(((rule && rule.until_days) || 0));
         body.remember = days > 0 ? { until: Math.floor(Date.now() / 1000) + days * 86400 } : {};
@@ -8688,7 +8955,7 @@ function _waitingTitle(s) {
 // transcripts (server-verified from subagent JSONL mtimes, not the status bar).
 function _agentsChip(s) {
   return s.agents_working
-    ? '<span class="status-badge active" style="margin-left:var(--space-1);" title="Background agents are actively writing their transcripts">⚙ agents</span>'
+    ? ('<span class="status-badge active" style="margin-left:var(--space-1);" title="Background agents are actively writing their transcripts">' + _icon('settings') + ' agents</span>')
     : '';
 }
 
@@ -8921,7 +9188,8 @@ function _statusWhy(s, evidence) {
     action = 'Restart the worker to restore its status reports. Automation will not act on it meanwhile.'; }
   else if (pr.activity === 'background_shell') {
     const jobs = (pr.background_jobs || []).filter(j => !j.waiting);
-    head = 'Turn finished; ' + (jobs.length ? (jobs.length === 1 ? 'its job ' : jobs.length + ' jobs it started are still running: ')
+    const nRun = pr.background_jobs_running ?? jobs.length;
+    head = 'Turn finished; ' + (jobs.length ? (nRun === 1 ? 'its job ' : nRun + ' jobs it started are still running: ')
       + jobs.map(j => j.label + ' ' + _bgJobAge(j.elapsed_s)).join(', ') + (jobs.length === 1 ? ' is still running' : '') : 'a background job it started is still running') + '.';
     action = 'Nothing. It picks up again when the job ends.';
   }
@@ -9043,7 +9311,8 @@ function _workerExecutionBadge(s, runtimeBoard, opts) {
     // names are wrong"). The tooltip and the status detail name every job.
     const jobs = (s.background_jobs || []).filter(j => !j.waiting);
     const lead = jobs[0];
-    const text = 'background job' + (lead ? ' ' + _bgJobAge(lead.elapsed_s) + (jobs.length > 1 ? ' +' + (jobs.length - 1) : '') : '');
+    const nRun = s.background_jobs_running ?? jobs.length;
+    const text = 'background job' + (lead ? ' ' + _bgJobAge(lead.elapsed_s) + (nRun > 1 ? ' +' + (nRun - 1) : '') : '');
     const tip = 'The turn is finished; a background job it started is still running. The agent resumes on its own when that ends.'
       + (jobs.length ? ' ' + jobs.map(j => j.label + ' (' + _bgJobAge(j.elapsed_s) + ')').join(', ') : '');
     badge = '<span class="status-badge background" title="' + esc(tip) + '">' + text + '</span>';
@@ -9064,7 +9333,7 @@ function _workerExecutionBadge(s, runtimeBoard, opts) {
   else if (k === 'idle')    badge = '<span class="status-badge idle"' + _idleMovedTitle(s) + '>idle' + _idleMovedSuffix(s) + '</span>';
 
   if (s.running && (tele.health === 'degraded' || tele.health === 'missing')) badge += '<span class="status-badge telemetry-warn" title="'
-    + esc('Status channel ' + tele.health + ': ' + (tele.reason || '') + ' The status shown is ' + (s.status_authority || 'inferred') + '.') + '">⚠ telemetry</span>';
+    + esc('Status channel ' + tele.health + ': ' + (tele.reason || '') + ' The status shown is ' + (s.status_authority || 'inferred') + '.') + ('">' + _icon('triangle-alert', 'ic-warn') + ' telemetry</span>');
   // The worker-details header makes the pill itself the entry to this
   // evidence (updatePeekStatus), so it asks for no change here.
   if (opts && opts.inspect === false) return badge;
@@ -9212,6 +9481,48 @@ function sessionConfiguredModel(s) {
   return flagValue((s && s.flags) || '', '--model') || (s && s.active_model) || (s && s.model) || providerDefaultModel(provider);
 }
 
+// A MODEL OR PROVIDER CHANGE SHOWS ONLY ONCE IT TOOK EFFECT (owner, 12-11).
+// The server records each change as `model_change` {model, provider, state,
+// why} and settles it against what the worker is seen running. While it is
+// not applied, the card names what is pending and why, rather than showing
+// the new model as if it were running.
+const _MODEL_CHANGE_TEXT = {
+  turn_end: 'when this turn ends',
+  next_start: 'at next start',
+  failed: 'did not apply',
+  refused: 'refused',
+};
+function _modelChangePending(s) {
+  const c = s && s.model_change;
+  if (!c || !_MODEL_CHANGE_TEXT[c.state]) return null;
+  // A settled refusal or failure is news for ten minutes, then the badge goes.
+  if ((c.state === 'refused' || c.state === 'failed') && c.at && (Date.now() / 1000 - c.at) > 600) return null;
+  return c;
+}
+function _modelChangeBadge(s) {
+  const c = _modelChangePending(s);
+  if (!c) return '';
+  const target = (c.provider && c.provider !== sessionProvider(s) ? providerLabel(c.provider) + ' ' : '') + (c.model || '');
+  const bad = c.state === 'failed' || c.state === 'refused';
+  return '<span class="badge model-change' + (bad ? ' model-change-bad' : '') + '" data-state="' + esc(c.state) + '" title="' + esc(c.why || '') + '">'
+    + (bad ? '' : '&rarr; ') + esc(target) + ' &middot; ' + esc(_MODEL_CHANGE_TEXT[c.state]) + '</span>';
+}
+// What the server said about a model/provider change, in one toast.
+async function _modelChangeToast(session, r) {
+  if (!r || _isLocallyQueued(r)) return;
+  let d = {};
+  try { d = await r.clone().json(); } catch (e) { d = {}; }
+  const c = d.change || {};
+  // A provider change names the provider (land review F2); a model change the model.
+  const what = d.provider ? providerLabel(d.provider) + (d.model ? ' (' + d.model + ')' : '') : (d.model || 'the new setting');
+  if (c.state === 'applied') showToast(session + ' is now on ' + what + (c.why ? ' (' + c.why + ')' : ''));
+  else if (c.state === 'turn_end') showToast(session + ' is mid-turn: it switches to ' + what + ' when this turn ends');
+  else if (c.state === 'next_start') showToast(session + ' is not running: it starts on ' + what);
+  else if (c.state === 'refused' || c.state === 'failed') showToast(session + ': ' + (c.why || d.error || 'the change did not apply'));
+  else if (!r.ok) showToast(session + ': ' + (d.error || ('the change was not saved (' + r.status + ')')));
+  else if (d.message) showToast(session + ': ' + d.message);
+}
+
 function providerYoloFlag(provider) {
   if (provider === 'codex' || provider === 'ollama') return '--dangerously-bypass-approvals-and-sandbox';
   // muse spells it like gemini, NOT like codex: `--yolo` (it also accepts
@@ -9289,9 +9600,9 @@ function _cardBoardActive(name) {
 // OWNER REQUESTS ON THE WORKER CARD (AF-1060). Ethan asked "is it done" by
 // message four times in a day; the requests ledger already knew. The card shows
 // how many of his asks are open and how many are on main but not yet live, from
-// GET /api/task-history/requests (the same rules as `amux requests`). One fetch
-// per worker every two minutes, three at a time; the template reads the cache
-// so a re-render never waits on it.
+// GET /api/task-history/requests (the same rules as `amux requests`). Each
+// worker is asked at most every two minutes, all due workers in one request;
+// the template reads the cache so a re-render never waits on it.
 const _ownerReqCache = {};
 const _ownerReqQueue = [];
 let _ownerReqInFlight = 0;
@@ -9302,21 +9613,32 @@ function _ownerReqWant(name) {
   _ownerReqQueue.push(name);
   _ownerReqPump();
 }
+// One request for every queued card (`sessions=a,b,c`, 2026-12-09), on the
+// next tick so a render's whole card list lands in one batch.
+let _ownerReqTimer = 0;
 function _ownerReqPump() {
-  while (_ownerReqInFlight < 3 && _ownerReqQueue.length) {
-    const name = _ownerReqQueue.shift();
-    _ownerReqInFlight++;
-    _ownerReqCache[name] = Object.assign({}, _ownerReqCache[name], { at: Date.now() });
-    fetch(API + '/api/task-history/requests?session=' + encodeURIComponent(name))
+  if (_ownerReqInFlight || _ownerReqTimer || !_ownerReqQueue.length) return;
+  _ownerReqTimer = setTimeout(() => {
+    _ownerReqTimer = 0;
+    const names = _ownerReqQueue.splice(0, 300);
+    if (!names.length) return;
+    _ownerReqInFlight = 1;
+    const now = Date.now();
+    names.forEach(name => { _ownerReqCache[name] = Object.assign({}, _ownerReqCache[name], { at: now }); });
+    fetch(API + '/api/task-history/requests?sessions=' + names.map(encodeURIComponent).join(','))
       .then(r => r.ok ? r.json() : null)
       .then(d => {
-        if (!d || d.measured === false) return;
-        _ownerReqCache[name] = { at: Date.now(), data: d };
-        document.querySelectorAll('[data-owner-req="' + CSS.escape(name) + '"]').forEach(el => { el.innerHTML = _ownerReqInner(name, el.dataset.trail === '1'); });
+        if (!d || !d.by) return;
+        for (const name of names) {
+          const one = d.by[name];
+          if (!one || one.measured === false) continue;
+          _ownerReqCache[name] = { at: Date.now(), data: one };
+          document.querySelectorAll('[data-owner-req="' + CSS.escape(name) + '"]').forEach(el => { el.innerHTML = _ownerReqInner(name, el.dataset.trail === '1'); });
+        }
       })
       .catch(() => {})
-      .finally(() => { _ownerReqInFlight--; _ownerReqPump(); });
-  }
+      .finally(() => { _ownerReqInFlight = 0; _ownerReqPump(); });
+  }, 0);
 }
 // A stable wrapper that LEADS the card's meta line; a fetch that lands fills
 // it in place, so the count never appears on a second row (css-mobile.md).
@@ -9349,14 +9671,23 @@ function _ownerReqShow(name) {
   showAlertHtml('Your requests to ' + name, rows || '<div>Nothing open.</div>');
 }
 
+// Every card's counts from ONE pass over the board (2026-12-09): each of 235
+// cards scanned all ~2,200 board items, about half a million visits a render.
+// The index is built on first use in a render and dropped when the next render
+// starts (render() clears it), so an edit made in place is seen next render.
+let _cardBoardIdx = null;
 function _cardBoardStatusCounts(name) {
-  const counts = {};
-  (boardItems || []).forEach(c => {
-    if (c.deleted || c.archived || c.session !== name) return;
-    const status = String(c.status || 'unknown').toLowerCase();
-    counts[status] = (counts[status] || 0) + 1;
-  });
-  return counts;
+  if (!_cardBoardIdx) {
+    _cardBoardIdx = new Map();
+    (boardItems || []).forEach(c => {
+      if (c.deleted || c.archived || !c.session) return;
+      const counts = _cardBoardIdx.get(c.session) || {};
+      const status = String(c.status || 'unknown').toLowerCase();
+      counts[status] = (counts[status] || 0) + 1;
+      _cardBoardIdx.set(c.session, counts);
+    });
+  }
+  return Object.assign({}, _cardBoardIdx.get(name) || {});
 }
 // The server's measured runtime/board object is the ONE source for a worker's
 // active card. `boardItems` may arrive before or after it, so it may decorate a
@@ -9615,59 +9946,59 @@ function _workerActionDefinitions(s) {
   const effort = provider === 'claude' ? flagValue(s.flags || '', '--effort') : '';
   const terminal = _workerRenderer(s.name) === 'terminal';
   return [
-    { key: 'task-label', icon: '&#x270F;', label: 'Task label' + (s.task_override ? '' : ' (none)'),
+    { key: 'task-label', icon: (_icon('pencil')), label: 'Task label' + (s.task_override ? '' : ' (none)'),
       run: "editField('" + name + "','task','" + escJs(s.task_override || '') + "')" },
     { separator: true },
-    !s.isolated ? { key: 'task-queue', icon: '&#x2637;', label: 'Task queue',
+    !s.isolated ? { key: 'task-queue', icon: (_icon('square-kanban')), label: 'Task queue',
       run: "closeAllMenus();_openWorkQueue('" + name + "')" } : null,
-    { key: 'peek-terminal', icon: terminal ? '&#x1F4BB;' : '&#x1F4AC;', label: terminal ? 'Peek terminal' : 'Open chat',
+    { key: 'peek-terminal', icon: terminal ? (_icon('laptop')) : (_icon('message-square')), label: terminal ? 'Peek terminal' : 'Open chat',
       run: "closeAllMenus();openPeek('" + name + "')" },
-    { key: 'read-latest', icon: '&#x1F50A;', label: 'Read latest message',
+    { key: 'read-latest', icon: (_icon('volume-2')), label: 'Read latest message',
       run: "closeAllMenus();_readLatestMessage('" + name + "')" },
-    s.dir ? { key: 'browse-files', icon: '&#x1F4C1;', label: 'Browse files',
+    s.dir ? { key: 'browse-files', icon: (_icon('folder')), label: 'Browse files',
       run: "_browseWorkerFiles('" + name + "','worker-menu')" } : null,
     { key: 'info', icon: '&#x2139;', label: 'Info',
       run: "closeAllMenus();showSessionInfo('" + name + "')" },
-    { key: 'pin', icon: '&#x1F4CC;', label: s.pinned ? 'Unpin' : 'Pin to top',
+    { key: 'pin', icon: (_icon('pin')), label: s.pinned ? 'Unpin' : 'Pin to top',
       run: "togglePin('" + name + "')" },
-    { key: 'rename', icon: '&#x270E;', label: 'Rename',
+    { key: 'rename', icon: (_icon('pencil')), label: 'Rename',
       run: "editField('" + name + "','name','" + name + "')" },
     { key: 'provider', icon: '&#x21C4;', label: 'Provider: ' + providerLabel(provider),
       run: "editField('" + name + "','provider','" + escJs(provider) + "')" },
-    { key: 'model', icon: '&#x2699;', label: 'Model' + (model ? ': ' + model : ''),
+    { key: 'model', icon: (_icon('settings')), label: 'Model' + (model ? ': ' + model : ''),
       run: "editField('" + name + "','model','" + escJs(model || '') + "','" + escJs(provider) + "')" },
-    provider === 'claude' ? { key: 'effort', icon: '&#x1F9E0;',
+    provider === 'claude' ? { key: 'effort', icon: (_icon('brain')),
       label: 'Effort' + (effort ? ': ' + effort : ' (default)'),
       run: "editField('" + name + "','effort','" + escJs(effort || '') + "','" + escJs(provider) + "')" } : null,
-    { key: 'yolo', icon: s.yolo ? '&#x2611;' : '&#x2610;', label: 'YOLO mode',
+    { key: 'yolo', icon: s.yolo ? (_icon('square-check')) : (_icon('square')), label: 'YOLO mode',
       run: "toggleYolo('" + name + "')" },
-    { key: 'isolated', icon: s.isolated ? '&#x2611;' : '&#x2610;',
+    { key: 'isolated', icon: s.isolated ? (_icon('square-check')) : (_icon('square')),
       label: 'Isolated (raw agent, no amux harness)',
       title: 'Run as a raw agent: just tmux plus the CLI, no amux harness, hidden from peers. The owner can still peek and send.',
       run: "toggleIsolated('" + name + "')" },
-    { key: 'description', icon: '&#x1F4DD;', label: 'Description',
+    { key: 'description', icon: (_icon('notebook-pen')), label: 'Description',
       run: "editField('" + name + "','desc','" + escJs(s.desc || '') + "')" },
     // `tags` is the API field. "Groups" is only the display vocabulary; using
     // the label as the field name once made Save silently do nothing.
-    { key: 'groups', icon: '&#x1F3F7;', label: 'Groups',
+    { key: 'groups', icon: (_icon('tag')), label: 'Groups',
       run: "editField('" + name + "','tags','" + escJs((s.tags || []).join(', ')) + "')" },
-    !s.isolated ? { key: 'auto-drain', icon: s.auto_drain_backlog ? '&#x2611;' : '&#x2610;', label: 'Auto-drain backlog',
+    !s.isolated ? { key: 'auto-drain', icon: s.auto_drain_backlog ? (_icon('square-check')) : (_icon('square')), label: 'Auto-drain backlog',
       title: 'When this worker runs out of todo cards, pull its oldest eligible backlog card into todo automatically. Human, trigger, and dependency blocks stay parked.',
       run: "toggleAutoDrain('" + name + "')" } : null,
-    !s.isolated ? { key: 'spans-groups', icon: s.spans_groups ? '&#x2611;' : '&#x2610;',
+    !s.isolated ? { key: 'spans-groups', icon: s.spans_groups ? (_icon('square-check')) : (_icon('square')),
       label: 'Messaging: shared groups only',
       title: 'Worker messages stay within a shared group. Owner input remains permitted.',
       run: "showToast('Worker messages stay within a shared group.')" } : null,
-    { key: 'directory', icon: '&#x1F4C1;', label: 'Change directory',
+    { key: 'directory', icon: (_icon('folder')), label: 'Change directory',
       run: "editField('" + name + "','dir','" + escJs(s.dir || '') + "')" },
-    { key: 'copy-worker-link', icon: '&#x1F517;', label: 'Copy worker link',
+    { key: 'copy-worker-link', icon: (_icon('link')), label: 'Copy worker link',
       title: 'A link that opens this worker: in the browser, or in the amux app on a phone or Mac.',
       run: "closeAllMenus();_copyWorkerDeeplink('" + escJs(name) + "')" },
-    s.dir ? { key: 'copy-directory-link', icon: '&#x1F517;', label: 'Copy directory link',
+    s.dir ? { key: 'copy-directory-link', icon: (_icon('link')), label: 'Copy directory link',
       run: "closeAllMenus();_copyFileDeeplink('" + escJs(s.dir) + "')" } : null,
     s.running ? { key: 'restart', icon: '&#x21BB;', label: 'Restart',
       run: "closeAllMenus();doRestart('" + name + "')" } : null,
-    s.running ? { key: 'stop', icon: '&#x23F9;', label: 'Stop',
+    s.running ? { key: 'stop', icon: (_icon('circle-stop')), label: 'Stop',
       run: "closeAllMenus();doStop('" + name + "')" } : null,
     s.running && terminal ? { key: 'clear-scrollback', icon: '&#x239A;', label: 'Clear scrollback',
       run: "clearScrollback('" + name + "')" } : null,
@@ -9675,15 +10006,15 @@ function _workerActionDefinitions(s) {
       run: "duplicateSession('" + name + "')" },
     { key: 'new-conversation', icon: '&#x1F195;', label: 'New conversation',
       run: "newConversation('" + name + "'," + (s.running ? 'true' : 'false') + ")" },
-    { key: 'share', icon: '&#x1F517;', label: 'Share link',
+    { key: 'share', icon: (_icon('link')), label: 'Share link',
       run: "closeAllMenus();shareSession('" + name + "')" },
     s.lifecycle === 'paused' && !s.running
       ? { key: 'resume', icon: '&#x25B6;', label: pending ? pending + '…' : 'Resume', disabled: !!pending, run: "resumeWorker('" + name + "')" }
       : { key: 'pause', icon: '&#x23F8;', label: pending ? pending + '…' : 'Pause', disabled: !!pending, run: "pauseWorker('" + name + "')" },
-    { key: 'archive', icon: '&#x1F4E6;', label: 'Archive',
+    { key: 'archive', icon: (_icon('package')), label: 'Archive',
       run: "archiveSession('" + name + "')" },
     { separator: true },
-    { key: 'delete', icon: '&#x2716;', label: 'Delete', danger: true,
+    { key: 'delete', icon: (_icon('x')), label: 'Delete', danger: true,
       run: "deleteSession('" + name + "')" },
   ].filter(Boolean);
 }
@@ -9691,7 +10022,12 @@ function _workerActionDefinitions(s) {
 function _renderWorkerActionMenu(s, surface) {
   const peek = surface === 'peek';
   const itemClass = peek ? 'peek-more-item' : 'card-menu-item';
-  return _workerActionDefinitions(s).map(action => {
+  // Phones have no Ctrl or Shift: the worker menu is their way into the
+  // selection the bulk bar acts on. Card and peek share every worker action
+  // (worker-action-parity.spec), so Select is on both.
+  const select = '<div class="' + itemClass + '" role="menuitem" data-worker-action="select" onclick="event.stopPropagation();' + (peek ? '_closePeekMore();' : '') + '_wselToggleOne(\'' + escJs(s.name) + '\')" title="Add to the selection; Ctrl/&#x2318;-click or Shift-click a card does the same">'
+    + ('<span class="mi">' + _icon('square-check') + '</span>') + (_workerSel.has(s.name) ? 'Unselect' : 'Select') + '</div><div class="' + (peek ? 'peek-more-sep' : 'card-menu-sep') + '"></div>';
+  return select + _workerActionDefinitions(s).map(action => {
     if (action.separator) return '<div class="' + (peek ? 'peek-more-sep' : 'card-menu-sep') + '"></div>';
     const classes = itemClass + (action.danger ? ' danger' : '');
     const close = peek ? '_closePeekMore();' : '';
@@ -9718,10 +10054,10 @@ function _renderPeekWorkerActions(s) {
     + '<div class="peek-more-sep"></div>'
     + '<div class="peek-more-item" id="peek-file-browser-btn" data-peek-action="file-browser" role="menuitem" '
     + 'onclick="event.stopPropagation();_closePeekMore();_peekFileBrowser()">'
-    + '<span class="mi">&#x1F4C2;</span>File browser</div>'
+    + ('<span class="mi">' + _icon('folder-open') + '</span>File browser</div>')
     + '<div class="peek-more-item" id="peek-render-steps-btn" role="menuitem" '
     + 'onclick="event.stopPropagation();_closePeekMore();_peekShowRenderSteps()">'
-    + '<span class="mi">&#x2699;</span>Rendering steps</div>'
+    + ('<span class="mi">' + _icon('settings') + '</span>Rendering steps</div>')
     + _peekChatMenuItem(s);
   const previous = _peekActionTemplates.get(menu);
   if (previous === html && menu.firstChild) {
@@ -9845,7 +10181,15 @@ function _goalTile(g) {
 // render on a throttled phone. An identical write is skipped. Every write to
 // #cards in render() goes through here, so the comparison is against what the
 // list actually holds.
-const _cardsRenderStats = { written: 0, skipped: 0 };
+//
+// A changed list is PATCHED, not rewritten (Ethan, 2026-12-09: the app is slow
+// next to amux attach). One worker's status flip rewrote all 235 cards: ~7,400
+// elements re-parsed, re-styled and laid out, 70-200 ms a render in a profile
+// of the live fleet, several times a minute. The new HTML is parsed off-page
+// and only the nodes that differ replace their old copies (_peekMorphChildren,
+// the same patch the terminal tail uses). `patched` counts nodes replaced.
+const _cardsRenderStats = { written: 0, skipped: 0, morphed: 0, patched: 0 };
+const _cardsTpl = document.createElement('template');
 
 // The peek's live tail is re-rendered on every poll, about 3 times a second
 // while a worker runs, and almost every frame differs from the last only in a
@@ -9889,10 +10233,18 @@ function _peekSetLiveHtml(el, html) {
 window._peekLiveStats = _peekLiveStats;
 function _setCardsHtml(el, html) {
   if (el._cardsHtml === html && el.childNodes.length) { _cardsRenderStats.skipped++; return; }
-  el.innerHTML = html;
+  if (el.childNodes.length && el._cardsHtml !== undefined) {
+    _cardsTpl.innerHTML = html;
+    _cardsRenderStats.patched += _peekMorphChildren(el, _cardsTpl.content);
+    _cardsTpl.innerHTML = '';
+    _cardsRenderStats.morphed++;
+  } else {
+    el.innerHTML = html;
+    _cardsRenderStats.written++;
+  }
   el._cardsHtml = html;
-  _cardsRenderStats.written++;
 }
+window._cardsRenderStats = _cardsRenderStats;
 // HOVER PREVIEW OF AN @WORKER (owner, 2026-11-09: "when I hover a tagged
 // worker it shows a preview of the card of that worker like in the worker
 // list page. I want to see the task, status, etc."). Any .md-worker-link, in a
@@ -10516,11 +10868,11 @@ function _renderSessionCard(s) {
   // time and one consumer read it for one branch.
   const taskIsDesc = !runtimeBoard.cardless && displayTaskSource === 'desc' && !!displayTaskName;
   return `
-  <div class="card ${isExp ? 'expanded' : ''}" data-session="${esc(s.name)}" data-worker-status="${_sessStatusKey(s)}" data-pinned="${s.pinned ? '1' : '0'}" onclick="event.stopPropagation();toggle('${s.name}')">
+  <div class="card ${isExp ? 'expanded' : ''}${_workerSel.has(s.name) ? ' wsel-on' : ''}" data-session="${esc(s.name)}" data-worker-status="${_sessStatusKey(s)}" data-pinned="${s.pinned ? '1' : '0'}" onclick="event.stopPropagation();toggle('${s.name}')">
     <div class="card-header" onclick="headerTap('${s.name}', event)" onmousedown="tileMouseDown(event,'${s.name}')">
       <div class="card-header-top">
         <div class="card-drag-handle" title="Drag to reorder"><svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor"><circle cx="3" cy="3" r="1.3"/><circle cx="7" cy="3" r="1.3"/><circle cx="3" cy="8" r="1.3"/><circle cx="7" cy="8" r="1.3"/><circle cx="3" cy="13" r="1.3"/><circle cx="7" cy="13" r="1.3"/></svg></div>
-        <div class="card-name">${s.pinned ? '<span class="pin-icon">&#x1F4CC;</span> ' : ''}${s.isolated ? '<span class="card-isolated" title="ISOLATED (raw agent): tmux plus the CLI, no amux harness — no AMUX_SESSION/AMUX_URL, no MCP config or behavioral hooks. Passive lifecycle hooks report status only. Undiscoverable to peers: hidden from their fleet list and roster, and peer sends are refused. You can still peek and send from here. Applies at the next spawn.">ISOLATED</span> ' : ''}<a class="card-name-link" href="${esc(_workerCardHref(s.name))}" title="Open ${esc(s.name)}">${esc(s.name)}</a>${offCached ? ' <span class="card-offline-dot" title="Scrollback saved on this device — readable offline">&#x2B07;</span>' : ''}</div>
+        <div class="card-name">${s.pinned ? ('<span class="pin-icon">' + _icon('pin') + '</span> ') : ''}${s.isolated ? '<span class="card-isolated" title="ISOLATED (raw agent): tmux plus the CLI, no amux harness — no AMUX_SESSION/AMUX_URL, no MCP config or behavioral hooks. Passive lifecycle hooks report status only. Undiscoverable to peers: hidden from their fleet list and roster, and peer sends are refused. You can still peek and send from here. Applies at the next spawn.">ISOLATED</span> ' : ''}<a class="card-name-link" href="${esc(_workerCardHref(s.name))}" title="Open ${esc(s.name)}">${esc(s.name)}</a>${offCached ? (' <span class="card-offline-dot" title="Scrollback saved on this device — readable offline">' + _icon('download') + '</span>') : ''}</div>
         <button class="card-menu-btn" onclick="event.stopPropagation();toggleMenu('${s.name}')" title="Options">&#x22EF;</button>
         <div class="card-menu" id="menu-${s.name}">
         ${_renderWorkerActionMenu(s, 'card')}
@@ -10611,7 +10963,8 @@ function _renderSessionCard(s) {
       ${s.ephemeral ? `<span class="badge ephemeral" title="Ephemeral fan-out worker${s.ephemeral_parent ? ' of ' + esc(s.ephemeral_parent) : ''}">eph${s.ephemeral_parent ? ' of ' + esc(s.ephemeral_parent) : ''}</span>` : ''}
       ${effort ? `<span class="badge effort" onclick="event.stopPropagation();editField('${s.name}','model','${esc(model)}','${esc(provider)}')" title="Reasoning effort — click to change">${esc(effort)}</span>` : ''}
       ${(s.tags||[]).map(g => `<span class="grp-chip" title="Filter by group ${esc(g)}" onclick="event.stopPropagation();toggleTagFilter('${escJs(g)}')">${esc(g)}</span>`).join('')}
-      ${model ? `<span class="badge model card-model-inline" onclick="event.stopPropagation();editField('${s.name}','model','${esc(model)}','${esc(provider)}')" title="Change model">${esc(model)}</span>` : ''}
+      ${model ? `<span class="badge model card-model-inline" onclick="event.stopPropagation();editField('${s.name}','model','${esc(model)}','${esc(provider)}')" title="Change model">${esc(_modelChangePending(s) && s.active_model ? s.active_model : model)}</span>` : ''}
+      ${_modelChangeBadge(s)}
     </div>` : ''}
     ${!s.running ? `<div style="padding:var(--space-1-5) 0 var(--space-0-5);" onclick="event.stopPropagation()">
       <button class="btn primary" style="width:100%;" onclick="doStart('${s.name}')">&#x25B6; Start</button>
@@ -10662,6 +11015,7 @@ function _renderSessionCard(s) {
 }
 
 function render() {
+  _cardBoardIdx = null;
   // The Send/Queue label reads the target's status, so it follows each render.
   try { _syncComposerPending(); } catch (_) {}
   // @worker dots and an open task card in markdown follow the same data.
@@ -10815,7 +11169,7 @@ function render() {
         <div class="card-name">${esc(d.name)}</div>
         <span class="draft-badge">${d.syncing ? 'syncing' : 'draft'}</span>
         <span class="last-active">${timeStr}</span>
-        <button class="card-menu-btn" onclick="event.stopPropagation();removeDraft('${esc(d.name)}');render();" title="Remove draft">&#x2716;</button>
+        <button class="card-menu-btn" onclick="event.stopPropagation();removeDraft('${esc(d.name)}');render();" title="Remove draft">${_icon('x')}</button>
       </div>
       ${d.dir ? '<div class="card-dir">' + esc(d.dir) + '</div>' : ''}
       ${d.creator ? '<div class="card-dir" style="font-size:var(--fs-xs);">' + esc(d.creator) + '</div>' : ''}
@@ -11322,7 +11676,7 @@ function _renderBranchBadge(name, sessionBranch) {
   const isMain = _isBranchMain(displayBranch);
   const cls = gi && gi._conflict ? 'conflict' : isMain ? 'on-main' : 'on-branch';
   const tip = gi && gi._conflict ? 'Another worker shares this branch — risk of conflicts' : isMain ? 'On main — click to create a worker branch' : 'Worker branch';
-  const conflictWarn = gi && gi._conflict ? ' ⚠' : '';
+  const conflictWarn = gi && gi._conflict ? ' ' + _icon('triangle-alert', 'ic-warn', 'Conflict') : '';
   return `<div class="card-dir"><span class="branch-badge ${cls}" onclick="event.stopPropagation();showBranchPopover('${name}',event)" title="${tip}">⎇ ${esc(displayBranch)}${conflictWarn}</span></div>`;
 }
 
@@ -11387,7 +11741,7 @@ function _peekUpdateBranch() {
   if (!peekSessionDir || !b) { el.style.display = 'none'; el.textContent = ''; return; }
   const isMain = _isBranchMain(b), conflict = gi && gi._conflict;
   el.className = 'peek-dir-branch ' + (conflict ? 'conflict' : isMain ? 'on-main' : 'on-branch');
-  el.textContent = '\u2387 ' + b + (conflict ? ' \u26A0' : '');
+  el.textContent = '\u2387 ' + b + (conflict ? ' (conflict)' : '');
   el.title = conflict ? 'Another worker shares this branch — conflict risk'
            : isMain ? ('On ' + b + ' — tap to make a worker branch') : 'Worker branch';
   el.onclick = (e) => { e.stopPropagation(); showBranchPopover(peekSession, e); };
@@ -11411,7 +11765,7 @@ function showBranchPopover(name, e) {
   if (hasBranch) {
     pop.innerHTML = `
       <div style="font-size:var(--fs-sm);color:var(--dim);margin-bottom:var(--space-1-5);font-weight:600;">⎇ ${esc(displayBranch)}</div>
-      ${gi._conflict ? '<div style="font-size:var(--fs-base);color:var(--red);margin-bottom:var(--space-1-5);">⚠ Another worker shares this branch — conflicts possible</div>' : '<div style="font-size:var(--fs-base);color:var(--green);margin-bottom:var(--space-1-5);">✓ Isolated from other workers</div><div style="font-size:var(--fs-sm);color:var(--dim);margin-bottom:var(--space-1-5);">Not on main, so nothing here reaches anyone until it is merged or pushed. Isolation is not delivery.</div>'}
+      ${gi._conflict ? ('<div style="font-size:var(--fs-base);color:var(--red);margin-bottom:var(--space-1-5);">' + _icon('triangle-alert', 'ic-warn') + ' Another worker shares this branch — conflicts possible</div>') : ('<div style="font-size:var(--fs-base);color:var(--green);margin-bottom:var(--space-1-5);">' + _icon('check') + ' Isolated from other workers</div><div style="font-size:var(--fs-sm);color:var(--dim);margin-bottom:var(--space-1-5);">Not on main, so nothing here reaches anyone until it is merged or pushed. Isolation is not delivery.</div>')}
       <button class="btn" style="width:100%;" onclick="document.querySelectorAll('.branch-popover').forEach(p=>p.remove())">Close</button>`;
   } else {
     const suggested = 'session/' + name;
@@ -11421,7 +11775,7 @@ function showBranchPopover(name, e) {
       <input class="search-input" id="bp-input-${name}" value="${esc(suggested)}" style="font-size:var(--fs-md);margin-bottom:var(--space-2);">
       <div class="branch-popover-actions">
         <button class="btn primary" style="flex:1;" onclick="doCreateBranch('${name}')">Create &amp; checkout</button>
-        <button class="btn" onclick="document.querySelectorAll('.branch-popover').forEach(p=>p.remove())">✕</button>
+        <button class="btn" onclick="document.querySelectorAll('.branch-popover').forEach(p=>p.remove())">${_icon('x')}</button>
       </div>`;
   }
   // Append to body to escape card's overflow:hidden
@@ -11510,7 +11864,7 @@ async function fetchStats(name) {
       const fmt = tk >= 1000000 ? (tk/1000000).toFixed(1) + 'M' : tk >= 1000 ? (tk/1000).toFixed(0) + 'k' : tk;
       // Prepend tokens before the existing timestamp
       const existing = el.innerHTML;
-      el.innerHTML = `<span>&#x1F4CA; ${fmt} tokens</span>` + existing;
+      el.innerHTML = `<span>${_icon('chart-column')} ${fmt} tokens</span>` + existing;
     }
   } catch(e) {}
 }
@@ -11761,6 +12115,16 @@ function toggleTabCustomizer() {
   }
 }
 
+// AN X CLOSES EITHER TAB LIST (Ethan, 2026-12-12). On a phone the list is a
+// bottom sheet that covers the page, and the only way out was the ⊞ that opened
+// it or a tap outside, neither obvious. The X sits beside the filter, which is
+// sticky, so it stays in reach however far the list scrolls.
+function _tabCustCloseHtml(onclick) {
+  return '<button type="button" class="modal-close tab-cust-close" aria-label="Close tab list" onclick="' + onclick + '">&times;</button>';
+}
+function closeTabCustomizer() { if (_tabCustomizerOpen) toggleTabCustomizer(); }
+function closePeekTabCustomizer() { if (_peekTabCustomizerOpen) togglePeekTabCustomizer(); }
+
 // Keep the open menu inside the viewport (AC-403).
 //
 // The desktop rule had no max-height and no overflow, so 21 rows rendered 680px
@@ -11806,7 +12170,8 @@ function _renderTabCustomizerMenu() {
   const orderedTabs = tabOrder.map(id => ALL_TABS.find(t => t.id === id)).filter(Boolean);
   let html = '<div class="tab-cust-search-wrap" onclick="event.stopPropagation()">'
     + '<input type="text" id="tab-cust-search" class="input" placeholder="Filter tabs…" '
-    + 'style="width:100%;font-size:var(--fs-md);padding:var(--space-1) var(--space-2);margin:0;" oninput="_filterTabCustomizer(this.value)">'
+    + 'style="flex:1;min-width:0;font-size:var(--fs-md);padding:var(--space-1) var(--space-2);margin:0;" oninput="_filterTabCustomizer(this.value)">'
+    + _tabCustCloseHtml('closeTabCustomizer()')
     + '</div>';
   html += orderedTabs.map(t => {
     const checked = !hiddenTabs.has(t.id);
@@ -12112,6 +12477,9 @@ function _applyPeekTabVisibility() {
       // would be a second "Chat" beside it (owner screenshot, 2026-11-20).
       const typeHides = (t.id === 'git' && _peekType.worktree === 'unsupported')
         || (t.id === 'chat' && _primaryRenderer === 'chat')
+        // The mirror image: only a chat worker has a separate Terminal tab;
+        // a coding worker's first tab already is its terminal.
+        || (t.id === 'cli' && _primaryRenderer !== 'chat')
         || (t.id === 'intent' && !(peekSession && _peekIntentList().length));
       // Schedules are shown for isolated workers too: a schedule is owner
       // configuration and delivers into them (Ethan, 2026-09-26).
@@ -12316,10 +12684,11 @@ function _renderPeekTabCustomizer() {
   const ordered = peekTabOrder.map(id => PEEK_TABS.find(t => t.id === id)).filter(Boolean);
   let html = '<div class="tab-cust-search-wrap" onclick="event.stopPropagation()">'
     + '<input type="text" id="peek-tab-cust-search" class="input" placeholder="Filter tabs\u2026" '
-    + 'style="width:100%;font-size:var(--fs-md);padding:var(--space-1) var(--space-2);margin:0;" oninput="_filterPeekTabCustomizer(this.value)">'
+    + 'style="flex:1;min-width:0;font-size:var(--fs-md);padding:var(--space-1) var(--space-2);margin:0;" oninput="_filterPeekTabCustomizer(this.value)">'
+    + _tabCustCloseHtml('closePeekTabCustomizer()')
     + '</div>';
   html += '<div class="tab-customizer-item required" onclick="event.stopPropagation()" style="opacity:0.7;">'
-    + '<span style="padding:0 var(--space-1) 0 0;color:var(--dim);">\uD83D\uDCCC</span><input type="checkbox" checked disabled> Terminal (pinned)</div>';
+    + ('<span style="padding:0 var(--space-1) 0 0;color:var(--dim);">' + _icon('pin') + '</span><input type="checkbox" checked disabled> Terminal (pinned)</div>');
   html += ordered.map(t => {
     const req = PEEK_REQUIRED_TABS.has(t.id);
     const checked = req || !peekHiddenTabs.has(t.id);
@@ -12389,7 +12758,7 @@ function _loadLayoutPresetList(scope) {
       const n = escJs(p.name);
       return `<div style="display:flex;align-items:center;gap:var(--space-1);padding:var(--space-0-5) 0;">
       <button onclick="loadLayoutPreset('${n}','${scope}')" style="flex:1;text-align:left;background:none;border:none;cursor:pointer;color:var(--text);font-size:var(--fs-md);padding:var(--space-0-5) 0;">${esc(p.name)}</button>`
-      + (scope === 'global' ? `<button onclick="shareLayoutPreset('${n}')" title="Copy share link" style="background:none;border:none;cursor:pointer;color:var(--dim);font-size:var(--fs-xs);padding:var(--space-0-5);">&#x1F517;</button>` : '')
+      + (scope === 'global' ? `<button onclick="shareLayoutPreset('${n}')" title="Copy share link" style="background:none;border:none;cursor:pointer;color:var(--dim);font-size:var(--fs-xs);padding:var(--space-0-5);">${_icon('link')}</button>` : '')
       + `<button onclick="deleteLayoutPreset('${n}','${scope}')" title="Delete" aria-label="Delete preset ${esc(p.name)}" style="background:none;border:none;cursor:pointer;color:var(--dim);font-size:var(--fs-xs);padding:var(--space-0-5);">&times;</button>
     </div>`;
     }).join('');
@@ -12668,7 +13037,7 @@ function _renderPausedSection() {
       if (dir) meta.push(`<code title="${esc(rawDir)}">${esc(dir)}</code>`);
       if (ago) meta.push(`active ${ago}`);
       (s.tags || []).forEach(t => meta.push(`<span class="paused-card-tag">#${esc(t)}</span>`));
-      html += `<div class="paused-card" data-session="${esc(s.name)}">
+      html += `<div class="paused-card${_workerSel.has(s.name) ? ' wsel-on' : ''}" data-session="${esc(s.name)}">
         <div class="paused-card-top">
           ${_wselBox(s.name)}
           <span class="paused-card-name" onclick="openPeek('${esc(s.name)}')">${esc(s.name)}</span>
@@ -12696,6 +13065,7 @@ function toggleExpired() {
 function _refreshExpiredWorkerInventory() {
   const now = Date.now();
   if (_expiredWorkerInventoryLoading || now - _expiredWorkerInventoryAttemptAt < 15000) return;
+  if (!_fleetPollOk('expired_inventory')) return;
   _expiredWorkerInventoryAttemptAt = now;
   _expiredWorkerInventoryLoading = true;
   fetch(API + '/api/board/orchestrations', { headers: _authHeaders ? _authHeaders() : {} })
@@ -12781,7 +13151,7 @@ function _renderExpiredSection() {
       const epicCard = boardItems.find(c => w.cards.some(ch => ch.epic === c.id));
       const workerTitle = primary ? `${primary.id} · ${primary.title}` : w.name;
       const pending = _workerLifecyclePending.get(w.name);
-      html += `<div class="paused-card" data-session="${esc(w.name)}">
+      html += `<div class="paused-card${_workerSel.has(w.name) ? ' wsel-on' : ''}" data-session="${esc(w.name)}">
         <div class="paused-card-top">
           ${_wselBox(w.name)}
           <span class="paused-card-name">${esc(workerTitle)}</span>
@@ -12869,7 +13239,7 @@ function _renderArchivedSectionBody() {
       if (tokens) meta.push(`${tokens} tok`);
       if (s.creator) meta.push(`by ${esc(s.creator)}`);
       (s.tags || []).forEach(t => meta.push(`<span class="archived-card-tag">#${esc(t)}</span>`));
-      html += `<div class="archived-card" data-session="${esc(s.name)}">
+      html += `<div class="archived-card${_workerSel.has(s.name) ? ' wsel-on' : ''}" data-session="${esc(s.name)}">
         <div class="archived-card-top">
           ${_wselBox(s.name)}
           <span class="archived-card-name" onclick="openPeek('${esc(s.name)}')">${esc(s.name)}</span>
@@ -12878,7 +13248,7 @@ function _renderArchivedSectionBody() {
           <span class="archived-card-spacer"></span>
           <div class="archived-card-actions">
             <button class="archived-wake-btn" onclick="wakeSession('${esc(s.name)}')">Wake</button>
-            <button class="archived-del-btn" onclick="deleteSession('${esc(s.name)}')">&#x2715;</button>
+            <button class="archived-del-btn" onclick="deleteSession('${esc(s.name)}')">${_icon('x')}</button>
           </div>
         </div>
         ${meta.length ? `<div class="archived-card-meta">${meta.join('<span style="opacity:0.4;">&middot;</span>')}</div>` : ''}
@@ -13073,8 +13443,21 @@ document.addEventListener('click', e => {
   const pause = e.target.closest?.('[data-host-fix-pause]');
   if (pause) { e.stopPropagation(); pause.disabled = true; pauseWorker(pause.dataset.hostFixPause); }
 });
-setInterval(refreshHostPressure, 60000);
-setTimeout(refreshHostPressure, 3000);
+// FLEET-WIDE POLLS RUN IN ONE SHOWN PAGE, NOT IN EVERY COPY (2026-12-09). One
+// Mac app ran ~29 dashboards (tabs, Workspace tiles, split panes), and every
+// copy polled host pressure and approvals each minute: 1,710 and 1,725 a hour
+// from one device. A Workspace tile (?peekEmbed=) shows one worker and none of
+// these badges; a hidden page catches up when it is shown. Skips are counted
+// in window._fleetPollSkipped.
+window._fleetPollSkipped = window._fleetPollSkipped || {};
+function _fleetPollOk(what) {
+  if (!window._peekEmbed && !document.hidden) return true;
+  window._fleetPollSkipped[what] = (window._fleetPollSkipped[what] || 0) + 1;
+  return false;
+}
+setInterval(() => { if (_fleetPollOk('host_pressure')) refreshHostPressure(); }, 60000);
+setTimeout(() => { if (!window._peekEmbed) refreshHostPressure(); }, 3000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !window._peekEmbed) refreshHostPressure(); });
 // STATUS COVERAGE CHIP (MSG-69352 item 1). How many running workers have a
 // healthy status channel. Hidden while every hooked worker is healthy;
 // computed from the session list, so it costs no request.
@@ -13154,7 +13537,7 @@ function _scrollToFirstRateLimited() {
 
 // AF-731: document overflow alone misses a button clipped by its flex parent.
 // Measure the actual visible control bounds, including clipping ancestors.
-const _headerControlIds = ['brand-header','conn-status','notif-btn','rate-limit-pill','needs-input-pill','active-btn','add-btn','settings-btn','interaction-feedback'];
+const _headerControlIds = ['brand-header','cmdk-btn','conn-status','notif-btn','rate-limit-pill','needs-input-pill','active-btn','add-btn','settings-btn','interaction-feedback'];
 function _headerLayoutCheck() {
   const clipped = _headerControlIds.filter(id => {
     const el = id==='interaction-feedback' ? document.querySelector('#interaction-feedback > summary') : document.getElementById(id);
@@ -13850,7 +14233,7 @@ async function openOutcome() {
       placeholder="e.g. Add a dark mode toggle to settings and ship it"
       onkeydown="if(event.key==='Enter'&&(event.metaKey||event.ctrlKey)){event.preventDefault();_modalClose(true)}">${esc(draft)}</textarea>
     <div class="outcome-files">
-      <button type="button" class="btn" title="Or paste an image (Ctrl/Cmd+V)" onclick="document.getElementById('outcome-file').click()">&#x1F4CE; Attach a recording or files</button>
+      <button type="button" class="btn" title="Or paste an image (Ctrl/Cmd+V)" onclick="document.getElementById('outcome-file').click()">${_icon('paperclip')} Attach a recording or files</button>
       <input type="file" id="outcome-file" multiple hidden onchange="_outcomeAttach(this.files);this.value=''">
       <div id="outcome-file-list" class="peek-attach-bar oc-file-list" aria-live="polite"></div>
     </div>
@@ -13899,7 +14282,7 @@ async function openOutcome() {
     title.classList.add('outcome-title');
     title.insertAdjacentHTML('beforeend', '<button type="button" class="btn outcome-clear" id="outcome-clear" onclick="_outcomeClearForm()"'
       + ' title="Clear every field: description, attachments, preset (None) and groups" aria-label="Clear all fields">'
-      + '<span aria-hidden="true">&#x2715;</span> Clear</button>');
+      + ('<span aria-hidden="true">' + _icon('x') + '</span> Clear</button>'));
   }
   document.querySelectorAll('#modal-msg .oc-combo-list').forEach(l => l.addEventListener('mousedown', _ocComboMouse));
   document.getElementById('outcome-preset').value = last;
@@ -13997,7 +14380,7 @@ function _outcomeThumb(f) {
   if (f.kind === 'video') return '<span class="oc-video-thumb">' + (f.thumb ? '<img src="' + esc(f.thumb) + '" alt="">' : '')
     + '<span class="oc-play" aria-hidden="true">&#x25B6;</span></span>';
   if (f.kind === 'image' && f.thumb) return '<img src="' + esc(f.thumb) + '" alt="">';
-  return '<span class="chip-icon">' + (f.kind === 'audio' ? '&#x1F3B5;' : _fileIcon(f.name)) + '</span>';
+  return '<span class="chip-icon">' + (f.kind === 'audio' ? (_icon('music')) : _fileIcon(f.name)) + '</span>';
 }
 // The preview shows the device's copy. It is given no path, because its
 // "Open in the file viewer" would open beneath this dialog.
@@ -14019,7 +14402,7 @@ function _outcomeRenderFiles() {
   el.classList.toggle('has-files', _outcomeFiles.length > 0);
   el.innerHTML = _outcomeFiles.map((f, i) => {
     const status = f.failed ? '<span class="chip-err" title="did not upload">!</span><span class="oc-file-state">did not upload</span>'
-      : f.path ? '<span class="oc-file-ok" aria-label="uploaded">&#x2713;</span>' : '<span class="oc-file-state">uploading</span>';
+      : f.path ? ('<span class="oc-file-ok" aria-label="uploaded">' + _icon('check') + '</span>') : '<span class="oc-file-state">uploading</span>';
     return '<div class="peek-attach-chip outcome-file oc-kind-' + f.kind + (f.failed ? ' failed' : f.path ? '' : ' uploading') + '">'
       + _attachThumbButton(_outcomeThumb(f), f.name, '_outcomePreview(' + i + ', this)')
       + '<span class="chip-name" title="' + esc(f.name) + '">' + esc(f.name) + '</span>' + status
@@ -14159,12 +14542,13 @@ function _homeEnsureTimer() {
   // or automated browser can report hidden while a person is looking at it
   // (the first Dana run sat on "Working on it" for minutes over a finished
   // answer). Coming back to the tab refreshes at once.
-  _home.timer = setInterval(() => {
+  // Kept awake through dormancy for the same reason (_amuxWakeful).
+  _home.timer = setInterval(_amuxWakeful(() => {
     if (!_HOME_VIEWS[activeView]) return;
     tick++;
     const hurry = _home.open && _home.openStatus !== 'ready';
     if (document.hidden ? tick % 8 === 0 : (hurry || tick % 2 === 0)) _homeRefresh();
-  }, 2000);
+  }), 2000);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && _HOME_VIEWS[activeView]) _homeRefresh(); });
 function _homeLeave() {
@@ -14493,7 +14877,7 @@ function _homeRenderOutcome(o) {
     + '</div>'
     + '<div class="home-msgs" id="home-msgs">' + posts
     // Below the request that asked for them, not above it (walkthrough).
-    + (o.reminders || []).map(x => '<div class="home-reminder">&#x23F0; Reminder set: ' + esc(x.title) + ' · '
+    + (o.reminders || []).map(x => ('<div class="home-reminder">' + _icon('alarm-clock') + ' Reminder set: ') + esc(x.title) + ' · '
       + esc(_homeReminderWhen(x)) + '</div>').join('')
     + (o.drafts || []).map(_homeHeldDraftHtml).join('')
     + (working ? _homeTypingPost(helper, 'Working on it', waitNote) : '')
@@ -14786,6 +15170,7 @@ async function _homeGoalApprove(id) {
 let _homeOutcomeIndex = { at: 0, by: {}, loading: false };
 function _homeOutcomeIndexLoad(force) {
   if (_homeOutcomeIndex.loading || (!force && Date.now() - _homeOutcomeIndex.at < 20000)) return;
+  if (!force && !_fleetPollOk('outcome_index')) return;
   _homeOutcomeIndex.loading = true;
   fetch(API + '/api/intent/outcomes', { headers: _authHeaders() }).then(r => r.ok ? r.json() : null).then(v => {
     const by = {};
@@ -14936,6 +15321,15 @@ function editField(session, field, current, provider) {
     inpWrap.style.display = 'none';
     sel.style.display = 'none';
     _tagState.eg = String(current || '').split(',').map(x => x.trim()).filter(Boolean);
+    // Expiring membership (owner, 2026-12-08): groups added in this edit take
+    // the deadline picked below; existing deadlines show as time left.
+    _egInitial = new Set(_tagState.eg);
+    _egExpires = {};
+    document.getElementById('eg-expiry').value = '';
+    fetch(API + '/api/sessions/' + encodeURIComponent(session) + '/info', { headers: _authHeaders() })
+      .then(r => r.json())
+      .then(d => { _egExpires = (d && d.tag_expires) || {}; _beTagRenderChips('eg'); })
+      .catch(() => {});
     document.getElementById('eg-groups').style.display = '';
     document.getElementById('eg-tag-input').value = '';
     _beTagRenderChips('eg');
@@ -14988,11 +15382,12 @@ async function submitEdit() {
   if (editState.field === 'model' && val === '__custom__') {
     val = document.getElementById('edit-input').value.trim();
   }
-  let groups = null;
+  let groups = null, tagExpires = null;
   if (editState.field === 'tags') {
     const typed = document.getElementById('eg-tag-input').value.trim().replace(/,/g, '');
     if (typed) _beTagAdd('eg', typed);
     groups = [..._tagState.eg];
+    tagExpires = _egExpiresToSend(groups);
   }
   if (!val && !['desc','tags','model','task','effort','branch','mcp','send_allow'].includes(editState.field)) return;
   const { session, field } = editState;
@@ -15027,15 +15422,17 @@ async function submitEdit() {
   } else if (field === 'model') {
     const payload = { model: val };
     if (_effortVal !== null) payload.effort = _effortVal;  // Claude only
-    await apiCall(API + '/api/sessions/' + session + '/config', {
+    const r = await apiCall(API + '/api/sessions/' + session + '/config', {
       method: 'PATCH', headers: {'Content-Type':'application/json'},
       body: JSON.stringify(payload)
     });
+    await _modelChangeToast(session, r);
   } else if (field === 'provider') {
-    await apiCall(API + '/api/sessions/' + session + '/config', {
+    const r = await apiCall(API + '/api/sessions/' + session + '/config', {
       method: 'PATCH', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ provider: val })
     });
+    await _modelChangeToast(session, r);
   } else if (field === 'effort') {
     await apiCall(API + '/api/sessions/' + session + '/config', {
       method: 'PATCH', headers: {'Content-Type':'application/json'},
@@ -15059,13 +15456,16 @@ async function submitEdit() {
   } else if (field === 'tags') {
     const r = await apiCall(API + '/api/sessions/' + session + '/config', {
       method: 'PATCH', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ tags: groups })
+      body: JSON.stringify(tagExpires ? { tags: groups, tag_expires: tagExpires } : { tags: groups })
     });
     // Show the change at once rather than after the next sessions poll.
     if (r && r.ok) {
       const s = (sessions || []).find(x => x.name === session);
       if (s) { s.tags = groups; render(); }
-      showToast(groups.length ? session + ' groups: ' + groups.join(', ') : session + ' is in no groups');
+      const timed = tagExpires ? Object.keys(tagExpires) : [];
+      showToast(groups.length
+        ? session + ' groups: ' + groups.join(', ') + (timed.length ? ' (' + timed.join(', ') + ' expires ' + _egLeft(tagExpires[timed[0]]) + ')' : '')
+        : session + ' is in no groups');
     } else if (r && !_isLocallyQueued(r)) {
       let e = ''; try { e = (await r.json()).error || ''; } catch (_) {}
       showToast('Groups not saved: ' + (e || 'error ' + r.status));
@@ -16256,9 +16656,9 @@ function _utInline(s) {
   return h.replace(/\n/g, '<br>');
 }
 function _utPlanMark(status) {
-  if (status === 'completed') return '☑';      // ☑
+  if (status === 'completed') return (_icon('square-check'));      // ☑
   if (status === 'in_progress') return '◐';    // ◐
-  return '☐';                                   // ☐
+  return (_icon('square'));                                   // ☐
 }
 function renderUniformTranscript(events) {
   if (!events || !events.length) return '';
@@ -17535,7 +17935,7 @@ async function _simplePlayEntry(i, btn) {
   const text = e && (e.summary || '').trim();
   if (!text) { if (typeof showToast === 'function') showToast('Nothing to read'); return; }
   const orig = btn ? btn.innerHTML : '';
-  if (btn) { btn.disabled = true; btn.innerHTML = '&#x23F3;'; }
+  if (btn) { btn.disabled = true; btn.innerHTML = (_icon('hourglass')); }
   try {
     const r = await fetch(API + '/api/tts', {
       method: 'POST',
@@ -17691,7 +18091,7 @@ function _peekChatMenuItem(s) {
   const on = !!s.chat_companion;
   return '<div class="peek-more-item" id="peek-chat-toggle-btn" data-peek-action="chat-toggle" role="menuitem" '
     + 'onclick="event.stopPropagation();_closePeekMore();_peekChatSet(' + (on ? 'false' : 'true') + ')">'
-    + '<span class="mi">&#128172;</span>' + (on ? 'Turn off chat' : 'Turn on chat') + '</div>';
+    + ('<span class="mi">' + _icon('message-square') + '</span>') + (on ? 'Turn off chat' : 'Turn on chat') + '</div>';
 }
 
 function setPeekTab(tab) {
@@ -17701,6 +18101,8 @@ function setPeekTab(tab) {
     console.info('[peek] verdict=chat_tab_folded_into_primary worker=' + peekSession);
     tab = 'terminal';
   }
+  if (tab === 'cli' && !(peekSession && _workerRenderer(peekSession) === 'chat')) tab = 'terminal';
+  const _cliWas = _peekTab === 'cli';
   _peekTab = tab;
   // CSS reads this to drop chrome a tab does not use (phone real estate).
   const _po = document.getElementById('peek-overlay'); if (_po) _po.dataset.peekTab = tab;
@@ -17718,6 +18120,7 @@ function setPeekTab(tab) {
   // Stop transcript auto-refresh when leaving the tab
   if (tab !== 'transcript' && _transcriptTimer) { clearInterval(_transcriptTimer); _transcriptTimer = null; }
   document.getElementById('peek-tab-terminal').classList.toggle('active', tab === 'terminal');
+  document.getElementById('peek-tab-cli')?.classList.toggle('active', tab === 'cli');
   document.getElementById('peek-tab-transcript').classList.toggle('active', tab === 'transcript');
   document.getElementById('peek-tab-steering').classList.toggle('active', tab === 'steering');
   document.getElementById('peek-tab-messages').classList.toggle('active', tab === 'messages');
@@ -17768,12 +18171,20 @@ function setPeekTab(tab) {
     _chatUnmount();
     if (tab === 'terminal') refreshPeek(false);
   }
+  // A chat worker's Terminal tab: the body leaves the chat for the pane.
+  if (tab === 'cli') {
+    if (typeof _chat !== 'undefined' && _chat.name) _chatUnmount();
+    _peekCliEnter();
+  } else if (_cliWas && tab === 'terminal') {
+    _peekCliLeave();
+    refreshPeek(false);
+  }
   _peekComposerSwap();
   // The chips and Send/Queue follow the composer's target (worker or chat).
   { const c = document.getElementById('peek-chips'); if (c) renderChips(c, '', true); }
   _syncComposerPending();
   _peekAgentsPaint();
-  const bodyShown = tab === 'terminal' || !!chatTarget;
+  const bodyShown = tab === 'terminal' || tab === 'cli' || !!chatTarget;
   document.getElementById('peek-terminal-panel').style.display = bodyShown ? '' : 'none';
   document.getElementById('peek-split-wrap').style.display = bodyShown ? '' : 'none';
   const transcript = document.getElementById('peek-transcript-panel');
@@ -17796,6 +18207,14 @@ function setPeekTab(tab) {
   if (tasksP) {
     if (tab === 'tasks') { tasksP.classList.add('active'); _tasksLoad('peek', true); }
     else tasksP.classList.remove('active');
+  }
+  document.getElementById('peek-tab-outbound')?.classList.toggle('active', tab === 'outbound');
+  const obP = document.getElementById('peek-outbound-panel');
+  if (obP) {
+    // Paint what is held for this worker at once; another worker's copy is
+    // cleared by _obLoad before anything shows.
+    if (tab === 'outbound') { obP.classList.add('active'); if (_ob.peek.sess === peekSession) _obRender('peek'); _obLoad(false, 'peek'); }
+    else obP.classList.remove('active');
   }
   document.getElementById('peek-tab-artifacts')?.classList.toggle('active', tab === 'artifacts');
   const artP = document.getElementById('peek-artifacts-panel');
@@ -17983,7 +18402,7 @@ function _steeringRender() {
     const ago = timeAgo(m.queued_at);
     const sysTag = m.system ? `<span style="font-size:var(--fs-2xs);font-weight:600;padding:1px var(--space-1-5);border-radius:var(--radius-sm);background:color-mix(in srgb, color-mix(in srgb, var(--card) 27%, var(--term-text)) 15%, transparent);color:var(--dim);margin-right:var(--space-1-5);">SYSTEM${m.guard ? ' · ' + esc(m.guard) : ''}</span>` : '';
     const hasDelay = m.deliver_at > Date.now() / 1000 && !m.system;
-    const delayTag = hasDelay ? `<button type="button" class="steer-delay-tag" style="font-size:var(--fs-2xs);font-weight:600;padding:1px var(--space-1-5);border:0;border-radius:var(--radius-sm);background:color-mix(in srgb, color-mix(in srgb, var(--purple) 85%, var(--bg)) 15%, transparent);color:var(--accent);margin-right:var(--space-1-5);cursor:pointer;" onclick="_steeringSetDelay('${m.id}',0)" title="Delivered at the worker's first turn boundary after ${esc(new Date(m.deliver_at * 1000).toLocaleString())}. Click to remove the delay.">${esc(_steerDeliverLabel(m.deliver_at))} ✕</button>` : '';
+    const delayTag = hasDelay ? `<button type="button" class="steer-delay-tag" style="font-size:var(--fs-2xs);font-weight:600;padding:1px var(--space-1-5);border:0;border-radius:var(--radius-sm);background:color-mix(in srgb, color-mix(in srgb, var(--purple) 85%, var(--bg)) 15%, transparent);color:var(--accent);margin-right:var(--space-1-5);cursor:pointer;" onclick="_steeringSetDelay('${m.id}',0)" title="Delivered at the worker's first turn boundary after ${esc(new Date(m.deliver_at * 1000).toLocaleString())}. Click to remove the delay.">${esc(_steerDeliverLabel(m.deliver_at))} ${_icon('x')}</button>` : '';
     const ps = m.local ? _pendingMsgState(m) : null;
     const pendTag = ps ? `<span class="steer-pending-state" style="font-size:var(--fs-2xs);font-weight:600;padding:1px var(--space-1-5);border-radius:var(--radius-sm);background:color-mix(in srgb, var(--yellow) 16%, transparent);color:var(--yellow);margin-right:var(--space-1-5);">${esc(ps.label)}</span><span class="steer-pending-note" style="font-size:var(--fs-xs);color:var(--dim);">${esc(ps.note)}${m.error && m.decision ? ': ' + esc(m.error) : ''}</span>` : '';
     if (ps) _steerReportStuck(m, ps);
@@ -17994,12 +18413,12 @@ function _steeringRender() {
       ? `<button class="btn primary steer-pending-retry" ${dis} onclick="_outboxRetryNow('${escJs(m.id)}')">${esc(ps.retry)}</button>`
       : `<button class="btn primary" ${dis} onclick="_steeringSendNow('${m.id}')">Send now</button>`;
     const cancelBtn = m.local
-      ? `<button class="btn steer-pending-remove" ${dis} onclick="_outboxRemoveMessage('${escJs(m.id)}')" title="Remove from this device" aria-label="Remove from this device">✕</button>`
-      : `<button class="btn" ${dis} onclick="_steeringCancel('${m.id}')">✕</button>`;
+      ? `<button class="btn steer-pending-remove" ${dis} onclick="_outboxRemoveMessage('${escJs(m.id)}')" title="Remove from this device" aria-label="Remove from this device">${_icon('x')}</button>`
+      : `<button class="btn" ${dis} onclick="_steeringCancel('${m.id}')">${_icon('x')}</button>`;
     // Edit before it goes out (Ethan, 2026-10-25). System pushes are amux's own
     // prompts; a server row still settling has nothing to edit yet.
-    const editBtn = (!m.system && (m.local || !m.pending)) ? `<button class="btn steer-edit" style="font-size:var(--fs-xs);padding:var(--space-0-5) var(--space-2);" onclick="_steeringEdit('${escJs(m.id)}')" title="Edit message" aria-label="Edit message">✎</button>` : '';
-    const delayBtn = (!m.system && !m.pending && !hasDelay) ? `<button class="btn" style="font-size:var(--fs-xs);padding:var(--space-0-5) var(--space-2);" onclick="_steeringDelayPrompt('${m.id}')" title="Delay delivery" aria-label="Delay delivery">⏱</button>` : '';
+    const editBtn = (!m.system && (m.local || !m.pending)) ? `<button class="btn steer-edit" style="font-size:var(--fs-xs);padding:var(--space-0-5) var(--space-2);" onclick="_steeringEdit('${escJs(m.id)}')" title="Edit message" aria-label="Edit message">${_icon('pencil')}</button>` : '';
+    const delayBtn = (!m.system && !m.pending && !hasDelay) ? `<button class="btn" style="font-size:var(--fs-xs);padding:var(--space-0-5) var(--space-2);" onclick="_steeringDelayPrompt('${m.id}')" title="Delay delivery" aria-label="Delay delivery">${_icon('timer')}</button>` : '';
     return `<div class="steer-row" style="display:flex;align-items:flex-start;gap:var(--space-2-5);padding:var(--space-2-5) var(--space-3);background:${m.system ? 'color-mix(in srgb, var(--on-solid) 2%, transparent)' : 'var(--card)'};border:1px solid ${hasDelay ? 'color-mix(in srgb, color-mix(in srgb, var(--purple) 85%, var(--bg)) 25%, transparent)' : m.pending ? 'color-mix(in srgb, var(--yellow) 45%, transparent)' : 'var(--border)'};border-radius:var(--radius-lg);${m.system ? 'opacity:0.85;' : ''}">
       <div style="flex:1;min-width:0;">
         ${(sysTag || delayTag || pendTag) ? `<div style="margin-bottom:var(--space-1);">${sysTag}${delayTag}${pendTag}</div>` : ''}
@@ -18200,7 +18619,7 @@ async function _steeringEdit(msgId) {
   setTimeout(() => { const t = document.getElementById('steer-edit-input'); if (t && document.activeElement !== t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); } }, 30);
   if (!await shown) return;
   const text = (document.getElementById('steer-edit-input')?.value || '').replace(/\s+$/, '');
-  if (!text.trim()) { showToast('Empty. Use ✕ to remove the message instead'); return; }
+  if (!text.trim()) { showToast('Empty. Use Remove to delete the message instead'); return; }
   if (text === m.text) return;
   if (m.local) { await _outboxEditMessage(msgId, text); return; }
   try {
@@ -18957,7 +19376,7 @@ function _peekBoardPolicySync() {
   const h = '<span class="pbc-one" data-session="' + esc(peekSession) + '">'
     + '<span class="pbc-label">Board</span>' + _boardOneSwitchHTML(peekSession, s)
     + '<details class="row-note' + (why ? ' warn' : '') + '"><summary class="btn" aria-label="What the Board switch does" title="What the Board switch does">'
-    + (why ? '&#x26A0;' : '&#x24D8;') + '</summary><div class="row-note-body">'
+    + (why ? (_icon('triangle-alert', 'ic-warn')) : '&#x24D8;') + '</summary><div class="row-note-body">'
     + (why ? '<p class="pbc-note pbc-why"><b>' + esc(why) + '</b></p>' : '')
     + '<p class="pbc-help">' + esc(_BOARD_ONE_NOTE) + '</p></div></details></span>';
   // Rebuild only when something changed: the panel was replaced on every board
@@ -19024,7 +19443,7 @@ function _renderPeekIssuesBody() {
   const allScope = _peekIssuesAllSessions;
   // The per-session panel shows the lane's FULL record including archived, so
   // it is the second consumer that needs the lazy set (AMUX-2271).
-  if (!allScope) _ensureArchived();
+  if (!allScope) _ensureArchived({session: peekSession});
   const scoped = _bqHideDiscarded(_bqHideArchived(
     // Per-session panel shows the FULL record — every column, archived
     // included (Ethan: "all columns visible when I click each session").
@@ -19180,6 +19599,9 @@ async function _peekUpdateTabCounts() {
     // panel badge above.
     setCount('peek-tab-issues-count', _cardBoardActive(sess));
   }
+  // What this worker has waiting in Outbound: loads its feed, which also
+  // makes opening the tab instant (_obBadge('peek') sets the count).
+  _obLoad(true, 'peek');
   try {
     const r = await fetch(API + '/api/schedules');
     if (peekSession !== sess) return;
@@ -19623,7 +20045,7 @@ function _peekMemorySharedBanner(data) {
   const show = (html, warn, label) => {
     el.innerHTML = html; note.hidden = false; note.classList.toggle('warn', warn);
     const sum = note.querySelector('summary');
-    sum.innerHTML = warn ? '&#x26A0;' : '&#x24D8;'; sum.title = label; sum.setAttribute('aria-label', label);
+    sum.innerHTML = warn ? (_icon('triangle-alert', 'ic-warn')) : '&#x24D8;'; sum.title = label; sum.setAttribute('aria-label', label);
   };
   const me = (sessions || []).find(x => x.name === peekSession) || {};
   const others = (data && data.shared_with) || [];
@@ -19763,7 +20185,8 @@ const APP_VER = '__AMUX_ASSET_VER__';   // derived: the server stamps a content 
 // (found 2026-10-17 while fixing a git-check race).
 window._clientDebug = function (kind, fields) {
   try {
-    fetch(API + '/api/client-debug', { method: 'POST', headers: { 'Content-Type': 'application/json' }, _skipOutbox: true,
+    // keepalive: a beacon sent as the page is left (pagehide) still arrives.
+    fetch(API + '/api/client-debug', { method: 'POST', headers: { 'Content-Type': 'application/json' }, _skipOutbox: true, keepalive: true,
       body: JSON.stringify(Object.assign({ kind: kind, ver: APP_VER }, fields || {})) }).catch(() => {});
   } catch (e) {}
 };
@@ -19859,7 +20282,7 @@ _loadModelCatalog().then(() => { if (!_initialLoad) render(); }).catch(() => {})
       const more = _suppressed ? ' (+' + _suppressed + ' more)' : '';
       _suppressed = 0;
       if (typeof showToast === 'function') {
-        showToast('\u26a0 ' + kind + ': ' + text + (where ? ' @ ' + where : '') + more);
+        showToast(kind + ': ' + text + (where ? ' @ ' + where : '') + more);
       }
     } catch (e) {}
   }
@@ -20163,6 +20586,69 @@ function _workerRenderer(name) {
   return (s && s.renderer) || _workerTypeInfo(s && s.worker_type).renderer || 'terminal';
 }
 
+// ── A chat worker's Terminal tab (Ethan, 2026-12-07: "I noticed intent based
+// workers have no terminal tab, fix that.") ──
+// The mirror image of a coding worker's Chat tab. Opening it asks the server
+// to start the worker's CLI in a tmux pane on its OWN conversation
+// (POST /chat/terminal, idempotent), then the ordinary terminal pipeline
+// draws it: the same frames, keys, resize and composer, through
+// /peek?view=terminal. No second renderer. While it is open the server routes
+// every message to the pane (chat_worker.rs, TERMINAL TAB).
+const _peekCli = { name: null, state: '', msg: '', tryAt: 0 };
+// Does this worker's peek show a terminal right now (keys, key mode, Enter)?
+function _peekShowsTerminal(name) {
+  const r = _workerRenderer(name);
+  return r === 'terminal' || (r === 'chat' && name === peekSession && _peekTab === 'cli');
+}
+function _peekCliEnter() {
+  if (_peekCli.name !== peekSession) Object.assign(_peekCli, { name: peekSession, state: '', msg: '', tryAt: 0 });
+  // The body held the chat: draw the first frame from nothing.
+  lastPeekHTML = ''; _lastLiveHTML = ''; _lastPeekRaw = ''; _peekHistoryRaw = ''; _peekHistoryHTML = '';
+  _peekEtag = null; _peekLiveEtag = null; _peekModePainted = null;
+  const body = document.getElementById('peek-body');
+  if (body && !_peekCli.state) body.innerHTML = '<div class="peek-loading"><div class="peek-spin-lg"></div><span>Opening the terminal…</span></div>';
+  _peekCliOpen(false);
+}
+function _peekCliLeave() {
+  // Back to the chat: the body is the chat's again (it mounts on the next poll).
+  const body = document.getElementById('peek-body');
+  if (body) body.innerHTML = '';
+  lastPeekHTML = ''; _lastLiveHTML = ''; _lastPeekRaw = '';
+}
+async function _peekCliOpen(force) {
+  const name = peekSession;
+  if (!name || _peekTab !== 'cli') return;
+  if (!force && _peekCli.name === name && (_peekCli.state === 'open' || _peekCli.state === 'opening' || Date.now() < _peekCli.tryAt)) return;
+  Object.assign(_peekCli, { name, state: 'opening', msg: '' });
+  let d = {}, ok = false;
+  try {
+    const r = await fetch(API + '/api/sessions/' + encodeURIComponent(name) + '/chat/terminal',
+      { method: 'POST', headers: _authHeaders(), _skipOutbox: true });
+    d = await r.json().catch(() => ({}));
+    ok = r.ok && !!d.ok;
+  } catch (e) { d = { error: e.message || String(e) }; }
+  if (_peekCli.name !== name) return;
+  _peekCli.state = ok ? 'open' : 'refused';
+  _peekCli.msg = ok ? '' : (d.error || 'Could not open the terminal.');
+  // A refusal (a chat turn is running) is retried while the tab stays open.
+  _peekCli.tryAt = ok ? 0 : Date.now() + 3000;
+  console.info('[peek] verdict=chat_terminal_' + (ok ? 'opened' : 'refused') + ' worker=' + name
+    + (ok ? ' conversation=' + (d.conversation_id || '') : ' reason=' + (d.reason || d.error || '')));
+  if (peekSession === name && _peekTab === 'cli') refreshPeek(false);
+}
+// The server says the pane is not open: say why, and offer to open it.
+function _peekCliClosed(body, name, data) {
+  if (_peekCli.name !== name) Object.assign(_peekCli, { name, state: '', msg: '', tryAt: 0 });
+  if (_peekCli.state === 'refused' && Date.now() >= _peekCli.tryAt) _peekCliOpen(true);
+  const text = _peekCli.state === 'refused' ? _peekCli.msg
+    : _peekCli.state === 'open' ? 'The terminal exited. The chat has this conversation again.'
+    : _peekCli.state === 'opening' ? 'Opening the terminal…' : (data.message || 'The terminal is closed.');
+  lastPeekHTML = ''; _lastLiveHTML = ''; _lastPeekRaw = '';
+  if (!body) return;
+  body.innerHTML = '<div class="peek-cli-closed" role="status"><p>' + esc(text) + '</p>'
+    + (_peekCli.state === 'opening' ? '' : '<button class="btn primary" onclick="_peekCliOpen(true)">Open terminal</button>') + '</div>';
+}
+
 // Chat view state. One mounted view at a time, the one in the peek overlay.
 //
 // STREAMING (AMUX-5263). The server sends typed, seq-stamped events (see
@@ -20174,7 +20660,7 @@ function _workerRenderer(name) {
 // repaints at most once per animation frame, and only its unsettled tail is
 // re-parsed (settled markdown blocks are frozen DOM). The finished message is
 // rendered from its full text, so it is what a full re-render produces.
-const _chat = { name: null, es: null, messages: [], streaming: null, loadedAt: 0, busy: false, queued: 0, gen: 0,
+const _chat = { name: null, es: null, messages: [], streaming: null, loadedAt: 0, busy: false, queued: 0, queue: [], gen: 0,
   cursor: '', stick: true, unseen: false, raf: 0, onScroll: null, live: null, offlineNote: '',
   holdUntil: 0, holdCap: 0, held: 0, onRelease: null, downSince: 0, retryTimer: 0, graceTimer: 0, attempts: 0 };
 
@@ -20272,7 +20758,8 @@ async function _chatLoad(name) {
   _chat.offlineNote = '';
   _chat.messages = d.messages || [];
   _chatCacheSave(name, _chat.messages);
-  _chat.busy = !!d.busy; _chat.queued = d.queued || 0;
+  _chat.busy = !!d.busy; _chat.queued = d.queued || 0; _chat.terminalOpen = !!d.terminal_open;
+  _chat.queue = Array.isArray(d.queue) ? d.queue : [];
   _chat.streaming = d.streaming && d.streaming.turn_id ? _chatNewTurn(d.streaming) : null;
   _chat.loadedAt = Date.now();
   // The snapshot matches this cursor exactly; the stream resumes from it.
@@ -20404,6 +20891,27 @@ function _chatStartWatchdog(name) {
   }, 5000);
 }
 
+// The messages waiting behind the running reply, as the server holds them
+// (chat_worker.rs queue_view). A queued send used to show only as "1 message
+// queued": its words left the composer and came back only when its turn
+// began. Every event that changes the queue carries the whole list; a server
+// without it leaves the list empty once nothing waits.
+function _chatQueueApply(m) {
+  if (Array.isArray(m.queue)) _chat.queue = m.queue;
+  else if (!(m.waiting > 0)) _chat.queue = [];
+}
+function _chatQueuedHtml() {
+  const recorded = new Set(_chat.messages.filter(x => x.role === 'user' && x.msg_id).map(x => x.msg_id));
+  let html = '';
+  for (const q of _chat.queue || []) {
+    if (!q || (q.msg_id && recorded.has(q.msg_id))) continue;
+    const from = q.origin && q.origin !== 'owner' ? esc(q.origin) + ' &middot; ' : '';
+    html += _chatBubble('user', esc(q.text || '').replace(/\n/g, '<br>'),
+      from + 'queued &middot; answered after the current reply', 'chat-queued-msg',
+      q.msg_id ? ' data-queued-msg-id="' + esc(q.msg_id) + '"' : '');
+  }
+  return html;
+}
 function _chatOnEvent(name, m) {
   if (m.type === 'hello') {
     // A different epoch means a new server process: our cursor is void.
@@ -20423,6 +20931,7 @@ function _chatOnEvent(name, m) {
     _chat.streaming = _chatNewTurn({ turn_id: m.turn_id });
     _chat.busy = true;
     _chat.queued = m.waiting || 0;
+    _chatQueueApply(m);
     _chatRender();
     return;
   }
@@ -20434,8 +20943,9 @@ function _chatOnEvent(name, m) {
     _chatRender();
     return;
   }
-  if (m.type === 'queued') { _chat.queued = m.waiting || 0; _chatRender(); return; }
-  if (m.type === 'stopped') { _chat.streaming = null; _chat.busy = false; _chat.queued = 0; _chatRender(); return; }
+  if (m.type === 'queued') { _chat.queued = m.waiting || 0; _chatQueueApply(m); _chatRender(); return; }
+  if (m.type === 'terminal') { _chat.terminalOpen = !!m.open; _chatRender(); return; }
+  if (m.type === 'stopped') { _chat.streaming = null; _chat.busy = false; _chat.queued = 0; _chat.queue = []; _chatRender(); return; }
   if (m.type === 'retry') { if (_chat.streaming) _chat.streaming = _chatNewTurn({ turn_id: m.turn_id }); _chatRender(); return; }
   if (!_chat.streaming || (m.turn_id && _chat.streaming.turn_id !== m.turn_id)) _chat.streaming = _chatNewTurn({ turn_id: m.turn_id });
   _chatApply(_chat.streaming, m);
@@ -20524,7 +21034,7 @@ function _chatReconnect() {
 // linkifier, click handler and cwd (the chat runs in its worker's peek
 // overlay), so a path behaves the same in both tabs.
 function _chatLinkify(html) {
-  return _linkifyPaths(html);
+  return _linkifyWorkerNames(_linkifyPaths(html));
 }
 
 // Markdown file links need the worker's cwd just like plain output paths.
@@ -20775,6 +21285,10 @@ function _chatRender(errorText) {
       + (offline ? 'Offline. The chat reconnects when the connection is back.' : 'Connection lost. Reconnecting…')
       + ' <button type="button" class="chat-retry-now" onclick="_chatReconnect()">Retry now</button></div>';
   } else if (_chat.offlineNote) html += '<div class="chat-offline-note" role="status">' + esc(_chat.offlineNote) + '</div>';
+  // NO TWO WRITERS (chat_worker.rs TERMINAL TAB): while the Terminal tab is
+  // open it is the worker, and what you send goes to its pane.
+  if (_chat.terminalOpen) html += '<div class="chat-offline-note" role="status">The Terminal tab has this conversation open. '
+    + 'Messages go to the terminal until it exits; then the chat picks it up again.</div>';
   if (errorText && !_chat.downSince) html += '<div class="chat-empty">' + esc(errorText)
     + ' <button class="btn" style="margin-top:var(--space-2);font-size:var(--fs-base);" onclick="_chatReconnect()">Retry now</button></div>';
   // A pending send the server has already recorded is the SAME message: drop
@@ -20782,8 +21296,10 @@ function _chatRender(errorText) {
   // while its response is in flight or awaiting a receipt, and the Chat tab
   // showed both (Ethan, 2026-10-01: "chat creates a duplicate message").
   const recordedIds = new Set(_chat.messages.filter(x => x.role === 'user' && x.msg_id).map(x => x.msg_id));
+  // A queued message is on the server too: shown once, as queued.
+  for (const q of _chat.queue || []) if (q && q.msg_id) recordedIds.add(q.msg_id);
   const pendingSends = _pendingSendsFor(_chat.name).filter(p => !p.msg_id || !recordedIds.has(p.msg_id));
-  if (!_chat.messages.length && !_chat.streaming && !errorText && !pendingSends.length && !_chat.downSince) {
+  if (!_chat.messages.length && !_chat.streaming && !errorText && !pendingSends.length && !(_chat.queue || []).length && !_chat.downSince) {
     html += '<div class="chat-empty">' + (chatOf
       ? 'Ask anything about ' + esc(chatOf) + '\u2019s work below.'
       : s.running
@@ -20796,7 +21312,7 @@ function _chatRender(errorText) {
   for (const p of pendingSends) html += _chatPendingBubble(p);
   body.innerHTML = '<div class="chat-log">' + html + '<div class="chat-live-slot"></div>'
     + '<div class="chat-queued-slot">' + (_chat.queued > 0 ? '<div class="chat-queued">' + _chat.queued + ' message'
-      + (_chat.queued > 1 ? 's' : '') + ' queued</div>' : '') + '</div></div>'
+      + (_chat.queued > 1 ? 's' : '') + ' queued</div>' : '') + _chatQueuedHtml() + '</div></div>'
     + '<button type="button" class="chat-jump" hidden onclick="_chatJumpToLatest()">Latest &#x2193;</button>';
   _chat.live = null;
   if (_chat.streaming) _chatPaintLive();
@@ -21175,7 +21691,7 @@ function openPeek(name, opts) {
   // Reset tab badges; will be repopulated by _peekUpdateTabCounts
   _dictCount = 0;   // stale count from the previous session must not linger
   ['peek-tab-steering-count','peek-tab-issues-count','peek-tab-schedules-count',
-   'peek-tab-dictation-count'].forEach(id => {
+   'peek-tab-dictation-count','peek-tab-outbound-count'].forEach(id => {
     const el = document.getElementById(id);
     if (el) { el.textContent = ''; el.classList.remove('has-count', 'has-pending', 'sched-on', 'sched-off'); }
   });
@@ -21608,7 +22124,7 @@ function _peekSplitRenderPanes() {
       pane.innerHTML = '<div class="psp-pane-bar"><select class="input psp-pane-view" aria-label="Pane view"></select>'
         + '<span class="psp-pane-spacer"></span>'
         + '<button type="button" class="btn psp-pane-add" title="Add a pane" aria-label="Add a pane">+</button>'
-        + '<button type="button" class="btn psp-pane-close" title="Close this pane" aria-label="Close this pane">&#x2715;</button></div>'
+        + ('<button type="button" class="btn psp-pane-close" title="Close this pane" aria-label="Close this pane">' + _icon('x') + '</button></div>')
         + '<iframe class="psp-frame" title="Split pane" allow="clipboard-write; clipboard-read"></iframe>';
       host.appendChild(pane);
     }
@@ -21896,7 +22412,7 @@ function _peekComputerHeadRender() {
   if (!d) { host.innerHTML = '<p class="ui-help">Reading computer use…</p>'; return; }
   if (d.error && !('up' in d)) { host.innerHTML = '<p class="ui-error" role="alert">Computer use status: ' + esc(d.error) + '</p>'; return; }
   const perms = d.permissions || {};
-  const perm = (on, name) => '<span class="pcu-perm" data-on="' + (on ? '1' : '0') + '">' + (on ? '✓ ' : '✗ ') + esc(name) + '</span>';
+  const perm = (on, name) => '<span class="pcu-perm" data-on="' + (on ? '1' : '0') + '">' + (on ? (_icon('check') + ' ') : (_icon('x') + ' ')) + esc(name) + '</span>';
   const inApp = typeof _macSettingsBridge === 'function' && _macSettingsBridge();
   const state = d.up
     ? '<span class="pcu-state" data-up="1">On</span>' + perm(perms.accessibility, 'Accessibility') + perm(perms.screen_recording, 'Screen Recording')
@@ -22003,7 +22519,11 @@ async function _peekComputerLoad() {
   }
   // The newest screenshot is what the worker sees now: large, above the steps.
   const latest = rows.find(x => x.screenshot);
+  // Which desktop the worker used (owner, 12-11): your screen in the
+  // background, or in front when the worker is allowed the foreground.
+  const desk = latest && latest.desktop ? (/foreground/.test(latest.desktop) ? 'your screen, in front' : 'your screen, background') : '';
   list.innerHTML = (latest ? '<li class="pcu-now"><span class="pcu-now-label">Latest view · ' + esc(latest.apps || '') + ' · '
+      + (desk ? '<span class="pcu-desk" title="' + esc(latest.desktop) + '">' + esc(desk) + '</span> · ' : '')
       + esc(timeAgo(latest.ts / 1000)) + '</span><button type="button" class="pcu-shot pcu-shot-big" data-path="' + esc(latest.screenshot) + '" title="Open this screenshot"><img alt="What the worker saw last" src="'
       + esc(_authUrl(API + '/api/file/raw?path=' + encodeURIComponent(latest.screenshot))) + '"></button></li>' : '')
     + rows.map(x => {
@@ -22048,6 +22568,25 @@ function _peekViewGet(name) {
   const v = name ? _peekViewsLoad()[name] : null;
   return (v && typeof v === 'object') ? v : null;
 }
+// EACH AMUX TAB KEEPS ITS OWN VIEW OF ITS WORKER (owner, 2026-12-07: a tab
+// left on a worker's terminal came back after a server restart on "the File
+// Explorer"). The record above is per worker and shared by every amux tab, so
+// a tab rebuilt on #peek=<worker> (the terminal: the address names no other
+// tab) took the Files tab another amux tab last showed for that worker. The
+// tab's own record, keyed by its id like its address (_CHROME_TAB_VIEW_KEY),
+// wins; the worker's record is for a tab that never showed that worker.
+const _PEEK_VIEW_TAB_KEY = 'amux_peek_view_tab:';
+function _peekViewTabId() {
+  try { return typeof _chromeMyTabId === 'function' ? _chromeMyTabId() : null; } catch (e) { return null; }   // before the bar is set up
+}
+function _peekViewTabGet(name) {
+  const id = _peekViewTabId();
+  if (id === null || !name) return null;
+  try {
+    const v = JSON.parse(localStorage.getItem(_PEEK_VIEW_TAB_KEY + id) || 'null');
+    return (v && typeof v === 'object' && v.worker === name) ? v : null;
+  } catch (e) { return null; }
+}
 function _peekViewRemember() {
   if (window._peekEmbed || _peekViewApplying || !peekSession) return;
   const all = _peekViewsLoad();
@@ -22070,6 +22609,11 @@ function _peekViewRemember() {
     if (ratio) entry.ratio = ratio;
   }
   all[peekSession] = entry;
+  const tabId = _peekViewTabId();
+  if (tabId !== null) {
+    try { localStorage.setItem(_PEEK_VIEW_TAB_KEY + tabId, JSON.stringify(Object.assign({ worker: peekSession }, entry))); }
+    catch (e) { console.warn('[peek] this tab\'s view of its worker not saved; a rebuild takes the worker\'s last view', e); }
+  }
   const names = Object.keys(all);
   if (names.length > _PEEK_VIEW_CAP) {
     names.sort((a, b) => ((all[b] && all[b].ts) || 0) - ((all[a] && all[a].ts) || 0));
@@ -22080,7 +22624,9 @@ function _peekViewRemember() {
 // Called at the end of openPeek, which has already reset to the default view.
 function _peekViewApply(name) {
   if (window._peekEmbed || name !== peekSession) return;
-  const v = _peekViewGet(name);
+  const own = _peekViewTabGet(name);
+  const v = own || _peekViewGet(name);
+  try { amuxTrack('peek_view_restored', { verdict: own ? 'tab_own_view' : (v ? 'worker_last_view' : 'default_view'), tab: (v && v.tab) || 'terminal', measured: true, n_considered: 1 }); } catch (e) { console.warn('[peek] peek_view_restored not tracked', e); }
   _peekViewApplying = true;
   try {
     // The header stage this worker was left at, else the last one chosen.
@@ -22107,6 +22653,9 @@ function _peekViewApply(name) {
   } finally {
     _peekViewApplying = false;
   }
+  // What this tab now shows of the worker is its own from here: a tab that
+  // only opened the worker had no record, and took another tab's on a rebuild.
+  _peekViewRemember();
 }
 
 // --- Split pane drag resize ---
@@ -22380,7 +22929,7 @@ async function _psfViewFile(filePath) {
     } else {
       content.className = 'file-overlay-body file-image';
       const sizeMB = data.size ? (typeof _fmtBytes === 'function' ? _fmtBytes(data.size) : Math.round(data.size / 1024) + ' KB') : '';
-      content.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;gap:var(--space-3);padding:var(--space-8);"><div style="font-size:var(--fs-7xl);">📦</div><div style="font-size:var(--fs-2xl);color:var(--dim);">' + esc(fname) + (sizeMB ? ' · ' + sizeMB : '') + '</div></div>';
+      content.innerHTML = ('<div style="display:flex;flex-direction:column;align-items:center;gap:var(--space-3);padding:var(--space-8);"><div style="font-size:var(--fs-7xl);">' + _icon('package') + '</div><div style="font-size:var(--fs-2xl);color:var(--dim);">') + esc(fname) + (sizeMB ? ' · ' + sizeMB : '') + '</div></div>';
     }
     body.appendChild(content);
   } catch(e) {
@@ -22873,6 +23422,37 @@ function _detectTextLinks(plain) {
     }
     add(m.index, end, 'url', val);
   }
+  // A WRAPPED PATH IS ONE LINK (owner, 2026-12-10: "Sometimes split by pane is
+  // not visible here"). Claude Code wraps a long path at the pane width and
+  // indents the rest: ".../customers/tubescience/stratrat/" then
+  // "  BACKEND-GAP-2026-12-10.md". The head linked alone as a FOLDER, so the
+  // link opened the folder and its menu had no "Open in split pane". A path that
+  // runs to the end of a line takes the next line's first token when that token
+  // is path text (no spaces) and the join names a file or a longer path. A head
+  // ending in "/" is a wrap at any line length; one that stops mid-name only on
+  // a long line. An empty line or a prose word ends it as before. Runs first, so
+  // the head's own folder or file match below cannot claim the range.
+  const wrapHead = /(^|[\s(\x60'"=:\[@])((?:\/|~\/)[\w.\/@+-]*[\w\/@+-])(?=\n)/g;
+  while ((m = wrapHead.exec(plain))) {
+    const st = m.index + m[1].length;
+    let val = m[2], end = st + val.length, open = true, joined = 0;
+    while (open && plain[end] === '\n') {
+      const lineLen = end - (plain.lastIndexOf('\n', end - 1) + 1);
+      if (!val.endsWith('/') && lineLen < 40) break;   // a short line is not a wrap
+      const tail = /^[ \t]*([\w.@+-][\w.\/@+-]*)(?=[\s,;:!?)\]'"\x60]|$)/.exec(plain.slice(end + 1));
+      if (!tail) break;
+      const t2 = trim(tail[1]);
+      // Path text: more path ("a/b") or a file name with an extension.
+      if (!t2 || !(t2.includes('/') || new RegExp(fileEnd + '$').test(t2))) break;
+      val += t2;
+      end += 1 + tail[0].length - tail[1].length + t2.length;
+      open = t2 === tail[1];
+      joined++;
+    }
+    if (!joined || !notCall(end)) continue;
+    const last = val.slice(val.lastIndexOf('/', val.length - 2) + 1);
+    add(st, end, new RegExp(fileEnd + '$').test(last) || !_isOutputFolderPath(val) ? 'file' : 'dir', val);
+  }
   // `@` before a path is Claude Code's file-mention marker, not part of the path.
   const abs = new RegExp(String.raw`(^|[\s(\x60'"=:\[@])((?:\/|\.\.?\/|~\/)[\w.\/@+-]*\w` + fileEnd + String.raw`(?::\d+(?::\d+)?)?)(?![\w\/])`, 'g');
   while ((m = abs.exec(plain))) { const st = m.index + m[1].length, en = st + m[2].length; if (notCall(en)) add(st, en, 'file', m[2]); }
@@ -23292,10 +23872,46 @@ async function _fileCtxRun(act) {
     window.open(location.origin + location.pathname + (c.output ? _linkViewerQuery() : '') + '#path=' + _encodeHashPath(c.full), '_blank');
     return;
   }
+  if (act === 'split') return _fileCtxSplit(c);
   if (c.ready) await c.ready;
   if (act === 'open') return c.output ? _openPathFromOutput(c.raw) : openFilePreview(c.full);
-  if (act === 'split') return _peekSplitOpenFile(c.full);
   if (act === 'copy') return _copyFilePath(c.full);
+}
+// SPLIT OPENS AT ONCE, AND ONCE (owner, 2026-12-10: "Split isnt even
+// working"). The menu awaited the server's resolve of the path before asking
+// for the pane; two clicks at 14:58:16Z and :19Z both opened at :31Z, so it
+// looked dead, was clicked again, and opened two panes. An absolute path needs
+// no lookup and opens now. A relative one shows a toast and waits at most
+// _FILE_SPLIT_WAIT_MS for the server, then opens the local join against the
+// worker's cwd. A second split of the same path inside _FILE_SPLIT_DEDUPE_MS
+// is the impatient re-click and is dropped. Every split beacons its wait
+// (kind split, split_path_resolved / split_path_resolve_slow with resolve_ms).
+const _FILE_SPLIT_WAIT_MS = 1500, _FILE_SPLIT_DEDUPE_MS = 4000;
+let _fileCtxLastSplit = { raw: '', at: -Infinity };
+async function _fileCtxSplit(c) {
+  const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const t0 = now();
+  if (c.raw === _fileCtxLastSplit.raw && t0 - _fileCtxLastSplit.at < _FILE_SPLIT_DEDUPE_MS) {
+    _splitBeacon('split_path_duplicate_ignored', { since_ms: Math.round(t0 - _fileCtxLastSplit.at) });
+    return;
+  }
+  _fileCtxLastSplit = { raw: c.raw, at: t0 };
+  const absolute = !c.output || /^(?:\/|~\/)/.test(c.raw);
+  let full = absolute ? c.full : _resolveOutputPath(c.raw), timedOut = false;
+  if (!absolute && c.ready) {
+    showToast('Opening in a split pane...');
+    let timer = null;
+    timedOut = await Promise.race([
+      c.ready.then(() => false),
+      new Promise(r => { timer = setTimeout(() => r(true), _FILE_SPLIT_WAIT_MS); }),
+    ]);
+    clearTimeout(timer);
+    if (!timedOut) full = c.full;
+  }
+  const ms = Math.round(now() - t0);
+  _splitBeacon(ms > 2000 ? 'split_path_resolve_slow' : 'split_path_resolved', { resolve_ms: ms, absolute, timed_out: timedOut });
+  if (ms > 2000) console.warn('[amux] split_path_resolve_slow', { path: c.raw, resolve_ms: ms, timed_out: timedOut });
+  return _peekSplitOpenFile(full);
 }
 document.addEventListener('contextmenu', (e) => {
   const link = e.target.closest && e.target.closest('.file-link[data-path], .md-link[data-path], .md-file-link[data-file]:not([data-dir]), .fe-row[data-type="file"][data-path]');
@@ -23492,6 +24108,7 @@ let _peekModePainted = null;
 const PEEK_STEPS = {
   'ansi-to-html': { what: 'Escape the text as HTML; terminal colours become styled spans; URLs and terminal hyperlinks become links', fn: s => ansiToHtml(s) },
   'link-paths': { what: 'File and folder paths become links that open in the viewer, resolved against the worker folder', fn: s => _linkifyPaths(s) },
+  'link-workers': { what: 'Worker names become links that open that worker (@name always; a bare name when it has a -, _ or digit)', fn: s => _linkifyWorkerNames(s) },
   'tag-prompts': { what: 'Wrap each prompt as a navigable message labelled with who sent it (Human, Harness, a peer), for the filters and up/down keys. Prompt marker per provider: Claude ❯, Codex ›, Gemini >; the Codex composer (workspace/sandbox/model line) is recognised here', fn: s => highlightPrompts(s) },
   'tag-prompts-thin': { what: 'Thin mode: label each prompt with its sender, leaving the text exactly as the terminal drew it', fn: s => highlightPrompts(s, { thin: true }) },
   'collapse-tool-calls': { what: 'Claude Code: each tool call (⏺ Bash(…), ⏺ Read(…)) becomes a collapsed accordion; replies stay open', fn: s => _wrapToolCalls(s) },
@@ -23508,13 +24125,13 @@ const PEEK_STEPS = {
 // before this list existed). `composer` names how the live screen's input box
 // is found: 'claude' (❯ between rules, then the footer) or 'none' (the
 // provider's composer is recognised inside tag-prompts, or it has none).
-const _PEEK_FULL = ['ansi-to-html', 'link-paths', 'tag-prompts', 'collapse-tool-calls', 'fit-rules', 'scroll-box-blocks', 'hang-indent'];
+const _PEEK_FULL = ['ansi-to-html', 'link-paths', 'link-workers', 'tag-prompts', 'collapse-tool-calls', 'fit-rules', 'scroll-box-blocks', 'hang-indent'];
 const _PEEK_FULL_NO_CALLS = _PEEK_FULL.filter(id => id !== 'collapse-tool-calls');
 // Thin keeps tables in their own sideways scroller too (Ethan, 2026-10-11,
 // gtm-engine's 173-column "Inbound audit" table): the peek wraps any line wider
 // than the view, and a wrapped table breaks every border and cell mid-row.
 // Last, after prompt tagging, the same order as the full pipeline.
-const _PEEK_COMMON = { thin: ['ansi-to-html', 'link-paths', 'fit-rules', 'tag-prompts-thin', 'scroll-box-blocks'], 'thin-composer': ['ansi-to-html', 'link-paths', 'fit-rules'], footer: ['ansi-to-html'] };
+const _PEEK_COMMON = { thin: ['ansi-to-html', 'link-paths', 'link-workers', 'fit-rules', 'tag-prompts-thin', 'scroll-box-blocks'], 'thin-composer': ['ansi-to-html', 'link-paths', 'fit-rules'], footer: ['ansi-to-html'] };
 const PEEK_PIPELINES = {
   claude: Object.assign({ full: _PEEK_FULL, composer: 'claude' }, _PEEK_COMMON),
   codex: Object.assign({ full: _PEEK_FULL_NO_CALLS, composer: 'none' }, _PEEK_COMMON),
@@ -23606,7 +24223,7 @@ async function _peekShowRenderSteps() {
   }
   const t = _peekTrace;
   const row = (on, name, what, note) =>
-    '<tr style="' + (on ? '' : 'opacity:0.45;') + '"><td style="padding:var(--space-0-5) var(--space-2) var(--space-0-5) 0;white-space:nowrap;">' + (on ? '&#x2713;' : '&middot;')
+    '<tr style="' + (on ? '' : 'opacity:0.45;') + '"><td style="padding:var(--space-0-5) var(--space-2) var(--space-0-5) 0;white-space:nowrap;">' + (on ? (_icon('check')) : '&middot;')
     + ' <code>' + esc(name) + '</code></td><td style="padding:var(--space-0-5) 0;">' + esc(what) + (note ? '<div style="color:var(--dim);font-size:var(--fs-sm);">' + esc(note) + '</div>' : '') + '</td></tr>';
   const table = rows => '<table style="width:100%;border-collapse:collapse;font-size:var(--fs-md);margin:var(--space-1) 0 var(--space-2-5);">' + rows.join('') + '</table>';
   const h = text => '<div style="font-weight:700;margin-top:var(--space-2);">' + esc(text) + '</div>';
@@ -23947,7 +24564,13 @@ function _peekPromptNormalized(text) {
   // the "[amux-origin:" marker, was what the text started with).
   return String(text || '').replace(glyph, '')
     .replace(/^\s*<pasted_content\b[^>]*>\s*/i, '').replace(/\s*<\/pasted_content\b[^>]*>\s*$/i, '')
-    .replace(/^\[\d{1,2}:\d{2}(?:\s*[AP]M)?\]\s*/i, '').replace(/\s+/g, ' ').trim();
+    .replace(/^\[\d{1,2}:\d{2}(?:\s*[AP]M)?\]\s*/i, '').replace(/\s+/g, ' ').trim()
+    // CLAUDE CODE FOLDS A LONG PROMPT when it redraws at another width (Ethan,
+    // 2026-12-12 1:00 PM: a queued message read Human in peek and Unclassified
+    // after `amux attach`, drawn as its first lines and "… +5 lines"). The
+    // marker is not the sender's text; without it the drawn part is a prefix
+    // of the recorded message and matches it.
+    .replace(/\s*…\s*\+\d+\s+lines?(?:\s*\([^)]*\))?$/i, '');
 }
 // CLASSIFICATION MUST NOT WAIT ON THE MESSAGES TAB'S FULL PAGE.
 // _peekMessagesLoad fetches 200 rows so the tab can render, and under fleet
@@ -24624,7 +25247,7 @@ function _peekRenderPlan(d) {
     _av.textContent = '';
     _av.classList.remove('pp-active-done');
   }
-  const ICO = { pending: '○', in_progress: '◆', completed: '✓' };
+  const ICO = { pending: '○', in_progress: '◆', completed: (_icon('check')) };
   document.getElementById('peek-plan-list').innerHTML = tasks.map(t => {
     const st = t.status || 'pending';
     const blk = (t.blockedBy && t.blockedBy.length && st !== 'completed')
@@ -25017,7 +25640,9 @@ async function _refreshPeekFrame(liveOnly, request) {
   const _chatTarget = _peekChatTarget();
   if (_chatTarget) return _chatRefresh(_chatTarget);
   // The primary panel is the worker type's renderer; only 'terminal' reads frames.
-  if (name && _workerRenderer(name) === 'chat') return _chatRefresh(name);
+  // ...except on its Terminal tab, which reads its pane like any terminal.
+  const _cliView = !!name && _peekTab === 'cli' && _workerRenderer(name) === 'chat';
+  if (name && _workerRenderer(name) === 'chat' && !_cliView) return _chatRefresh(name);
   const identity = _peekIdentity(name);
   if (!name) return;
   if (peekSelecting) return;
@@ -25039,7 +25664,7 @@ async function _refreshPeekFrame(liveOnly, request) {
     const provider = sessionProvider(sessions.find(s => s.name === name) || {});
     const lines = liveOnly && (provider === 'codex' || provider === 'ollama') ? 0 : 300;
     const _et = liveOnly ? _peekLiveEtag : _peekEtag;
-    const response = fetch(API + '/api/sessions/' + encodeURIComponent(name) + '/peek?lines=' + lines + (liveOnly ? '&live=1&notrim=1' : '&cols=' + _peekVisibleCols()),
+    const response = fetch(API + '/api/sessions/' + encodeURIComponent(name) + '/peek?lines=' + lines + (liveOnly ? '&live=1&notrim=1' : '&cols=' + _peekVisibleCols()) + (_cliView ? '&view=terminal' : ''),
       { ...(_et ? { headers: { 'If-None-Match': _et } } : {}), signal: _peekAc.signal });
     _peekAgentsLoad();
     if (performance.now() - _peekPlanLast > 8000) { _peekPlanLast = performance.now(); _peekLoadPlan(); }
@@ -25078,6 +25703,7 @@ async function _refreshPeekFrame(liveOnly, request) {
       _peekIdentityDiscard('live-peek', identity, data.name || '');
       return;
     }
+    if (_cliView && data.terminal_open === false) { hidePeekLoading(); _peekCliClosed(body, name, data); return; }
     // Selection can begin while the body downloads. Do not acknowledge its
     // ETag or raw frame until it can be painted/buffered: the next request must
     // retrieve it again instead of accepting 304 for content we never showed.
@@ -25966,10 +26592,10 @@ const _PEEK_TAB_ITEMS = {
   chat: '.chat-msg', schedules: '.sx-row, .sx-fleet-run', messages: '.pm-row', logs: '.wlog-row',
   commits: '.commits-item', shell: '.peek-shell-card', issues: '.peek-issue-item', dictation: '.dict-row', intent: '.home-row',
   scope: '.worker-config-row', cost: '.cost-row, .cost-day', tasks: '.board-card, .peek-issue-item',
-  artifacts: '.art-card',
+  artifacts: '.art-card', outbound: '.ob-row',
 };
 const _PEEK_TAB_LABELS = { chat: 'chat', schedules: 'schedules and runs', messages: 'messages', logs: 'logs',
-  commits: 'commits', shell: 'shell runs', issues: 'board', dictation: 'dictation', scope: 'settings', tasks: 'tasks', intent: 'conversations', computer: 'computer use', artifacts: 'artifacts' };
+  commits: 'commits', shell: 'shell runs', issues: 'board', dictation: 'dictation', scope: 'settings', tasks: 'tasks', intent: 'conversations', computer: 'computer use', artifacts: 'artifacts', outbound: 'outbound' };
 let _peekTabIdx = -1, _peekTabObs = null, _peekTabObsRoot = null, _peekTabApplying = false, _peekTabTimer = 0;
 function _peekTabName() { return document.getElementById('peek-overlay')?.dataset.peekTab || 'terminal'; }
 function _peekTabRoot(tab = _peekTabName()) {
@@ -26255,7 +26881,7 @@ function _expandPeekInput() {
   const ta = document.getElementById('peek-input-fs-ta');
   if (!inp || !fs || !ta) return;
   ta.value = inp.value;
-  _atAttach(ta);
+  _atAttach(ta, { filesWorker: () => _peekComposerTarget() || '' });
   fs.classList.add('open');
   setTimeout(() => { ta.focus(); try { ta.selectionStart = ta.selectionEnd = ta.value.length; } catch (e) {} }, 50);
 }
@@ -26295,7 +26921,7 @@ function _openSavedMessages() {
   if (st) st.classList.add('active');
   if (al) al.classList.remove('active');
   const title = document.getElementById('sm-title');
-  if (title) title.innerHTML = '&#128190; Saved messages' + (peekSession ? ' &middot; <span style="color:var(--dim);font-weight:400;">' + peekSession.replace(/&/g,'&amp;').replace(/</g,'&lt;') + '</span>' : '');
+  if (title) title.innerHTML = ('' + _icon('save') + ' Saved messages') + (peekSession ? ' &middot; <span style="color:var(--dim);font-weight:400;">' + peekSession.replace(/&/g,'&amp;').replace(/</g,'&lt;') + '</span>' : '');
   const nt = document.getElementById('sm-new');
   const curInp = document.getElementById('peek-cmd-input');
   if (nt) nt.value = (curInp && curInp.value.trim()) ? curInp.value : '';   // "save this draft" flow
@@ -26335,7 +26961,7 @@ async function _smRefresh() {
     return '<div class="sm-item" data-id="'+it.id+'" style="display:flex;gap:var(--space-2);align-items:flex-start;padding:var(--space-2-5) var(--space-3);border-radius:var(--radius-lg);cursor:pointer;border:1px solid var(--border);background:var(--card);">'
       + '<span style="flex:1;min-width:0;font-size:var(--fs-xl);color:var(--text);white-space:pre-wrap;word-break:break-word;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;">'+esc(preview)+'</span>'
       + badge
-      + '<button class="btn" data-act="del" title="Delete" style="flex-shrink:0;font-size:var(--fs-xs);padding:var(--space-0-5) var(--space-2);color:var(--red);">&#x2715;</button>'
+      + ('<button class="btn" data-act="del" title="Delete" style="flex-shrink:0;font-size:var(--fs-xs);padding:var(--space-0-5) var(--space-2);color:var(--red);">' + _icon('x') + '</button>')
       + '</div>';
   }).join('');
   listEl.querySelectorAll('.sm-item').forEach(el => {
@@ -26370,12 +26996,12 @@ let peekFiles = []; // [{name, path, url, isImage, previewUrl}]
 
 function _fileIcon(name) {
   const ext = name.split('.').pop().toLowerCase();
-  if (['png','jpg','jpeg','gif','webp','bmp'].includes(ext)) return '🖼';
-  if (ext === 'pdf') return '📄';
-  if (['epub','fb2','cbz','cbr','mobi','azw','azw3','azw4','kfx','djvu','lit','pdb'].includes(ext)) return '📚';
-  if (['txt','md','log'].includes(ext)) return '📝';
-  if (['csv','json'].includes(ext)) return '📊';
-  return '📎';
+  if (['png','jpg','jpeg','gif','webp','bmp'].includes(ext)) return (_icon('image'));
+  if (ext === 'pdf') return (_icon('file-text'));
+  if (['epub','fb2','cbz','cbr','mobi','azw','azw3','azw4','kfx','djvu','lit','pdb'].includes(ext)) return (_icon('library'));
+  if (['txt','md','log'].includes(ext)) return (_icon('notebook-pen'));
+  if (['csv','json'].includes(ext)) return (_icon('chart-column'));
+  return (_icon('paperclip'));
 }
 
 // AN ATTACHMENT PREVIEWS BEFORE IT IS SENT (Ethan, 2026-10-29: "when i
@@ -26460,7 +27086,7 @@ function renderPeekFiles() {
       status = `<span style="color:var(--green)">all uploaded</span>`;
     }
     bar.innerHTML = `<div class="peek-attach-summary" onclick="_peekFilesExpanded=!_peekFilesExpanded;renderPeekFiles()">
-      <span>📎 ${peekFiles.length} files${totalMB > 0 ? ' (' + totalMB.toFixed(1) + ' MB)' : ''}</span>
+      <span>${_icon('paperclip')} ${peekFiles.length} files${totalMB > 0 ? ' (' + totalMB.toFixed(1) + ' MB)' : ''}</span>
       ${status}
       <span class="chip-remove" onclick="event.stopPropagation();clearPeekFiles()" title="Remove all">×</span>
     </div>` + (_peekFilesExpanded ? _renderPeekFileChips() : '');
@@ -26495,7 +27121,7 @@ function _renderPeekFileChips() {
       const pct = _uploadPct(f);
       statusHtml = `<span style="color:var(--dim);font-size:var(--fs-4xs);">${esc(f.status || (pct + '%'))}</span>`;
     } else {
-      statusHtml = `<span style="color:var(--green);font-size:var(--fs-sm);margin-right:var(--space-0-5);">✓</span>`;
+      statusHtml = `<span style="color:var(--green);font-size:var(--fs-sm);margin-right:var(--space-0-5);">${_icon('check')}</span>`;
     }
     const cls = f.path ? '' : (f.error ? ' failed' : ' uploading');
     return `<div class="peek-attach-chip${cls}">
@@ -26664,7 +27290,7 @@ function _renderCardFileChips(name) {
     else thumb = `<span class="chip-icon">${_fileIcon(f.name)}</span>`;
     thumb = _attachThumbButton(thumb, f.name, `_attachPreview('card',${i},'${escJs(name)}')`);
     let status;
-    if (f.path) status = `<span style="color:var(--green);font-size:var(--fs-sm);">✓</span>`;
+    if (f.path) status = `<span style="color:var(--green);font-size:var(--fs-sm);">${_icon('check')}</span>`;
     else if (f.error) status = `<span class="chip-err" title="${esc(f.error)}">!</span>` +
       `<button type="button" class="chip-retry" onclick="event.stopPropagation();retryCardFile('${name}',${i})" title="Retry upload">Retry</button>`;
     else { const pct = _uploadPct(f);
@@ -27523,7 +28149,7 @@ async function peekQuickKeys(keys) {
 async function _submitSuggestion(name, isPeek, fallbackKeys) {
   // A suggestion and an Enter key live in a terminal composer. A worker whose
   // renderer is not a terminal has neither, so an empty send is a no-op.
-  if (_workerRenderer(name) !== 'terminal') return;
+  if (!_peekShowsTerminal(name)) return;
   fallbackKeys = fallbackKeys || 'Enter';
   showSendingIndicator();
   try {
@@ -27664,7 +28290,7 @@ async function peekShowTranscripts() {
         <span style="flex:1;font-size:var(--fs-xs);color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(t.name)}">${esc(t.name)}</span>
         <span style="font-size:var(--fs-xs);color:var(--dim);flex-shrink:0">${kb} KB</span>
         <span style="font-size:var(--fs-2xs);color:var(--dim);flex-shrink:0">${dt}</span>
-        <a href="${url}" download="${esc(t.name)}" style="font-size:var(--fs-xs);color:var(--accent);text-decoration:none;flex-shrink:0">&#11015;</a>
+        <a href="${url}" download="${esc(t.name)}" style="font-size:var(--fs-xs);color:var(--accent);text-decoration:none;flex-shrink:0">${_icon('download')}</a>
       </div>`;
     }).join('');
   }
@@ -27680,7 +28306,7 @@ async function peekShowTranscripts() {
       const bd=await br.json();
       _modalClose(false);
       setTimeout(()=>peekShowTranscripts(),100);
-    })()">&#128190; Backup Now</button>
+    })()">${_icon('save')} Backup Now</button>
     <button class="btn primary" onclick="_modalClose(false)">Close</button>`;
   document.getElementById('modal-backdrop').classList.add('open');
 }
@@ -27778,6 +28404,82 @@ function _atQuery(inp) {
   return { q: fragment.toLowerCase(), idx: atIdx };
 }
 
+// ── # file references (AF-1779, MSG-138841) ──
+// Typing # in a worker composer lists the files the owner opened recently
+// (amux_files_recent, the Files view's Recent list), the ones opened in THIS
+// worker first. Picking one inserts `@/abs/path`, the form the composer
+// already uses for attachments and Claude Code reads as a file reference.
+//
+// The trigger: the last # before the caret, at the start of the text or
+// after whitespace, with no whitespace between it and the caret. So `#`,
+// `#app` and `see #src/a` open it; `issue#12` and `##` (the # follows a
+// character) and a markdown heading `# Title` (a space follows the #) do not.
+function _hashQuery(inp) {
+  const before = inp.value.slice(0, inp.selectionStart);
+  const idx = before.lastIndexOf('#');
+  if (idx === -1) return null;
+  if (idx > 0 && !/\s/.test(before[idx - 1])) return null;
+  const fragment = before.slice(idx + 1);
+  if (/\s/.test(fragment)) return null;
+  return { q: fragment.toLowerCase(), idx };
+}
+// Recent files for the # list: files only, this worker's first, then the
+// rest; newest first within each. A query fuzzy-matches the file name, or
+// failing that the whole path, and orders by score inside each group.
+function _hashFiles(q, worker) {
+  const out = [];
+  for (const r of _filesRecentGet()) {
+    if (r.type !== 'file') continue;
+    const base = r.path.slice(r.path.lastIndexOf('/') + 1);
+    let f = _fuzzyScore(q, base), onName = true;
+    if (!f) { f = _fuzzyScore(q, r.path); onName = false; if (f) f = { score: f.score - 50, hits: null }; }
+    if (!f) continue;
+    out.push({ path: r.path, base, at: r.at || 0, mine: !!worker && r.worker === worker,
+      score: f.score, hits: onName ? f.hits : null });
+  }
+  out.sort((a, b) => (b.mine - a.mine) || (b.score - a.score) || (b.at - a.at));
+  return out.slice(0, 20);
+}
+function _hashRender(inp, el, pickCall, hq, worker) {
+  const ranked = _hashFiles(hq.q, worker);
+  el._atKind = 'file';
+  el._atSel = -1;
+  if (!ranked.length) {
+    el._atItems = [];
+    if (hq.q) { el.classList.remove('open'); return true; }
+    el.innerHTML = '<div class="ac-item hash-item hash-empty">No recent files yet. Files you open in amux appear here.</div>';
+    el.classList.add('open');
+    return true;
+  }
+  // Section headers (.ac-section, not .ac-item, so keyboard indexes are
+  // unchanged) say which group a row is in, only when this worker has any.
+  const anyMine = ranked.some(r => r.mine);
+  el.innerHTML = ranked.map((r, i) => {
+    const name = r.hits ? [...r.base].map((ch, ci) => r.hits.has(ci) ? `<b>${esc(ch)}</b>` : esc(ch)).join('') : esc(r.base);
+    const dir = r.path.slice(0, r.path.length - r.base.length).replace(/\/$/, '') || '/';
+    let head = '';
+    if (anyMine && i === 0) head = `<div class="ac-section">Opened in ${esc(worker)}</div>`;
+    else if (anyMine && !r.mine && ranked[i - 1].mine) head = '<div class="ac-section">Opened elsewhere</div>';
+    return head + `<div class="ac-item at-item hash-item${r.mine ? ' hash-mine' : ''}" data-path="${esc(r.path)}" onmousedown="event.preventDefault();${pickCall}(${i})" title="${esc(r.path)}">` +
+      `<span class="at-at">#</span><span class="hash-name">${name}</span><span class="ac-desc hash-dir">${esc(dir)}</span></div>`;
+  }).join('') + '<button class="ac-close" onmousedown="event.preventDefault();slashAcDismiss()" title="Close">&times;</button>';
+  el._atItems = ranked.map(r => ({ name: r.path, file: true }));
+  el.classList.add('open');
+  return true;
+}
+// Replace `#query` at the caret with `@/abs/path `.
+function _hashInsert(inp, el, i) {
+  const hq = _hashQuery(inp);
+  const item = el._atItems && el._atItems[i];
+  el.classList.remove('open'); el._atItems = null; el._atSel = -1; el._atKind = '';
+  if (!hq || !item) return;
+  const ref = '@' + item.name + ' ';
+  inp.value = inp.value.slice(0, hq.idx) + ref + inp.value.slice(inp.selectionStart); _draftInputChanged(inp);
+  const pos = hq.idx + ref.length;
+  inp.setSelectionRange(pos, pos);
+  inp.focus({ preventScroll: true });
+}
+
 // Fuzzy subsequence match + score: chars of the query must appear in order in
 // the name. Rewards contiguous runs, start-of-name / word-boundary hits, and a
 // shorter name — so "mg"→mixpeek-general, "gen"→…-general beats …-orchestrator.
@@ -27815,6 +28517,7 @@ function _atGenPick(i) {
   const cur = _atGenCur;
   if (!cur || !cur.dd._atItems || !cur.dd._atItems[i]) return;
   const inp = cur.inp;
+  if (cur.dd._atKind === 'file') { _hashInsert(inp, cur.dd, i); return; }
   const at = _atQuery(inp);
   if (!at) return;
   const name = cur.dd._atItems[i].name;
@@ -27863,9 +28566,12 @@ function _atPlaceAtCaret(inp, dd) {
   if (room >= need || below < need) { dd.style.top = below + 'px'; dd.style.bottom = 'auto'; }
   else { dd.style.top = 'auto'; dd.style.bottom = (wr.height - (below - c.h)) + 'px'; }
 }
-function _atAttach(inp) {
+// opts.filesWorker: a function returning the worker this input writes to;
+// given, # offers recent files too (a composer). Omitted, # is left alone.
+function _atAttach(inp, opts) {
   if (!inp || inp._atWired) return;
   inp._atWired = true;
+  const filesWorker = opts && typeof opts.filesWorker === 'function' ? opts.filesWorker : null;
   const wrap = inp.parentElement;
   if (getComputedStyle(wrap).position === 'static') wrap.style.position = 'relative';
   const dd = document.createElement('div');
@@ -27877,7 +28583,7 @@ function _atAttach(inp) {
   inp.addEventListener('input', () => {
     _atGenCur = { inp, dd };
     sel = -1;
-    if (!_atRender(inp, dd, '_atGenPick')) dd.classList.remove('open');
+    if (!_atRender(inp, dd, '_atGenPick', filesWorker ? (filesWorker() || '') : undefined)) dd.classList.remove('open');
     else _atPlaceAtCaret(inp, dd);
   });
   inp.addEventListener('keydown', (e) => {
@@ -27925,15 +28631,21 @@ function _atStatusBadge(s) {
 function _atAgentsChip(s) {
   return s.agents_working
     ? '<span class="status-badge active" style="margin-right:var(--space-1-5);" ' +
-      'title="Background agents are live">\u2699 agents</span>'
+      ('title="Background agents are live">' + _icon('settings') + ' agents</span>')
     : '';
 }
 
 // Populate dropdown with @session matches; returns true if @ mode active.
 // Lists ACTIVE workers only (Ethan, 2026-10-09: "when I @ it should only list
 // active workers"): running and not archived. A query fuzzy-matches + ranks.
-function _atRender(inp, el, pickCall) {
+// `filesWorker`: pass the composer's worker ('' for none) to also offer
+// recent files on # (_hashRender). Left undefined, # does nothing: the
+// markdown and file editors use # for headings.
+function _atRender(inp, el, pickCall, filesWorker) {
   const at = _atQuery(inp);
+  const hq = filesWorker === undefined ? null : _hashQuery(inp);
+  if (hq && (!at || hq.idx > at.idx)) return _hashRender(inp, el, pickCall, hq, filesWorker || '');
+  el._atKind = '';
   if (at === null) return false;
   let ranked = (sessions || []).filter(s => s.running && !s.archived).map(s => {
     const f = _fuzzyScore(at.q, s.name);
@@ -27952,6 +28664,7 @@ function _atRender(inp, el, pickCall) {
       `<span class="ac-desc">${_atStatusBadge(r.s)}open channel &rarr;</span></div>`;
   }).join('') + '<button class="ac-close" onmousedown="event.preventDefault();slashAcDismiss()" title="Close">&times;</button>';
   el._atItems = ranked.map(r => r.s);
+  el._atKind = 'worker';
   el.classList.add('open');
   return true;
 }
@@ -28113,7 +28826,7 @@ const _ACTION_CHIPS = [
     { id: 'left', label: '\u2190', action: 'keys', value: 'Left', desc: 'Arrow Left (previous question)' },
     { id: 'right', label: '\u2192', action: 'keys', value: 'Right', desc: 'Arrow Right (next question)' },
     { id: 'btab', label: 'Shift+Tab', action: 'keys', value: 'BTab', desc: 'Shift+Tab (previous question)' },
-    { id: 'push', label: '\u2B06 Push', action: 'special', value: 'gitPush', desc: 'Git push' },
+    { id: 'push', label: 'Push', action: 'special', value: 'gitPush', desc: 'Git push' },
     { id: 'ctrlc', label: 'Ctrl+C', action: 'keys', value: 'C-c', desc: 'Interrupt', danger: true },
     { id: 'ctrlo', label: 'Ctrl+O', action: 'keys', value: 'C-o', desc: 'Accept & continue' },
     { id: 'esc', label: 'Esc', action: 'keys', value: 'Escape', desc: 'Escape' },
@@ -28121,9 +28834,9 @@ const _ACTION_CHIPS = [
     { id: 'tab', label: 'Tab', action: 'keys', value: 'Tab', desc: 'Tab key' },
     { id: 'yes', label: 'Yes', action: 'send', value: 'yes', desc: 'Send "yes"' },
     { id: 'no', label: 'No', action: 'send', value: 'no', desc: 'Send "no"' },
-    { id: 'log', label: '\uD83D\uDCC4 Log', action: 'special', value: 'downloadLog', desc: 'Download terminal log' },
-    { id: 'sendlog', label: '\uD83D\uDCE5 Load log', action: 'special', value: 'sendLog', desc: 'Tell the worker to read its full ~/.amux/logs file as context' },
-    { id: 'transcripts', label: '\uD83D\uDCBE Transcripts', action: 'special', value: 'showTranscripts', desc: 'Conversation transcripts' },
+    { id: 'log', label: 'Log', action: 'special', value: 'downloadLog', desc: 'Download terminal log' },
+    { id: 'sendlog', label: 'Load log', action: 'special', value: 'sendLog', desc: 'Tell the worker to read its full ~/.amux/logs file as context' },
+    { id: 'transcripts', label: 'Transcripts', action: 'special', value: 'showTranscripts', desc: 'Conversation transcripts' },
 ];
 function _getAllChips() {
   // Skills get their own section (they're the amux-native commands users add
@@ -28328,7 +29041,7 @@ async function _approvalsRefresh() {
       // Every channel's held messages, emails among them, in one tab.
       + (pending.length ? '<button class="appr-btn-outline appr-open-outbound" aria-label="Open in Outbound" onclick="event.stopPropagation();switchView(\'outbound\')"><span class="appr-long">Open in </span>Outbound</button>' : '')
       + '<button class="appr-dismiss' + (pending.length ? '' : ' appr-dismiss-solo') + '" onclick="event.stopPropagation();_apprDismiss()" '
-      + 'aria-label="Hide this banner" title="Hide until something new is held">&#x2715;</button>'
+      + ('aria-label="Hide this banner" title="Hide until something new is held">' + _icon('x') + '</button>')
       + '</div>';
     _apprShownIds = _apprIds(pending, grants);
     if (collapsed) {
@@ -28342,7 +29055,7 @@ async function _approvalsRefresh() {
       html += '<details open style="margin:var(--space-1) 0;text-align:left;">'
         + '<summary style="cursor:pointer;display:flex;align-items:center;gap:var(--space-2-5);min-height:34px;">'
         + '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">'
-        + '&#x1F511; <b>' + esc(g.requested_by || '?') + '</b> wants to message <b>'
+        + ('' + _icon('key-round') + ' <b>') + esc(g.requested_by || '?') + '</b> wants to message <b>'
         + esc(gp.target || '?') + '</b> across a group boundary</span>'
         + '<span style="opacity:0.7;font-size:var(--fs-sm);">expires in ' + gmins + 'm</span>'
         + '<button onclick="event.preventDefault();_grantApprove(\'' + esc(g.id) + '\',this)" '
@@ -28550,8 +29263,8 @@ function _apprHeaders(pv) {
 // is one line there: "✉️ 6 emails held". The full sentence stays in the DOM.
 function _apprHeadline(emails, grants) {
   const parts = [];
-  if (grants) parts.push('\u{1F511} ' + grants + ' permission request' + (grants === 1 ? '' : 's'));
-  if (emails) parts.push('\u2709\uFE0F ' + emails + '<span class="appr-long"> external</span> email' + (emails === 1 ? '' : 's'));
+  if (grants) parts.push((_icon('key-round') + ' ') + grants + ' permission request' + (grants === 1 ? '' : 's'));
+  if (emails) parts.push((_icon('mail') + ' ') + emails + '<span class="appr-long"> external</span> email' + (emails === 1 ? '' : 's'));
   return parts.join(' \u00B7 ') + ' held<span class="appr-long"> for your approval</span>';
 }
 
@@ -28768,7 +29481,12 @@ async function _apprScheduleConfirm(id, btn) {
   } catch (e) { showToast('Schedule failed: ' + e); if (btn) { btn.disabled = false; btn.textContent = 'Schedule send'; } return; }
   _apprScheduleClose(id);
 }
-function _approvalsBoot() { _approvalsRefresh(); setInterval(_approvalsRefresh, 60_000); }
+function _approvalsBoot() {
+  if (window._peekEmbed) return;
+  _approvalsRefresh();
+  setInterval(() => { if (_fleetPollOk('approvals')) _approvalsRefresh(); }, 60_000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) _approvalsRefresh(); });
+}
 if (document.body) _approvalsBoot();
 else document.addEventListener('DOMContentLoaded', _approvalsBoot);
 function _saveChips(chips) {
@@ -28911,7 +29629,7 @@ function renderChips(container, sessionName, isPeek) {
   // Keystroke chips drive a terminal; a worker whose renderer is not a
   // terminal (chat) has nothing for them to press. Indexes stay the originals.
   const who = sessionName || (isPeek ? peekSession : '');
-  const noKeys = !!who && _workerRenderer(who) !== 'terminal';
+  const noKeys = !!who && !_peekShowsTerminal(who);
   const chatTab = isPeek && !sessionName && typeof _peekChatTarget === 'function' && !!_peekChatTarget();
   let html = '';
   chips.forEach((chip, i) => {
@@ -28919,7 +29637,7 @@ function renderChips(container, sessionName, isPeek) {
     const cls = chip.danger ? 'chip danger' : 'chip';
     html += '<div class="' + cls + '" data-chip-idx="' + i + '" data-chip-action="' + esc(chip.action || '') + '"'
       + ' onclick="_chipPress(this,\'' + esc(sessionName || '') + '\',' + !!isPeek + ')">'
-      + (_chipEditing ? '<span class="chip-drag-handle">\u2630</span>' : '')
+      + (_chipEditing ? ('<span class="chip-drag-handle">' + _icon('menu') + '</span>') : '')
       + esc(chip.label)
       + (_chipEditing ? '<span class="chip-remove-btn" onclick="event.stopPropagation();removeChip(' + i + ')">\u00D7</span>' : '')
       + '</div>';
@@ -28928,7 +29646,7 @@ function renderChips(container, sessionName, isPeek) {
   html += '<div class="chip chip-add" onclick="openChipPicker()">+</div>';
   // Edit toggle
   html += '<div class="chip chip-edit-toggle' + (_chipEditing ? ' active' : '') + '" onclick="toggleChipEdit()">'
-    + (_chipEditing ? '\u2713' : '\u270E') + '</div>';
+    + (_chipEditing ? (_icon('check')) : (_icon('pencil'))) + '</div>';
   container.innerHTML = html;
   container._chips = chips;
   if (_chipEditing) {
@@ -29024,7 +29742,7 @@ function openChipPicker() {
   const existingIds = new Set(existing.map(c => c.id));
   let html = '<div class="chip-picker-overlay" onclick="if(event.target===this)closeChipPicker()">'
     + '<div class="chip-picker">'
-    + '<div class="chip-picker-header"><input id="chip-picker-search" placeholder="Search commands..." oninput="filterChipPicker()"><button class="btn" onclick="closeChipPicker()" aria-label="Close command picker">&#x2715;</button></div>'
+    + ('<div class="chip-picker-header"><input id="chip-picker-search" placeholder="Search commands..." oninput="filterChipPicker()"><button class="btn" onclick="closeChipPicker()" aria-label="Close command picker">' + _icon('x') + '</button></div>')
     + '<div class="chip-picker-body" id="chip-picker-body">'
     + '<div class="chip-picker-section">Custom</div>'
     + '<div class="chip-picker-item" data-search="create custom new" onclick="openCustomChipForm()" style="color:var(--accent);font-weight:600;">'
@@ -29033,7 +29751,7 @@ function openChipPicker() {
   existing.filter(c => c.id.startsWith('custom-')).forEach(c => {
     html += '<div class="chip-picker-item added" data-search="' + esc((c.label + ' ' + c.value).toLowerCase()) + '">'
       + '<span>' + esc(c.label) + '</span><span class="cpd">' + esc(c.value.length > 40 ? c.value.slice(0,40) + '...' : c.value) + '</span>'
-      + '<span style="color:var(--dim);font-size:var(--fs-sm);">\u2713</span></div>';
+      + ('<span style="color:var(--dim);font-size:var(--fs-sm);">' + _icon('check') + '</span></div>');
   });
   _getAllChips().forEach(sec => {
     html += '<div class="chip-picker-section">' + esc(sec.section) + '</div>';
@@ -29044,7 +29762,7 @@ function openChipPicker() {
         + ' data-chip=\'' + esc(JSON.stringify({id:item.id,label:item.label,action:item.action,value:item.value,danger:item.danger||false})) + '\'>'
         + '<span>' + esc(item.label) + '</span>'
         + '<span class="cpd">' + esc(item.desc || '') + '</span>'
-        + (added ? '<span style="color:var(--dim);font-size:var(--fs-sm);">\u2713</span>' : '')
+        + (added ? ('<span style="color:var(--dim);font-size:var(--fs-sm);">' + _icon('check') + '</span>') : '')
         + '</div>';
     });
   });
@@ -29344,6 +30062,23 @@ const _abEls = {
   speed: document.getElementById('ab-speed'),
   state: document.getElementById('ab-state'),
 };
+// THE BAR TAKES ITS OWN ROOM (owner, 2026-12-11 screenshot: the player sat
+// over the end of a worker's chat; "this should push everything above it so
+// that doesn't overlap"). It is fixed to the bottom edge, so while it shows it
+// publishes its height as --audio-bar-h, and the page, the peek overlay and
+// the dialogs that already leave room for the service-worker bar stop above
+// it (app.css). Watching the class and the size covers every show, hide,
+// wrap and rotation without each caller remembering to say so.
+function _abPublishHeight() {
+  const bar = _abEls.bar;
+  const h = bar && bar.classList.contains('visible') ? Math.ceil(bar.getBoundingClientRect().height) : 0;
+  document.documentElement.style.setProperty('--audio-bar-h', h + 'px');
+  document.documentElement.classList.toggle('audio-bar-on', h > 0);
+}
+if (_abEls.bar) {
+  new MutationObserver(_abPublishHeight).observe(_abEls.bar, { attributes: true, attributeFilter: ['class'] });
+  if (typeof ResizeObserver === 'function') new ResizeObserver(_abPublishHeight).observe(_abEls.bar);
+}
 
 // What the bar says. Never an hourglass with no words: every waiting state
 // names what it is waiting for.
@@ -29361,8 +30096,8 @@ function _abSetState(kind, info) {
   if (st) { st.textContent = text || ''; st.dataset.state = kind; }
   if (_abEls.bar) _abEls.bar.dataset.state = kind;
   if (kind === 'playing') btn.innerHTML = '&#x23F8;';
-  else if (kind === 'loading' || kind === 'buffering' || kind === 'reconnecting') btn.innerHTML = '&#x23F3;';
-  else if (kind === 'error') btn.innerHTML = '&#x26A0;';
+  else if (kind === 'loading' || kind === 'buffering' || kind === 'reconnecting') btn.innerHTML = (_icon('hourglass'));
+  else if (kind === 'error') btn.innerHTML = (_icon('triangle-alert', 'ic-warn'));
   else btn.innerHTML = '&#x25B6;';
 }
 
@@ -29510,7 +30245,7 @@ function _abLoadPos(url) {
 
 function _abUpdateMediaSession(title) {
   if (!('mediaSession' in navigator)) return;
-  navigator.mediaSession.metadata = new MediaMetadata({ title: title || 'Amux Audio', artist: 'Amux' });
+  navigator.mediaSession.metadata = new MediaMetadata({ title: title || 'amux audio', artist: 'amux' });
   navigator.mediaSession.setActionHandler('play', () => _abKeeper.play());
   navigator.mediaSession.setActionHandler('pause', () => _abKeeper.pause());
   navigator.mediaSession.setActionHandler('seekbackward', () => { _abAudio.currentTime = Math.max(0, _abAudio.currentTime - 15); });
@@ -29652,7 +30387,7 @@ async function _ttsSpeak(text, btn) {
   // btn is optional — the ellipsis "read latest" actions have no button to spin,
   // so every btn access is guarded and the floating _ttsLoading covers them.
   const orig = btn ? btn.innerHTML : '';
-  if (btn) { btn.disabled = true; btn.innerHTML = '&#x23F3;'; }
+  if (btn) { btn.disabled = true; btn.innerHTML = (_icon('hourglass')); }
   _ttsLoading(true);
   // CLAIM THE USER GESTURE NOW, BEFORE ANY await (Ethan, iOS PWA, 2026-08-14).
   //
@@ -29803,7 +30538,7 @@ async function _raRender() {
   if (!el) return;
   await _raLoadIndex();
   if (!_raIndex.length) {
-    el.innerHTML = '<div style="padding:var(--space-6) var(--space-4);text-align:center;color:var(--dim);font-size:var(--fs-lg);">No read-alouds yet.<br><span style="font-size:var(--fs-base);">Tap 🔊 on a message, a selection, or a worker to read it aloud — clips land here to replay. They auto-clear after 30 days.</span></div>';
+    el.innerHTML = ('<div style="padding:var(--space-6) var(--space-4);text-align:center;color:var(--dim);font-size:var(--fs-lg);">No read-alouds yet.<br><span style="font-size:var(--fs-base);">Tap ' + _icon('volume-2') + ' on a message, a selection, or a worker to read it aloud — clips land here to replay. They auto-clear after 30 days.</span></div>');
     return;
   }
   el.innerHTML = _raIndex.map(e => {
@@ -29818,7 +30553,7 @@ async function _raRender() {
       + '<button class="ra-play" title="Replay" onclick="_raReplay(\'' + escJs(e.id) + '\')">&#x25B6;</button>'
       + '<div class="ra-body"><div class="ra-meta">' + sess + esc(when) + '</div>'
       + '<div class="ra-text">' + snippet + (e.text && e.text.length > 180 ? '…' : '') + '</div></div>'
-      + '<button class="ra-del" title="Delete" onclick="_raDelete(\'' + escJs(e.id) + '\')">&#x2715;</button>'
+      + '<button class="ra-del" title="Delete" onclick="_raDelete(\'' + escJs(e.id) + ('\')">' + _icon('x') + '</button>')
       + '</div>';
   }).join('');
 }
@@ -29858,7 +30593,7 @@ function openTTS(prefillText) {
     + '<div class="tts-footer">'
     + '<div id="tts-status" style="flex:1;font-size:var(--fs-md);color:var(--dim);"></div>'
     + '<button class="tts-btn tts-btn-secondary" onclick="closeTTS()">Cancel</button>'
-    + '<button class="tts-btn tts-btn-primary" id="tts-generate-btn" onclick="generateTTS()">&#x1F50A; Generate</button>'
+    + ('<button class="tts-btn tts-btn-primary" id="tts-generate-btn" onclick="generateTTS()">' + _icon('volume-2') + ' Generate</button>')
     + '</div></div></div>';
   document.body.appendChild(div);
   _ttsLoadVoices();
@@ -29936,7 +30671,7 @@ async function generateTTS() {
     showToast('TTS failed: ' + e.message, 'error');
     if (status) status.textContent = 'Error';
   } finally {
-    if (btn) { btn.disabled = false; btn.innerHTML = '&#x1F50A; Generate'; }
+    if (btn) { btn.disabled = false; btn.innerHTML = ('' + _icon('volume-2') + ' Generate'); }
   }
 }
 
@@ -30194,7 +30929,7 @@ function slashAcUpdate() {
   if (_slashAcSuppressNext) { _slashAcSuppressNext = false; el.classList.remove('open'); slashAcItems = []; return; }
   const val = inp.value;
   // @ mention takes priority (cursor-aware)
-  if (_atRender(inp, el, 'slashAcPick')) { slashAcItems = []; slashAcSelected = -1; return; }
+  if (_atRender(inp, el, 'slashAcPick', _peekComposerTarget() || '')) { slashAcItems = []; slashAcSelected = -1; return; }
   el._atItems = null; el._atSel = -1;
   if (!val.startsWith('/')) { el.classList.remove('open'); slashAcItems = []; return; }
   if (val === '/' && Date.now() - _slashCmdsLoadedAt > 5000) _loadSlashCommands();
@@ -30220,6 +30955,7 @@ function slashAcDismiss() {
 function slashAcPick(i) {
   const inp = document.getElementById('peek-cmd-input');
   const el = document.getElementById('slash-ac-list');
+  if (el._atKind === 'file' && el._atItems) { _hashInsert(inp, el, i); return; }
   if (el._atItems && el._atItems[i]) {
     const target = el._atItems[i].name;
     // If @ is at the start of the input, open the channel drawer instead of
@@ -30321,6 +31057,96 @@ function _btnTouchEnd(e, fn) {
   if (Math.abs(t.clientX - _btnTouchX) > 24 || Math.abs(t.clientY - _btnTouchY) > 24) return;   // swipe, not a tap (loosened for thumbs)
   e.preventDefault();   // we own the tap; suppress the synthetic mouse/click
   _btnFire(e, fn);
+}
+// EVERY BUTTON, NOT ONLY SEND (owner, 2026-12-07: "iOS app is occasionally
+// buggy with pressing buttons"). iOS drops the click of a tap that races a
+// re-render (the peek repaints every 1.2s, lists repaint on every SSE event)
+// or that it spent on a hover. The Send buttons own their taps above; this is
+// the same rescue for every other button: a still, short tap on a button that
+// gets no click within 450ms clicks it. It never fires when any click arrived,
+// when a handler took the touch (preventDefault), after a long press or a
+// move, or on a tap that stopped a fling. A late real click on the button it
+// rescued is swallowed, so one tap is one action. Each rescue and each
+// swallow is a `tap-recovered` beacon, so how often it happens is on record.
+const _TAP_RESCUE_SEL = 'button, [onclick], [role="button"]';
+const _TAP_RESCUE_SKIP = 'input, textarea, select, label, [contenteditable="true"], a[href]';
+let _tapRescue = null, _tapRescueLastScroll = 0, _tapRescueDragAt = 0, _tapRescued = null;
+function _tapRescueDesc(el) {
+  if (!el) return '';
+  return (el.tagName || '').toLowerCase() + (el.id ? '#' + el.id : '')
+    + (el.classList && el.classList.length ? '.' + [...el.classList].slice(0, 2).join('.') : '')
+    + ' ' + String(el.getAttribute('onclick') || el.textContent || '').trim().slice(0, 50);
+}
+function _tapRescueBeacon(verdict, el, extra) {
+  try {
+    fetch(API + '/api/client-debug', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({ kind: 'tap-recovered', verdict, measured: true, n_considered: 1, ver: APP_VER, target: _tapRescueDesc(el) }, extra || {})) }).catch(() => {});
+  } catch (e) { /* a beacon never breaks a tap */ }
+}
+// The button at the tap now: the one touched, or the one a re-render put in its place.
+function _tapRescueTarget(t) {
+  if (t.el.isConnected) return { el: t.el, detached: false };
+  // A replacement is only known by its handler or id; with neither, a different
+  // button now under the finger must not be pressed in its place.
+  if (!t.onclick && !t.id) return { el: null, detached: true };
+  const at = document.elementFromPoint(t.x, t.y);
+  const el = at && at.closest && at.closest(_TAP_RESCUE_SEL);
+  if (!el || (t.onclick && el.getAttribute('onclick') !== t.onclick) || (!t.onclick && el.id !== t.id)) return { el: null, detached: true };
+  return { el, detached: true };
+}
+if ('ontouchstart' in window) {
+  document.addEventListener('scroll', () => { _tapRescueLastScroll = performance.now(); }, { capture: true, passive: true });
+  document.addEventListener('touchstart', e => {
+    _tapRescue = null;
+    // A new touch means any click from here on is this tap's, so the late
+    // click a rescue waits to swallow can no longer be told apart. Press it.
+    _tapRescued = null;
+    if (e.touches.length !== 1) return;
+    const el = e.target && e.target.closest && e.target.closest(_TAP_RESCUE_SEL);
+    if (!el || el.closest(_TAP_RESCUE_SKIP)) return;
+    const p = e.touches[0];
+    // A tap that stops a fling (a scroll the person's own drag started) is not
+    // a press of what was under it. A scroll the page made itself, like the
+    // peek following a streaming worker, is no reason to drop the tap.
+    const now = performance.now();
+    if (now - _tapRescueLastScroll < 250 && now - _tapRescueDragAt < 3000) return;
+    const t = { el, x: p.clientX, y: p.clientY, at: performance.now(), onclick: el.getAttribute('onclick'), id: el.id, clicked: false };
+    _tapRescue = t;
+    e.target.addEventListener('touchend', ev => _tapRescueEnd(t, ev), { once: true, passive: true });
+  }, { capture: true, passive: true });
+  document.addEventListener('touchmove', e => {
+    _tapRescueDragAt = performance.now();
+    const t = _tapRescue, p = e.touches && e.touches[0];
+    if (t && p && (Math.abs(p.clientX - t.x) > 10 || Math.abs(p.clientY - t.y) > 10)) _tapRescue = null;
+  }, { capture: true, passive: true });
+  document.addEventListener('touchcancel', () => { _tapRescue = null; }, { capture: true, passive: true });
+  document.addEventListener('click', e => {
+    if (_tapRescue) _tapRescue.clicked = true;
+    const r = _tapRescued;
+    if (r && e.isTrusted && performance.now() - r.at < 1000 && (e.target === r.el || (r.el.contains && r.el.contains(e.target)))) {
+      e.stopImmediatePropagation(); e.preventDefault();
+      _tapRescued = null;
+      _tapRescueBeacon('late_click_swallowed', r.el);
+    }
+  }, true);
+}
+// The touch's own target gets its touchend even after a re-render took it out
+// of the page, when nothing above it hears a thing; so the end is heard there,
+// and judged 450ms later, after every handler has had its turn.
+function _tapRescueEnd(t, e) {
+  if (_tapRescue !== t) return;
+  if (performance.now() - t.at > 600) { _tapRescue = null; return; }
+  setTimeout(() => {
+    if (_tapRescue !== t) return;
+    _tapRescue = null;
+    if (t.clicked || e.defaultPrevented) return;
+    const { el, detached } = _tapRescueTarget(t);
+    if (!el) { _tapRescueBeacon('tap_lost_target_gone', t.el, { detached }); return; }
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return;
+    _tapRescued = { el, at: performance.now() };
+    _tapRescueBeacon('tap_recovered', el, { detached, ms: Math.round(performance.now() - t.at) });
+    el.click();
+  }, 450);
 }
 function slashAcBeforeInput(e) { _sendBeforeInput(e, sendPeekCmd); }
 function cardSlashAcBeforeInput(name, e) { _sendBeforeInput(e, () => sendFromInput(name)); }
@@ -30697,6 +31523,7 @@ function _msgKind(e) {
   if (t === 'session') return 'session';
   if (t === 'schedule') return 'schedule';
   if (t === 'chat') return 'chat';
+  if (t === 'mcp') return 'mcp';       // an MCP client (Muse, an IDE) with the owner's credential
   if (t === 'system') return 'amux';   // amux's own nudges, not a person
   // A send that went in via raw tmux while the server was unreachable, and was
   // reconciled into the trail afterwards by the CLI (AMUX-2670). It MUST NOT
@@ -30849,6 +31676,10 @@ const _MSG_KIND = {
   // Typed into a worker's Chat tab (stored type "chat"), kept apart from the
   // terminal so the Messages tab can show and filter it (Ethan, 2026-10-14).
   chat:     { label: 'Chat',      color: 'var(--pink)', bg: 'color-mix(in srgb, var(--pink) 14%, transparent)' },
+  // A send an MCP client made with the owner's credential (mcp_lineage.rs):
+  // its sender reads "<client> via MCP", and it is never the owner's Human
+  // (Ethan, 2026-12-09: "rather than assuming they're all human").
+  mcp:      { label: 'MCP',       color: 'var(--cyan)', bg: 'color-mix(in srgb, var(--cyan) 14%, transparent)' },
   session:  { label: 'Session',   color: 'color-mix(in srgb, var(--purple) 88%, var(--shade))', bg: 'color-mix(in srgb, color-mix(in srgb, var(--purple) 88%, var(--shade)) 16%, transparent)' },
   schedule: { label: 'Scheduled', color: 'var(--green)', bg: 'color-mix(in srgb, var(--green) 15%, transparent)' },
   amux:     { label: 'amux',      color: 'var(--dim)', bg: 'color-mix(in srgb, var(--dim) 14%, transparent)' },
@@ -30866,7 +31697,7 @@ const _MSG_KIND = {
   // nothing on screen.
   unknown:  { label: 'Unclassified', color: 'var(--yellow)', bg: 'color-mix(in srgb, var(--yellow) 14%, transparent)' },
 };
-const _MSG_KIND_ORDER = ['human', 'chat', 'session', 'schedule', 'amux', 'unstamped', 'unknown'];
+const _MSG_KIND_ORDER = ['human', 'mcp', 'chat', 'session', 'schedule', 'amux', 'unstamped', 'unknown'];
 // Back-compat shim: _msgOrigin was the old 4-way classifier. Anything still
 // calling it gets the canonical kind.
 function _msgOrigin(e) { return _msgKind(e); }
@@ -30892,15 +31723,110 @@ function _hlSearch(html, query) {
   } catch (e) { return html; }
 }
 
+// CARD IDS ARE LINKS, on every surface that shows text (owner, 2026-12-13:
+// "make sure they're all linked"). An id links when the board has it loaded,
+// or when its prefix is a board's (AMUX-, MF-, BE1-), so a card outside the
+// capped working set still opens: openBoardDetail fetches it. Text inside a
+// link, code or a tag stays as it is.
 function _linkifyCardIds(safeHtml) {
   try {
-    if (typeof boardItems === 'undefined' || !Array.isArray(boardItems) || !boardItems.length) return safeHtml;
-    const ids = new Set(boardItems.map(i => i.id));
-    return safeHtml.replace(/\b([A-Z]{2,8}-\d{1,6})\b/g, (m, id) =>
-      ids.has(id)
-        ? '<a href="javascript:void(0)" onclick="event.stopPropagation();switchView(\'board\');setTimeout(() => openBoardDetail(\'' + id + '\'), 250);" style="color:var(--accent);text-decoration:underline dotted;">' + id + '</a>'
-        : m);
+    const items = (typeof boardItems !== 'undefined' && Array.isArray(boardItems)) ? boardItems : [];
+    if (!items.length) return safeHtml;
+    const ids = new Set(), prefixes = new Set();
+    for (const i of items) { const id = String((i && i.id) || ''); if (id) { ids.add(id); prefixes.add(id.replace(/-\d+$/, '')); } }
+    return String(safeHtml).split(/(<a\b[\s\S]*?<\/a>|<code\b[\s\S]*?<\/code>|<pre\b[\s\S]*?<\/pre>|<[^>]*>)/i).map((seg, n) => n % 2 ? seg
+      : seg.replace(/\b([A-Z][A-Z0-9]{1,7})-(\d{1,6})\b/g, (m, pre) => (ids.has(m) || prefixes.has(pre))
+        ? '<a href="#issue=' + m + '" class="card-id-link" onclick="event.preventDefault();event.stopPropagation();_openIssue(\'' + m + '\')" title="Open ' + m + ' on the board">' + m + '</a>'
+        : m)).join('');
   } catch (e) { return safeHtml; }
+}
+
+// WORKER NAMES ARE LINKS (owner, 2026-12-10: "anytime a worker references
+// another worker by name, that name is a link"). Runs on ALREADY-BUILT html: a
+// name amux knows (the live worker list, plus any worker the post itself
+// @-mentions) becomes the same .md-worker-link a markdown @worker is, so the
+// hover card and status dot come with it, and a click opens the worker.
+// `@name` always links. A bare name links only when it cannot be an ordinary
+// word (it has a -, _ or digit: `amux-trial-sync`), so a worker called `amux`
+// does not turn every "amux" in prose into a link. Text inside a link, a code
+// block or a person mention, and a name inside a path (`/x/name/`,
+// `name.md`) stay text.
+let _wkNameRe = null, _wkNameReKey = '';
+function _wkNameRegex(names) {
+  const key = names.join('\n');
+  if (key !== _wkNameReKey) {
+    _wkNameReKey = key;
+    const alt = names.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+    _wkNameRe = alt ? new RegExp('(?<![\\w.\\/@-])(@?)(' + alt + ')(?![\\w-]|\\.\\w|\\/)', 'g') : null;
+  }
+  return _wkNameRe;
+}
+function _linkifyWorkerNames(html, extra) {
+  try {
+    if (!html) return html;
+    const set = new Set();
+    (typeof sessions !== 'undefined' && Array.isArray(sessions) ? sessions : []).forEach(s => { if (s && s.name) set.add(String(s.name)); });
+    (extra || []).forEach(n => { if (n) set.add(String(n)); });
+    // Longest first, so `amux-a-b` wins over `amux-a`.
+    const re = _wkNameRegex([...set].sort((a, b) => b.length - a.length || (a < b ? -1 : 1)));
+    if (!re) return html;
+    re.lastIndex = 0;
+    if (!re.test(html)) return html;   // the common case: no name, nothing to do
+    // A string pass, not a DOM parse: the terminal view runs this on every
+    // frame of a long scrollback. Text between tags is checked; text inside
+    // a link, a code block, a button, a textarea or a person mention chip is
+    // not (a stack of open skip tags, spans counted so a chip's close is found).
+    const parts = String(html).split(/(<[^>]*>)/);
+    const skip = [];      // open skip elements: 'a', 'pre', 'button', 'textarea', or 'span'
+    const spans = [];     // per open span: true when it is a person chip
+    let made = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (!p) continue;
+      if (p[0] === '<') {
+        const m = /^<(\/?)([a-zA-Z][\w-]*)/.exec(p);
+        if (!m) continue;
+        const tag = m[2].toLowerCase(), close = !!m[1];
+        if (tag === 'span') {
+          if (close) { if (spans.pop()) skip.pop(); }
+          else if (!/\/>$/.test(p)) { const chip = /\bclass="[^"]*\bcv-mention\b/.test(p); spans.push(chip); if (chip) skip.push('span'); }
+        } else if (tag === 'a' || tag === 'pre' || tag === 'button' || tag === 'textarea') {
+          if (close) { const at = skip.lastIndexOf(tag); if (at >= 0) skip.splice(at, 1); }
+          else skip.push(tag);
+        }
+        continue;
+      }
+      if (skip.length) continue;
+      re.lastIndex = 0;
+      parts[i] = p.replace(re, (all, at, name) => {
+        if (!at && !/[-_\d]/.test(name)) return all;
+        made++;
+        return '<a class="md-worker-link wk-name-link" href="#peek=' + encodeURIComponent(name) + '" data-worker="' + esc(name)
+          + '" title="Open ' + esc(name) + '" onclick="return _wkNameLinkClick(event,this)">'
+          + '<span class="md-worker-dot" data-status="' + esc(typeof _mdWorkerDotStatus === 'function' ? _mdWorkerDotStatus(name) : 'none') + '" aria-hidden="true"></span>'
+          + at + esc(name) + '</a>';
+      });
+    }
+    return made ? parts.join('') : html;
+  } catch (e) { console.warn('worker-name links skipped', e); return html; }
+}
+// A plain click opens the worker; ⌘/Ctrl/middle click keeps the browser's own
+// new-tab behaviour (the href is the worker's #peek= deep link). The row or
+// post the link sits in never sees the click.
+function _wkNameLinkClick(e, a) {
+  e.stopPropagation();
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.button) return true;
+  e.preventDefault();
+  const name = a.dataset.worker || '';
+  const known = _mdWorkerKnown(name);
+  fetch(API + '/api/client-debug', { method: 'POST', _skipOutbox: true, keepalive: true, headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'worker-name-link', verdict: known ? 'opened' : 'unknown-worker', measured: true, n_considered: 1, ver: APP_VER }) })
+    .catch(err => console.warn('worker-name-link beacon failed', err));
+  _wkHoverHide();
+  if (!known) { showToast('No worker named ' + name + ' is running here'); return false; }
+  openPeek(name);
+  if (typeof _navSoon === 'function') _navSoon();
+  return false;
 }
 
 // Schedule ids in Messages are navigation, not inert provenance. Scheduler
@@ -31026,20 +31952,24 @@ function _msgCardChips(message) {
 // so nothing downstream has to know which surface it came from.
 // Pinned messages in a worker's Messages tab. The list opens from the 📌 count
 // in the one control row, the same way a channel's pins do.
-let _pmPins = [], _pmPinsFor = null;
+let _pmPins = [], _pmPinsFor = null, _pmFilePins = [];
 function _pmPinned(id) { return _pmPinsFor === peekSession && _pmPins.some(p => String(p.id) === String(id)); }
 function _pmRenderPinsBtn() {
   const btn = document.getElementById('pm-pins-btn'); if (!btn) return;
-  const n = _pmPinsFor === peekSession ? _pmPins.length : 0;
+  const n = _pmPinsFor === peekSession ? _pmPins.length + _pmFilePins.length : 0;
   btn.hidden = !n;
   document.getElementById('pm-pins-n').textContent = n ? String(n) : '';
 }
 async function _pmLoadPins() {
   const sess = peekSession;
   try {
-    const r = await fetch(API + '/api/history/pins?session=' + encodeURIComponent(sess));
+    const [r, fr] = await Promise.all([
+      fetch(API + '/api/history/pins?session=' + encodeURIComponent(sess)),
+      fetch(API + '/api/pinned?session=' + encodeURIComponent(sess), { headers: _authHeaders() }).catch(() => null),
+    ]);
     if (!r.ok || sess !== peekSession) return;
     _pmPins = (await r.json()).pins || []; _pmPinsFor = sess;
+    _pmFilePins = (fr && fr.ok) ? (await fr.json()) || [] : [];
     _pmRenderPinsBtn(); _peekMessagesRender();
   } catch (e) { console.warn('pinned messages did not load', e); }
 }
@@ -31053,23 +31983,50 @@ async function _pmPin(id, on) {
     showToast(on ? 'Pinned' : 'Unpinned');
   } catch (e) { showToast('Not saved: ' + e.message, 'error'); }
 }
+async function _pmPinPassage(text) {
+  const sess = peekSession;
+  if (!sess) return;
+  try {
+    const r = await fetch(API + '/api/pinned', { method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ session: sess, text }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { showToast(d.error || 'Not pinned', 'error'); return; }
+    showToast('Pinned to ' + sess);
+    _pmLoadPins();
+  } catch (e) { showToast('Not pinned: ' + e.message, 'error'); }
+}
+async function _pmUnpinFile(id) {
+  const r = await fetch(API + '/api/pinned/' + id, { method: 'DELETE', headers: _authHeaders() }).catch(() => null);
+  if (!r || !r.ok) { showToast('Not unpinned', 'error'); return false; }
+  _pmFilePins = _pmFilePins.filter(p => String(p.id) !== String(id));
+  _pmRenderPinsBtn();
+  return true;
+}
 async function _pmShowPins() {
-  if (!_pmPins.length) return;
-  const html = '<div class="cv-pins-list">' + _pmPins.map((x, i) => '<div class="pm-pin-row"><button type="button" class="btn cv-pin-item" data-i="' + i + '">'
+  if (!_pmPins.length && !_pmFilePins.length) return;
+  const fileRows = _pmFilePins.map(p => '<div class="pm-pin-row"><button type="button" class="btn cv-pin-item pm-pin-file" data-path="' + esc(p.file_path || '') + '">'
+    + ('<span class="cv-pin-who">' + _icon('file-text') + ' ') + esc(p.title || String(p.file_path || '').split('/').pop()) + '</span>'
+    + '<span class="cv-pin-body">' + esc(p.file_path || '') + '</span></button>'
+    + '<button type="button" class="btn pm-pin-unfile" data-id="' + esc(String(p.id)) + '">Unpin</button></div>').join('');
+  const html = '<div class="cv-pins-list">' + fileRows + _pmPins.map((x, i) => '<div class="pm-pin-row"><button type="button" class="btn cv-pin-item" data-i="' + i + '">'
     + '<span class="cv-pin-who">MSG-' + esc(String(x.id)) + ' <span class="cv-pin-when">' + esc(new Date(x.ts).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })) + '</span></span>'
     + '<span class="cv-pin-body">' + esc(String(x.text || '').replace(/\s+/g, ' ').slice(0, 200)) + '</span></button>'
     + '<button type="button" class="btn pm-pin-unpin" data-id="' + esc(String(x.id)) + '">Unpin</button></div>').join('') + '</div>';
   const chosen = new Promise(resolve => {
     setTimeout(() => {
-      document.querySelectorAll('.cv-pin-item').forEach(el => el.onclick = () => { resolve(_pmPins[Number(el.dataset.i)]); _modalClose(false); });
+      document.querySelectorAll('.cv-pin-item:not(.pm-pin-file)').forEach(el => el.onclick = () => { resolve(_pmPins[Number(el.dataset.i)]); _modalClose(false); });
+      document.querySelectorAll('.pm-pin-file').forEach(el => el.onclick = () => { resolve(null); _modalClose(false); openFilePreview(el.dataset.path); });
+      document.querySelectorAll('.pm-pin-unfile').forEach(el => el.onclick = async () => {
+        if (await _pmUnpinFile(el.dataset.id)) el.closest('.pm-pin-row')?.remove();
+        if (!_pmPins.length && !_pmFilePins.length) { resolve(null); _modalClose(false); }
+      });
       // Here as well as on the row: an older pin may not be on this page.
       document.querySelectorAll('.pm-pin-unpin').forEach(el => el.onclick = async () => {
         await _pmPin(Number(el.dataset.id), false);
         el.closest('.pm-pin-row')?.remove();
-        if (!_pmPins.length) { resolve(null); _modalClose(false); }
+        if (!_pmPins.length && !_pmFilePins.length) { resolve(null); _modalClose(false); }
       });
     }, 0);
-    showFormModal('Pinned messages', html, 'Close').then(() => resolve(null));
+    showFormModal('Pinned', html, 'Close').then(() => resolve(null));
   });
   const x = await chosen; if (!x) return;
   _pickCmdHistory(x.text);
@@ -31299,7 +32256,7 @@ function _cmdHistItemHTML(e, ctx) {
   const idTag = _mid
     ? `<code class="msg-id-badge" title="Message id — click to copy" onclick="event.stopPropagation();_copyMsgId('${esc(_mid)}')">MSG-${esc(_mid)}</code>`
     : '';
-  const pinTag = ctx.ownTab && _mid && _pmPinned(_mid) ? '<span class="pm-pin-mark" title="Pinned">\u{1F4CC}</span>' : '';
+  const pinTag = ctx.ownTab && _mid && _pmPinned(_mid) ? ('<span class="pm-pin-mark" title="Pinned">' + _icon('pin') + '</span>') : '';
   const meta = pinTag + tag + _msgDeliveryChip(e) + _msgSubmitChip(e) + senderTag + sessTag + tsTag
     + _msgContextChip(e) + idTag
     + _msgCardChips(e);
@@ -31313,7 +32270,7 @@ function _cmdHistItemHTML(e, ctx) {
   const _matches = _mq && safe.toLowerCase().includes(_mq.trim().toLowerCase());
   const _collapsed = _msgCollapsed.has(_pk) && !_matches;
   const caret = `<button class="msg-caret" aria-expanded="${!_collapsed}" title="${_collapsed ? 'Expand message' : 'Collapse message'}" onclick="_msgToggleCollapse(this,&#39;${escJs(_pk)}&#39;,event)">${_collapsed ? '&#9656;' : '&#9662;'}</button>`;
-  return `<div class="${ctx.rowClass||''}" data-msg-key="${esc(_pk)}" onclick="${ctx.onOpen ? ctx.onOpen(e, enc) : `_pickCmdHistory(decodeURIComponent('${enc}'))`}" title="${esc(ctx.title || 'Click to insert into the composer')}" style="cursor:pointer;padding:var(--space-2) var(--space-3);background:${km.bg};border:1px solid var(--border);border-left:3px solid ${km.color};border-radius:var(--radius-md);font-size:var(--fs-lg);color:var(--text);transition:border-color 0.15s;display:flex;gap:var(--space-1-5);align-items:flex-start;position:relative;" onmouseenter="this.style.borderColor='${km.color}'" onmouseleave="this.style.borderColor='var(--border)'"><input type="checkbox" class="pm-check" ${_psel?"checked":""} onclick="${ctx.toggle}(&#39;${escJs(_pk)}&#39;,event)" title="Select for bulk resend">${caret}<div style="flex:1;min-width:0;">${meta?`<div style="margin-bottom:var(--space-1);">${meta}</div>`:''}${(ctx.taskChip !== false && session && e.ts) ? `<span class="msg-task-chip" data-task-at="${esc(session + '@' + Math.floor(e.ts / 1000))}" hidden></span>` : ''}<div class="msg-body${_collapsed?' collapsed':''}" style="white-space:pre-wrap;word-break:break-word;line-height:1.45;">${_hlSearch(_linkifyScheduleIds(_linkifyCardIds(safe)), _mq)}</div></div><div class="pm-actions"><button class="btn pm-dots" onclick="_msgMenu(this,event)" title="Actions">&#x22ef;</button><div class="msg-menu">${ctx.ownTab && _mid ? `<button class="pm-menu-pin" onclick="event.stopPropagation();this.closest('.msg-menu').classList.remove('open');_pmPin(${Number(_mid)},${!_pmPinned(_mid)})">${_pmPinned(_mid) ? 'Unpin' : 'Pin'}</button>` : ''}${ctx.ownTab ? `<button class="pm-menu-phone" onclick="event.stopPropagation();this.closest('.msg-menu').classList.remove('open');${ctx.toggle}(&#39;${escJs(_pk)}&#39;,event)">${_psel ? 'Unselect' : 'Select'}</button><button class="pm-menu-phone" onclick="event.stopPropagation();this.closest('.msg-menu').classList.remove('open');_msgToggleCollapse(this.closest('[data-msg-key]').querySelector('.msg-caret'),&#39;${escJs(_pk)}&#39;,event)">${_collapsed ? 'Expand' : 'Collapse'}</button>${_mid ? `<button class="pm-menu-phone" onclick="event.stopPropagation();this.closest('.msg-menu').classList.remove('open');_copyMsgId('${esc(_mid)}')">Copy MSG-${esc(_mid)}</button>` : ''}` : ''}${_mid && kind === 'human' ? `<button class="msg-menu-answer" onclick="event.stopPropagation();this.closest('.msg-menu').classList.remove('open');_msgShowAnswer(${Number(_mid)})">Show answer</button>` : ''}<button onclick="event.stopPropagation();${ctx.resend}([&#39;${escJs(_pk)}&#39;])">Resend to ${esc(_target || 'session')}</button><button onclick="event.stopPropagation();_msgCopyBtn(this,&#39;${enc}&#39;)">Copy text</button><button onclick="event.stopPropagation();_ttsSpeak(decodeURIComponent(&#39;${enc}&#39;),this)">Read aloud</button>${locSess ? `<button onclick="event.stopPropagation();_msgLocate(&#39;${escJs(locSess)}&#39;,&#39;${enc}&#39;)" title="Open that worker's peek and scroll to where this was sent">Find in ${esc(locSess)}</button>` : ''}</div></div></div>`;
+  return `<div class="${ctx.rowClass||''}" data-msg-key="${esc(_pk)}" onclick="${ctx.onOpen ? ctx.onOpen(e, enc) : `_pickCmdHistory(decodeURIComponent('${enc}'))`}" title="${esc(ctx.title || 'Click to insert into the composer')}" style="cursor:pointer;padding:var(--space-2) var(--space-3);background:${km.bg};border:1px solid var(--border);border-left:3px solid ${km.color};border-radius:var(--radius-md);font-size:var(--fs-lg);color:var(--text);transition:border-color 0.15s;display:flex;gap:var(--space-1-5);align-items:flex-start;position:relative;" onmouseenter="this.style.borderColor='${km.color}'" onmouseleave="this.style.borderColor='var(--border)'"><input type="checkbox" class="pm-check" ${_psel?"checked":""} onclick="${ctx.toggle}(&#39;${escJs(_pk)}&#39;,event)" title="Select for bulk resend">${caret}<div style="flex:1;min-width:0;">${meta?`<div style="margin-bottom:var(--space-1);">${meta}</div>`:''}${(ctx.taskChip !== false && session && e.ts) ? `<span class="msg-task-chip" data-task-at="${esc(session + '@' + Math.floor(e.ts / 1000))}" hidden></span>` : ''}<div class="msg-body${_collapsed?' collapsed':''}" style="white-space:pre-wrap;word-break:break-word;line-height:1.45;">${_hlSearch(_linkifyWorkerNames(_linkifyScheduleIds(_linkifyCardIds(safe))), _mq)}</div></div><div class="pm-actions"><button class="btn pm-dots" onclick="_msgMenu(this,event)" title="Actions">&#x22ef;</button><div class="msg-menu">${ctx.ownTab && _mid ? `<button class="pm-menu-pin" onclick="event.stopPropagation();this.closest('.msg-menu').classList.remove('open');_pmPin(${Number(_mid)},${!_pmPinned(_mid)})">${_pmPinned(_mid) ? 'Unpin' : 'Pin'}</button>` : ''}${ctx.ownTab ? `<button class="pm-menu-phone" onclick="event.stopPropagation();this.closest('.msg-menu').classList.remove('open');${ctx.toggle}(&#39;${escJs(_pk)}&#39;,event)">${_psel ? 'Unselect' : 'Select'}</button><button class="pm-menu-phone" onclick="event.stopPropagation();this.closest('.msg-menu').classList.remove('open');_msgToggleCollapse(this.closest('[data-msg-key]').querySelector('.msg-caret'),&#39;${escJs(_pk)}&#39;,event)">${_collapsed ? 'Expand' : 'Collapse'}</button>${_mid ? `<button class="pm-menu-phone" onclick="event.stopPropagation();this.closest('.msg-menu').classList.remove('open');_copyMsgId('${esc(_mid)}')">Copy MSG-${esc(_mid)}</button>` : ''}` : ''}${_mid && kind === 'human' ? `<button class="msg-menu-answer" onclick="event.stopPropagation();this.closest('.msg-menu').classList.remove('open');_msgShowAnswer(${Number(_mid)})">Show answer</button>` : ''}<button onclick="event.stopPropagation();${ctx.resend}([&#39;${escJs(_pk)}&#39;])">Resend to ${esc(_target || 'session')}</button><button onclick="event.stopPropagation();_msgCopyBtn(this,&#39;${enc}&#39;)">Copy text</button><button onclick="event.stopPropagation();_ttsSpeak(decodeURIComponent(&#39;${enc}&#39;),this)">Read aloud</button>${locSess ? `<button onclick="event.stopPropagation();_msgLocate(&#39;${escJs(locSess)}&#39;,&#39;${enc}&#39;)" title="Open that worker's peek and scroll to where this was sent">Find in ${esc(locSess)}</button>` : ''}</div></div></div>`;
 }
 // What the worker answered, read from its transcript, so an answer that scrolled
 // away or sat behind a compact can be read from the message that asked for it.
@@ -31420,7 +32377,7 @@ function _updatePendingPill() {
   const n = peekSession ? _pendingSendsFor(peekSession)
     .filter(message => !online || _outboxNeedsAttention(offlineQueue[message.idx])).length : 0;
   pill.style.display = n ? '' : 'none';
-  if (n) pill.innerHTML = '&#x23F3; ' + n + ' message' + (n === 1 ? '' : 's')
+  if (n) pill.innerHTML = (_icon('hourglass') + ' ') + n + ' message' + (n === 1 ? '' : 's')
     + (online ? ' waiting' : ' saved offline') + ' &mdash; view details';
 }
 function _peekMessagesBadge() {
@@ -32092,12 +33049,31 @@ const _DICT_WARM_MS = 45000;   // how long the mic stays warm between takes
 let _dictWarmTimer = 0;
 let _dictAudioCtx = null, _dictAnalyser = null, _dictRafId = 0, _dictPopupOpen = false;
 
+// Every step of a take also goes to the server's durable record
+// (POST /api/dictation/events, kept 30 days; GET /api/dictation/diagnostics
+// reads it back). The client-debug ring empties on each deploy and the log
+// rolls over in hours, so a bad take used to leave nothing to look at.
+let _dictTakeId = '';
+// Which page of this client said it: two windows of the Mac app share one
+// client id, so without this their beacons read as one page (AF-1783).
+const _dictTabId = Math.random().toString(36).slice(2);
 function _dictBeacon(verdict, extra) {
+  const body = JSON.stringify(Object.assign({ kind: 'dictation', verdict, take: _dictTakeId, tab: _dictTabId, measured: true, n_considered: 1, ver: APP_VER }, extra || {}));
   try {
-    fetch(API + '/api/client-debug', { method: 'POST', _skipOutbox: true, keepalive: true, headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(Object.assign({ kind: 'dictation', verdict, measured: true, n_considered: 1, ver: APP_VER }, extra || {})) }).catch(() => {});
-  } catch (e) {}
+    fetch(API + '/api/client-debug', { method: 'POST', _skipOutbox: true, keepalive: true, headers: { 'Content-Type': 'application/json' }, body }).catch(() => {});
+  } catch (e) { console.warn('dictation: beacon not sent', verdict, e); }
+  try {
+    fetch(API + '/api/dictation/events', { method: 'POST', _skipOutbox: true, keepalive: true,
+      headers: _authHeaders({ 'Content-Type': 'application/json' }), body })
+      .catch(e => console.warn('dictation: take event not recorded', verdict, e));
+  } catch (e) { console.warn('dictation: take event not recorded', verdict, e); }
 }
+function _dictNewTake(path) {
+  _dictTakeId = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  _dictPeak = 0; _dictVoiced = 0; _dictFrames = 0; _dictCtxState = '';
+  return _dictTakeId;
+}
+let _dictPeak = 0, _dictVoiced = 0, _dictFrames = 0, _dictCtxState = '';
 
 function _dictToggleRec() { if (_dictRecording) _dictStopRec(); else _dictStartRec(); }
 
@@ -32125,21 +33101,34 @@ function _dictClosePopup(cancel) {
 }
 let _dictCancelled = false;
 
-// ONE TAKE PER CLIENT (owner, 2026-11-17: "There should also only be one
-// dictation running per amux client"). Each tab or pane is its own page with
-// its own recorder; starting a take here stops one running in any other page
-// of this browser or app, which inserts what it heard where it was started.
-const _dictTabId = Math.random().toString(36).slice(2);
+// EVERY PAGE DICTATES (owner, 2026-12-11: "Both windows must be able to
+// dictate, each into its own composer"). Each tab, window or pane is its own
+// page with its own take, in a browser and in the Mac app (AF-1802). This
+// replaces the 2026-11-17 rule of one take per client, under which starting a
+// take here stopped one running in any other page. The channel still carries
+// the Mac app's answers to the page that holds the take, and 🌐 routing.
 const _dictBus = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('amux-dictation') : null;
+// Another page of this client recording a take in the Mac app: {tab, at}.
+let _dictElsewhere = null;
+function _dictElsewhereLive() { return !!_dictElsewhere && Date.now() - _dictElsewhere.at < 30 * 60000; }
+function _dictTell(m) {
+  try { _dictBus?.postMessage(Object.assign({ tab: _dictTabId }, m)); } catch (e) { console.warn('dictation: could not tell other tabs', m.op, e); }
+}
 if (_dictBus) _dictBus.onmessage = e => {
   const m = e.data || {};
-  if (m.op !== 'start' || m.tab === _dictTabId || !_dictRecording) return;
-  _dictBeacon('dict_stopped_for_other_tab', {});
-  _dictStopRec();
+  if (m.tab === _dictTabId) return;
+  // The Mac app answered another page about a take this page holds (AF-1783).
+  if (m.op === 'native_event') { window._dictNativeEvent(m.ev, true); return; }
+  if (m.op === 'native_take') {
+    if (m.on) _dictElsewhere = { tab: m.tab, at: Date.now() };
+    else if (_dictElsewhere && _dictElsewhere.tab === m.tab) _dictElsewhere = null;
+    return;
+  }
+  // 🌐 the app gave another page while this one records: it ends this take.
+  if (m.op === 'hotkey') { if (_dictNative && _dictRecording) window._hkNativeKey(m.combo, m.info, true); return; }
 };
 async function _dictStartRec() {
   if (_dictRecording) return;
-  try { _dictBus?.postMessage({ op: 'start', tab: _dictTabId }); } catch (e) { console.warn('dictation: could not tell other tabs', e); }
   const nat = _dictNativeBridge();
   // Never wait on the settings read here: a take that started late let a quick
   // hold-and-release of the Globe key land before its start, so the take ran on.
@@ -32186,6 +33175,20 @@ async function _dictStartRec() {
   try { _dictRecorder = new MediaRecorder(_dictStream, opts); }
   catch(e) { try { _dictRecorder = new MediaRecorder(_dictStream); } catch(e2) { showToast('Recorder unavailable'); return; } }
   _dictChunks = [];
+  _dictNewTake('web');
+  {
+    const tr = _dictStream.getAudioTracks()[0];
+    let st = {};
+    try { st = (tr && tr.getSettings && tr.getSettings()) || {}; } catch (e) {}
+    _dictBeacon('dict_take_started', { path: 'web', mic_asked: _dictMic() || '', mic_used: (tr && tr.label) || '',
+      track_state: tr ? tr.readyState : 'none', muted: !!(tr && tr.muted), sample_rate: st.sampleRate || 0, mime: mime || '' });
+    if (tr) {
+      const take = _dictTakeId, t0 = Date.now();
+      tr.onended = () => { if (_dictRecording && take === _dictTakeId) _dictBeacon('dict_track_ended', { mic_used: tr.label || '', after_ms: Date.now() - t0 }); };
+      tr.onmute = () => { if (_dictRecording && take === _dictTakeId) _dictBeacon('dict_track_muted', { mic_used: tr.label || '', after_ms: Date.now() - t0 }); };
+    }
+  }
+  _dictRecorder.onerror = e => _dictBeacon('dict_recorder_error', { error: String((e && e.error && (e.error.name || e.error.message)) || 'error').slice(0, 120) });
   // Not awaited: in the Mac app a storage write can hang for minutes, and the
   // recorder waited on it with the popup on "Starting mic…" at 0:00 (owner,
   // 2026-11-03). Storage runs its writes in order, so this clear still lands
@@ -32193,7 +33196,7 @@ async function _dictStartRec() {
   _dictLiveClear();
   const take = ++_dictTake;
   _dictRecorder.ondataavailable = e => { if (e.data && e.data.size) { const first = !_dictChunks.length; _dictChunks.push(e.data); _dictLiveSave(e.data, take, first); } };
-  _dictRecorder.onstop = () => { _dictStopMeter(); if (_dictCancelled) { _dictChunks = []; _dictLiveClear(); _dictStatus('Cancelled'); } else _dictUpload(); };
+  _dictRecorder.onstop = () => { _dictStopMeter(); if (_dictLetGoMic()) _dictReleaseMic('take_end'); if (_dictCancelled) { _dictChunks = []; _dictLiveClear(); _dictStatus('Cancelled'); } else _dictUpload(); };
   // 1 s slices: each second reaches IndexedDB as it is spoken (see _dictLiveSave).
   _dictRecorder.start(1000);
   _dictRecording = true; _dictStartedAt = Date.now();
@@ -32221,7 +33224,10 @@ function _dictStartMeter() {
       _dictAnalyser.getByteFrequencyData(data);
       let sum = 0;
       for (let i = 0; i < data.length; i++) sum += data[i];
-      _dictLevel(Math.min(1, (sum / data.length) / 90));
+      const lv = Math.min(1, (sum / data.length) / 90);
+      _dictFrames++; if (lv > _dictPeak) _dictPeak = lv; if (lv > 0.12) _dictVoiced++;
+      if (_dictAudioCtx) _dictCtxState = _dictAudioCtx.state;
+      _dictLevel(lv);
     }
     _dictRafId = requestAnimationFrame(draw);
   };
@@ -32258,8 +33264,10 @@ function _dictStopRec() {
   _dictRecording = false;
   document.getElementById('dict-rec-btn')?.classList.remove('recording');
   document.getElementById('dict-popup')?.classList.add('dict-busy');
-  if (_dictNative) { _dictNativeStop(); return; }
+  if (_dictNative) { _dictTell({ op: 'native_take', on: false }); _dictNativeStop(); return; }
   try { _dictRecorder && _dictRecorder.state !== 'inactive' && _dictRecorder.stop(); } catch(e) {}
+  // A phone lets go at once (the recorder's onstop, after the last slice).
+  if (_dictLetGoMic()) return;
   // Keep the mic warm for a short window so a follow-up take is instant, then
   // release it — an indefinitely open mic leaves the browser's recording
   // indicator lit, which is alarming and not worth the saved millisecond.
@@ -32268,6 +33276,27 @@ function _dictStopRec() {
     try { (_dictStream?.getTracks() || []).forEach(t => t.stop()); } catch(e) {}
     _dictStream = null; _dictWarmTimer = 0;
   }, _DICT_WARM_MS);
+}
+// On a phone the mic is let go the moment a take ends, as Wispr Flow does
+// (owner, 2026-12-12: "when it stops the mic should stop ... and resume whatever
+// the iphone was playing"). iOS pauses Music or a podcast while any app holds
+// the microphone, and the warm mic held it 45 s after every take, with the
+// orange dot lit. A desktop keeps the warm mic: nothing pauses there.
+function _dictLetGoMic() {
+  return /\bAmuxApp\b/.test(navigator.userAgent || '') || !!(window.matchMedia && matchMedia('(pointer: coarse)').matches);
+}
+function _dictReleaseMic(why) {
+  if (_dictWarmTimer) { clearTimeout(_dictWarmTimer); _dictWarmTimer = 0; }
+  const had = !!_dictStream;
+  try { (_dictStream?.getTracks() || []).forEach(t => t.stop()); } catch(e) { console.warn('dictation: a mic track would not stop', e); }
+  _dictStream = null;
+  // In the iOS app the app ends its audio session and tells iOS so, and what
+  // was playing resumes; Safari does the same itself once the track stops.
+  const h = window.webkit?.messageHandlers?.amuxMedia;
+  if (!h) { _dictBeacon('dict_mic_released', { why, had, app: false }); return; }
+  Promise.resolve().then(() => h.postMessage({ op: 'mic_released' }))
+    .then(v => _dictBeacon('dict_mic_released', { why, had, app: true, session: String(v || '') }))
+    .catch(e => _dictBeacon('dict_mic_released', { why, had, app: true, session: 'error: ' + String(e && e.message || e).slice(0, 80) }));
 }
 // The tab's status line says every step; the pill only what you must know
 // (an error, or why it waits), so a take that works shows no words at all.
@@ -32299,21 +33328,65 @@ function _dictNativeHints() {
 }
 function _dictNativeStart(bridge) {
   _dictCancelled = false;
-  _dictNative = { at: Date.now() };
+  _dictNewTake('native');
+  _dictBeacon('dict_take_started', { path: 'native', mic_asked: _dictMic() || '' });
+  _dictNative = { at: Date.now(), take: _dictTakeId, heardAt: 0 };
   _dictRecording = true; _dictStartedAt = Date.now();
   document.getElementById('dict-rec-btn')?.classList.add('recording');
   _dictTick();
-  bridge.postMessage({ op: 'start', hints: _dictNativeHints(), input: _dictMic() });
+  _dictTell({ op: 'native_take', on: true });
+  _dictNativeWatch();
+  bridge.postMessage({ op: 'start', take: _dictTakeId, hints: _dictNativeHints(), input: _dictMic() });
   if (_dictSettings && _dictSettings.mic) _dictSettingsEnsure();
 }
 function _dictNativeStop() {
   if (_dictNative) _dictNative.stopAt = Date.now();
-  window.webkit.messageHandlers.amuxDictation.postMessage({ op: 'stop' });
+  // The take's id says WHICH take: two pages may each be recording (AF-1802).
+  window.webkit.messageHandlers.amuxDictation.postMessage({ op: 'stop', take: _dictNative ? _dictNative.take : '' });
 }
-function _dictNativeCancel() {
-  _dictNative = null; _dictRecording = false; _dictCancelled = true;
+// The take this page held is over: stop watching it and tell the other pages.
+function _dictNativeEnd() {
+  const take = _dictNative;
+  _dictNative = null;
+  if (_dictWatchTimer) { clearInterval(_dictWatchTimer); _dictWatchTimer = 0; }
+  if (take) _dictTell({ op: 'native_take', on: false });
+  return take;
+}
+// STUCK TAKES (AF-1783, owner 2026-12-10: "dictation sometimes gets stuck").
+// A take the app has stopped answering about used to record forever: the pill
+// kept its waveform and clock with nothing behind it. Past _dictStuckMs with
+// no word from the app (not started, no levels, or no text after the stop),
+// the take ends, says so, and beacons dict_take_stuck with the reason.
+let _dictStuckMs = 10000, _dictWatchTimer = 0;
+function _dictNativeWatch() {
+  if (_dictWatchTimer) clearInterval(_dictWatchTimer);
+  _dictWatchTimer = setInterval(() => {
+    const n = _dictNative;
+    if (!n) { clearInterval(_dictWatchTimer); _dictWatchTimer = 0; return; }
+    const now = Date.now();
+    let reason = '';
+    if (n.stopAt) { if (now - n.stopAt > _dictStuckMs * 1.5) reason = 'native_never_finished'; }
+    else if (now - (n.heardAt || n.at) > _dictStuckMs) reason = n.heardAt ? 'native_went_quiet' : 'native_never_started';
+    if (reason) _dictTakeStuck(reason);
+  }, Math.min(1000, Math.max(100, _dictStuckMs / 4)));
+}
+function _dictTakeStuck(reason) {
+  const n = _dictNativeEnd();
+  if (!n) return;
+  const ms = Date.now() - n.at;
+  console.warn('dictation: take stuck, ended', reason, n.take, ms);
+  _dictBeacon('dict_take_stuck', { path: 'native', reason, ms, stopped: !!n.stopAt, other_tab_recording: _dictElsewhereLive() });
+  _dictRecording = false; _dictCancelled = true;
   document.getElementById('dict-rec-btn')?.classList.remove('recording');
-  try { window.webkit.messageHandlers.amuxDictation.postMessage({ op: 'cancel' }); } catch (e) { console.warn('dictation: cancel did not reach the app', e); }
+  if (!n.stopAt) { try { window.webkit.messageHandlers.amuxDictation.postMessage({ op: 'cancel', take: n.take }); } catch (e) { console.warn('dictation: cancel did not reach the app', e); } }
+  _dictPillSays(n.stopAt ? 'Dictation stopped: the Mac app never sent the text. Try again.' : 'Dictation stopped: the Mac app stopped answering. Try again.', 4000);
+}
+// A page closed mid-take no longer records: the others stop passing 🌐 to it.
+window.addEventListener('pagehide', () => { if (_dictNative) _dictTell({ op: 'native_take', on: false }); });
+function _dictNativeCancel() {
+  const n = _dictNativeEnd(); _dictRecording = false; _dictCancelled = true;
+  document.getElementById('dict-rec-btn')?.classList.remove('recording');
+  try { window.webkit.messageHandlers.amuxDictation.postMessage({ op: 'cancel', take: n ? n.take : '' }); } catch (e) { console.warn('dictation: cancel did not reach the app', e); }
   _dictStatus('Cancelled');
 }
 // The pill says what went wrong, then closes.
@@ -32324,18 +33397,32 @@ function _dictPillSays(t, ms) {
   _dictStatus(t);
   setTimeout(() => { if (!_dictRecording && !_dictNative) _dictClosePopup(false); }, ms || 3500);
 }
-window._dictNativeEvent = function (ev) {
+window._dictNativeEvent = function (ev, relayed) {
   if (!ev || !ev.type) return;
-  if (ev.type === 'level') { if (_dictNative) _dictLevel(ev.v); return; }
-  if (ev.type === 'started') return;
+  // The app answers the page it thinks asked. Two windows sharing one
+  // configuration (window.open) sent every answer to the newest window, so the
+  // page that started the take never heard it finish (AF-1783). An answer for a
+  // take this page does not hold goes to the page that does.
+  const mine = !!_dictNative && (!ev.take || ev.take === _dictNative.take);
+  if (!mine && _dictBus) {
+    if (relayed) return;
+    _dictTell({ op: 'native_event', ev });
+    if (ev.type !== 'level') _dictBeacon('dict_native_event_rerouted', { type: ev.type, ev_take: ev.take || '' });
+    return;
+  }
+  if (_dictNative) _dictNative.heardAt = Date.now();
+  if (ev.type === 'level') {
+    if (_dictNative) { const lv = +ev.v || 0; _dictFrames++; if (lv > _dictPeak) _dictPeak = lv; if (lv > 0.12) _dictVoiced++; _dictCtxState = 'native'; _dictLevel(ev.v); }
+    return;
+  }
+  if (ev.type === 'started') { _dictBeacon('dict_native_started', { setup_ms: ev.setup_ms || 0 }); return; }
   // The app could not use the chosen microphone and took the default (amux-dictation-core.swift).
   if (ev.type === 'notice') {
     _dictBeacon('dict_mic_missing', { native: true });
     if (_dictMicWarned !== String(ev.why)) { _dictMicWarned = String(ev.why); showToast(ev.why); }
     return;
   }
-  const take = _dictNative;
-  _dictNative = null;
+  const take = _dictNativeEnd();
   if (ev.type === 'done') { _dictNativeDone(ev, take); return; }
   _dictRecording = false;
   document.getElementById('dict-rec-btn')?.classList.remove('recording');
@@ -32347,9 +33434,9 @@ window._dictNativeEvent = function (ev) {
     return;
   }
   if (ev.type === 'busy') {
-    // The app runs one take at a time; another tab or pane holds it.
+    // The app runs one take per page, and this page already has one running.
     _dictBeacon('dict_native_busy', {});
-    _dictPillSays('Dictation is already running in another tab', 2500);
+    _dictPillSays('Dictation is already running here', 2500);
     return;
   }
   _dictBeacon('dict_native_error', { error: String(ev.why || '').slice(0, 160) });
@@ -32373,7 +33460,9 @@ window._dictMicsChanged = function (ev) {
     else lines.push(m + ' disconnected. Dictation did not use it.');
   }
   if (!lines.length) return;
-  _dictBeacon('dict_mic_changed', { added: (ev.added || []).length, removed: (ev.removed || []).length, uses_new: (ev.added || []).includes(using) });
+  _dictBeacon('dict_mic_changed', { added: (ev.added || []).length, removed: (ev.removed || []).length, uses_new: (ev.added || []).includes(using),
+    added_names: (ev.added || []).slice(0, 4), removed_names: (ev.removed || []).slice(0, 4), using, during_take: !!_dictRecording,
+    lost_chosen: !!chosen && (ev.removed || []).includes(chosen) });
   showToast(lines.join(' '));
 };
 async function _dictNativeDone(ev, take) {
@@ -32381,7 +33470,8 @@ async function _dictNativeDone(ev, take) {
   if (_dictCancelled) return;
   let text = String(ev.text || '').trim();
   if (!text) {
-    _dictBeacon('dict_native_empty', { ms: ev.ms });
+    _dictBeacon('dict_native_empty', { ms: ev.ms, peak: Math.round(_dictPeak * 1000) / 1000, frames: _dictFrames,
+      voiced_share: _dictFrames ? Math.round(_dictVoiced / _dictFrames * 1000) / 1000 : null });
     _dictPillSays('Heard nothing', 1500);
     return;
   }
@@ -32494,8 +33584,19 @@ async function _dictRecoverLive() {
   try { live = await _idb.get('dict_live'); } catch(e) { return; }
   if (!live || !live.chunks || !live.chunks.length || _dictRecording) return;
   const blob = new Blob(live.chunks, {type: live.mime || 'audio/webm'});
-  await _dictLiveClear();
-  if (blob.size < 1200) return;
+  if (blob.size < 1200) { await _dictLiveClear(); return; }
+  // READ THE AUDIO BEFORE THE LIVE COPY IS CLEARED. On WebKit a Blob read from
+  // IndexedDB points into that record, and clearing it first made the read fail
+  // ("The object can not be found here."): every take cut off by a reload on an
+  // iPhone was lost (found in the simulator, 2026-12-12, dict_live_recover_failed
+  // stage=read). The live copy goes only once the outbox holds the take.
+  let bytes;
+  try { bytes = await blob.arrayBuffer(); }
+  catch (e) {
+    _dictBeacon('dict_live_recover_failed', { stage: 'read', error: String((e && e.message) || e).slice(0, 120), bytes: blob.size });
+    await _dictLiveClear();
+    return;
+  }
   // RECOVERED ONCE, NOT ONCE PER WINDOW OR PER LOAD (AF-1361). Every window of
   // the Mac app ran this on load, and a clear that timed out left the take to
   // be recovered again on the next one: one take became clips in ten workers,
@@ -32506,13 +33607,12 @@ async function _dictRecoverLive() {
   const key = 'amux_dict_recovered';
   let seen = [];
   try { seen = JSON.parse(localStorage.getItem(key) || '[]'); } catch (e) { seen = []; }
-  if (started && seen.includes(started)) { _dictBeacon('dict_live_recovered_again', { age_ms: Date.now() - started, where: 'device' }); return; }
+  if (started && seen.includes(started)) { await _dictLiveClear(); _dictBeacon('dict_live_recovered_again', { age_ms: Date.now() - started, where: 'device' }); return; }
   try { localStorage.setItem(key, JSON.stringify(seen.concat([started]).slice(-20))); } catch (e) { console.warn('dictation: could not note the recovered take', e); }
   const ms = Math.max(0, (live.last || (started + live.chunks.length * 1000)) - started);
   const id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   let dup = false;
   try {
-    const bytes = await blob.arrayBuffer();
     await _dictUpdate(q => {
       dup = !!started && q.some(x => x.live_started === started);
       return dup ? q : q.concat([{ id, bytes, mime: (live.mime || 'audio/webm').split(';')[0], ms, ts: Date.now(),
@@ -32521,9 +33621,12 @@ async function _dictRecoverLive() {
     });
   } catch (e) {
     if (e && e.message === 'dict_write_timeout') _dictStoreHung('dict_write_timeout');
-    _dictBeacon('dict_live_recover_failed', { error: String((e && e.message) || e).slice(0, 120), bytes: blob.size });
+    _dictBeacon('dict_live_recover_failed', { stage: 'write', error: String((e && e.message) || e).slice(0, 120), bytes: blob.size });
+    // The live copy stays for the next load to try again.
+    try { localStorage.setItem(key, JSON.stringify(seen.filter(x => x !== started))); } catch (e2) { console.warn('dictation: could not unmark the take for the next try', e2); }
     return;
   }
+  await _dictLiveClear();
   if (dup) { _dictBeacon('dict_live_recovered_again', { age_ms: Date.now() - started, where: 'outbox' }); return; }
   showToast('A dictation interrupted by a reload was saved; it will be transcribed');
   setTimeout(_dictFlushOffline, 1500);
@@ -32560,7 +33663,7 @@ async function _dictOutboxAdd(blob, mime, ms) {
   const id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   try {
     const bytes = await blob.arrayBuffer();
-    await _dictUpdate(q => q.concat([{ id, bytes, mime, ms, ts: Date.now(), session: peekSession || '',
+    await _dictUpdate(q => q.concat([{ id, bytes, mime, ms, ts: Date.now(), session: peekSession || '', take: _dictTakeId,
       state: 'pending', attempts: 0, last: 0, error: '', text: '' }]));
     return id;
   } catch (e) {
@@ -32581,10 +33684,15 @@ async function _dictOutboxDel(id) {
 
 async function _dictUpload() {
   const ms = Date.now() - _dictStartedAt;
-  if (!_dictChunks.length) { _dictStatus('Nothing recorded'); _dictClosePopup(false); return; }
+  const level = { peak: Math.round(_dictPeak * 1000) / 1000, voiced_share: _dictFrames ? Math.round(_dictVoiced / _dictFrames * 1000) / 1000 : null, frames: _dictFrames, meter: _dictCtxState || 'none' };
+  if (!_dictChunks.length) { _dictBeacon('dict_take_failed', Object.assign({ why: 'no_audio_data', ms }, level)); _dictStatus('Nothing recorded'); _dictClosePopup(false); return; }
   const blob = new Blob(_dictChunks, { type: _dictChunks[0].type || 'audio/webm' });
   _dictChunks = [];
-  if (blob.size < 1200) { _dictStatus('Too short — hold a bit longer'); _dictClosePopup(false); return; }
+  if (blob.size < 1200) { _dictBeacon('dict_take_failed', Object.assign({ why: 'too_short', ms, bytes: blob.size }, level)); _dictStatus('Too short — hold a bit longer'); _dictClosePopup(false); return; }
+  // A take the meter heard nothing in: said, and still sent (the meter can be
+  // wrong; the transcriber decides). The record shows which mic it was.
+  if (_dictFrames >= 10 && _dictPeak < 0.05 && _dictCtxState === 'running') _dictBeacon('dict_take_silent', Object.assign({ ms, bytes: blob.size, mic_used: ((_dictStream && _dictStream.getAudioTracks()[0]) || {}).label || '' }, level));
+  else _dictBeacon('dict_take_recorded', Object.assign({ ms, bytes: blob.size }, level));
   const mime = (blob.type || 'audio/webm').split(';')[0];
   const online_ = typeof online === 'undefined' || online;
   const id = _dictStoreDown() && online_ ? null : await _dictOutboxAdd(blob, mime, ms);   // safe on disk before anything can fail
@@ -32624,10 +33732,12 @@ async function _dictSendDirect(blob, mime, ms) {
       return null;
     }
     if (d.error) throw new Error(d.error);
+    _dictBeacon(d.text ? 'dict_take_done' : 'dict_take_silent', { chars: (d.text || '').length, ms: ms || 0, via: 'direct' });
     _dictStatus('Added to the composer — review, then send');
     _dictInsert(d.text);
     return d.text || '';
   } catch (e) {
+    _dictBeacon('dict_send_failed', { error: String((e && e.message) || 'failed').slice(0, 120), bytes: blob.size || 0, via: 'direct' });
     _dictStatus('Not sent and not saved: ' + String((e && e.message) || 'failed').slice(0, 80) + '. The recording is still here; try again.');
     return null;
   }
@@ -32702,8 +33812,10 @@ async function _dictTrySendOnce(id, interactive) {
   }
   if (interactive) _dictStatus('Transcribing… (' + _dictKB(it.blob.size) + ')');
   if (_peekTab === 'dictation') _dictRender();
+  // The clip's id: a resend after a lost answer gets the saved take back,
+  // never a second transcription (dictation.rs clip_id).
   const url = API + '/api/dictate?session=' + encodeURIComponent(it.session || peekSession || '')
-    + '&dur_ms=' + (it.ms || 0) + '&mime=' + encodeURIComponent(it.mime || 'audio/webm');
+    + '&dur_ms=' + (it.ms || 0) + '&mime=' + encodeURIComponent(it.mime || 'audio/webm') + '&clip=' + encodeURIComponent(id);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 120000);   // slow links need room
   try {
@@ -32724,6 +33836,9 @@ async function _dictTrySendOnce(id, interactive) {
     }
     if (d.error) throw new Error(d.error);
     await _dictOutboxPatch(id, { state: 'done', text: d.text || '', error: '', last: Date.now() });
+    { const keep = _dictTakeId; _dictTakeId = it.take || keep;
+      _dictBeacon(d.text ? 'dict_take_done' : 'dict_take_silent', { chars: (d.text || '').length, ms: it.ms || 0, attempts: (it.attempts || 0) + 1, recovered: !!it.recovered });
+      _dictTakeId = keep; }
     await _dictPruneDone();
     if (interactive) { _dictStatus('Added to the composer — review, then send'); _dictInsert(d.text); }
     if (_peekTab === 'dictation') _dictLoad();
@@ -32731,6 +33846,9 @@ async function _dictTrySendOnce(id, interactive) {
   } catch(e) {
     clearTimeout(timer);
     const msg = String((e && e.message) || 'failed').slice(0, 140);
+    { const keep = _dictTakeId; _dictTakeId = it.take || keep;
+      _dictBeacon('dict_send_failed', { error: msg.slice(0, 120), attempts: (it.attempts || 0) + 1, online: typeof online === 'undefined' ? null : !!online });
+      _dictTakeId = keep; }
     await _dictOutboxPatch(id, { state: 'failed', attempts: (it.attempts || 0) + 1,
                                  last: Date.now(), error: msg });
     if (interactive) _dictStatus('Kept — tap Retry. (' + msg.slice(0, 60) + ')');
@@ -32936,7 +34054,7 @@ function _dictOutboxHTML(q) {
 // Queued clips go out with the outbox's own pass (runSyncBanner), which already
 // runs on reconnect and on its backoff timer; this tick only wakes it for clips.
 window.addEventListener('online', () => { setTimeout(() => { if (_dictPendingN) runSyncBanner(true); }, 1500); });
-setInterval(() => { if ((typeof online === 'undefined' || online) && _dictPendingN) runSyncBanner(true); }, 45000);
+setInterval(_amuxWakeful(() => { if ((typeof online === 'undefined' || online) && _dictPendingN) runSyncBanner(true); }), 45000);
 // The Mac app is told the saved microphone on each take's start; read it now so
 // the first take has it without waiting.
 if (typeof _dictNativeBridge === 'function' && _dictNativeBridge()) setTimeout(() => { _dictSettingsLoad(); }, 0);
@@ -32963,7 +34081,14 @@ function _dictInsert(text) {
 // "<heard> -> <typed>" for the dictionary, through the shared confirm. A fix you
 // decline is not offered again; a fix already in the dictionary is not offered.
 const _dictWatched = new WeakMap();
-const _DICT_WATCH_MS = 10 * 60 * 1000;
+// 60 s, as Wispr Flow follows a paste (v1.6, owner's notes 2026-12-12).
+const _DICT_WATCH_MS = 60 * 1000;
+// Wispr Flow's rewrite guard: once the text has moved this far from what was
+// there (normalized edit distance), it is a rewrite, not a fix, and the watch ends.
+function _dictRewritten(before, now) {
+  if (before.length > 4000 || now.length > 4000) return false;
+  return 1 - _dictLikeness(before, now) > 0.2 + 0.4 / (1 + before.length / 30);
+}
 function _dictWatchField(el, dictated, before) {
   if (!el || !dictated) return;
   // A second dictation into a watched field adds to it: its first words can
@@ -32972,31 +34097,34 @@ function _dictWatchField(el, dictated, before) {
   // text, or the new snapshot would swallow it.
   const prev = _dictWatched.get(el), live = prev && Date.now() <= prev.until;
   if (live) {
-    clearTimeout(prev.timer);
     const fix = _dictCorrections(prev.dictated, prev.base, before ?? prev.base)[0];
     if (fix) _dictAskFix(fix, el);
   }
   const w = { base: el.value, dictated: (live ? prev.dictated + ' ' : '') + String(dictated),
-    until: Date.now() + _DICT_WATCH_MS, timer: 0 };
+    until: Date.now() + _DICT_WATCH_MS };
   _dictWatched.set(el, w);
   if (el._dictWatchBound) return;
   el._dictWatchBound = true;
-  // Asked as soon as the corrected word is finished (owner, 2026-11-17: "once
-  // I edit the word, it should immediately show that prompt"): a space,
-  // punctuation or a line break ends the word, and so does leaving the field.
-  // A pause of 2.5 s is the fallback for an edit with no word end.
-  el.addEventListener('input', e => {
+  // Learned when the text SETTLES: Return, Tab, leaving the field, or the
+  // next dictation (above). Never on a pause or a space: a timer learned
+  // half-typed words in Wispr Flow ("mobile-app-react-n") and TypeWhisper,
+  // which now learns only on Return, Tab or a focus change (owner's research,
+  // 2026-12-12). Return is read on keydown, before a composer's send clears it.
+  el.addEventListener('keydown', e => {
+    if ((e.key !== 'Enter' && e.key !== 'Tab') || e.isComposing) return;
+    const cur = _dictWatched.get(el);
+    if (!cur || cur.base === el.value) return;
+    _dictOfferCorrection(el);
+    if (e.key === 'Enter') _dictWatched.delete(el);
+  }, true);
+  el.addEventListener('input', () => {
     const cur = _dictWatched.get(el);
     if (!cur) return;
-    clearTimeout(cur.timer);
-    if (Date.now() > cur.until || !el.value.trim()) { _dictWatched.delete(el); return; }
-    const ended = e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph' || /[\s.,;:!?)]$/.test(e.data || '');
-    cur.timer = setTimeout(() => _dictOfferCorrection(el), ended ? 150 : 2500);
+    if (Date.now() > cur.until || !el.value.trim()) _dictWatched.delete(el);
   });
   el.addEventListener('blur', () => {
     const cur = _dictWatched.get(el);
     if (!cur || cur.base === el.value) return;
-    clearTimeout(cur.timer);
     _dictOfferCorrection(el);
   });
 }
@@ -33024,34 +34152,210 @@ async function _dictOfferCorrection(el) {
   const w = _dictWatched.get(el);
   if (!w || !document.contains(el)) return;
   const now = el.value;
+  if (_dictRewritten(w.base, now)) { _dictWatched.delete(el); _dictBeacon('dict_watch_rewrite', {}); return; }
   const fixes = _dictCorrections(w.dictated, w.base, now);
   w.base = now;
   if (fixes.length) await _dictAskFix(fixes[0], el);
+}
+// A correction is learned the way Wispr Flow and Athena do it (owner,
+// 2026-12-12: "figure out what they do, and then incorporate that"): no
+// question in the way of your typing. A real fix is added to the dictionary at
+// once and a toast says so, with Undo. Rules from Athena's bundle: what you
+// typed must look like what was heard (a rewrite is not a mishearing), and an
+// everyday lowercase word is not learned; at most 3 per dictation.
+function _dictLikeness(a, b) {
+  a = String(a || '').toLowerCase().replace(/[^a-z0-9]/g, ''); b = String(b || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const m = a.length, n = b.length;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return 1 - prev[n] / Math.max(m, n);
+}
+// Whether heard -> typed teaches the dictionary something: a name, a casing,
+// a term (capitals, digits, symbols), or a long word that sounds alike.
+function _dictTaught(from, to) {
+  const poss = x => String(x || '').trim().replace(/['\u2019]s$/i, '');
+  const t = String(to || '').trim();
+  if (!t || t === String(from || '').trim()) return false;
+  // A number edit ("90%" to "95%") is a change of mind, not a mishearing (TypeWhisper refuses them).
+  if (/\d/.test(t) && (/\d/.test(String(from || '')) || /^[\d\s.,%$:+-]+$/.test(t))) return false;
+  // A possessive is never learned (Wispr Flow drops them too).
+  if (/['\u2019]s$/i.test(t) || poss(t).toLowerCase() === poss(from).toLowerCase() && poss(t) === poss(from)) return false;
+  if (_dictLikeness(from, t) < 0.4) return false;
+  return /[A-Z0-9&+#@._-]/.test(t) || t.replace(/\s/g, '').length >= 6;
 }
 async function _dictAskFix({ from, to }, el) {
   const key = from.toLowerCase() + '\u2192' + to.toLowerCase();
   let declined = [];
   try { declined = JSON.parse(localStorage.getItem('amux_dict_declined') || '[]'); } catch (e) { console.warn('dictation: unreadable declined list', e); }
   if (declined.includes(key)) return;
+  if (!_dictTaught(from, to)) { _dictBeacon('dict_correction_not_taught', { words: from.split(' ').length }); return; }
   try {
     const d = await fetch(API + '/api/dictation/dict', { headers: _authHeaders() }).then(r => r.json());
     const words = Array.isArray(d) ? d : (d.words || []);
     if (words.some(x => String(x.word || '').toLowerCase() === from.toLowerCase())) return;
-  } catch (e) { console.warn('dictation: could not read the dictionary; offering the fix anyway', e); }
-  _dictBeacon('dict_correction_offered', { words: from.split(' ').length });
-  const ok = await showConfirm('You changed \u201c' + from + '\u201d to \u201c' + to + '\u201d. Add it to your dictionary so dictation gets it right next time?', 'Add to dictionary');
-  if (!ok) {
+  } catch (e) { console.warn('dictation: could not read the dictionary; learning the fix anyway', e); }
+  // Undoing half of the last ten learned words (a bilingual TypeWhisper user
+  // undid about 95%) turns learning into a question until that settles.
+  if (_dictLearnUndoRate() >= 0.5) {
+    _dictBeacon('dict_correction_asked', { undo_rate: _dictLearnUndoRate() });
+    _dictLearnedToast(from, to, 0, key, true);
+    return;
+  }
+  const r = await fetch(API + '/api/dictation/dict', { method: 'POST',
+    headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ word: from, correct: to, learned: true }) }).catch(() => null);
+  const d = r && r.ok ? await r.json().catch(() => ({})) : null;
+  // The server's meta model can judge it an everyday word: nothing is added and nothing is said.
+  if (d && d.added === false) { _dictBeacon('dict_correction_judged_skip', { words: from.split(' ').length }); return; }
+  if (d && d.already) return;
+  _dictBeacon(d ? 'dict_correction_learned' : 'dict_correction_add_failed', { words: from.split(' ').length });
+  if (!d) { showToast('Could not add \u201c' + to + '\u201d to the dictionary'); return; }
+  _dictLearnedToast(from, to, d.id, key);
+}
+// "Learned Mixpeek · Undo", out of the way, for 6 s. Undo takes the word out
+// and it is never learned again.
+// The last ten learned words: 1 undone, 0 kept.
+function _dictLearnLog(v) {
+  let l = [];
+  try { l = JSON.parse(localStorage.getItem('amux_dict_learn_log') || '[]'); } catch (e) { console.warn('dictation: unreadable learn log', e); }
+  if (v === undefined) return l;
+  l = l.concat([v]).slice(-10);
+  try { localStorage.setItem('amux_dict_learn_log', JSON.stringify(l)); } catch (e) { console.warn('dictation: could not save the learn log', e); }
+  return l;
+}
+function _dictLearnUndoRate() { const l = _dictLearnLog(); return l.length >= 4 ? l.reduce((a, b) => a + b, 0) / l.length : 0; }
+// ask: the question form, "Add X?" with Add, used while undos run high.
+function _dictLearnedToast(from, to, id, key, ask) {
+  document.getElementById('dict-learned')?.remove();
+  const el = document.createElement('div');
+  el.id = 'dict-learned';
+  el.className = 'dict-learned';
+  el.setAttribute('role', 'status');
+  el.innerHTML = '<span class="dict-learned-msg">' + (ask ? 'Add <b></b> to the dictionary?' : 'Learned <b></b>') + ' <span class="dict-learned-was"></span></span>'
+    + '<button type="button" class="btn dict-learned-undo">' + (ask ? 'Add' : 'Undo') + '</button>';
+  el.querySelector('b').textContent = to;
+  el.querySelector('.dict-learned-was').textContent = '(heard \u201c' + from + '\u201d)';
+  const done = () => { clearTimeout(el._t); el.remove(); };
+  if (ask) {
+    el.querySelector('.dict-learned-undo').onclick = async () => {
+      done();
+      const r = await fetch(API + '/api/dictation/dict', { method: 'POST',
+        headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ word: from, correct: to }) }).catch(() => null);
+      _dictLearnLog(0);
+      _dictBeacon(r && r.ok ? 'dict_correction_added' : 'dict_correction_add_failed', {});
+      showToast(r && r.ok ? 'Added \u201c' + to + '\u201d' : 'Could not add it to the dictionary');
+    };
+    document.body.appendChild(el);
+    el._t = setTimeout(done, 8000);
+    return;
+  }
+  _dictLearnLog(0);
+  el.querySelector('.dict-learned-undo').onclick = async () => {
+    done();
+    const l = _dictLearnLog(); if (l.length) { l[l.length - 1] = 1; try { localStorage.setItem('amux_dict_learn_log', JSON.stringify(l)); } catch (e) { console.warn('dictation: could not save the learn log', e); } }
+    let declined = [];
+    try { declined = JSON.parse(localStorage.getItem('amux_dict_declined') || '[]'); } catch (e) { console.warn('dictation: unreadable declined list', e); }
     declined.push(key);
     try { localStorage.setItem('amux_dict_declined', JSON.stringify(declined.slice(-200))); } catch (e) { console.warn('dictation: could not save the declined fix', e); }
-    _dictBeacon('dict_correction_declined', {});
-  } else {
-    const r = await fetch(API + '/api/dictation/dict', { method: 'POST',
-      headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ word: from, correct: to }) }).catch(() => null);
-    _dictBeacon(r && r.ok ? 'dict_correction_added' : 'dict_correction_add_failed', {});
-    showToast(r && r.ok ? 'Added to dictionary' : 'Could not add it to the dictionary');
-  }
-  try { if (document.contains(el)) el.focus(); } catch (e) { console.warn('dictation: could not refocus the field', e); }
+    const r = id ? await fetch(API + '/api/dictation/dict/' + id, { method: 'DELETE', headers: _authHeaders() }).catch(() => null) : null;
+    _dictBeacon(r && r.ok ? 'dict_correction_undone' : 'dict_correction_undo_failed', {});
+    showToast(r && r.ok ? 'Removed \u201c' + to + '\u201d from the dictionary' : 'Could not remove it from the dictionary');
+  };
+  document.body.appendChild(el);
+  el._t = setTimeout(done, 6000);
 }
+
+// ── The dictation dock (owner, 2026-12-12: dictation "as smooth as" Athena's) ──
+// In a desktop browser, a small pill docked at the bottom, left or right edge
+// of the window, as Athena's bar sits on the Mac screen: hovering says how to
+// dictate, a click dictates into the box you were last typing in (the
+// composer when there is none) and a second click ends it. Dragging it shows
+// the three drop zones and it snaps to the nearest; the place is kept. The Mac
+// app has its own bar over every app (desktop/amux-dictbar.swift), and a phone
+// gets no floating control (one row above and below the content), so neither
+// shows this one. localStorage amux_dict_dock: bottom | left | right | off.
+let _dockTarget = null;
+function _dockOn() {
+  if (window.webkit?.messageHandlers?.amuxDictation) return false;
+  if (matchMedia('(max-width: 600px), (pointer: coarse)').matches) return false;
+  return (localStorage.getItem('amux_dict_dock') || 'bottom') !== 'off';
+}
+function _dockPlace() { const p = localStorage.getItem('amux_dict_dock'); return p === 'left' || p === 'right' ? p : 'bottom'; }
+function _dockInit() {
+  document.getElementById('dict-dock')?.remove();
+  if (!_dockOn()) return;
+  const el = document.createElement('div');
+  el.id = 'dict-dock';
+  el.className = 'dict-dock dock-' + _dockPlace();
+  el.setAttribute('role', 'button');
+  el.setAttribute('tabindex', '0');
+  el.setAttribute('aria-label', 'Dictate');
+  el.innerHTML = '<span class="dict-dock-pill"><span class="dict-dock-mic" aria-hidden="true"></span></span><span class="dict-dock-hint">Dictate</span>';
+  document.body.appendChild(el);
+  // The box the text goes into: the last one typed in, outside the dock.
+  if (!window._dockFocusBound) {
+    window._dockFocusBound = true;
+    document.addEventListener('focusin', e => {
+      const t = e.target;
+      if (t && t.matches && t.matches('textarea, input[type=text], input[type=search], input:not([type]), [contenteditable=""], [contenteditable=true]')) _dockTarget = t;
+    });
+  }
+  el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); _dockClick(); } });
+  el.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();   // the box you were typing in keeps its focus and caret
+    const x0 = e.clientX, y0 = e.clientY;
+    let dragging = false, zones = null;
+    const move = ev => {
+      const dx = ev.clientX - x0, dy = ev.clientY - y0;
+      if (!dragging && Math.hypot(dx, dy) < 4) return;
+      if (!dragging) {
+        dragging = true;
+        el.classList.add('dragging');
+        zones = document.createElement('div');
+        zones.className = 'dict-dock-zones';
+        zones.innerHTML = '<span data-p="bottom"></span><span data-p="left"></span><span data-p="right"></span>';
+        document.body.appendChild(zones);
+      }
+      el.style.translate = dx + 'px ' + dy + 'px';
+      let best = 'bottom', bd = Infinity;
+      zones.querySelectorAll('span').forEach(z => {
+        const r = z.getBoundingClientRect(), d = Math.hypot(ev.clientX - (r.left + r.width / 2), ev.clientY - (r.top + r.height / 2));
+        if (d < bd) { bd = d; best = z.dataset.p; }
+      });
+      zones.querySelectorAll('span').forEach(z => z.classList.toggle('hot', z.dataset.p === best));
+      zones.dataset.best = best;
+    };
+    const up = () => {
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', up);
+      if (!dragging) { _dockClick(); return; }
+      const best = zones?.dataset.best || _dockPlace();
+      zones?.remove();
+      localStorage.setItem('amux_dict_dock', best);
+      el.classList.remove('dragging', 'dock-bottom', 'dock-left', 'dock-right');
+      el.style.translate = '';
+      el.classList.add('dock-' + best);
+      _dictBeacon('dict_dock_moved', { place: best });
+    };
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', up);
+  });
+}
+function _dockClick() {
+  if (_dictRecording || _dictNative) { _dictStopRec(); return; }
+  const t = _dockTarget && document.contains(_dockTarget) && _dockTarget.offsetParent !== null ? _dockTarget : null;
+  _dictBeacon('dict_dock_click', { target: t ? (t.id || t.tagName.toLowerCase()) : 'composer' });
+  try { _hkDictate(t); } catch (e) { console.warn('dictation dock: could not start', e); showToast('Dictation is unavailable here'); }
+}
+// Recording shows on the dock too.
+setInterval(() => { document.getElementById('dict-dock')?.classList.toggle('recording', !!(_dictRecording || _dictNative)); }, 250);
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', _dockInit); else setTimeout(_dockInit, 0);
 
 // ── History ──
 function _dictRenderHistory() {
@@ -33084,14 +34388,14 @@ function _dictRenderHistory() {
     html += '<div class="dict-row" id="dict-row-' + it.id + '">'
       + '<div class="dict-time">' + time + '</div>'
       + '<div class="dict-text">' + esc(it.text || '')
-      + (it.ai_edited ? '<span class="dict-aibadge" title="AI-edited">&#10024; AI</span>' : '') + '</div>'
+      + (it.ai_edited ? ('<span class="dict-aibadge" title="AI-edited">' + _icon('sparkles') + ' AI</span>') : '') + '</div>'
       + '<div class="dict-acts">'
-      + '<button title="Copy" onclick="_dictCopy(' + it.id + ')">&#128203;</button>'
+      + '<button title="Copy" onclick="_dictCopy(' + it.id + (')">' + _icon('clipboard-list') + '</button>')
       + '<button title="Insert into composer" onclick="_dictInsertId(' + it.id + ')">&#8629;</button>'
-      + '<button title="Teach: correct a word it got wrong (select the word first)" onclick="_dictTeach(' + it.id + ')">&#128214;</button>'
-      + '<button title="AI edit" onclick="_dictAiEdit(' + it.id + ')">&#10024;</button>'
+      + '<button title="Teach: correct a word it got wrong (select the word first)" onclick="_dictTeach(' + it.id + (')">' + _icon('book-open') + '</button>')
+      + '<button title="AI edit" onclick="_dictAiEdit(' + it.id + (')">' + _icon('sparkles') + '</button>')
       + (it.ai_edited ? '<button title="Undo AI edit" onclick="_dictUndo(' + it.id + ')">&#8630;</button>' : '')
-      + '<button title="Delete" class="danger" onclick="_dictDelete(' + it.id + ')">&#128465;</button>'
+      + '<button title="Delete" class="danger" onclick="_dictDelete(' + it.id + (')">' + _icon('trash-2') + '</button>')
       + '</div></div>';
   }
   body.innerHTML = html;
@@ -33147,8 +34451,8 @@ function _dictRenderDict() {
       + '<div class="dict-word">' + esc(w.word)
       + (w.correct ? ' <span class="dict-arrow">&rarr;</span> <b>' + esc(w.correct) + '</b>' : '')
       + '</div><div class="dict-acts">'
-      + '<button title="Edit" onclick="_dictEditWord(' + w.id + ')">&#9998;</button>'
-      + '<button title="Delete" class="danger" onclick="_dictDelWord(' + w.id + ')">&#128465;</button>'
+      + '<button title="Edit" onclick="_dictEditWord(' + w.id + (')">' + _icon('pencil') + '</button>')
+      + '<button title="Delete" class="danger" onclick="_dictDelWord(' + w.id + (')">' + _icon('trash-2') + '</button>')
       + '</div></div>').join('');
   }
   body.innerHTML = html;
@@ -33348,7 +34652,7 @@ function _msgCopyBtn(btn, encText) {
   const text = decodeURIComponent(encText);
   const done = () => {
     showToast('Copied');
-    if (btn) { const prev = btn.innerHTML; btn.innerHTML = '&#x2713;'; setTimeout(() => { btn.innerHTML = prev; }, 900); }
+    if (btn) { const prev = btn.innerHTML; btn.innerHTML = (_icon('check')); setTimeout(() => { btn.innerHTML = prev; }, 900); }
   };
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(done, () => { _copyExplorePathFallback(text); done(); });
@@ -33460,7 +34764,7 @@ function cardSlashAcUpdate(name) {
   _cardAcName = name;
   const val = inp.value;
   // @ mention takes priority (cursor-aware)
-  if (_atRender(inp, el, 'cardAtPick')) { _cardAcItems = []; _cardAcSelected = -1; return; }
+  if (_atRender(inp, el, 'cardAtPick', name)) { _cardAcItems = []; _cardAcSelected = -1; return; }
   el._atItems = null; el._atSel = -1;
   if (!val.startsWith('/')) { el.classList.remove('open'); _cardAcItems = []; return; }
   if (val === '/' && Date.now() - _slashCmdsLoadedAt > 5000) _loadSlashCommands();
@@ -33479,6 +34783,7 @@ function cardAtPick(i) {
   const inp = document.getElementById('input-' + name);
   const el = document.getElementById('card-ac-' + name);
   if (!inp || !el || !el._atItems || !el._atItems[i]) return;
+  if (el._atKind === 'file' && el._atItems) { _hashInsert(inp, el, i); return; }
   const target = el._atItems[i].name;
   // If @ is at the start of the input, this is a routing intent — open the
   // channel drawer immediately instead of just inserting "@name " as text.
@@ -33712,7 +35017,7 @@ function renderListDefault() {
   const has = !!_listDefaultRead();
   const same = has && _listDefaultMatchesNow();
   if (btn) {
-    btn.textContent = same ? 'Default ✓ (tap to clear)' : 'Save as default';
+    btn.textContent = same ? 'Default (tap to clear)' : 'Save as default';
     btn.classList.toggle('primary', !same);
   }
   if (hint) hint.textContent = same ? 'New tabs start with these filters.'
@@ -33735,10 +35040,10 @@ function renderActiveFilters() {
   const el = document.getElementById('active-filters');
   if (!el) return;
   const chips = [];
-  if (logSearchMode) chips.push(`<span class="active-filter-chip" onclick="setLogSearchMode(false)">Logs search<span class="afx">&#x2715;</span></span>`);
-  filterProviders.forEach(p => chips.push(`<span class="active-filter-chip" onclick="toggleProviderFilter('${escJs(p)}')">${esc(_PROVIDER_LABELS[p]||p)}<span class="afx">&#x2715;</span></span>`));
-  filterModels.forEach(m => chips.push(`<span class="active-filter-chip" onclick="toggleModelFilter('${escJs(m)}')">${esc(_mLabel(m))}<span class="afx">&#x2715;</span></span>`));
-  filterStatuses.forEach(k => chips.push(`<span class="active-filter-chip" onclick="toggleStatusFilter('${k}')">${_STATUS_LABELS[k]||k}<span class="afx">&#x2715;</span></span>`));
+  if (logSearchMode) chips.push(`<span class="active-filter-chip" onclick="setLogSearchMode(false)">Logs search<span class="afx">${_icon('x')}</span></span>`);
+  filterProviders.forEach(p => chips.push(`<span class="active-filter-chip" onclick="toggleProviderFilter('${escJs(p)}')">${esc(_PROVIDER_LABELS[p]||p)}<span class="afx">${_icon('x')}</span></span>`));
+  filterModels.forEach(m => chips.push(`<span class="active-filter-chip" onclick="toggleModelFilter('${escJs(m)}')">${esc(_mLabel(m))}<span class="afx">${_icon('x')}</span></span>`));
+  filterStatuses.forEach(k => chips.push(`<span class="active-filter-chip" onclick="toggleStatusFilter('${k}')">${_STATUS_LABELS[k]||k}<span class="afx">${_icon('x')}</span></span>`));
   if (chips.length) chips.push(`<span class="active-filter-clear" onclick="clearAllFilters()">Clear all</span>`);
   el.innerHTML = chips.join('');
   el.style.display = chips.length ? 'flex' : 'none';
@@ -33801,7 +35106,7 @@ function renderCsvTable(csv) {
   });
   const delimLabel = parsed.meta.delimiter === '\t' ? ' · TSV' : '';
   const metaText = `${_csvRows.length.toLocaleString()}${truncated ? '+' : ''} rows × ${_csvHeader.length} cols${delimLabel}`;
-  const truncNote = truncated ? `<span class="csv-truncated">⚠ first ${MAX_ROWS.toLocaleString()} of ${allRows.length.toLocaleString()}</span>` : '';
+  const truncNote = truncated ? `<span class="csv-truncated">${_icon('triangle-alert', 'ic-warn')} first ${MAX_ROWS.toLocaleString()} of ${allRows.length.toLocaleString()}</span>` : '';
 
   const colgroup = '<col class="csv-rownum-col" style="width:42px">' +
     _csvColWidths.map((w,i) => `<col data-ci="${i}" style="width:${w}px">`).join('');
@@ -34475,7 +35780,7 @@ function _fvAnnCheck() {
       pop = document.createElement('div');
       pop.id = 'fv-ann-pop';
       pop.className = 'fv-ann-pop';
-      pop.innerHTML = '<button type="button" class="btn">&#x1F4AC; Comment</button>';
+      pop.innerHTML = ('<button type="button" class="btn">' + _icon('message-square') + ' Comment</button>');
       pop.addEventListener('mousedown', e => e.preventDefault());   // keep the selection
       pop.querySelector('button').onclick = e => { e.stopPropagation(); _fvAnnAdd(); };
       document.body.appendChild(pop);
@@ -34549,12 +35854,12 @@ function _fvAnnRender() {
       + '<div class="fv-ann-item-q">' + esc(_fvAnnClip(it.text, 160)) + '</div>'
       + '<div class="fv-ann-item-c">' + esc(it.comment) + '</div>'
       + '<div class="fv-ann-item-row"><input class="input" list="fv-ann-workers-l" value="' + esc(it.worker || '') + '" placeholder="Pick a worker" aria-label="Send to" onchange="_fvAnnSetWorker(' + i + ',this.value)">'
-      + '<button type="button" class="btn" onclick="_fvAnnRemove(' + i + ')" aria-label="Remove this comment" title="Remove">&#x2715;</button></div>'
+      + '<button type="button" class="btn" onclick="_fvAnnRemove(' + i + (')" aria-label="Remove this comment" title="Remove">' + _icon('x') + '</button></div>')
       + '</div>').join('') + '</div>'
       + '<datalist id="fv-ann-workers-l">' + _fvAnnWorkers().map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>';
   }
   h += '<div class="fv-ann-row">'
-    + '<button type="button" class="btn" onclick="_fvAnnToggleList()" aria-expanded="' + (_fvAnn.listOpen ? 'true' : 'false') + '">&#x1F4AC; ' + items.length + ' comment' + (items.length === 1 ? '' : 's') + ' &#x2192; ' + esc(to) + '</button>'
+    + '<button type="button" class="btn" onclick="_fvAnnToggleList()" aria-expanded="' + (_fvAnn.listOpen ? 'true' : 'false') + ('">' + _icon('message-square') + ' ') + items.length + ' comment' + (items.length === 1 ? '' : 's') + ' &#x2192; ' + esc(to) + '</button>'
     + '<button type="button" class="btn primary" onclick="_fvAnnSend()">Send to workers</button>'
     + '</div>';
   bar.innerHTML = h;
@@ -35043,7 +36348,7 @@ async function _filePresent(path) {
   // the exit is a button on the slide (always visible on touch screens) and
   // the Back gesture (a history entry popped by Back closes the show).
   ov.innerHTML = '<div class="present-msg">Loading…</div><div class="present-hud"></div>'
-    + '<button type="button" class="present-close" aria-label="Exit presentation" title="Exit (Esc)">✕</button>';
+    + ('<button type="button" class="present-close" aria-label="Exit presentation" title="Exit (Esc)">' + _icon('x') + '</button>');
   document.body.appendChild(ov);
   const st = _present = {path, ov, pdf: null, page: 1, total: 0, cache: new Map(), gen: 0, idleT: 0, touchX: null};
   window._presentState = {path, page: 1, total: 0, rendered: 0, fullscreen: false};
@@ -35263,7 +36568,7 @@ function _officeCommentsMount(host, items, onPick, meta) {
   const panel = document.createElement('aside');
   panel.className = 'office-panel';
   panel.setAttribute('aria-label', 'Comments and changes');
-  let html = '<div class="office-panel-head"><span>' + esc(title) + '</span><button class="btn office-panel-close" type="button" aria-label="Close">✕</button></div><div class="office-panel-list">';
+  let html = '<div class="office-panel-head"><span>' + esc(title) + ('</span><button class="btn office-panel-close" type="button" aria-label="Close">' + _icon('x') + '</button></div><div class="office-panel-list">');
   let i = 0;
   for (const g of groups) {
     if (g.name) html += '<div class="office-panel-group">' + esc(g.name) + '</div>';
@@ -35293,7 +36598,7 @@ function _officeCommentsMount(host, items, onPick, meta) {
   const fab = document.createElement('button');
   fab.type = 'button';
   fab.className = 'btn office-panel-fab';
-  fab.textContent = '💬 ' + (total || counts.change || counts.note);
+  fab.innerHTML = _icon('message-square') + ' ' + esc(String(total || counts.change || counts.note));
   fab.title = 'Show ' + title;
   fab.onclick = () => host.classList.toggle('office-panel-open');
   host.classList.add('office-has-panel');
@@ -35323,7 +36628,10 @@ function _binPrevBeacon(fields) {
     .catch(e => console.warn('file-preview beacon not sent', e));
 }
 async function _renderBinaryPreview(data, body) {
+  // A token per target element: the Files drawer and the viewer each render
+  // into their own body, and one must not cancel the other's preview.
   const gen = ++_binPrevGen;
+  body._binPrevTok = gen;
   const fname = data.path.split('/').pop();
   const rawUrl = _binPrevUrl('raw', data);
   body.className = 'file-overlay-body file-binprev';
@@ -35331,7 +36639,7 @@ async function _renderBinaryPreview(data, body) {
     + (data.size ? ' &middot; ' + esc(_fmtBytes(data.size)) : '') + '</span>'
     + '<a class="btn" href="' + esc(_authUrl(rawUrl)) + '" download="' + esc(fname) + '">Download</a></div><div class="binprev-main"><div class="pdf-note">Loading preview&hellip;</div></div>';
   const main = body.querySelector('.binprev-main');
-  const live = () => gen === _binPrevGen && main.isConnected;
+  const live = () => body._binPrevTok === gen && main.isConnected;
   const getJson = async (route) => {
     const r = await fetch(_authUrl(_binPrevUrl(route, data)), { cache: 'no-store' });
     const d = await r.json().catch(() => ({}));
@@ -35358,7 +36666,7 @@ async function _renderBinaryPreview(data, body) {
       if (typeof d.text === 'string') {
         main.innerHTML = '<div class="binprev-note">Unpacked from gzip:</div><pre class="binprev-text">' + esc(d.text) + '</pre>';
       } else {
-        const rows = (d.entries || []).map(e => '<tr><td>' + (e.dir ? '&#x1F4C1; ' : '') + esc(e.name) + '</td><td class="binprev-num">' + (e.dir ? '' : esc(_fmtBytes(e.size || 0))) + '</td></tr>').join('');
+        const rows = (d.entries || []).map(e => '<tr><td>' + (e.dir ? (_icon('folder') + ' ') : '') + esc(e.name) + '</td><td class="binprev-num">' + (e.dir ? '' : esc(_fmtBytes(e.size || 0))) + '</td></tr>').join('');
         main.innerHTML = '<div class="binprev-note">' + (d.total || 0) + ' entr' + (d.total === 1 ? 'y' : 'ies') + (d.truncated ? ', first ' + (d.entries || []).length + ' shown' : '') + '</div>'
           + '<div class="xlsx-scroll"><table class="xlsx-table"><thead><tr><th>Name</th><th>Size</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
       }
@@ -35420,7 +36728,11 @@ async function _binPrevHex(data, el, rawUrl, live) {
     + (data.size > 4096 ? '<div class="binprev-note">First 4 KB of ' + esc(_fmtBytes(data.size)) + '.</div>' : '');
 }
 async function _renderOffice(data, body) {
+  // A token per target element, as _renderBinaryPreview: the drawer and the
+  // viewer render separately, and switching the body to another kind ends it.
   const gen = ++_officeGen;
+  body._officeTok = gen;
+  const live = () => body._officeTok === gen && body.isConnected && body.classList.contains('file-office');
   const isDoc = /\.(docx|docm|dotx)$/i.test(data.path);
   const t0 = performance.now();
   body.className = 'file-overlay-body file-office';
@@ -35431,13 +36743,13 @@ async function _renderOffice(data, body) {
     const [buf] = await Promise.all([
       fetch(rawUrl, { cache: 'no-store' }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); }),
       _lazyLib(isDoc ? 'docx' : 'pptx')]);
-    if (gen !== _officeGen) return;
+    if (!live()) return;
     const zip = await window.JSZip.loadAsync(buf);
     const items = isDoc ? await _docxRender(buf, zip, doc) : await _pptxRender(buf, zip, doc);
-    if (gen !== _officeGen) return;
+    if (!live()) return;
     _officeCommentsMount(body, items.list, items.pick, { format: isDoc ? 'docx' : 'pptx', ms: Math.round(performance.now() - t0) });
   } catch (e) {
-    if (gen !== _officeGen) return;
+    if (!live()) return;
     const msg = String(e && e.message || e);
     _officeBeacon({ verdict: 'office_render_failed', format: isDoc ? 'docx' : 'pptx', error: msg, ms: Math.round(performance.now() - t0) });
     const fname = data.path.split('/').pop();
@@ -35619,6 +36931,93 @@ async function _pptxRender(buf, zip, doc) {
   return { list, pick: it => _officeFlash(slideEls()[it.slide]) };
 }
 
+// An HTML file as a page: a sandboxed frame showing it as part of its folder's
+// site (_htmlSiteFrame), or alone from its own URL. The viewer and the Files
+// drawer both use it. `data` needs `path`; `etag` and `content` are optional.
+function _fileHtmlFrame(data, body) {
+  body.className = 'file-overlay-body file-html-preview';
+  const iframe = document.createElement('iframe');
+  // allow-scripts (NOT allow-same-origin) → the page's own JS runs so it's
+  // interactive (arrow/keydown nav, carousels, buttons), but the frame stays a
+  // unique opaque origin and CANNOT reach the amux dashboard (can't read the
+  // auth token or touch parent DOM). allow-popups/allow-forms so "open link" /
+  // form buttons work. Deliberately NOT allow-same-origin: pairing it with
+  // allow-scripts would let a previewed page escape the sandbox. Consequence:
+  // the parent can't read iframe.contentDocument, so the viewer's anchor-scroll
+  // binding no-ops; native in-page #anchors still work inside the frame.
+  iframe.sandbox = 'allow-scripts allow-popups allow-forms allow-popups-to-escape-sandbox';
+  // Fill the preview box and let the iframe scroll its own content (see CSS note).
+  iframe.setAttribute('scrolling', 'yes');
+  iframe.style.cssText = 'width:100%;flex:1;min-height:0;border:none;background:var(--on-solid);';
+  body.innerHTML = '';
+  body.appendChild(iframe);
+  const purl = _htmlPreviewUrl(data.path, data.etag);   // own URL: anchors/links stay in the document
+  _htmlSiteFrame(iframe, data.path, () => { if (purl) iframe.src = _authUrl(purl); else iframe.srcdoc = data.content || ''; });
+  return iframe;
+}
+// A rendered ebook (EPUB/FB2/CBZ inlined to one HTML document by the server)
+// in a sandboxed, script-free frame, in the viewer or the Files drawer.
+function _fileEbookFrame(data, body) {
+  body.className = 'file-overlay-body file-html-preview file-ebook';
+  const iframe = document.createElement('iframe');
+  iframe.sandbox = 'allow-same-origin';
+  iframe.setAttribute('scrolling', 'yes');
+  iframe.style.cssText = 'width:100%;flex:1;min-height:0;border:none;background:color-mix(in srgb, var(--shade) 4%, var(--on-solid));';
+  body.innerHTML = '';
+  body.appendChild(iframe);
+  // Load the file from its own URL, not srcdoc. In a srcdoc frame the
+  // document is about:srcdoc while links resolve against the DASHBOARD's
+  // URL, so an in-page "#plan" or a sibling "page2.html" navigated the frame
+  // to the dashboard (the sign-in page behind a door): Ethan,
+  // /home/amux/mtp/index.html, 2026-10-07. From /api/file/raw-path/<file>,
+  // anchors scroll in place and relative links reach sibling files. The
+  // sandbox attribute above and the route's CSP keep it an opaque origin.
+  const _previewUrl = _htmlPreviewUrl(data.path, data.etag);
+  if (_previewUrl) iframe.src = _authUrl(_previewUrl); else iframe.srcdoc = data.content;
+  return iframe;
+}
+// A video, inline and paused, with the media keeper's authed source (HLS on
+// Apple WebKit when the server offers it), reconnect and saved position. The
+// viewer mounts it with its full-screen button; the Files drawer without
+// (owner, 2026-12-08: "the preview always shows a preview for every file type").
+// A keeper of the same label whose element left the page is closed first.
+function _fileVideoMount(data, body, opts) {
+  const rawUrl = API + '/api/file/raw?path=' + encodeURIComponent(data.path);
+  body.className = 'file-overlay-body file-video';
+  const size = data.size ? _fmtBytes(data.size) : '';
+  body.innerHTML = '<div class="file-video-wrap">'
+    // src ON THE VIDEO, authed (Ethan, 2026-10-10: "video doesnt play until
+    // i do full screen"). This was an unauthenticated <source> typed by
+    // _vpMimeFromUrl, which read the extension of "/api/file/raw" and so
+    // declared every file video/mp4. The full-screen player sets
+    // v.src = _authUrl(url) and played the same .webm. A failed <source>
+    // also fires its error on the source, not the video, so the "cannot
+    // play" fallback below never ran and the player sat black at 00:00.
+    // The source is attached by the media keeper below (authed, HLS on Apple
+    // WebKit when the server offers it, with reconnect and resume).
+    + '<video class="file-video" controls playsinline preload="metadata"></video>'
+    + '<div class="file-video-meta"><span>' + esc(size) + '</span>'
+    + (opts.fullscreen ? '<button class="btn" onclick="_fileVideoFullscreen()">Full-screen player</button>' : '') + '</div></div>';
+  const v = body.querySelector('video');
+  v._vpUrl = rawUrl;
+  const saved = parseFloat(localStorage.getItem(_vpPosKey(rawUrl)));
+  v.onpause = () => _vpSavePos(v);
+  v.onseeked = () => _vpSavePos(v);
+  const metaEl = body.querySelector('.file-video-meta span');
+  for (const k of [..._mediaKeepers]) {
+    if (k.label === opts.label && !k.el.isConnected) { k.close(); _mediaKeepers.delete(k); }
+  }
+  const keeper = new _MediaKeeper(v, {label: opts.label, onState: (kind, info) => {
+    if (!metaEl) return;
+    metaEl.textContent = kind === 'reconnecting'
+      ? (info && info.delay ? 'Could not load, retrying in ' + Math.round(info.delay / 1000) + 's (Download also works)' : 'Reconnecting')
+      : kind === 'buffering' ? 'Buffering'
+      : kind === 'failed' ? 'This browser cannot play this video; use Download.'
+      : size;
+  }});
+  keeper.load({rawUrl, hlsUrl: data.hls_url ? API + data.hls_url : '', start: saved > 0 ? saved : 0, autoplay: false});
+  return keeper;
+}
 function _renderFileBody(data, mode) {
   // A markdown file with its text is the editor (_mdxShow); anything else
   // puts the viewer's own panes back first.
@@ -35659,23 +37058,8 @@ function _renderFileBody(data, mode) {
   // Renderable ebook (EPUB/FB2/CBZ): server already inlined everything into a
   // self-contained HTML doc — render it in a sandboxed (no-script) iframe.
   if (data.is_ebook && data.content && !data.is_binary) {
-    body.className = 'file-overlay-body file-html-preview file-ebook';
-    const iframe = document.createElement('iframe');
-    iframe.sandbox = 'allow-same-origin';
-    iframe.setAttribute('scrolling', 'yes');
-    iframe.style.cssText = 'width:100%;flex:1;min-height:0;border:none;background:color-mix(in srgb, var(--shade) 4%, var(--on-solid));';
-    body.innerHTML = '';
-    body.appendChild(iframe);
+    const iframe = _fileEbookFrame(data, body);
     _bindReadPosFrame(iframe, data.path);   // resume reading position
-    // Load the file from its own URL, not srcdoc. In a srcdoc frame the
-    // document is about:srcdoc while links resolve against the DASHBOARD's
-    // URL, so an in-page "#plan" or a sibling "page2.html" navigated the frame
-    // to the dashboard (the sign-in page behind a door): Ethan,
-    // /home/amux/mtp/index.html, 2026-10-07. From /api/file/raw-path/<file>,
-    // anchors scroll in place and relative links reach sibling files. The
-    // sandbox attribute above and the route's CSP keep it an opaque origin.
-    const _previewUrl = _htmlPreviewUrl(data.path, data.etag);
-    if (_previewUrl) iframe.src = _authUrl(_previewUrl); else iframe.srcdoc = data.content;
     return;
   }
   if (data.is_video) {
@@ -35685,41 +37069,7 @@ function _renderFileBody(data, mode) {
     // off to the full-screen player, which drops the header: no file name, no
     // clickable folder path. The header now stays, the video plays inline with
     // the same saved position, and the full-screen player is one tap away.
-    const rawUrl = API + '/api/file/raw?path=' + encodeURIComponent(data.path);
-    const fname = data.path.split('/').pop();
-    body.className = 'file-overlay-body file-video';
-    const size = data.size ? _fmtBytes(data.size) : '';
-    body.innerHTML = '<div class="file-video-wrap">'
-      // src ON THE VIDEO, authed (Ethan, 2026-10-10: "video doesnt play until
-      // i do full screen"). This was an unauthenticated <source> typed by
-      // _vpMimeFromUrl, which read the extension of "/api/file/raw" and so
-      // declared every file video/mp4. The full-screen player sets
-      // v.src = _authUrl(url) and played the same .webm. A failed <source>
-      // also fires its error on the source, not the video, so the "cannot
-      // play" fallback below never ran and the player sat black at 00:00.
-      // The source is attached by the media keeper below (authed, HLS on Apple
-      // WebKit when the server offers it, with reconnect and resume).
-      + '<video class="file-video" controls playsinline preload="metadata"></video>'
-      + '<div class="file-video-meta"><span>' + esc(size) + '</span>'
-      + '<button class="btn" onclick="_fileVideoFullscreen()">Full-screen player</button></div></div>';
-    const v = body.querySelector('video');
-    v._vpUrl = rawUrl;
-    const saved = parseFloat(localStorage.getItem(_vpPosKey(rawUrl)));
-    v.onpause = () => _vpSavePos(v);
-    v.onseeked = () => _vpSavePos(v);
-    const metaEl = body.querySelector('.file-video-meta span');
-    for (const k of [..._mediaKeepers]) {
-      if (k.label === 'file-video' && !k.el.isConnected) { k.close(); _mediaKeepers.delete(k); }
-    }
-    const keeper = new _MediaKeeper(v, {label: 'file-video', onState: (kind, info) => {
-      if (!metaEl) return;
-      metaEl.textContent = kind === 'reconnecting'
-        ? (info && info.delay ? 'Could not load, retrying in ' + Math.round(info.delay / 1000) + 's (Download also works)' : 'Reconnecting')
-        : kind === 'buffering' ? 'Buffering'
-        : kind === 'failed' ? 'This browser cannot play this video; use Download.'
-        : size;
-    }});
-    keeper.load({rawUrl, hlsUrl: data.hls_url ? API + data.hls_url : '', start: saved > 0 ? saved : 0, autoplay: false});
+    _fileVideoMount(data, body, { label: 'file-video', fullscreen: true });
     return;
   }
   if (data.is_audio) {
@@ -35734,7 +37084,7 @@ function _renderFileBody(data, mode) {
     // exactly what agents produce most, so the misleading case was the common one.
     const sizeMB = data.size ? _fmtBytes(data.size) : '';
     body.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:var(--space-6);padding:var(--space-10);">
-      <div style="font-size:var(--fs-8xl);">🎵</div>
+      <div style="font-size:var(--fs-8xl);">${_icon('music')}</div>
       <div style="font-size:var(--fs-3xl);color:var(--text);font-weight:600;">${esc(fname)}</div>
       <div style="font-size:var(--fs-lg);color:var(--dim);">${sizeMB || ''}</div>
       <div style="font-size:var(--fs-md);color:var(--dim);text-align:center;">Playing in persistent player below.<br>Close this overlay — audio keeps playing.</div>
@@ -35759,7 +37109,7 @@ function _renderFileBody(data, mode) {
     const rawUrl = API + '/api/file/raw?path=' + encodeURIComponent(data.path) + (peekSessionDir ? '&cwd=' + encodeURIComponent(peekSessionDir) : '');
     // Ebook formats we can't render in-browser (MOBI/AZW/CBR/DJVU…) get a
     // reader-styled card rather than the generic binary blob.
-    const icon = data.is_ebook ? '📚' : '📦';
+    const icon = data.is_ebook ? (_icon('library')) : (_icon('package'));
     const note = data.is_ebook ? `<div style="font-size:var(--fs-base);color:var(--dim);text-align:center;max-width:22em;">This ebook format (${data.ebook_kind || data.ext}) can’t be previewed in the browser — download to open in your reader.</div>` : '';
     body.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:var(--space-3);padding:var(--space-8);"><div style="font-size:var(--fs-7xl);">${icon}</div><div style="font-size:var(--fs-2xl);color:var(--dim);">${fname}${sizeMB ? ' · ' + sizeMB : ''}${data.ext ? ' · ' + data.ext : ''}</div>${note}<a href="${_authUrl(rawUrl)}" download="${fname}" style="padding:var(--space-2) var(--space-4);background:var(--green);color:var(--on-solid);border-radius:var(--radius-md);font-size:var(--fs-lg);font-weight:600;text-decoration:none;">Download</a></div>`;
     return;
@@ -35788,25 +37138,8 @@ function _renderFileBody(data, mode) {
   }
   // Preview
   if (data.is_html && !data.is_csv && !data.is_markdown) {
-    body.className = 'file-overlay-body file-html-preview';
-    const iframe = document.createElement('iframe');
-    // allow-scripts (NOT allow-same-origin) → the page's own JS runs so it's
-    // interactive (arrow/keydown nav, carousels, buttons), but the frame stays a
-    // unique opaque origin and CANNOT reach the amux dashboard (can't read the
-    // auth token or touch parent DOM). allow-popups/allow-forms so "open link" /
-    // form buttons work. Deliberately NOT allow-same-origin: pairing it with
-    // allow-scripts would let a previewed page escape the sandbox. Consequence:
-    // the parent can't read iframe.contentDocument, so the anchor-scroll binding
-    // below no-ops — native in-page #anchors still work inside the frame.
-    iframe.sandbox = 'allow-scripts allow-popups allow-forms allow-popups-to-escape-sandbox';
-    // Fill the preview box and let the iframe scroll its own content (see CSS note).
-    iframe.setAttribute('scrolling', 'yes');
-    iframe.style.cssText = 'width:100%;flex:1;min-height:0;border:none;background:var(--on-solid);';
-    body.innerHTML = '';
-    body.appendChild(iframe);
+    const iframe = _fileHtmlFrame(data, body);
     _bindReadPosFrame(iframe, data.path);   // resume reading position
-    const _purl = _htmlPreviewUrl(data.path, data.etag);   // own URL: anchors/links stay in the document
-    _htmlSiteFrame(iframe, data.path, () => { if (_purl) iframe.src = _authUrl(_purl); else iframe.srcdoc = data.content; });
     iframe.onload = function() {
       // Bind anchor links to scroll within the iframe. Cross-origin under the
       // sandbox above → contentDocument access throws; the try/catch makes this a
@@ -36027,7 +37360,7 @@ function _mdxDecoratePreview(body) {
     const a = document.createElement('a');
     a.href = '#'; a.className = 'mdx-anchor'; a.dataset.slug = h.id;
     a.title = 'Copy a link to this heading'; a.setAttribute('aria-label', 'Copy a link to this heading');
-    a.textContent = '🔗';
+    a.innerHTML = _icon('link'); a.setAttribute('aria-label', 'Link to this heading');
     h.appendChild(a);
   });
   const editable = _fileEditable(_fileData);
@@ -36434,7 +37767,7 @@ const _MDX_BLOCKS = [
   { k: 'details', icon: 'details', label: 'Collapsible section' },
   { k: 'worker', icon: 'worker', label: 'Tag a worker' },
   '|',
-  { k: 'shortcuts', mark: '⚡', label: 'Shortcuts…' },
+  { k: 'shortcuts', mark: (_icon('zap')), label: 'Shortcuts…' },
 ];
 // A block on its own lines: a blank line before it unless the caret already starts one.
 function _mdxBlock(text, selOff, selLen) {
@@ -36594,7 +37927,7 @@ function _mdxSlashItems(q) {
   q = q.toLowerCase();
   if (!q) return _MDX_BLOCKS;
   // Your shortcuts come first: /today puts in today's date.
-  const sc = (_mdxSc || []).map((x, i) => ({ k: 'sc:' + i, mark: '⚡', label: x.trigger + ' → ' + _mdxScExpand(x.text).text, trigger: String(x.trigger || '').toLowerCase() }))
+  const sc = (_mdxSc || []).map((x, i) => ({ k: 'sc:' + i, mark: (_icon('zap')), label: x.trigger + ' → ' + _mdxScExpand(x.text).text, trigger: String(x.trigger || '').toLowerCase() }))
     .filter(x => x.trigger.startsWith(q));
   return sc.concat(all.filter(it => it.label.toLowerCase().split(/[\s:]+/).some(w => w.startsWith(q)) || it.label.toLowerCase().startsWith(q) || it.k === q));
 }
@@ -36737,7 +38070,7 @@ function _mdxScInput() {
   const c = _caretXY(ta), tr = _cssRect(ta), z = _uiZoomFactor();
   const box = { left: tr.left + c.x / z, right: tr.left + c.x / z, top: tr.top + c.y / z, bottom: tr.top + (c.y + c.h) / z };
   const x = _mdxSc[hit.i];
-  const m = _mdxMenuOpen([{ k: 'sc:' + hit.i, mark: '⚡', label: _mdxScExpand(x.text).text + '   ↵' }], box, { keepOn: ta, onPick: () => _mdxScPick() });
+  const m = _mdxMenuOpen([{ k: 'sc:' + hit.i, mark: (_icon('zap')), label: _mdxScExpand(x.text).text + '   ↵' }], box, { keepOn: ta, onPick: () => _mdxScPick() });
   m.classList.add('mdx-slash', 'mdx-sc');
   m.querySelector('[data-k]')?.classList.add('on');
 }
@@ -36776,7 +38109,7 @@ async function _mdxScEdit() {
   const list = (await _mdxScLoad()).map(x => ({ trigger: x.trigger, text: x.text }));
   const row = (x) => '<div class="mdx-sc-row"><input class="input mdx-sc-trig" aria-label="Type this" placeholder="today" value="' + esc(x.trigger || '') + '">'
     + '<input class="input mdx-sc-text" aria-label="To put in" placeholder="[[{YYYY}-{M}-{D}]]" value="' + esc(x.text || '') + '">'
-    + '<button type="button" class="btn mdx-sc-del" aria-label="Remove shortcut">✕</button></div>';
+    + ('<button type="button" class="btn mdx-sc-del" aria-label="Remove shortcut">' + _icon('x') + '</button></div>');
   const done = showConfirm('', 'Save shortcuts');
   const msg = document.getElementById('modal-msg');
   msg.classList.remove('modal-text');
@@ -37137,7 +38470,7 @@ function _mdxBind() {
     if (a) {
       e.preventDefault(); e.stopPropagation();
       const name = (_fileData && _fileData.path || '').split('/').pop();
-      const text = (a.parentElement.textContent || '').replace('🔗', '').trim();
+      const text = (a.parentElement.textContent || '').trim();
       _copyTextWithToast('[' + text + '](' + name + '#' + a.dataset.slug + ')', 'Copied a link to this heading');
       return;
     }
@@ -38456,6 +39789,12 @@ async function _openXlsxPreview(path) {
       body.textContent = 'Loading spreadsheet…';
     }
   }
+  await _xlsxRenderReadonly(path, body);
+}
+
+// A workbook read-only, as tables with a tab per sheet: the viewer's fallback
+// when its editor does not load, .xls/.ods there, and the Files drawer.
+async function _xlsxRenderReadonly(path, body) {
   try {
     // Primary: SheetJS (the standard xlsx library) parses the raw bytes in the
     // browser and preserves merged cells, number formats and multi-sheet
@@ -38470,11 +39809,11 @@ async function _openXlsxPreview(path) {
       let html = '';
       if (names.length > 1) {
         html += '<div class="xlsx-tabs">' + names.map((n, i) =>
-          '<button class="xlsx-tab' + (i === 0 ? ' active' : '') + '" onclick="_xlsxShowSheet(' + i + ')">' + esc(n) + '</button>').join('') + '</div>';
+          '<button class="xlsx-tab' + (i === 0 ? ' active' : '') + '" onclick="_xlsxShowSheet(' + i + ', this)">' + esc(n) + '</button>').join('') + '</div>';
       }
       names.forEach((n, i) => {
-        const table = XLSX.utils.sheet_to_html(wb.Sheets[n], { id: 'xlsx-tbl-' + i });
-        html += '<div class="xlsx-sheet" id="xlsx-sheet-' + i + '"' + (i > 0 ? ' style="display:none"' : '') + '><div class="xlsx-scroll">' + table + '</div></div>';
+        const table = XLSX.utils.sheet_to_html(wb.Sheets[n]);
+        html += '<div class="xlsx-sheet"' + (i > 0 ? ' style="display:none"' : '') + '><div class="xlsx-scroll">' + table + '</div></div>';
       });
       body.innerHTML = html;
       return;
@@ -38498,10 +39837,10 @@ async function _openXlsxServerFallback(path, body) {
   let html = '';
   if (sheets.length > 1) {
     html += '<div class="xlsx-tabs">' + sheets.map((s, i) =>
-      '<button class="xlsx-tab' + (i === 0 ? ' active' : '') + '" onclick="_xlsxShowSheet(' + i + ')">' + esc(s.name) + '</button>').join('') + '</div>';
+      '<button class="xlsx-tab' + (i === 0 ? ' active' : '') + '" onclick="_xlsxShowSheet(' + i + ', this)">' + esc(s.name) + '</button>').join('') + '</div>';
   }
   sheets.forEach((s, i) => {
-    html += '<div class="xlsx-sheet" id="xlsx-sheet-' + i + '"' + (i > 0 ? ' style="display:none"' : '') + '>' + _xlsxTableHtml(s) + '</div>';
+    html += '<div class="xlsx-sheet"' + (i > 0 ? ' style="display:none"' : '') + '>' + _xlsxTableHtml(s) + '</div>';
   });
   if (d.truncated) html += '<div class="xlsx-trunc">Large workbook — some rows, columns or sheets were truncated. Use Download for the full file.</div>';
   body.innerHTML = html;
@@ -38520,9 +39859,12 @@ function _xlsxTableHtml(sheet) {
   return h;
 }
 
-function _xlsxShowSheet(i) {
-  document.querySelectorAll('.xlsx-sheet').forEach((el, idx) => { el.style.display = idx === i ? '' : 'none'; });
-  document.querySelectorAll('.xlsx-tab').forEach((el, idx) => { el.classList.toggle('active', idx === i); });
+// The sheet tabs of one workbook: the body the clicked tab is in, so the
+// drawer's workbook and the viewer's switch apart.
+function _xlsxShowSheet(i, tab) {
+  const root = (tab && tab.closest('.file-overlay-body')) || document;
+  root.querySelectorAll('.xlsx-sheet').forEach((el, idx) => { el.style.display = idx === i ? '' : 'none'; });
+  root.querySelectorAll('.xlsx-tab').forEach((el, idx) => { el.classList.toggle('active', idx === i); });
 }
 
 async function _cacheStreamedImage(path, data) {
@@ -38543,9 +39885,26 @@ async function _cacheStreamedImage(path, data) {
 // The last record still in flight: a list reloaded right after closing a file
 // waits for it, or it sorts by the time before this open (closeMdaiNode).
 let _feOpenRecording = null;
+// Which worker a file is being opened from, for the composer's # list: the
+// open peek's worker, else a worker card the owner pressed in the last 15s
+// (a link in its output, or its context menu), else the worker whose Files
+// view is on screen. '' when the open has no worker behind it.
+let _fileOpenCardCtx = null;   // {worker, at}
+['pointerdown', 'contextmenu'].forEach(ev => document.addEventListener(ev, e => {
+  const t = e.target && e.target.closest ? e.target : null;
+  if (t && t.closest('#file-ctx-menu')) return;   // the menu opened from a card keeps that card
+  const card = t && t.closest('.card[data-session]');
+  _fileOpenCardCtx = card ? { worker: card.dataset.session, at: Date.now() } : null;
+}, true));
+function _fileOpenWorker() {
+  if (typeof peekSession === 'string' && peekSession) return peekSession;
+  if (_fileOpenCardCtx && Date.now() - _fileOpenCardCtx.at < 15000) return _fileOpenCardCtx.worker;
+  if (typeof activeView === 'string' && activeView === 'files' && _exploreSession) return _exploreSession;
+  return '';
+}
 function _feRecordOpen(path) {
   if (!path) return;
-  _filesRecentAdd(path, 'file');
+  _filesRecentAdd(path, 'file', _fileOpenWorker());
   return _feOpenRecording = fetch(API + '/api/fs/opened', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path }), keepalive: true })
     .then(r => r.ok ? r.json() : null)
@@ -39073,7 +40432,7 @@ function _fnavStep(delta) {
 // swipes (_fnavStep). The width is this device's, in localStorage.
 const _FD_WIDTH_KEY = 'amux_files_drawer_w';
 const _FD_MIN = 280;
-const _fd = { path: '', gen: 0 };
+const _fd = { path: '', gen: 0, media: null, ctl: null };
 function _fdAvailable() {
   return !_feTouchDevice() && !(window.matchMedia && window.matchMedia('(max-width: 600px)').matches);
 }
@@ -39124,9 +40483,9 @@ function _fdSavedWidth() {
   try { w = parseInt(localStorage.getItem(_FD_WIDTH_KEY) || '', 10) || 0; } catch (e) { w = 0; }
   return w || _fdDefaultWidth();
 }
-// A single click on a file row shows it in the drawer: an image, a text file
-// formatted, anything else as a card. Folders never reach here (they open on
-// click).
+// A single click on a file row shows it in the drawer: every kind the viewer
+// can draw, drawn by the viewer's own renderers. Folders never reach here
+// (they open on click).
 function _fdOnRowClick(row, ev) {
   if (!row || !row.closest('#files-body') || !_fdAvailable()) return;
   // A modifier click builds a multi-selection; the drawer stays on what it shows.
@@ -39136,14 +40495,24 @@ function _fdOnRowClick(row, ev) {
   if (row.dataset.type === 'file' && p) _fdShow(p);
   else if (_fd.path) _fdClose();
 }
-// What the drawer shows for a file. An image as itself; a known non-text kind
-// (archives, media, office, PDF, and HTML, which opens as a site in the viewer)
-// as a card; anything else is fetched and shown as text unless its first bytes
-// say it is binary.
-const _FD_CARD_EXT = /\.(html?|xhtml|pdf|zip|gz|tgz|bz2|xz|zst|tar|7z|rar|dmg|pkg|iso|exe|bin|so|dylib|dll|o|a|class|jar|wasm|mp3|wav|m4a|flac|ogg|oga|aac|opus|mp4|m4v|mov|webm|ogv|mkv|avi|docx?|xlsx?|xlsm|pptx?|odt|ods|odp|key|numbers|pages|sqlite3?|db|psd|ai|sketch|fig|ttf|otf|woff2?|eot|parquet|pkl|pickle|npy|npz|pt|pth|onnx|safetensors|gguf|epub|mobi|mdai)$/i;
+// What the drawer shows for a file (owner, 2026-12-08: "Update so the preview
+// always shows a preview for every file type"). An image as itself; a PDF and
+// an HTML page straight from their URLs; anything else known not to be text
+// asks /api/file what it is (cheap: metadata and the first 8 KB) and is drawn
+// by the viewer's renderer for that kind: video, audio, Office, spreadsheets,
+// archives, databases, fonts and the bytes of any other binary. The rest is
+// fetched and shown as text unless its first bytes say it is binary.
+const _FD_RICH_EXT = /\.(zip|gz|tgz|bz2|xz|zst|tar|7z|rar|dmg|pkg|iso|exe|bin|so|dylib|dll|o|a|class|jar|wasm|mp3|wav|m4a|m4b|flac|ogg|oga|aac|opus|mp4|m4v|mov|webm|ogv|mkv|avi|docx?|docm|dotx|xlsx?|xlsm|pptx?|pptm|ppsx|potx|odt|ods|odp|key|numbers|pages|sqlite3?|db|psd|ai|sketch|fig|ttf|otf|woff2?|eot|parquet|pkl|pickle|npy|npz|pt|pth|onnx|safetensors|gguf|epub|fb2|cbz|cbr|djvu|mobi|azw3?)$/i;
+const _FD_SHEET_EXT = /\.(xlsx|xlsm|xls|ods)$/i;
+// Above these the drawer says so and Enter opens the file in the viewer: these
+// renderers parse the whole file on the page, and stepping must not wait on it.
+const _FD_OFFICE_MAX = 20 * 1024 * 1024;
+const _FD_SHEET_MAX = 8 * 1024 * 1024;
 function _fdKind(path) {
   if (_FNAV_IMAGE.test(path)) return 'image';
-  if (_FD_CARD_EXT.test(path)) return 'card';
+  if (/\.pdf$/i.test(path)) return 'pdf';
+  if (/\.(html?|xhtml)$/i.test(path)) return 'html';
+  if (_FD_RICH_EXT.test(path)) return 'rich';
   return 'text';
 }
 function _fdRow(path) {
@@ -39157,6 +40526,7 @@ function _fdFooter(path, kind) {
   const mod = row ? ((row.querySelector('.fe-cell-date') || {}).textContent || '').trim() : '';
   const keys = kind === 'text' ? _FD_KEYS_STEP + ' · Space, PgUp/PgDn, Home/End scroll · Enter opens'
     : kind === 'image' ? _FD_KEYS_STEP + ' · wheel zooms · Enter opens'
+    : kind === 'video' || kind === 'audio' ? _FD_KEYS_STEP + ' · Space plays/pauses · Enter opens'
     : _FD_KEYS_STEP + ' · Enter opens';
   const meta = document.getElementById('fe-drawer-meta');
   meta.innerHTML = '<span class="fe-drawer-facts">' + esc([size, mod && ('modified ' + mod)].filter(Boolean).join(' · ')) + '</span>'
@@ -39201,6 +40571,7 @@ function _fdShow(path) {
   const opening = el.hidden;
   _fd.path = path;
   const gen = ++_fd.gen;
+  _fdReleaseMedia();
   if (opening) { _fdApplyWidth(_fdSavedWidth(), false); el.hidden = false; el.classList.add('fe-drawer-in'); }
   document.getElementById('fe-drawer-name').textContent = path.split('/').pop();
   document.getElementById('fe-drawer-name').title = path;
@@ -39215,8 +40586,8 @@ function _fdShow(path) {
   body.className = 'fe-drawer-body fe-drawer-body-' + kind;
   _fdFooter(path, kind);
   if (kind === 'image') _fdShowImage(path, gen, body);
-  else if (kind === 'card') _fdShowCard(path, gen, '');
-  else _fdShowText(path, gen, body);
+  else if (kind === 'text') _fdShowText(path, gen, body);
+  else _fdShowRich(path, gen, body, kind);
   _fnavPrefetchAround(path, true);
   for (const q of [list[i + 1], list[i - 1]]) if (q && _fdKind(q) === 'text') _fdFetchText(q).catch(() => {});
   if (opening) amuxTrack('files_drawer', { verdict: 'opened', kind, measured: true, n_considered: list.length });
@@ -39245,33 +40616,143 @@ function _fdShowImage(path, gen, body) {
   body.appendChild(wrap);
   _attachImageZoom(wrap, img, { full: true });
 }
-// A file the drawer does not draw: what it is, and the way to open it.
-function _fdShowCard(path, gen, why) {
+// A file the drawer cannot draw: what it is, why there is no preview, and the
+// way to open it.
+function _fdShowCard(path, gen, why, reason) {
   if (gen !== _fd.gen) return;
+  _fdReleaseMedia();
   const body = document.getElementById('fe-drawer-body');
   body.className = 'fe-drawer-body fe-drawer-body-card';
   const row = _fdRow(path);
   const name = path.split('/').pop(), ext = name.includes('.') ? name.split('.').pop().toUpperCase() : '';
   const type = why === 'binary' ? 'Binary file' + (ext ? ' (' + ext + ')' : '')
-    : /^X?HTML?$/.test(ext) ? 'Web page: opens as a site'
     : ext ? ext + ' file' : 'File';
   const f = _fdFooter(path, 'card');
   const icon = row && row.querySelector('.fe-cell-name .fe-icon, .fe-cell-name svg, .fe-cell-name img');
   const fact = (k, v) => v ? '<div class="fe-drawer-card-fact"><span>' + k + '</span><span>' + esc(v) + '</span></div>' : '';
   body.innerHTML = '<div class="fe-drawer-card">'
-    + '<div class="fe-drawer-card-icon" aria-hidden="true">' + (icon ? icon.outerHTML : '&#x1F4C4;') + '</div>'
+    + '<div class="fe-drawer-card-icon" aria-hidden="true">' + (icon ? icon.outerHTML : (_icon('file-text'))) + '</div>'
     + '<div class="fe-drawer-card-name">' + esc(name) + '</div>'
+    + '<div class="fe-drawer-card-why">No preview for this type' + (reason ? ': ' + esc(reason) : '') + '</div>'
     + fact('Type', type) + fact('Size', f.size) + fact('Modified', f.mod)
     + '<button type="button" class="btn btn-primary fe-drawer-card-open" onclick="_fdOpenFull()">Open</button>'
     + '</div>';
+  amuxTrack('files_drawer', { verdict: 'card_shown', reason: reason || why || '', measured: true, n_considered: 1 });
+}
+// The media the drawer plays (a video or an audio file) is its own, never the
+// bottom player: stepping, closing and leaving the Files view stop it, and
+// stepping or closing release it so nothing keeps loading or playing.
+function _fdReleaseMedia() {
+  const k = _fd.media;
+  _fd.media = null;
+  if (_fd.ctl) { _fd.ctl.abort(); _fd.ctl = null; }
+  if (!k) return;
+  k.close();
+  _mediaKeepers.delete(k);
+}
+function _fdPauseMedia() {
+  // switchView can run before this part of the script has (a restored view).
+  try { if (_fd.media) _fd.media.pause(); } catch (e) { /* not defined yet: nothing playing */ }
+}
+// The drawer's own box for a renderer the viewer also uses: the renderer sets
+// its classes on this element, so the drawer body keeps its own.
+function _fdHost(body, kind) {
+  body.className = 'fe-drawer-body fe-drawer-body-rich';
+  const host = document.createElement('div');
+  host.className = 'file-overlay-body';
+  body.replaceChildren(host);
+  if (kind) amuxTrack('files_drawer', { verdict: 'preview_shown', kind, measured: true, n_considered: 1 });
+  return host;
+}
+// Everything that is not an image or text, through the viewer's renderers.
+async function _fdShowRich(path, gen, body, kind, fromText) {
+  const ext = (path.split('/').pop().split('.').pop() || '').toLowerCase();
+  if (kind === 'pdf') { const h = _fdHost(body, 'pdf'); h.classList.add('file-pdf'); _renderPdf({ path, is_pdf: true }, h); return; }
+  if (kind === 'html') { _fileHtmlFrame({ path }, _fdHost(body, 'html')); return; }
+  body.innerHTML = '<div class="fe-drawer-empty">Loading…</div>';
+  // A held arrow key steps past most files: ask only about the one it stops on.
+  await new Promise(r => setTimeout(r, 80));
+  if (gen !== _fd.gen) return;
+  const ctl = new AbortController();
+  _fd.ctl = ctl;
+  let data;
+  try {
+    const r = await fetch(API + '/api/file?path=' + encodeURIComponent(path),
+      { headers: _authHeaders(), signal: AbortSignal.any ? AbortSignal.any([ctl.signal, AbortSignal.timeout(15000)]) : ctl.signal });
+    data = await r.json();
+  } catch (e) {
+    if (gen !== _fd.gen) return;
+    console.warn('[files] drawer: file not described', path, e);
+    _fdShowCard(path, gen, '', 'the server did not answer (' + (e && e.message || e) + ')');
+    return;
+  }
+  if (gen !== _fd.gen) return;
+  if (_fd.ctl === ctl) _fd.ctl = null;
+  if (!data.path) data.path = path;
+  const size = data.size ? _fmtBytes(data.size) : '';
+  if (data.is_ebook && !(data.content && !data.is_binary)) {
+    _fdShowCard(path, gen, '', data.error ? 'this server does not render ebooks yet' : 'a ' + (data.ebook_kind || ext).toUpperCase() + ' ebook cannot be shown in a browser');
+    return;
+  }
+  if (data.error) { _fdShowCard(path, gen, '', data.error); return; }
+  if (data.is_video) {
+    _fdFooter(path, 'video');
+    _fd.media = _fileVideoMount(data, _fdHost(body, 'video'), { label: 'fe-drawer-video', fullscreen: false });
+    return;
+  }
+  if (data.is_audio) {
+    _fdFooter(path, 'audio');
+    const host = _fdHost(body, 'audio');
+    host.classList.add('fe-drawer-audio');
+    host.innerHTML = ('<div class="fe-drawer-audio-icon" aria-hidden="true">' + _icon('music') + '</div>')
+      + '<audio controls preload="metadata"></audio><div class="fe-drawer-audio-meta">' + esc(size) + '</div>';
+    const meta = host.querySelector('.fe-drawer-audio-meta');
+    const k = new _MediaKeeper(host.querySelector('audio'), { label: 'fe-drawer-audio', onState: (st, info) => {
+      meta.textContent = st === 'reconnecting' ? (info && info.delay ? 'Could not load, retrying in ' + Math.round(info.delay / 1000) + 's' : 'Reconnecting')
+        : st === 'failed' ? 'This browser cannot play this file; Enter opens it.' : size;
+    } });
+    k.load({ rawUrl: API + '/api/file/raw?path=' + encodeURIComponent(path), hlsUrl: data.hls_url ? API + data.hls_url : '', start: 0, autoplay: false });
+    _fd.media = k;
+    return;
+  }
+  if (data.is_pdf) { const h = _fdHost(body, 'pdf'); h.classList.add('file-pdf'); _renderPdf({ path, is_pdf: true }, h); return; }
+  if (data.is_image) { body.className = 'fe-drawer-body fe-drawer-body-image'; body.innerHTML = ''; _fdShowImage(path, gen, body); return; }
+  if (data.is_ebook) { _fileEbookFrame(data, _fdHost(body, 'ebook')); return; }
+  if (_FD_SHEET_EXT.test(path)) {
+    if (data.size > _FD_SHEET_MAX) { _fdShowCard(path, gen, '', 'too large to read here (' + size + '); Enter opens it'); return; }
+    const host = _fdHost(body, 'sheet');
+    host.classList.add('fe-drawer-sheet');
+    host.textContent = 'Loading spreadsheet…';
+    _xlsxRenderReadonly(path, host);
+    return;
+  }
+  if (data.is_binary && _OFFICE_RE.test(path)) {
+    if (data.size > _FD_OFFICE_MAX) { _fdShowCard(path, gen, '', 'too large to read here (' + size + '); Enter opens it'); return; }
+    _renderOffice(data, _fdHost(body, 'office'));
+    return;
+  }
+  if (data.is_binary && data.preview) { _renderBinaryPreview(data, _fdHost(body, 'binary:' + data.preview)); return; }
+  if (data.is_binary) { _fdShowCard(path, gen, 'binary', 'no previewer for this kind of file'); return; }
+  if (typeof data.content === 'string' && !fromText) {
+    body.className = 'fe-drawer-body fe-drawer-body-text';
+    _fdFooter(path, 'text');
+    _fdShowText(path, gen, body, true);
+    return;
+  }
+  _fdShowCard(path, gen, '', 'the server did not say what this file is');
 }
 // A text file: plain at once, then formatted after the frame paints (a big
 // file is highlighted off the click), with a bar when only its head is here.
-function _fdShowText(path, gen, body) {
+function _fdShowText(path, gen, body, fromRich) {
   body.innerHTML = '<div class="fe-drawer-empty">Loading…</div>';
   _fdFetchText(path).then(res => {
     if (gen !== _fd.gen) return;
-    if (res.binary) { _fdShowCard(path, gen, 'binary'); return; }
+    // Binary after all: ask what it is, once (the rich path may send text back here).
+    if (res.binary) {
+      if (fromRich) _fdShowCard(path, gen, 'binary', 'its bytes are binary and the server offered no previewer');
+      else { _fdFooter(path, 'rich'); _fdShowRich(path, gen, body, 'rich', true); }
+      return;
+    }
     const ext = (path.split('/').pop().split('.').pop() || '').toLowerCase();
     const data = { path, content: res.text, is_markdown: /^(md|markdown|mdx)$/.test(ext), is_csv: /^(csv|tsv)$/.test(ext) };
     const box = document.createElement('div');
@@ -39311,6 +40792,7 @@ function _fdClose() {
   const el = document.getElementById('fe-drawer');
   if (!el || el.hidden) { _fd.path = ''; return; }
   _fd.path = ''; _fd.gen++;
+  _fdReleaseMedia();
   el.hidden = true; el.classList.remove('fe-drawer-in');
   document.getElementById('fe-drawer-body').innerHTML = '';
 }
@@ -39331,7 +40813,7 @@ function _fdStep(delta) {
   _fdShow(next);
   return true;
 }
-function _fdOpenFull() { if (_fd.path) openFilePreview(_fd.path); }
+function _fdOpenFull() { if (!_fd.path) return; _fdPauseMedia(); openFilePreview(_fd.path); }
 document.addEventListener('keydown', (e) => {
   if (!_fd.path || activeView !== 'files' || e.defaultPrevented) return;
   if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -39343,6 +40825,13 @@ document.addEventListener('keydown', (e) => {
   if (t && t.id === 'fe-drawer-grip') return;   // the grip's own arrows resize
   if (_imgZoomKey(e, document.getElementById('fe-drawer-body'))) return;
   const k = e.key;
+  // Space plays and pauses the drawer's video or audio. A focused player
+  // already answers Space itself, and a focused button is pressed by it.
+  if (k === ' ' && _fd.media && !(t && /^(BUTTON|A|VIDEO|AUDIO)$/.test(t.tagName))) {
+    e.preventDefault();
+    if (_fd.media.el.paused) _fd.media.play(); else _fd.media.pause();
+    return;
+  }
   // A text preview scrolls with the page keys; the arrows always step
   // (owner, 2026-12-05), so holding Down never stalls on a long file.
   const box = document.querySelector('#fe-drawer-body .fe-drawer-text');
@@ -39436,12 +40925,12 @@ async function _downloadFileBytes(url, filename) {
 async function _fileDownload() {
   const dlBtn = document.getElementById('file-download-btn');
   try {
-    dlBtn.textContent = '⏳ …';
+    dlBtn.textContent = '…';
     await _downloadFileBytes(dlBtn.dataset.url, dlBtn.dataset.filename || 'download');
-    dlBtn.textContent = '✓ Done';
-    setTimeout(() => { dlBtn.textContent = '⬇ Download'; }, 2000);
+    dlBtn.textContent = 'Done';
+    setTimeout(() => { dlBtn.textContent = 'Download'; }, 2000);
   } catch(e) {
-    dlBtn.textContent = '⬇ Download';
+    dlBtn.textContent = 'Download';
     await showAlert('Download failed: ' + e.message);
   }
 }
@@ -40002,17 +41491,30 @@ function _filesRowFilterSet(v) {
 function _filesRowShows(kind) { const f = _filesRowFilter(); return f === 'all' || f === kind; }
 
 const _FILES_RECENT_KEY = 'amux_files_recent';
-const _FILES_RECENT_MAX = 15;
+// 40 kept, 15 shown in the Files row. The composer's # list (_hashRender)
+// ranks the files opened in the current worker first, and a worker's entries
+// need room to survive a morning of browsing folders in other workers (each
+// folder visit is an entry too).
+const _FILES_RECENT_MAX = 40;
+const _FILES_RECENT_ROW = 15;
 function _filesRecentGet() {
   try {
     const a = JSON.parse(localStorage.getItem(_FILES_RECENT_KEY) || '[]');
     return Array.isArray(a) ? a.filter(r => r && typeof r.path === 'string' && r.path) : [];
   } catch(e) { return []; }
 }
-function _filesRecentAdd(path, type) {
+// `worker`: the worker the file was opened from (its peek, its card, its
+// Files view), when there was one. Reopening without a worker keeps the last
+// one, so a file opened from a worker stays that worker's.
+function _filesRecentAdd(path, type, worker) {
   if (!path || typeof path !== 'string') return;
-  const list = _filesRecentGet().filter(r => r.path !== path);
-  list.unshift({ path, type: type === 'file' ? 'file' : 'dir', at: Date.now() });
+  const all = _filesRecentGet();
+  const prev = all.find(r => r.path === path);
+  const list = all.filter(r => r.path !== path);
+  const entry = { path, type: type === 'file' ? 'file' : 'dir', at: Date.now() };
+  const w = worker || (prev && prev.worker) || '';
+  if (w) entry.worker = w;
+  list.unshift(entry);
   try { localStorage.setItem(_FILES_RECENT_KEY, JSON.stringify(list.slice(0, _FILES_RECENT_MAX))); } catch(e) {}
   if (_filesRowShows('recent') && document.getElementById('files-bookmarks-list')) _filesRenderBookmarks();
 }
@@ -40052,7 +41554,7 @@ function _filesSharedLoad() {
 // shared). `tag` names the source when the row mixes them (All).
 function _filesRowChip(b, src, tag) {
   const t = b.type === 'file' ? 'file' : 'dir';
-  const ic = t === 'file' ? '\u{1F4C4} ' : '\u{1F4C1} ';
+  const ic = t === 'file' ? (_icon('file-text') + ' ') : (_icon('folder') + ' ');
   const label = b.label || b.path.split('/').filter(Boolean).pop() || b.path;
   return '<span class="files-bm-chip files-row-chip" data-source="' + src + '" data-path="' + esc(b.path) + '" '
     + 'style="display:inline-flex;align-items:center;background:transparent;border:1px solid var(--border);border-radius:var(--radius-md);padding:var(--space-0-5) var(--space-2);font-size:var(--fs-xs);color:var(--text);white-space:nowrap;flex-shrink:0;" '
@@ -40082,7 +41584,7 @@ function _filesRenderBookmarks() {
     html += bm.map((b, i) => {
       seen.add(b.path);
       const t = b.type === 'file' ? 'file' : 'dir';
-      const ic = t === 'file' ? '\u{1F4C4} ' : '';
+      const ic = t === 'file' ? (_icon('file-text') + ' ') : '';
       return '<span class="files-bm-chip" data-source="pinned" oncontextmenu="event.preventDefault();_filesRemoveBookmark(' + i + ')" '
         + 'style="display:inline-flex;align-items:center;gap:var(--space-0-5);background:var(--card);border:1px solid var(--border);border-radius:var(--radius-md);padding:var(--space-0-5) var(--space-0-5) var(--space-0-5) var(--space-2);font-size:var(--fs-xs);color:var(--text);white-space:nowrap;flex-shrink:0;" '
         + 'title="' + esc(b.path) + '">'
@@ -40103,7 +41605,7 @@ function _filesRenderBookmarks() {
       html += _filesRowChip(b, src, all);
     }
   };
-  if (all || filter === 'recent') add(_filesRecentGet(), 'recent');
+  if (all || filter === 'recent') add(_filesRecentGet().slice(0, _FILES_RECENT_ROW), 'recent');
   if (all || filter === 'modified') add(_filesModifiedItems(), 'modified');
   if (all || filter === 'shared') {
     _filesSharedLoad();
@@ -40127,7 +41629,7 @@ function _filesInheritedChips(own) {
       if (!b || !b.path || seen.has(b.path)) continue;
       seen.add(b.path);
       const t = b.type === 'file' ? 'file' : 'dir';
-      const ic = t === 'file' ? '\u{1F4C4} ' : '';
+      const ic = t === 'file' ? (_icon('file-text') + ' ') : '';
       html += '<span class="files-bm-chip files-bm-inherited" '
         + 'style="display:inline-flex;align-items:center;gap:var(--space-0-5);background:transparent;border:1px dashed var(--border);border-radius:var(--radius-md);padding:var(--space-0-5) var(--space-0-5) var(--space-0-5) var(--space-2);font-size:var(--fs-xs);color:var(--text);white-space:nowrap;flex-shrink:0;" '
         + 'title="' + esc(b.path) + ' (shortcut for ' + esc(layer.scopeLabel) + ')">'
@@ -40221,7 +41723,7 @@ function _libUpdateBtn(entries) {
 async function _libOpen() {
   const btn = document.getElementById('files-lib-btn');
   const label = btn ? btn.innerHTML : '';
-  if (btn) btn.innerHTML = '⏳';
+  if (btn) btn.innerHTML = (_icon('hourglass'));
   try {
     const r = await fetch(API + '/api/library?path=' + encodeURIComponent(_filesPath));
     const d = await r.json();
@@ -40238,7 +41740,7 @@ async function _libOpen() {
     if (searchWrap) searchWrap.style.display = 'none';
     _libRender();
   } catch(e) { showToast('Library load failed'); }
-  finally { if (btn) btn.innerHTML = label || '📚 Library'; }
+  finally { if (btn) btn.innerHTML = label || ('' + _icon('library') + ' Library'); }
 }
 function _libClose() {
   document.getElementById('files-library').style.display = 'none';
@@ -40288,13 +41790,13 @@ function _libRender() {
 }
 function _libCard(b, idx) {
   const coverUrl = b.cover ? _authUrl(API + '/api/file/raw?path=' + encodeURIComponent(b.cover)) : '';
-  const ph = '<div class="lib-ph" style="width:100%;aspect-ratio:2/3;border-radius:var(--radius-sm);background:var(--bg);display:flex;align-items:center;justify-content:center;font-size:var(--fs-6xl);">📚</div>';
+  const ph = ('<div class="lib-ph" style="width:100%;aspect-ratio:2/3;border-radius:var(--radius-sm);background:var(--bg);display:flex;align-items:center;justify-content:center;font-size:var(--fs-6xl);">' + _icon('library') + '</div>');
   const cover = coverUrl
     ? '<img loading="lazy" src="' + coverUrl + '" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\';" style="width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:var(--radius-sm);background:var(--bg);display:block;">' +
-      '<div class="lib-ph" style="display:none;width:100%;aspect-ratio:2/3;border-radius:var(--radius-sm);background:var(--bg);align-items:center;justify-content:center;font-size:var(--fs-6xl);">📚</div>'
+      ('<div class="lib-ph" style="display:none;width:100%;aspect-ratio:2/3;border-radius:var(--radius-sm);background:var(--bg);align-items:center;justify-content:center;font-size:var(--fs-6xl);">' + _icon('library') + '</div>')
     : ph;
   const badges = b.formats.map(f => '<span style="font-size:var(--fs-4xs);background:var(--card);border:1px solid var(--border);border-radius:var(--radius-sm);padding:0 var(--space-0-5);color:var(--dim);">' + esc(f.fmt) + '</span>').join(' ');
-  const stars = b.rating ? '<span style="color:color-mix(in srgb, var(--yellow) 95%, var(--on-solid));font-size:var(--fs-4xs);" title="' + b.rating + '">' + '★'.repeat(Math.round(b.rating)) + '</span>' : '';
+  const stars = b.rating ? '<span style="color:color-mix(in srgb, var(--yellow) 95%, var(--on-solid));font-size:var(--fs-4xs);" title="' + b.rating + '">' + (_icon('star', 'ic-fill')).repeat(Math.round(b.rating)) + '</span>' : '';
   return '<div class="lib-card" onclick="_libOpenBook(' + idx + ')" style="cursor:pointer;display:flex;flex-direction:column;gap:var(--space-1);" title="' + esc(b.title) + '\\n' + esc(b.authors.join(', ')) + '">' +
     '<div style="position:relative;box-shadow:var(--shadow-sm);border-radius:var(--radius-sm);">' + cover + '</div>' +
     '<div style="font-size:var(--fs-xs);font-weight:600;color:var(--text);line-height:1.2;max-height:2.4em;overflow:hidden;">' + esc(b.title) + '</div>' +
@@ -40400,12 +41902,19 @@ function _filesPinsIntoMenu() {
   const chips = document.getElementById('files-bookmarks-list');
   if (!box || !chips) return;
   box.innerHTML = '';
-  [...chips.querySelectorAll('button')].forEach(chip => {
+  // One row per CHIP, opened through the chip's label. A chip is a span whose
+  // first span opens its path; a pinned chip's only <button> is its x, so
+  // listing buttons gave one blank "x" row per pin, and tapping it removed
+  // the pin (owner, 12-09 17:51).
+  [...chips.querySelectorAll('.files-bm-chip')].forEach(chip => {
+    const open = chip.querySelector(':scope > span');
+    if (!open) return;
     const it = document.createElement('button');
     it.className = 'fe-tb-oitem';
-    it.textContent = chip.textContent.trim() || chip.title || 'Pinned folder';
+    it.textContent = open.textContent.trim() || chip.title || 'Pinned folder';
     it.title = chip.title || '';
-    it.onclick = () => { _filesOverflowClose(); chip.click(); };
+    it.dataset.path = chip.dataset.path || chip.title || '';
+    it.onclick = () => { _filesOverflowClose(); open.click(); };
     box.appendChild(it);
   });
   const pin = document.createElement('button');
@@ -40800,7 +42309,7 @@ function _fselRenderBar() {
     + '<button class="btn" onclick="_fselDownload()"' + (files ? '' : ' disabled title="Folders cannot be downloaded"') + '>Download' + (files && files < n ? ' ' + files : '') + '</button>'
     + '<button class="btn" onclick="_fselMove()">Move to\u2026</button>'
     + '<button class="btn fsel-danger" onclick="_fselDelete()">Delete</button>'
-    + '<button class="btn fsel-close" onclick="_fselClear()" title="Clear selection (Esc)" aria-label="Clear selection">\u2715</button>';
+    + ('<button class="btn fsel-close" onclick="_fselClear()" title="Clear selection (Esc)" aria-label="Clear selection">' + _icon('x') + '</button>');
 }
 function _fselBeacon(action, ok, failed) {
   try {
@@ -40959,7 +42468,7 @@ function _renderFilesEntries(body, path, data, cacheTs) {
     const ageStr = age < 60 ? age + 'm ago' : Math.round(age/60) + 'h ago';
     const banner = document.createElement('div');
     banner.style.cssText = 'padding:var(--space-0-5) var(--space-3);font-size:var(--fs-xs);color:var(--dim);background:var(--card);border-bottom:1px solid var(--border);';
-    banner.innerHTML = '&#x1F4F5; Offline cache &middot; ' + ageStr;
+    banner.innerHTML = ('' + _icon('phone-off') + ' Offline cache &middot; ') + ageStr;
     body.appendChild(banner);
   }
 
@@ -42018,7 +43527,7 @@ function _emailRenderSubtabs(accounts, health) {
     const bad = health[a] && health[a] !== 'ok';
     return '<button class="conn-scope-btn" onclick="_emailPick(\'' + esc(a) + '\')" '
       + 'style="min-height:34px;' + (on ? 'background:var(--accent);color:var(--on-solid);' : '') + '">'
-      + esc(a) + (bad ? ' ⚠️' : '') + '</button>';
+      + esc(a) + (bad ? (' ' + _icon('triangle-alert', 'ic-warn')) : '') + '</button>';
   }).join('');
 }
 
@@ -42132,7 +43641,7 @@ function _emailRenderList(msgs) {
       + ' onclick="_emailToggleBody(\'' + id + '\')">'
       // Star is the flag, in the position every client puts it.
       + '<button class="mail-star" title="Flag" onclick="event.stopPropagation();_emailAnnotate('
-      + arg + ',{flagged:' + (m.flagged ? 'false' : 'true') + '})">' + (m.flagged ? '★' : '☆') + '</button>'
+      + arg + ',{flagged:' + (m.flagged ? 'false' : 'true') + '})">' + (m.flagged ? (_icon('star', 'ic-fill')) : (_icon('star'))) + '</button>'
       + '<div class="mail-from" title="' + esc(s.addr) + '">' + esc(s.name || s.addr) + '</div>'
       + '<div class="mail-mid">'
       + '<span class="mail-subj">' + esc(m.subject || '(no subject)') + '</span>'
@@ -42150,9 +43659,9 @@ function _emailRenderList(msgs) {
       // so the row never reflows and the list does not jump under the cursor.
       + '<div class="mail-actions" onclick="event.stopPropagation()">'
       + '<button title="Keep" onclick="_emailAnnotate(' + arg + ',{verdict:\''
-        + (m.verdict === 'approved' ? '' : 'approved') + '\'})">✓</button>'
+        + (m.verdict === 'approved' ? '' : 'approved') + ('\'})">' + _icon('check') + '</button>')
       + '<button title="Reject" onclick="_emailAnnotate(' + arg + ',{verdict:\''
-        + (m.verdict === 'rejected' ? '' : 'rejected') + '\'})">✕</button>'
+        + (m.verdict === 'rejected' ? '' : 'rejected') + ('\'})">' + _icon('x') + '</button>')
       + '<button title="Rank higher" onclick="_emailAnnotate(' + arg + ',{rank_delta:'
         + (Number(m.rank_delta || 0) + 5) + '})">▲</button>'
       + '<button title="Rank lower" onclick="_emailAnnotate(' + arg + ',{rank_delta:'
@@ -42437,7 +43946,7 @@ function _connAcctRow(c, r, wide) {
   const action = r.st[2] === 'reconnect' ? '<button class="btn cx-mini" onclick="event.stopPropagation();_connReconnect(\'' + escJs(r.family === 'google' ? 'google' : r.family) + '\',\'' + escJs(a.account) + '\')">Reconnect</button>'
     : r.st[2] === 'grant' ? '<button class="btn cx-mini" onclick="event.stopPropagation();_connReconnect(\'google\',\'' + escJs(a.account) + '\')">Grant</button>' : '';
   const chips = r.svcs ? '<span class="cx-svcs">' + r.svcs.map(x => '<span class="cx-svc cx-' + x.st[1] + '" title="' + esc(x.sv.label + ': ' + x.st[0]) + '">'
-    + (x.st[1] === 'ok' ? '✓ ' : x.st[1] === 'warn' ? '– ' : '✗ ') + esc(x.sv.label.replace(/^Google /, '')) + '</span>').join('') + '</span>' : '';
+    + (x.st[1] === 'ok' ? (_icon('check') + ' ') : x.st[1] === 'warn' ? '– ' : (_icon('x') + ' ')) + esc(x.sv.label.replace(/^Google /, '')) + '</span>').join('') + '</span>' : '';
   const sub = chips + (wide && r.checked ? '<span class="cx-acct-sub">Checked ' + esc(_connAgo(r.checked)) + '</span>' : '');
   // A stable hue per account, so the same address reads as the same person on every card.
   let hue = 0;
@@ -42869,7 +44378,7 @@ async function _connScopePicker(id, level, enabled) {
   ov.onclick = (e) => { if (e.target === ov) ov.remove(); };
   ov.innerHTML = '<div class="conn-picker">'
     + '<div class="conn-picker-h"><span>' + (enabled ? 'Enable' : 'Disable') + ' <b>' + esc(id) + '</b> for a ' + esc(level) + '</span>'
-    + '<button class="conn-picker-x" onclick="this.closest(\'.conn-picker-overlay\').remove()">&#10005;</button></div>'
+    + ('<button class="conn-picker-x" onclick="this.closest(\'.conn-picker-overlay\').remove()">' + _icon('x') + '</button></div>')
     + '<input class="conn-picker-search" type="text" placeholder="Search ' + esc(level) + 's…" autocomplete="off">'
     + '<div class="conn-picker-list"></div></div>';
   document.body.appendChild(ov);
@@ -42939,7 +44448,7 @@ async function _connectorTest(id, btn) {
   } catch (e) {
     track('test_failed', false);
     out = document.getElementById('conn-test-' + id);
-    if (out) { out.textContent = '✗ ' + e; out.className = 'conn-test-result bad'; }
+    if (out) { out.textContent = 'Failed: ' + e; out.className = 'conn-test-result bad'; }
   } finally {
     btn.disabled = false; btn.textContent = orig;
   }
@@ -43099,7 +44608,7 @@ function _mdaiSrcHtml(prefix) {
   const rows = list.map((s, i) => {
     const id = n => prefix + '-' + n + '-' + i;
     const e = edges[i] && edges[i].raw === s.path ? edges[i] : null;
-    const label = s.kind === 'messages' ? 'Amux message history' : s.kind === 'mdai' ? 'Another .mdai node' : 'File or folder';
+    const label = s.kind === 'messages' ? 'amux message history' : s.kind === 'mdai' ? 'Another .mdai node' : 'File or folder';
     let fields = '';
     if (s.kind === 'messages') {
       const b = _mdaiMsgParse(s.path) || { days: '30', limit: '', offset: '', kb: '', q: '', session: '' };
@@ -43127,7 +44636,7 @@ function _mdaiSrcHtml(prefix) {
   }).join('');
   return (list.length ? rows : '<div class="mdai-src-none">No sources yet. The model will only see the instruction.</div>')
     + '<div class="mdai-add-row">'
-    + '<button type="button" class="btn" onclick="_mdaiSrcAdd(' + _mdaiQ(prefix) + ',\'messages\')">+ Amux message history</button>'
+    + '<button type="button" class="btn" onclick="_mdaiSrcAdd(' + _mdaiQ(prefix) + ',\'messages\')">+ amux message history</button>'
     + '<button type="button" class="btn" onclick="_mdaiSrcAdd(' + _mdaiQ(prefix) + ',\'path\')">+ File or folder</button>'
     + '<button type="button" class="btn" onclick="_mdaiSrcAdd(' + _mdaiQ(prefix) + ',\'mdai\')">+ Another .mdai</button></div>' + dl;
 }
@@ -44105,7 +45614,7 @@ function _mdaiChatExample() {
   ta.value = 'look at the messages responsible for lifecycle work, and include that in the table';
   _mdaiChatGrow(ta); ta.focus();
 }
-function _mdaiSrcIcon(kind) { return { amux: '&#128488;', mdai: '&#9672;', folder: '&#128193;', file: '&#128196;', url: '&#127760;', missing: '&#9888;' }[kind] || '&#128196;'; }
+function _mdaiSrcIcon(kind) { return { amux: (_icon('message-circle')), mdai: '&#9672;', folder: (_icon('folder')), file: (_icon('file-text')), url: (_icon('globe')), missing: (_icon('triangle-alert', 'ic-warn')) }[kind] || (_icon('file-text')); }
 function _mdaiSourcesHtml() {
   if (!_mdaiCur.doc) return '<div class="mdai-empty">Sources are editable once the file parses.</div>';
   if (!_mdaiSrcEd.src || _mdaiSrcEd.srcFor !== _mdaiCur.abs + ':' + _mdaiCur.mtime) { _mdaiSrcInit('src', _mdaiCur.sources); _mdaiSrcEd.srcFor = _mdaiCur.abs + ':' + _mdaiCur.mtime; }
@@ -44410,7 +45919,7 @@ async function _mdaiConnectPicker(sourceAbs) {
   const srcName = (sourceAbs || '').split('/').pop();
   ov.innerHTML = '<div class="mdai-picker">'
     + '<div class="mdai-picker-h"><span>Connect <b>' + esc(srcName) + '</b> into a .mdai node</span>'
-    + '<button class="mdai-picker-x" onclick="this.closest(\'.mdai-picker-overlay\').remove()">&#10005;</button></div>'
+    + ('<button class="mdai-picker-x" onclick="this.closest(\'.mdai-picker-overlay\').remove()">' + _icon('x') + '</button></div>')
     + '<div class="mdai-picker-list" id="mdai-picker-list"><div style="padding:var(--space-4);color:var(--dim);font-size:var(--fs-lg);">Loading nodes…</div></div>'
     + '<div class="mdai-picker-foot"><button class="fe-tb-btn" id="mdai-picker-new">New .mdai to connect into</button></div>'
     + '</div>';
@@ -44917,8 +46426,8 @@ async function setFilesSessionDir() {
     const olbl = document.getElementById('files-session-oitem-label');
     const sess = _exploreSession;
     const restoreLabel = () => setTimeout(() => { if (lbl) lbl.textContent = 'Set dir for ' + sess; if (olbl) olbl.textContent = 'Set dir for ' + sess; }, 2000);
-    if (lbl) lbl.textContent = '✓ Set!';
-    if (olbl) olbl.textContent = '✓ Set!';
+    if (lbl) lbl.textContent = 'Set!';
+    if (olbl) olbl.textContent = 'Set!';
     restoreLabel();
     await fetchSessions();
   } catch(e) { console.error('setFilesSessionDir:', e); }
@@ -45065,7 +46574,7 @@ function _showFilesMenu(path, btn, type) {
   if (type !== 'dir' && type !== 'directory') {
     const pinItem = document.createElement('button');
     pinItem.className = 'explore-menu-item';
-    pinItem.textContent = '\u{1F4CC} Pin';
+    pinItem.textContent = 'Pin';
     pinItem.onclick = () => { popup.remove(); _filePinOverlay(path); };
     popup.appendChild(pinItem);
   }
@@ -45428,7 +46937,7 @@ function _renderExploreEntries(body, path, data, cacheTs) {
   if (cacheTs) {
     const age = Math.round((Date.now() - cacheTs) / 60000);
     const ageStr = age < 60 ? age + 'm ago' : Math.round(age/60) + 'h ago';
-    body.innerHTML = '<div style="padding:var(--space-1) var(--space-3);font-size:var(--fs-xs);color:var(--dim);background:var(--card);border-bottom:1px solid var(--border);">&#x1F4F5; Offline cache &middot; ' + ageStr + '</div>';
+    body.innerHTML = ('<div style="padding:var(--space-1) var(--space-3);font-size:var(--fs-xs);color:var(--dim);background:var(--card);border-bottom:1px solid var(--border);">' + _icon('phone-off') + ' Offline cache &middot; ') + ageStr + '</div>';
   }
   const q = (document.getElementById('explore-search')?.value || '').toLowerCase();
   const entries = q ? data.entries.filter(e => e.name.toLowerCase().includes(q)) : data.entries;
@@ -45451,7 +46960,7 @@ function _renderExploreEntries(body, path, data, cacheTs) {
     row.dataset.path = entryPath;
     row.dataset.type = entry.type === 'dir' ? 'dir' : 'file';
     if (_fsel.paths.has(entryPath)) row.classList.add('fsel-selected');
-    const icon = entry.type === 'dir' ? '&#x1F4C2;' : '&#x1F4C4;';
+    const icon = entry.type === 'dir' ? (_icon('folder-open')) : (_icon('file-text'));
     const displayName = entry.name + (entry.type === 'dir' ? '/' : '');
     const menuBtn = `<button class="explore-menu-btn" title="Options" onclick="event.stopPropagation();_showExploreMenu('${entryPath.replace(/'/g,"\\'")}',this,'${entry.type}')">⋯</button>`;
     const mtime = entry.modified ? `<span class="explore-mtime">${timeAgo(entry.modified)}</span>` : '';
@@ -46141,7 +47650,7 @@ function _renderTemplateAccordion() {
   acc.innerHTML = _allTemplates.map((t, i) =>
     `<div class="tmpl-item" id="tmpl-item-${i}">
       <div class="tmpl-item-hdr" onclick="_toggleTmplItem(${i})">
-        <span class="tmpl-item-icon">${t.icon || '📋'}</span>
+        <span class="tmpl-item-icon">${t.icon || (_icon('clipboard-list'))}</span>
         <span class="tmpl-item-label">${esc(t.label)}</span>
         <span class="tmpl-item-chev">&#x25B6;</span>
       </div>
@@ -46344,7 +47853,7 @@ async function _suggestBranch() {
       sugg.style.display = 'flex';
     }
   } catch(e) {}
-  btn.textContent = '✨'; btn.disabled = false;
+  btn.innerHTML = _icon('sparkles'); btn.disabled = false;
 }
 async function submitCreate() {
   const name = document.getElementById('create-name').value.trim();
@@ -46825,7 +48334,7 @@ function _peekShowSelPopover() {
     pop = document.createElement('div');
     pop.id = 'peek-sel-popover';
     pop.style.cssText = 'position:fixed;z-index:10000;background:color-mix(in srgb, var(--purple) 10%, var(--bg));border:1px solid color-mix(in srgb, var(--shade) 73%, var(--on-solid));border-radius:var(--radius-lg);box-shadow:var(--shadow-md);padding:var(--space-1);display:flex;gap:var(--space-0-5);font-size:var(--fs-base);';
-    pop.innerHTML = '<button id="peek-sel-lookup" style="background:none;border:none;color:color-mix(in srgb, var(--accent) 25%, var(--text));padding:var(--space-1-5) var(--space-2-5);cursor:pointer;border-radius:var(--radius-md);">&#x1F50D; Look up</button><button id="peek-sel-copy" style="background:none;border:none;color:color-mix(in srgb, var(--accent) 25%, var(--text));padding:var(--space-1-5) var(--space-2-5);cursor:pointer;border-radius:var(--radius-md);">Copy</button><button id="peek-sel-read" style="background:none;border:none;color:color-mix(in srgb, var(--accent) 25%, var(--text));padding:var(--space-1-5) var(--space-2-5);cursor:pointer;border-radius:var(--radius-md);">&#x1F50A; Read aloud</button>';
+    pop.innerHTML = ('<button id="peek-sel-lookup" class="peek-sel-btn">' + _icon('search') + ' Look up</button><button id="peek-sel-copy" class="peek-sel-btn">Copy</button><button id="peek-sel-read" class="peek-sel-btn">' + _icon('volume-2') + ' Read aloud</button><button id="peek-sel-pin" title="Pin this to the worker" class="peek-sel-btn">' + _icon('pin') + ' Pin</button>');
     document.body.appendChild(pop);
     pop.querySelector('#peek-sel-lookup').onclick = (e) => { e.stopPropagation(); _peekLookupSelection(); };
     pop.querySelector('#peek-sel-copy').onclick = (e) => {
@@ -46845,6 +48354,15 @@ function _peekShowSelPopover() {
       _peekHideSelPopover();
       if (t) _ttsSpeak(t, btn);
     };
+    // Pin the highlighted passage to this worker (owner, 2026-12-10). The server
+    // saves it as a file under ~/.amux/pins/<worker>/ and pins that, so it opens
+    // like any pinned file and lists in the worker's 📌.
+    pop.querySelector('#peek-sel-pin').onclick = (e) => {
+      e.stopPropagation();
+      const t = window.getSelection()?.toString() || '';
+      _peekHideSelPopover();
+      if (t.trim()) _pmPinPassage(t);
+    };
     pop.addEventListener('mousedown', (e) => e.preventDefault()); // don't kill selection
   }
   // Position above the selection
@@ -46853,7 +48371,7 @@ function _peekShowSelPopover() {
   pop.style.display = 'flex';
   // Default above selection; if no room, put below
   const popH = 36;
-  const popW = 250;   // three buttons: Look up · Copy · Read aloud
+  const popW = 320;   // four buttons: Look up · Copy · Read aloud · Pin
   let top = rect.top - popH - 8;
   if (top < 8) top = rect.bottom + 8;
   let left = rect.left + (rect.width / 2) - (popW / 2);
@@ -46907,7 +48425,7 @@ function _peekShowLookupModal(query, result, loading) {
     modal = document.createElement('div');
     modal.id = 'peek-lookup-modal';
     modal.style.cssText = 'position:fixed;inset:0;background:color-mix(in srgb, var(--shade) 70%, transparent);z-index:10001;display:flex;align-items:center;justify-content:center;padding:var(--space-5);';
-    modal.innerHTML = '<div style="background:color-mix(in srgb, var(--purple) 10%, var(--bg));border:1px solid color-mix(in srgb, var(--shade) 73%, var(--on-solid));border-radius:var(--radius-2xl);max-width:560px;width:100%;max-height:80dvh;overflow:auto;padding:var(--space-5);box-shadow:var(--shadow-xl);color:var(--dim);position:relative;"><button id="peek-lookup-close" style="position:absolute;top:10px;right:12px;background:none;border:none;color:var(--dim);font-size:var(--fs-3xl);cursor:pointer;">&#x2715;</button><div style="font-size:var(--fs-xs);color:var(--dim);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:var(--space-1-5);">Looking up</div><div id="peek-lookup-query" style="font-family:var(--font-mono);font-size:var(--fs-lg);background:color-mix(in srgb, var(--text) 7%, var(--shade));padding:var(--space-2) var(--space-3);border-radius:var(--radius-md);margin-bottom:var(--space-3-5);word-break:break-word;max-height:120px;overflow:auto;"></div><div style="font-size:var(--fs-xs);color:var(--dim);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:var(--space-1-5);">Explanation</div><div id="peek-lookup-result" style="font-size:var(--fs-xl);line-height:1.55;white-space:pre-wrap;"></div></div>';
+    modal.innerHTML = ('<div style="background:color-mix(in srgb, var(--purple) 10%, var(--bg));border:1px solid color-mix(in srgb, var(--shade) 73%, var(--on-solid));border-radius:var(--radius-2xl);max-width:560px;width:100%;max-height:80dvh;overflow:auto;padding:var(--space-5);box-shadow:var(--shadow-xl);color:var(--dim);position:relative;"><button id="peek-lookup-close" style="position:absolute;top:10px;right:12px;background:none;border:none;color:var(--dim);font-size:var(--fs-3xl);cursor:pointer;">' + _icon('x') + '</button><div style="font-size:var(--fs-xs);color:var(--dim);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:var(--space-1-5);">Looking up</div><div id="peek-lookup-query" style="font-family:var(--font-mono);font-size:var(--fs-lg);background:color-mix(in srgb, var(--text) 7%, var(--shade));padding:var(--space-2) var(--space-3);border-radius:var(--radius-md);margin-bottom:var(--space-3-5);word-break:break-word;max-height:120px;overflow:auto;"></div><div style="font-size:var(--fs-xs);color:var(--dim);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:var(--space-1-5);">Explanation</div><div id="peek-lookup-result" style="font-size:var(--fs-xl);line-height:1.55;white-space:pre-wrap;"></div></div>');
     document.body.appendChild(modal);
     modal.querySelector('#peek-lookup-close').onclick = () => { modal.style.display = 'none'; };
     modal.addEventListener('click', (e) => { if (e.target === modal) modal.style.display = 'none'; });
@@ -47311,7 +48829,7 @@ function _kmArm() {
   if (_kmIdleOff()) _km.timer = setTimeout(() => _kmExit('idle'), _KM_IDLE_MS);
 }
 function _kmEnter(session) {
-  if (_workerRenderer(session) !== 'terminal') { showToast('Key mode needs a terminal worker'); return; }
+  if (!_peekShowsTerminal(session)) { showToast('Key mode needs a terminal worker'); return; }
   _km = { session, timer: 0, sent: 0, chain: Promise.resolve() };
   _kmArm();
   _kmRender();
@@ -47592,14 +49110,16 @@ function _applyWorkersPerRow() {
 
 // UI font (Ethan, 2026-10-14: "allow me to swap between: Geist, inter and IBM
 // plex sans"). Per device, like zoom. index.html applies it before first paint.
-const _UI_FONTS = { geist: 'Geist', inter: 'Inter', plex: 'IBM Plex Sans' };
+// IBM Plex Sans is the default (amux.io/brand), so '' means Plex and System is
+// a choice of its own. 'plex' predates that and now means the default.
+const _UI_FONTS = { geist: 'Geist', inter: 'Inter', system: '' };
 function saveUiFont(val) {
   const v = Object.prototype.hasOwnProperty.call(_UI_FONTS, val) ? val : '';
   try { v ? localStorage.setItem('amux_font', v) : localStorage.removeItem('amux_font'); } catch (e) {}
   if (v) document.documentElement.dataset.font = v; else delete document.documentElement.dataset.font;
   // Say whether the face actually loaded: a 404 or a blocked font falls back
   // to the system stack silently, which would read as "the setting does nothing".
-  if (v && document.fonts && document.fonts.load) {
+  if (v && _UI_FONTS[v] && document.fonts && document.fonts.load) {
     document.fonts.load('400 14px "' + _UI_FONTS[v] + '"').then(faces => {
       const ok = faces.length > 0;
       if (!ok) showToast(_UI_FONTS[v] + ' did not load; showing the system font');
@@ -47631,7 +49151,7 @@ const _SORT_OPTS = [
   { id: 'status',  label: 'Status',               hint: 'Working, needs input, errors, rate limited, idle, stopped' },
   { id: 'manual',  label: 'Manual',               hint: 'Drag the grip to arrange; new workers join at the bottom' },
 ];
-const _SORT_GLYPH = { natural: '⇅', human: '●', alpha: 'A↓', status: '☷', manual: '⠿' };
+const _SORT_GLYPH = { natural: '⇅', human: '●', alpha: 'A↓', status: (_icon('square-kanban')), manual: '⠿' };
 
 function _sortLabel(id) {
   const o = _SORT_OPTS.find(x => x.id === id);
@@ -47652,7 +49172,7 @@ function toggleSortMenu() {
     const on = o.id === sortMode;
     return `<div class="sort-opt${on ? ' active' : ''}" onclick="event.stopPropagation();setSortMode('${o.id}')">
       <div style="display:flex;align-items:center;gap:var(--space-1-5);">
-        <span style="width:14px;opacity:${on ? 1 : 0.35};">${on ? '✓' : ''}</span>
+        <span style="width:14px;opacity:${on ? 1 : 0.35};">${on ? (_icon('check')) : ''}</span>
         <span style="font-weight:${on ? 600 : 400};">${esc(o.label)}</span>
       </div>
       <div style="font-size:var(--fs-3xs);color:var(--dim);margin-left:var(--space-5);">${esc(o.hint)}</div>
@@ -48194,6 +49714,9 @@ async function _loadArchivedSlice() {
       const d = await r.json();
       if (Array.isArray(d)) {
         boardArchived = d.filter(i => i.archived);
+        // A whole replace drops whatever a scoped load added, so no scope may
+        // still read as loaded within its minute (land review F1/F2).
+        _archivedScopesAt.clear();
         _archivedSliceAt = Date.now();
         _archivedSliceScope = sc;
         renderBoard();
@@ -48332,7 +49855,7 @@ function _renderBoardArchivedSection(container) {
             + (trig
                 ? '<div class="board-archived-trigger" title="archiving DE-ARMS this trigger — '
                   + 'archived cards are excluded from every autonomy loop, so it will not fire">'
-                  + '⚑ ' + esc(trig) + '</div>'
+                  + (_icon('flag') + ' ') + esc(trig) + '</div>'
                 : '')
             + '</div>';
         });
@@ -48344,18 +49867,46 @@ function _renderBoardArchivedSection(container) {
   container.appendChild(wrap);
 }
 
-async function _ensureArchived() {
-  // One in-flight fetch at a time; refresh at most once a minute, since the
-  // age-archive sweep only moves cards every few hours.
+// NEVER THE WHOLE ARCHIVE (Ethan, 2026-12-12: "when i scroll to the right on
+// the board the ios app just breaks"). This fetched every archived card with
+// every description and log, 91 MB of JSON for 11k cards, on every render of
+// a worker's Board panel and on any id search. The iPhone app's page reloaded
+// five seconds after each such pull (board_full_dump, then chrome-tab-restore,
+// twice). Now: a worker's panel loads that worker's archive (0.16 MB for one
+// lane), an id loads that card, words go to the server's matcher, and an
+// unscoped view loads the same bounded slice the Archived section shows. Each
+// load merges into what is held, keyed by scope, so one scope never wipes
+// another's cards.
+const _archivedScopesAt = new Map();
+function _archivedFetchUrl(opts) {
+  const o = opts || {};
+  const q = String(o.q || boardSearchQuery || '');
+  const sess = o.session || _archivedScope();
+  if (sess) return {key: 'session:' + sess, url: '/api/board?archived=1&session=' + encodeURIComponent(sess) + '&done_limit=0&full=1'};
+  const id = (q.match(_BQ_ID_RE) || [])[0];
+  if (id) return {key: 'id:' + id.toUpperCase(), url: '/api/board?ids=' + encodeURIComponent(id.toUpperCase()) + '&full=1'};
+  const words = (_bqParse(q).text || []).filter(t => !t.neg).map(t => t.t).join(' ').trim();
+  if (words) return {key: 'match:' + words.toLowerCase(), url: '/api/board?archived=1&match=' + encodeURIComponent(words) + '&done_limit=0&full=1&limit=' + _ARCHIVED_SLICE};
+  return {key: 'slice', url: '/api/board?archived=1&done_limit=0&full=1&limit=' + _ARCHIVED_SLICE};
+}
+async function _ensureArchived(opts) {
+  // One in-flight fetch at a time; a scope refreshes at most once a minute,
+  // since the age-archive sweep only moves cards every few hours.
   if (_archivedLoading) return _archivedLoading;
-  if (boardArchived.length && (Date.now() - _archivedAt) < 60000) return;
+  const want = _archivedFetchUrl(opts);
+  if (Date.now() - (_archivedScopesAt.get(want.key) || 0) < 60000) return;
   _archivedLoading = (async () => {
     try {
-      const r = await fetch(API + '/api/board?archived=1&done_limit=0&full=1');
+      const r = await fetch(API + want.url);
       const d = await r.json();
       if (Array.isArray(d)) {
-        boardArchived = d.filter(i => i.archived);
+        const got = d.filter(i => i.archived);
+        const byId = new Map(boardArchived.map(i => [i.id, i]));
+        got.forEach(i => byId.set(i.id, i));
+        boardArchived = [...byId.values()];
+        _archivedScopesAt.set(want.key, Date.now());
         _archivedAt = Date.now();
+        try { window._clientDebug?.('board-archived-load', {scope: want.key.split(':')[0], rows: got.length, held: boardArchived.length, measured: true, n_considered: d.length}); } catch (e) { console.warn('[board] archived-load beacon not sent', e); }
         boardItems = _mergeArchived(boardItems.filter(i => !i.archived));
         renderBoard();
         if (typeof renderPeekIssues === 'function' && document.getElementById('peek-issues-list')) {
@@ -48514,7 +50065,8 @@ function statusStyle(id) {
 // Connectors and its prompt, then the restore reopened the last worker over
 // them.
 const _DEEPLINK_HASH_RE = /^#(?:peek|issue|menu|view|path|edit|browser|bq|task|reconnect)=/;
-const _isInTab = new URLSearchParams(location.search).has('_tab');
+// Named once, by the address or the tab's iframe (_chromeTabIdentity).
+const _isInTab = !!_listViewTabId;
 if (_isInTab) document.body.classList.add('in-tab');
 // A LINK OPENED IN A NEW BROWSER TAB IS A VIEWER, NOT A WINDOW (owner,
 // 2026-11-23: a middle-clicked path "shows the markdown under one of your
@@ -48537,29 +50089,34 @@ let _linkViewer = null;
 // discarding it) from a bare /?_tab=1, so each came back on whatever worker
 // another tab opened last. A tab now writes its address (#peek=, #view=,
 // #path=, ...) under its own key, and the bar rebuilds it on that address.
-// The key is in sessionStorage: a browser tab and the iframes inside it share
-// it, and another browser tab of amux does not, so two amux windows no longer
-// overwrite each other's tabs (owner, 2026-11-13).
+// ONE TAB IS THE SAME TAB IN EVERY BROWSER TAB (owner, 2026-12-07: "if I
+// change the view I'm in or the worker I'm in in an Amux tab, any other
+// browser tab which is also viewing that should change as well"). The key is
+// in localStorage, shared by every browser tab of amux, and each copy of a tab
+// (the page, or an iframe) follows a change made in another (_chromeViewSync
+// below). Which tab is open stays per browser tab.
 const _CHROME_TAB_VIEW_KEY = 'amux_chrome_tab_view:';
-function _chromeTabSavedHash(id) {
-  let h = '';
-  try { h = sessionStorage.getItem(_CHROME_TAB_VIEW_KEY + id) || ''; } catch (e) {}
-  return h.charAt(0) === '#' ? h : '';
+function _chromeViewGet(id) {
+  let h = null;
+  try { h = localStorage.getItem(_CHROME_TAB_VIEW_KEY + id); } catch (e) { console.warn('[tabs] tab ' + id + ' shared address unreadable', e); }
+  // A bar from before the views were shared kept them per browser tab.
+  if (h === null) { try { h = sessionStorage.getItem(_CHROME_TAB_VIEW_KEY + id); } catch (e) { console.warn('[tabs] tab ' + id + ' older address unreadable', e); } }
+  return h;
 }
-if (_isInTab) {
-  const _inTabId = new URLSearchParams(location.search).get('_tab');
-  let _inTabLast = null;
-  const _inTabRemember = () => {
-    const h = location.hash || '';
-    if (h === _inTabLast) return;
-    _inTabLast = h;
-    try { sessionStorage.setItem(_CHROME_TAB_VIEW_KEY + _inTabId, h); } catch (e) {}
-  };
-  // Most moves replace the address without a hashchange (_syncUrlHash), so
-  // it is read on a timer as well as on every event that can end the page.
-  setInterval(_inTabRemember, 1000);
-  window.addEventListener('hashchange', _inTabRemember);
-  window.addEventListener('pagehide', _inTabRemember);
+function _chromeViewSet(id, h) {
+  try { localStorage.setItem(_CHROME_TAB_VIEW_KEY + id, h || ''); }
+  catch (e) { console.warn('[tabs] tab ' + id + ' address not saved; other windows keep the old one', e); }
+}
+function _chromeViewDel(id) {
+  // Each removal on its own: one that throws must not keep the others.
+  for (const [store, key] of [[localStorage, _CHROME_TAB_VIEW_KEY + id], [localStorage, 'amux_peek_view_tab:' + id], [sessionStorage, _CHROME_TAB_VIEW_KEY + id]]) {
+    try { store.removeItem(key); }
+    catch (e) { console.warn('[tabs] closed tab ' + id + ': ' + key + ' not cleared; a new tab with its id may open on it', e); }
+  }
+}
+function _chromeTabSavedHash(id) {
+  const h = _chromeViewGet(id) || '';
+  return h.charAt(0) === '#' ? h : '';
 }
 // The Mac app has real windows and tabs (Cmd-N, Cmd-T), so the in-page strip
 // is hidden there and the page always shows its own first tab (Ethan,
@@ -48585,34 +50142,130 @@ if (_nativePaneBridge()) {
   if (b) { b.title = 'Split: this page again in a new pane on the right'; b.removeAttribute('aria-haspopup'); }
 }
 
-// THE TAB BAR BELONGS TO ITS BROWSER TAB (owner, 2026-11-13: "the tab
-// navigation is very screwed up"). The list and the open tab were in
-// localStorage, shared by every amux window and read once at load: a second
-// window opened on the first one's tabs, each window's saves overwrote the
-// other's, and both handed out the same new tab id. Each browser tab now keeps
-// its own bar in sessionStorage (it survives a reload and a discarded tab).
-// localStorage keeps a snapshot, addresses included, only so a browser tab
-// with no bar of its own (a new one, or a PWA iOS evicted) starts from the
-// tabs last used. A tab's iframe reads nothing and seeds nothing here.
+// THE TAB STRIP IS SHARED, THE OPEN TAB IS NOT (owner, 2026-12-07: closing an
+// amux tab in one browser tab left it in the other; "I think that those should
+// be fully synced"). The strip (ids, names, order) is amux_chrome_strip in
+// localStorage, written only when it changes shape (add, close, rename, drag)
+// and followed live by every other browser tab (_chromeAdoptStrip). Each
+// browser tab keeps in sessionStorage which tab is open and which one is the
+// page itself (amux_chrome_state). History: 2026-11-13 ("the tab navigation is
+// very screwed up") was two tabs of one strip taking each other's worker;
+// views now stay apart by tab id, the same in every window.
 const _CHROME_STATE_KEY = 'amux_chrome_state';
+const _CHROME_STRIP_KEY = 'amux_chrome_strip';
+const _CHROME_JOINED_KEY = 'amux_chrome_joined';
+// Where this load's bar came from, for the chrome-tab-restore beacon below.
+let _chromeLoadSource = 'default';
+// How this browser tab's own bar joined the shared strip, once: {kept, mapped, added}.
+let _chromeStripMerge = null;
+function _chromeViewShared(id) {
+  try { return localStorage.getItem(_CHROME_TAB_VIEW_KEY + id); } catch (e) { return null; }
+}
+function _chromeStripRead() {
+  try {
+    const s = JSON.parse(localStorage.getItem(_CHROME_STRIP_KEY) || 'null');
+    const tabs = (s && Array.isArray(s.tabs) ? s.tabs : []).filter(t => t && Number.isInteger(t.id)).map(t => ({ id: t.id, name: t.name || '' }));
+    if (tabs.length) return tabs;
+  } catch (e) { console.warn('[tabs] shared tab strip unreadable', e); }
+  return null;
+}
+function _chromeStripJson(tabs) { return JSON.stringify({ tabs: tabs.map(t => ({ id: t.id, name: t.name || '' })) }); }
+let _chromeStripLast = '';
+function _chromeStripWrite() {
+  if (_isInTab || _linkViewer || _nativeTabs) return;
+  const v = _chromeStripJson(_chromeTabs);
+  if (v === _chromeStripLast) return;
+  _chromeStripLast = v;
+  try { localStorage.setItem(_CHROME_STRIP_KEY, v); }
+  catch (e) { console.warn('[tabs] shared tab strip not saved; other windows keep the old one', e); }
+}
 function _chromeLoad() {
   const one = { tabs: [{id: 1, name: 'Tab 1'}], active: 1, page: 1 };
   if (_isInTab || _linkViewer) return one;
+  let own = null;
   try {
     const s = JSON.parse(sessionStorage.getItem(_CHROME_STATE_KEY) || 'null');
-    if (s && Array.isArray(s.tabs) && s.tabs.length) return { tabs: s.tabs, active: s.active, page: s.page };
-  } catch (e) {}
+    if (s && Array.isArray(s.tabs) && s.tabs.length) { _chromeLoadSource = 'session'; own = s; }
+  } catch (e) { _chromeLoadSource = 'session_unreadable'; }
+  // The Mac app has its own windows and tabs and no strip: nothing shared.
+  if (_nativeTabs) return own ? { tabs: own.tabs, active: own.active, page: own.page } : one;
+  let joined = false;
+  try { joined = sessionStorage.getItem(_CHROME_JOINED_KEY) === '1'; sessionStorage.setItem(_CHROME_JOINED_KEY, '1'); } catch (e) { console.warn('[tabs] join mark unreadable; this bar may join the shared strip again', e); }
+  const ownTabs = own ? own.tabs.filter(t => t && Number.isInteger(t.id)).map(t => ({ id: t.id, name: t.name || '' })) : [];
+  let page = own ? parseInt(own.page) : NaN, active = own ? parseInt(own.active) : NaN;
+  if (ownTabs.length && !ownTabs.some(t => t.id === page)) page = ownTabs[0].id;
+  // What a tab of this browser tab's own bar shows: the page is its address,
+  // the others the address each kept per browser tab before views were shared.
+  const ownView = id => {
+    if (id === page) return location.hash || '';
+    try { return sessionStorage.getItem(_CHROME_TAB_VIEW_KEY + id); } catch (e) { return null; }
+  };
+  const shared = _chromeStripRead();
+  if (shared && ownTabs.length && !joined) {
+    // A browser tab that kept its own bar before the strip was shared joins it
+    // once: a tab showing what a shared tab shows is that tab, any other is
+    // added, so no window loses a tab. An added tab goes right after the tab
+    // before it in this window's own order, not at the end: on 2026-12-07 a
+    // window's open tab, 11th of 11, came back 17th of 17 after its join.
+    // THE SAME TAB IS THE SAME TAB WHATEVER IT SHOWS NOW (owner, 2026-12-09:
+    // tabs "duplicates of duplicates" after coming back). Every old window's
+    // bar grew from the same snapshot, so its tabs carry the shared ids and
+    // names, but each window had moved them to other workers since. Matching
+    // on the view alone added every moved tab again, once per old window, as
+    // it reloaded on a deploy: Marketplace and Image Service three times each.
+    // A tab with the shared tab's id and name, or (renumbered) its view or its
+    // name, is that tab and takes the shared view. Only a tab matching none is
+    // added; the beacon's joined.added counts those, joined.named the ones
+    // that only the name matched.
+    const tabs = shared.slice(), remap = new Map(), taken = new Set();
+    let next = Math.max(0, ...tabs.map(t => t.id)) + 1, kept = 0, mapped = 0, named = 0, added = 0, after = null;
+    for (const t of ownTabs) {
+      const h = ownView(t.id) || '';
+      const same = tabs.find(x => x.id === t.id && !taken.has(t.id));
+      if (same && (same.name === t.name || (_chromeViewShared(t.id) || '') === h)) { remap.set(t.id, t.id); taken.add(t.id); kept++; after = t.id; continue; }
+      let m = h ? tabs.find(x => !taken.has(x.id) && _chromeViewShared(x.id) === h) : null;
+      if (m) { remap.set(t.id, m.id); taken.add(m.id); mapped++; after = m.id; continue; }
+      m = t.name ? tabs.find(x => !taken.has(x.id) && x.name === t.name) : null;
+      if (m) { remap.set(t.id, m.id); taken.add(m.id); named++; after = m.id; continue; }
+      const id = next++;
+      const at = after === null ? 0 : tabs.findIndex(x => x.id === after) + 1;
+      tabs.splice(at, 0, { id, name: t.name });
+      _chromeViewSet(id, h);
+      remap.set(t.id, id); taken.add(id); added++; after = id;
+    }
+    _chromeStripMerge = { kept, mapped, named, added };
+    if (added) console.warn('[tabs] chrome_tab_joined: added ' + added + ' tab(s) the shared strip did not have', _chromeStripMerge);
+    _chromeLoadSource = 'session_joined';
+    return { tabs, active: remap.get(active) || remap.get(page), page: remap.get(page) };
+  }
+  if (shared) {
+    if (!own) {
+      // A new browser tab opens on the tab last open, as the page itself.
+      _chromeLoadSource = 'shared';
+      active = parseInt(localStorage.getItem('amux_chrome_active2'));
+      if (!shared.some(t => t.id === active)) active = shared[0].id;
+      page = active;
+    }
+    return { tabs: shared, active, page };
+  }
+  if (ownTabs.length) {
+    // The first browser tab after the strip became shared seeds it.
+    ownTabs.forEach(t => { const h = ownView(t.id); if (h !== null) _chromeViewSet(t.id, h); });
+    _chromeLoadSource = 'session_seeded';
+    return { tabs: ownTabs, active, page };
+  }
+  // Before the shared strip there was a snapshot of the bar last used.
   let snap = null;
   try { snap = JSON.parse(localStorage.getItem('amux_chrome_tabs2') || 'null'); } catch (e) {}
-  if (!Array.isArray(snap) || !snap.length) return one;
-  // A snapshot from before the page tab was named had the page first.
-  const pageTab = snap.find(t => t && t.page) || snap[0];
+  snap = Array.isArray(snap) ? snap.filter(t => t && Number.isInteger(t.id)) : [];
+  if (!snap.length) return one;
+  _chromeLoadSource = 'snapshot';
   snap.forEach(t => {
-    if (t && t !== pageTab && typeof t.hash === 'string' && t.hash.charAt(0) === '#') {
-      try { sessionStorage.setItem(_CHROME_TAB_VIEW_KEY + t.id, t.hash); } catch (e) {}
-    }
+    if (typeof t.hash === 'string' && t.hash.charAt(0) === '#' && _chromeViewShared(t.id) === null) _chromeViewSet(t.id, t.hash);
   });
-  return { tabs: snap.map(t => ({ id: t.id, name: t.name || '' })), active: parseInt(localStorage.getItem('amux_chrome_active2')), page: pageTab && pageTab.id };
+  active = parseInt(localStorage.getItem('amux_chrome_active2'));
+  if (!snap.some(t => t.id === active)) active = (snap.find(t => t.page) || snap[0]).id;
+  return { tabs: snap.map(t => ({ id: t.id, name: t.name || '' })), active, page: active };
 }
 const _chromeLoaded = _chromeLoad();
 let _chromeTabs = _chromeLoaded.tabs;
@@ -48630,19 +50283,48 @@ let _chromeActiveId = (_nativeTabs ? null : parseInt(_chromeLoaded.active)) || _
 if (!_chromeTabs.some(t => t.id === _chromeActiveId)) _chromeActiveId = _chromePageId;
 // A BROWSER TAB OPENED ON A LINK SHOWS THE LINK (owner, 2026-11-22: a
 // middle-clicked path "did open a new tab but it did not deep link into that
-// JSONL file"). The page is its own tab and the link is its address; the bar
-// a new browser tab starts from had a later tab open, whose iframe covered
-// the page and the file it opened. A reload or a discarded tab coming back
+// JSONL file"). The link opens on the page, as the tab already showing it, or
+// as a new tab: tabs are shared by every browser tab (2026-12-07), so writing
+// the link over the page's tab would move that tab in every window. An unused
+// page tab (a first visit) takes it. A reload or a discarded tab coming back
 // keeps the tab that was open: only a fresh navigation is a link.
+let _chromeLinkBootFrom = 0;
+let _chromeLinkBootAdded = 0;
 (function _chromeBootOnLink() {
-  if (_isInTab || _nativeTabs || _chromeActiveId === _chromePageId) return;
+  if (_isInTab || _nativeTabs || _linkViewer) return;
   if (!_DEEPLINK_HASH_RE.test(location.hash) && !/[?&]view=/.test(location.search)) return;
   let nav = '';
   try { nav = (performance.getEntriesByType('navigation')[0] || {}).type || ''; } catch (e) { console.warn('[amux] chrome_tab_link_boot: navigation type unreadable, keeping the saved tab', e); }
   if (nav !== 'navigate' || document.wasDiscarded) return;
+  const h = location.hash || '';
+  const pageView = _chromeViewShared(_chromePageId);
+  let tab = h ? _chromeTabs.find(t => _chromeViewShared(t.id) === h) : null;
+  if (!tab && (pageView === null || pageView === h)) tab = _chromeTabs.find(t => t.id === _chromePageId);
+  if (!tab) {
+    tab = { id: Math.max(0, ..._chromeTabs.map(t => t.id)) + 1, name: '' };
+    _chromeTabs.push(tab);
+    _chromeLinkBootAdded = 1;
+  }
+  _chromeViewSet(tab.id, h);
   const from = _chromeActiveId;
-  _chromeActiveId = _chromePageId;
-  console.info('[amux] chrome_tab_link_boot', { verdict: 'link_shown_on_page_tab', from, link: location.hash.slice(0, location.hash.indexOf('=') + 1) });
+  _chromePageId = tab.id;
+  _chromeActiveId = tab.id;
+  _chromeLinkBootFrom = from;
+  console.info('[amux] chrome_tab_link_boot', { verdict: _chromeLinkBootAdded ? 'link_on_new_tab' : 'link_on_its_tab', from, to: tab.id, link: h.slice(0, h.indexOf('=') + 1) });
+})();
+// THE PAGE BOOTS ON WHAT ITS TAB SHOWS NOW. Another browser tab may have moved
+// that tab while this one was away (a reload after a deploy, a discarded tab).
+let _chromeBootAdopted = '';
+(function _chromePageAdoptView() {
+  if (_isInTab || _nativeTabs || _linkViewer || _chromeLinkBootFrom) return;
+  const h = _chromeViewShared(_chromePageId);
+  if (h === null || h === (location.hash || '')) return;
+  if (h && h.charAt(0) !== '#') return;
+  try {
+    history.replaceState(history.state, '', location.pathname + location.search + h);
+    _chromeBootAdopted = h ? h.slice(0, h.indexOf('=') + 1) : 'list';
+    console.info('[amux] chrome_tab_boot_view', { verdict: 'page_took_its_tab_view', tab: _chromePageId, view: _chromeBootAdopted });
+  } catch (e) { console.warn('[tabs] page could not take its tab\'s shared address; it shows its own', e); }
 })();
 let _chromeNextId = Math.max(..._chromeTabs.map(t => t.id), 0) + 1;
 let _chromeCollapsed = localStorage.getItem('amux_chrome_collapsed') === '1';
@@ -48657,7 +50339,7 @@ function _chromeRender() {
   for (const t of _chromeTabs) {
     const cls = t.id === _chromeActiveId ? ' active' : '';
     const label = (t.name || 'Tab ' + t.id).replace(/</g,'&lt;');
-    const close = _chromeTabs.length > 1 ? '<span class="chrome-tab-close" onclick="event.stopPropagation();_chromeCloseTab('+t.id+')">&#x2715;</span>' : '';
+    const close = _chromeTabs.length > 1 ? '<span class="chrome-tab-close" onclick="event.stopPropagation();_chromeCloseTab('+t.id+(')">' + _icon('x') + '</span>') : '';
     h += '<div class="chrome-tab'+cls+'" onclick="_chromeSwitchTab('+t.id+')" onmousedown="if(event.button===1){event.preventDefault();_chromeCloseTab('+t.id+')}" ondblclick="event.stopPropagation();_chromeRenameTab('+t.id+')" data-tab-id="'+t.id+'"><span class="chrome-tab-label">'+label+'</span>'+close+'</div>';
   }
   h += '<button class="chrome-tab-add" onclick="_chromeAddTab()" title="New tab" style="margin:0 var(--space-1) var(--space-1) var(--space-1);">+</button>';
@@ -48731,6 +50413,7 @@ function _chromeShowActive() {
     }
     fc.querySelectorAll('iframe').forEach(f => f.classList.toggle('hidden', f.dataset.tabId !== String(_chromeActiveId)));
   }
+  _chromeAddressShow();
 }
 
 function _chromeToggleCollapse() {
@@ -48846,7 +50529,9 @@ function _chromeSwitchTab(id) {
 }
 
 function _chromeAddTab() {
+  _chromeStripCatchUp('add');
   const tab = {id: _chromeNextId++, name: ''};
+  _chromeViewDel(tab.id);
   _chromeNoteLastTab();
   _chromeTabs.push(tab);
   _chromeActiveId = tab.id;
@@ -48871,6 +50556,7 @@ function _chromeTabLiveHash(id) {
 // which replaces the now-closed tab, becomes the session of the tab I
 // closed"). The page now moves to that tab's own place and its iframe goes.
 function _chromePageGoTo(hash) {
+  _chromePageHash = null;   // the page's own address is the one set here
   try { if (peekSession) closePeek(); } catch (e) { console.warn('[tabs] could not close the closed tab\'s worker', e); }
   if (hash) {
     if (location.hash === hash) _handleDeeplink(hash); else location.hash = hash;
@@ -48892,12 +50578,11 @@ function _chromeCloseTab(id) {
     moveTo = _chromeTabLiveHash(next.id);
     _chromePageId = next.id;
     if (fc) { const nf = fc.querySelector('iframe[data-tab-id="' + next.id + '"]'); if (nf) nf.remove(); }
-    try { sessionStorage.removeItem(_CHROME_TAB_VIEW_KEY + next.id); } catch (e) {}
     try { _takeTabListView(next.id); } catch (e) { console.warn('[tabs] could not carry the next tab\'s list view', e); }
     try { sessionStorage.removeItem(_LIST_VIEW_TAB_KEY + next.id); } catch (e) {}
   }
   if (fc) { const iframe = fc.querySelector('iframe[data-tab-id="'+id+'"]'); if (iframe) iframe.remove(); }
-  try { sessionStorage.removeItem(_CHROME_TAB_VIEW_KEY + id); } catch (e) {}
+  _chromeViewDel(id);
   // A closed tab's list view goes with it: ids are reused (max + 1), so a later
   // tab would otherwise open on the closed one's search and filters.
   try { sessionStorage.removeItem(_LIST_VIEW_TAB_KEY + id); } catch (e) {}
@@ -48913,27 +50598,41 @@ function _chromeCloseTab(id) {
   _chromeSave();
 }
 
-// The snapshot a browser tab with no bar of its own starts from.
-let _chromeSnapLast = '';
-function _chromeSnapshot() {
-  // A link viewer has no bar: its one placeholder tab must not overwrite the
-  // snapshot of the window it came from, which _linkViewerReturn reads.
-  if (_linkViewer) return;
-  const snap = JSON.stringify(_chromeTabs.map(t => t.id === _chromePageId
-    ? { id: t.id, name: t.name || '', hash: location.hash || '', page: true }
-    : { id: t.id, name: t.name || '', hash: _chromeTabLiveHash(t.id) }));
-  if (snap === _chromeSnapLast) return;
-  _chromeSnapLast = snap;
-  localStorage.setItem('amux_chrome_tabs2', snap);
-  localStorage.setItem('amux_chrome_active2', String(_chromeActiveId));
-}
-function _chromeSave() {
+let _chromeSaveFailed = 0;
+// ownOnly: this browser tab's state, not the shared strip (adopting another
+// window's strip must not write it back).
+function _chromeSave(ownOnly) {
   if (_isInTab || _linkViewer) return;
   try {
     sessionStorage.setItem(_CHROME_STATE_KEY, JSON.stringify({ tabs: _chromeTabs, active: _chromeActiveId, page: _chromePageId }));
-    _chromeSnapLast = '';
-    _chromeSnapshot();
-  } catch(e) {}
+  } catch (e) {
+    // A bar that is not saved comes back after a reload on an older open tab.
+    // Said once per page, with the reason, instead of swallowed.
+    console.warn('[tabs] chrome_tab_state not saved; a reload restores an older open tab', e);
+    if (!_chromeSaveFailed++) _chromeTabBeacon('bar_not_saved', { error: String(e && e.name || e).slice(0, 60) });
+  }
+  // The tab a new browser tab opens on.
+  try { localStorage.setItem('amux_chrome_active2', String(_chromeActiveId)); } catch (e) { console.warn('[tabs] last open tab not noted for new browser tabs', e); }
+  if (!ownOnly) _chromeStripWrite();
+}
+// THE OPEN TAB ACROSS A RELOAD (owner, 2026-12-05: after a deploy every
+// browser tab came back on its first in-page tab, not the one that was open).
+// Each browser tab reports its open tab when it is left and again when it
+// loads, under the same per-browser-tab id (_whereTab), so the next deploy
+// shows where the open tab changes: kind=chrome-tab-restore, verdicts
+// left / restored / restored_other_tab / bar_not_saved.
+function _chromeTabWhere() {
+  const at = _chromeTabs.findIndex(t => t.id === _chromeActiveId);
+  return { active: _chromeActiveId, active_at: at, page: _chromePageId, page_at: _chromeTabs.findIndex(t => t.id === _chromePageId), n_tabs: _chromeTabs.length };
+}
+function _chromeTabBeacon(verdict, extra) {
+  if (_isInTab || _linkViewer || _nativeTabs) return;
+  try {
+    // A report, not a command: through the shared beacon (keepalive, so the
+    // report of a page being left outlives the page).
+    window._clientDebug('chrome-tab-restore', Object.assign({ verdict, measured: true, n_considered: _chromeTabs.length,
+      win: typeof _whereTab === 'string' ? _whereTab : '' }, _chromeTabWhere(), extra || {}));
+  } catch (e) { console.warn('[tabs] chrome-tab-restore beacon not sent', e); }
 }
 // The query a worker-output link opens with in a new browser tab: the worker
 // and the in-page tab it was clicked in (the page itself is the first tab; an
@@ -48945,8 +50644,8 @@ function _linkViewerQuery() {
   if (s) q.set('_from', s);
   let tab = 0;
   try {
-    if (_isInTab) tab = parseInt(new URLSearchParams(location.search).get('_tab'), 10) || 0;
-    else if (!_nativeTabs && _chromeTabs.length) tab = _chromeTabs[0].id;
+    if (_isInTab) tab = parseInt(_listViewTabId, 10) || 0;
+    else if (!_nativeTabs && _chromeTabs.length) tab = _chromePageId;
   } catch (e) { console.warn('[amux] link_viewer: origin tab unreadable', e); }
   if (tab) q.set('_from_tab', String(tab));
   return '?' + q.toString();
@@ -48968,10 +50667,12 @@ function _linkViewerReturn() {
   const peekHash = lv.session ? '#peek=' + encodeURIComponent(lv.session) : '';
   let verdict = 'native_window', firstHash = peekHash;
   if (!_nativeTabs) {
+    const strip = _chromeStripRead();
     let snap = null;
-    try { snap = JSON.parse(localStorage.getItem('amux_chrome_tabs2') || 'null'); } catch (e) { console.warn('[amux] link_viewer: tab snapshot unreadable', e); }
-    const tabs = (Array.isArray(snap) ? snap : []).filter(t => t && Number.isInteger(t.id))
-      .map(t => ({ id: t.id, name: t.name || '', page: t.page === true, hash: (typeof t.hash === 'string' && t.hash.charAt(0) === '#') ? t.hash : '' }));
+    if (!strip) { try { snap = JSON.parse(localStorage.getItem('amux_chrome_tabs2') || 'null'); } catch (e) { console.warn('[amux] link_viewer: tab snapshot unreadable', e); } }
+    const tabs = strip ? strip.map(t => ({ id: t.id, name: t.name, hash: _chromeTabSavedHash(t.id) }))
+      : (Array.isArray(snap) ? snap : []).filter(t => t && Number.isInteger(t.id))
+        .map(t => ({ id: t.id, name: t.name || '', page: t.page === true, hash: (typeof t.hash === 'string' && t.hash.charAt(0) === '#') ? t.hash : '' }));
     const shows = t => !lv.session || _hashShowsSession(t.hash, lv.session);
     let target = tabs.find(t => t.id === lv.tab && shows(t));
     verdict = 'origin_tab';
@@ -48981,12 +50682,12 @@ function _linkViewerReturn() {
       tabs.push(target);
       verdict = tabs.length === 1 ? 'new_window' : 'new_tab';
     }
-    // The page is the tab the snapshot marks as the page, wherever it sits
-    // (as _chromeLoad reads it); a snapshot from before that had it first.
+    // The page is the tab an old snapshot marks as the page, else the first
+    // (as _chromeLoad reads it). Tabs are shared by every browser tab: each
+    // keeps its address, a new one is written for all.
     const pageTab = tabs.find(t => t.page) || tabs[0];
-    tabs.filter(t => t !== pageTab).forEach(t => {
-      try { if (t.hash) sessionStorage.setItem(_CHROME_TAB_VIEW_KEY + t.id, t.hash); else sessionStorage.removeItem(_CHROME_TAB_VIEW_KEY + t.id); } catch (e) { console.warn('[amux] link_viewer: tab ' + t.id + ' address not saved, it opens bare', e); }
-    });
+    tabs.forEach(t => { if (_chromeViewShared(t.id) === null || t === target) _chromeViewSet(t.id, t.hash); });
+    try { sessionStorage.setItem(_CHROME_JOINED_KEY, '1'); } catch (e) { console.warn('[tabs] join mark not saved', e); }
     firstHash = pageTab.hash;
     _chromeTabs = tabs.map(t => ({ id: t.id, name: t.name }));
     _chromePageId = pageTab.id;
@@ -49003,12 +50704,167 @@ function _linkViewerReturn() {
   _chromeSave();
   return true;
 }
-// Addresses move without a save (a worker opened inside a tab), so the
-// snapshot follows them, written only when it changed, and when the page is
-// left; a window opened next starts on what each tab shows now.
 if (!_isInTab) {
-  window.addEventListener('pagehide', _chromeSave);
-  setInterval(() => { try { _chromeSnapshot(); } catch (e) {} }, 2000);
+  // Leaving writes this browser tab's own state only: a strip it has not
+  // caught up on must not overwrite another window's.
+  window.addEventListener('pagehide', () => { _chromeSave(true); _chromeTabBeacon('left'); });
+}
+// ANOTHER BROWSER TAB CHANGED THE STRIP: follow it. A tab closed there closes
+// here; if it was open here, its neighbour opens (the next tab, else the one
+// before), and if it was this page, the page moves to that neighbour, as a
+// close made here does.
+function _chromeAdoptStrip(tabs, why) {
+  if (_isInTab || _linkViewer || _nativeTabs || !tabs || !tabs.length) return;
+  const ids = new Set(tabs.map(t => t.id));
+  const old = _chromeTabs;
+  const near = id => {
+    const i = old.findIndex(t => t.id === id);
+    for (let k = i + 1; k < old.length; k++) if (ids.has(old[k].id)) return old[k].id;
+    for (let k = i - 1; k >= 0; k--) if (ids.has(old[k].id)) return old[k].id;
+    return tabs[0].id;
+  };
+  const fc = document.getElementById('chrome-tab-frames');
+  const gone = old.filter(t => !ids.has(t.id)).map(t => t.id);
+  const added = tabs.filter(t => !old.some(o => o.id === t.id)).length;
+  let pageMoved = false;
+  if (!ids.has(_chromePageId)) {
+    const next = near(_chromePageId);
+    if (fc) { const nf = fc.querySelector('iframe[data-tab-id="' + next + '"]'); if (nf) nf.remove(); }
+    try { _takeTabListView(next); } catch (e) { console.warn('[tabs] could not carry the next tab\'s list view', e); }
+    try { sessionStorage.removeItem(_LIST_VIEW_TAB_KEY + next); } catch (e) { console.warn('[tabs] moved tab list view not cleared', e); }
+    _chromePageId = next;
+    pageMoved = true;
+  }
+  if (!ids.has(_chromeActiveId)) _chromeActiveId = near(_chromeActiveId);
+  gone.forEach(id => {
+    if (fc) { const f = fc.querySelector('iframe[data-tab-id="' + id + '"]'); if (f) f.remove(); }
+    try { sessionStorage.removeItem(_LIST_VIEW_TAB_KEY + id); } catch (e) { console.warn('[tabs] closed tab list view not cleared', e); }
+  });
+  _chromeTabs = tabs;
+  _chromeNextId = Math.max(..._chromeTabs.map(t => t.id), 0) + 1;
+  _chromeStripLast = _chromeStripJson(tabs);
+  if (pageMoved) _chromePageGoTo(_chromeTabSavedHash(_chromePageId));
+  _chromeRender();
+  _chromeSave(true);
+  console.info('[amux] chrome_tab_synced', { verdict: 'strip_followed', why, closed: gone.length, added, page_moved: pageMoved });
+  amuxTrack('chrome_tab_synced', { verdict: 'strip_followed', why, closed: gone.length, added, page_moved: pageMoved ? 1 : 0, measured: true, n_considered: tabs.length });
+}
+// Read the shared strip now, for a browser tab that may have missed a change
+// (back from the background, about to hand out a new tab id).
+function _chromeStripCatchUp(why) {
+  if (_isInTab || _linkViewer || _nativeTabs) return;
+  const cur = _chromeStripRead();
+  if (cur && _chromeStripJson(cur) !== _chromeStripLast && _chromeStripJson(cur) !== _chromeStripJson(_chromeTabs)) _chromeAdoptStrip(cur, why);
+}
+// THE SAME TAB IN EVERY BROWSER TAB SHOWS THE SAME THING (owner, 2026-12-07).
+// Each copy of a tab (this page for its tab, or a tab's iframe) writes its
+// address under the tab's id when it moves (most moves replace the address
+// without a hashchange, so it is read on a timer too) and follows the address
+// another browser tab writes there. A followed address is not written back.
+function _chromeMyTabId() {
+  if (_nativeTabs || _linkViewer) return null;
+  if (_isInTab) { const n = parseInt(_listViewTabId, 10); return Number.isInteger(n) ? n : null; }
+  return _chromePageId;
+}
+let _chromeViewLast = null;   // tab id + address last written or followed
+let _chromeViewQuiet = 0;     // until then, the address is settling from a followed one
+// THE ADDRESS BAR SHOWS THE TAB YOU ARE ON (owner, 2026-12-07: "regardless of
+// what tab I'm on, this is the URL I have: .../#peek=amux-tab-state"). Only the
+// page is in the address bar; every other tab is an iframe, so the bar showed
+// the page's tab whatever tab was open, and a copied or bookmarked address led
+// to another worker. While another tab is open, the bar shows that tab's
+// address and the page keeps its own aside (_chromePageHash). A move the page
+// makes while hidden (a worker closing, a restore) is noticed as an address
+// the bar was not set to, and kept as the page's own. A reload boots the page
+// on its tab's shared address (_chromePageAdoptView), never the shown one.
+let _chromePageHash = null;      // the page's own address while another tab is shown
+let _chromeAddressShown = null;  // what the bar was last set to for another tab
+let _chromeAddressReady = false; // set once the page booted on its own address
+function _chromeOwnHash() {
+  return (!_isInTab && _chromePageHash !== null) ? _chromePageHash : (location.hash || '');
+}
+function _chromeAddressShow() {
+  if (_isInTab || _nativeTabs || _linkViewer || !_chromeAddressReady) return;
+  try {
+    const cur = location.hash || '';
+    if (_chromeActiveId === _chromePageId) {
+      if (_chromePageHash === null) return;
+      // Back on the page: its own address again (or what it moved to while hidden).
+      const h = cur !== _chromeAddressShown ? cur : _chromePageHash;
+      _chromePageHash = null;
+      _chromeAddressShown = null;
+      if (cur !== h) history.replaceState(history.state, '', location.pathname + location.search + h);
+      return;
+    }
+    if (_chromePageHash === null || cur !== _chromeAddressShown) _chromePageHash = cur;
+    const h = _chromeTabLiveHash(_chromeActiveId);
+    _chromeAddressShown = h;
+    if (cur !== h) history.replaceState(history.state, '', location.pathname + location.search + h);
+  } catch (e) { console.warn('[tabs] address bar not set to the open tab', e); }
+}
+function _chromeViewRemember() {
+  const id = _chromeMyTabId();
+  if (id === null || Date.now() < _chromeViewQuiet) return;
+  if (!_isInTab) _chromeAddressShow();   // catches a move the hidden page made
+  const h = _chromeOwnHash();
+  if (id + h === _chromeViewLast) return;
+  _chromeViewLast = id + h;
+  if (_chromeViewShared(id) !== h) _chromeViewSet(id, h);
+  // A tab's move shows in the address bar when it is the open tab.
+  if (_isInTab) { try { if (window.parent !== window && typeof window.parent._chromeAddressShow === 'function') window.parent._chromeAddressShow(); } catch (e) { console.warn('[tabs] address bar not updated to this tab', e); } }
+}
+function _chromeViewFollow(h, why) {
+  const id = _chromeMyTabId();
+  if (id === null || (h && h.charAt(0) !== '#')) return;
+  _chromeViewLast = id + h;
+  _chromeViewQuiet = Date.now() + 1500;
+  if (_chromeOwnHash() === h) return;
+  if (!_isInTab && _chromePageHash !== null) {
+    // The page is hidden behind another tab: it moves, and the bar keeps showing that tab.
+    _chromePageHash = h;
+    _chromeAddressShown = null;
+    _chromePageGoTo(h);
+    setTimeout(_chromeAddressShow, 0);
+    console.info('[amux] chrome_tab_synced', { verdict: 'view_followed', why, tab: id, hidden_page: true });
+    amuxTrack('chrome_tab_synced', { verdict: 'view_followed', why, view: h ? h.slice(0, h.indexOf('=') + 1) : 'list', in_tab: 0, hidden_page: 1, measured: true, n_considered: 1 });
+    return;
+  }
+  try { if (peekSession && !_hashShowsSession(h, peekSession)) closePeek(); } catch (e) { console.warn('[tabs] could not close the worker another window moved this tab off', e); }
+  try { history.replaceState(history.state, '', location.pathname + location.search + h); } catch (e) { console.warn('[tabs] address not updated to the tab\'s shared one', e); }
+  if (h) _handleDeeplink(h);
+  else { try { switchView('sessions'); } catch (e) { console.warn('[tabs] could not show the list another window moved this tab to', e); } }
+  const kind = h ? h.slice(0, h.indexOf('=') + 1) : 'list';
+  console.info('[amux] chrome_tab_synced', { verdict: 'view_followed', why, tab: id, view: kind });
+  amuxTrack('chrome_tab_synced', { verdict: 'view_followed', why, view: kind, in_tab: _isInTab ? 1 : 0, measured: true, n_considered: 1 });
+}
+// Back from the background: a change made here first, else the shared one.
+function _chromeViewCatchUp(why) {
+  const id = _chromeMyTabId();
+  if (id === null) return;
+  if (id + _chromeOwnHash() !== _chromeViewLast) { _chromeViewRemember(); return; }
+  const h = _chromeViewShared(id);
+  if (h !== null && h !== _chromeOwnHash()) _chromeViewFollow(h, why);
+}
+// A link viewer becomes a full page on its way out, so it listens too; every
+// handler checks _linkViewer when it runs.
+if (!_nativeTabs) {
+  setInterval(_chromeViewRemember, 1000);
+  window.addEventListener('hashchange', _chromeViewRemember);
+  window.addEventListener('pagehide', _chromeViewRemember);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') { _chromeViewRemember(); return; }
+    _chromeStripCatchUp('shown');
+    _chromeViewCatchUp('shown');
+  });
+  window.addEventListener('pageshow', e => { if (e.persisted) { _chromeStripCatchUp('back_forward_cache'); _chromeViewCatchUp('back_forward_cache'); } });
+  window.addEventListener('storage', e => {
+    if (e.storageArea && e.storageArea !== localStorage) return;
+    if (e.key === _CHROME_STRIP_KEY) { _chromeStripCatchUp('other_window'); return; }
+    const id = _chromeMyTabId();
+    if (id !== null && e.key === _CHROME_TAB_VIEW_KEY + id && e.newValue !== null) _chromeViewFollow(e.newValue, 'other_window');
+  });
+  // The strip as loaded is the shared one (it seeds it on a first load).
+  _chromeStripWrite();
 }
 
 function switchView(view) {
@@ -49026,6 +50882,7 @@ function switchView(view) {
   if (typeof _peekOpenGeneration !== 'undefined' && !peekSession) _peekOpenGeneration++;
   if (document.getElementById('grid-view').classList.contains('active')) exitGridMode();
   activeView = view;
+  if (view !== 'files') _fdPauseMedia();   // the drawer's video or audio stops with the view
   _zoomFontModeSync(view);
   // Persist the tab to localStorage so it survives iOS evicting the backgrounded
   // PWA (which wipes sessionStorage but keeps localStorage) — restored on load.
@@ -49054,7 +50911,7 @@ function switchView(view) {
     ['email', 'email', 'flex'], ['connectors', 'connectors', 'flex'], ['draw', 'draw', 'flex'], ['vault', 'vault', 'flex'], ['tasks', 'tasks', 'flex'],
     ['pages', 'pages', 'flex'], ['artifacts', 'artifacts', 'flex'], ['hotkeys', 'hotkeys', 'flex'], ['photos', 'photos', 'flex'],
     ['calls', 'calls', 'flex'], ['outbound', 'outbound', 'flex'], ['social', 'social', 'flex'], ['dictation', 'dictation', 'flex'], ['crm', 'crm', 'flex'],
-    ['home', 'home', 'flex'], ['policies', 'policies', 'flex'],
+    ['home', 'home', 'flex'], ['policies', 'policies', 'flex'], ['boxes', 'boxes', 'flex'],
   ];
   for (const [domId, name, display] of _svViews) {
     const ve = document.getElementById(domId + '-view');
@@ -49106,9 +50963,10 @@ function switchView(view) {
   // The Outbound tab shows every held message itself; the approvals banner
   // above it would show the same emails a second time.
   document.body.classList.toggle('view-outbound', view === 'outbound');
-  if (view === 'crm') _crmLoad(); else if (typeof _crmClose === 'function' && _crm.open) _crmClose();
+  if (view === 'crm') { _crmDeepLink(); _crmLoad(); } else if (typeof _crmClose === 'function' && _crm.open) _crmClose();
   if (view === 'connectors') _connectorsTabLoad();
   if (view === 'policies') _polLoad();
+  if (view === 'boxes') _boxEnter(); else if (typeof _boxLeave === 'function') _boxLeave();
   if (view === 'photos') _photosEnter(); else if (typeof _photosLeave === 'function') _photosLeave();
   if (view !== 'map' && typeof _mapMeStop === 'function') _mapMeStop();   // live location only while the map is open
   else if (typeof _connOpenId !== 'undefined' && _connOpenId) _connClose();
@@ -49289,7 +51147,7 @@ async function _callsDrawerRender() {
   let h = '<div class="cx-drawer" role="dialog" aria-label="Call ' + esc(c.id) + '">';
   h += '<div class="cx-dhead calls-dhead"><span class="calls-who">' + esc(_callsWho(c)) + '</span>'
     + '<span class="cx-pill ' + (_CALLS_PILL[c.status] || 'cx-idle') + '">' + esc(c.status.replace('_', ' ')) + '</span>'
-    + '<button class="cx-x" aria-label="Close" onclick="_callsClose()">&#x2715;</button></div>';
+    + ('<button class="cx-x" aria-label="Close" onclick="_callsClose()">' + _icon('x') + '</button></div>');
   h += '<div class="cx-dbody">';
   h += '<div class="calls-meta">' + esc(c.to_number) + ' · ' + esc(c.worker || 'owner') + ' · ' + esc(timeAgo(c.requested_at))
     + (c.duration_s != null ? ' · ' + esc(fmtDuration(c.duration_s)) : '') + '</div>';
@@ -49311,9 +51169,12 @@ async function _callsDrawerRender() {
 const _CRM_PAGE = 200;
 // Sections, in the rail's order: [id, label, glyph, what it is for].
 const _CRM_VIEWS = [
-  ['outbound', 'Outbound', '↗', 'Drafts from workers waiting for you, and what you already decided.'],
+  // Outbound opens the Outbound tab filtered to CRM touches: one list for
+  // every draft, so a touch has the same state, counts and actions wherever it
+  // is seen (owner, MSG-131209: "make sure crm and outbound are in sync").
+  ['outbound', 'Outbound', '↗', 'Opens the Outbound tab, filtered to CRM touches.'],
   ['campaigns', 'Campaigns', '◎', 'Each push: its goal, ICP, sequences, app and mailboxes, and how it is going.'],
-  ['people', 'People', '☺', 'Reachable channels, watched sources and a brief on each person.'],
+  ['people', 'People', (_icon('smile')), 'Reachable channels, watched sources and a brief on each person.'],
   ['companies', 'Companies', '▦', 'Account fit, domains and lookalike companies.'],
   ['deals', 'Deals', '◇', 'Opportunities opened by signups and outbound replies.'],
   ['followups', 'Follow-ups', '◷', 'What is due across channels: follow-ups and approved touches to do.'],
@@ -49321,9 +51182,10 @@ const _CRM_VIEWS = [
   ['funnel', 'Funnel', '▽', 'How each sequence is doing, from enrolled to won: per sequence or per cohort.'],
   ['activity', 'Activity', '⌁', 'The CRM events workers subscribe to, newest first.'],
 ];
-const _crmSavedView = (() => { try { const v = localStorage.getItem('amux_crm_view'); return _CRM_VIEWS.some(x => x[0] === v) ? v : 'outbound'; } catch (_) { return 'outbound'; } })();
+// Outbound is a link to another tab, never a section the CRM shows itself.
+const _crmSavedView = (() => { try { const v = localStorage.getItem('amux_crm_view'); return v !== 'outbound' && _CRM_VIEWS.some(x => x[0] === v) ? v : 'people'; } catch (_) { return 'people'; } })();
 const _crm = { view: _crmSavedView, q: '', grade: '', status: '', stage: '', data: {}, summary: null, open: null, err: '', timer: 0, limit: _CRM_PAGE,
-  ob: { tab: 'pending', channel: '' }, act: '', editing: '', busy: false, settleUntil: 0, seqs: null };
+  act: '', editing: '', busy: false, settleUntil: 0, seqs: null, touch: null };
 const _CRM_STATUSES = ['lead', 'active', 'customer', 'partner', 'personal', 'do_not_contact'];
 const _CRM_STAGES = ['lead', 'qualification', 'demo', 'trial', 'proposal', 'won', 'lost'];
 const _CRM_TYPES = ['email', 'call', 'meeting', 'booking', 'dm', 'note', 'event', 'other'];
@@ -49360,8 +51222,6 @@ async function _crmLoad() {
     companies: () => _crmApi('/accounts' + qs({ q: _crm.q, grade: _crm.grade, limit: _crm.limit })),
     deals: () => _crmApi('/deals' + qs({ stage: _crm.stage })),
     followups: () => Promise.all([_crmApi('/followups'), _crmApi('/touches?status=approved&limit=500')]).then(([fu, touches]) => ({ fu, touches })),
-    // Every touch, drafts first: the views below are filters over one list.
-    outbound: () => Promise.all([_crmApi('/touches?limit=1000'), _crmApi('/sequences')]).then(([t, s]) => { _crm.seqs = s; return t; }),
     sequences: () => _crmApi('/sequences'),
     campaigns: () => _crmApi('/campaigns'),
     activity: () => _crmApi('/activity?limit=300'),
@@ -49378,11 +51238,6 @@ async function _crmLoad() {
   }
   if (view !== _crm.view) return;
   _crmRender();
-  // The review queue opens its first draft beside the list, as the Outbound tab does.
-  if (view === 'outbound' && !_crm.open && _crmWide()) {
-    const first = _crmObList()[0];
-    if (first) _crmOpen('touch', first.id);
-  }
   // A refresh from elsewhere (another device, a worker) never rebuilds the
   // record under the owner's cursor: what they are typing saves on blur, and
   // the next refresh catches up.
@@ -49394,25 +51249,33 @@ function _crmEditing() {
   return !!(a && d && d.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
 }
 
-// A crm_* write anywhere: reload what is on screen, once per burst.
-function _crmOnEvent() {
-  if (activeView !== 'crm') return;
-  clearTimeout(_crm.timer);
-  _crm.timer = setTimeout(_crmLoad, 400);
-}
 
 function _crmSearch(v) {
   _crm.q = v.trim(); _crm.limit = _CRM_PAGE;
   clearTimeout(_crm.timer);
-  // Outbound and Activity filter what is already loaded; the rest ask the server.
-  if (_crm.view === 'outbound' || _crm.view === 'activity') { _crmRender(); return; }
+  // Activity filters what is already loaded; the rest ask the server.
+  if (_crm.view === 'activity') { _crmRender(); return; }
   _crm.timer = setTimeout(_crmLoad, 250);
 }
 
+// Deep links (owner, 12-10: "one-click links for everything I must do"):
+// #view=crm&seq=SEQ-33 opens that sequence's drawer, with its Approve sequence
+// button; #view=crm&person=PPL-12 and &company=ACC-3 open a person or company.
+function _crmDeepLink() {
+  const h = window._viewParams || location.hash || '';
+  const m = /[#&](seq|person|company)=([A-Za-z]+-\d+)(?:&|$)/.exec(h);
+  if (!m) return;
+  window._viewParams = null;
+  const kind = m[1] === 'seq' ? 'sequence' : m[1];
+  const view = kind === 'sequence' ? 'sequences' : kind === 'person' ? 'people' : 'companies';
+  if (_crm.view !== view) { if (_crm.open) _crmClose(); _crm.view = view; _crm.stage = ''; }
+  console.info('[crm] deep link opens', kind, m[2]);
+  _crmOpen(kind, m[2].toUpperCase());
+}
 function _crmSet(kind, v) {
   _crm.limit = _CRM_PAGE;
   if (kind === 'view') {
-    if (v === 'approvals') v = 'outbound';
+    if (v === 'approvals' || v === 'outbound') { _crmToOutbound(); return; }
     if (_crm.view !== v && _crm.open) _crmClose();
     _crm.view = v; _crm.stage = '';
     try { localStorage.setItem('amux_crm_view', v); } catch (e) { console.warn('[crm] could not remember the section', e); }
@@ -49420,16 +51283,20 @@ function _crmSet(kind, v) {
   else if (kind === 'grade') _crm.grade = _crm.grade === v ? '' : v;
   else if (kind === 'status') _crm.status = _crm.status === v ? '' : v;
   else if (kind === 'stage') _crm.stage = _crm.stage === v ? '' : v;
-  else if (kind === 'ob') { _crm.ob.tab = v; if (_crm.open && _crm.open.kind === 'touch') _crmClose(); _crmRender(); _crmAutoOpen(); return; }
   else if (kind === 'act') { _crm.act = _crm.act === v ? '' : v; _crmRender(); return; }
   else if (kind === 'funnel') _crm.funnelBy = v;
   _crmLoad();
 }
 
-function _crmAutoOpen() {
-  if (_crm.view !== 'outbound' || _crm.open || !_crmWide()) return;
-  const first = _crmObList()[0];
-  if (first) _crmOpen('touch', first.id);
+// The CRM's Outbound entry: the Outbound tab's one list, filtered to CRM
+// touches and opened on what waits. The beacon carries the CRM badge's count
+// so a sweep can compare it with the count the Outbound tab then shows.
+function _crmToOutbound() {
+  const badge = (_crm.summary || {}).outbound_needs;
+  Object.assign(_ob.main, { kind: 'crm', state: 'needs', open: '', editing: '' }); _ob.main.selected.clear();
+  console.info('[crm] crm_outbound_routed', { kind: 'crm', crm_badge: badge });
+  try { amuxTrack('crm_outbound_routed', { verdict: 'crm_outbound_routed', kind: 'crm', crm_badge: badge == null ? null : badge, measured: badge != null, n_considered: badge || 0 }); } catch (e) { console.warn('[crm] outbound route beacon failed', e); }
+  switchView('outbound');
 }
 
 function _crmGrade(g) { return '<span class="crm-grade" data-g="' + esc(g || '') + '" title="' + (g ? 'ICP grade ' + esc(g) : 'Not graded') + '">' + esc(g || '–') + '</span>'; }
@@ -49465,14 +51332,6 @@ function _crmBlockedWhy(t) {
   if (v && v.ok === false && !v.override) return 'Voice: ' + ((v.problems || []).join('; ') || 'does not fit');
   return '';
 }
-const _CRM_OB_TABS = [['pending', 'Pending'], ['blocked', 'Blocked'], ['history', 'History'], ['all', 'All touches']];
-const _CRM_DECIDED = ['approved', 'done', 'skipped', 'failed'];
-function _crmObIn(t, tab) {
-  if (tab === 'pending') return t.status === 'drafted' && !_crmBlockedWhy(t);
-  if (tab === 'blocked') return !!_crmBlockedWhy(t);
-  if (tab === 'history') return _CRM_DECIDED.includes(t.status);
-  return true;
-}
 function _crmSubject(t) {
   const body = String(t.body || '');
   const m = body.match(/^\s*subject:\s*(.+)$/im);
@@ -49488,39 +51347,17 @@ function _crmTouchPill(t) {
   const blocked = _crmBlockedWhy(t);
   return '<span class="cx-pill ' + (blocked ? 'cx-bad' : (_CRM_TOUCH_PILL[t.status] || 'cx-idle')) + '">' + esc(blocked ? 'Blocked' : (_CRM_STATUS_WORD[t.status] || t.status)) + '</span>';
 }
-function _crmObList(tab) {
-  const all = _crm.data.outbound || [];
-  const q = _crm.q.toLowerCase(), ch = _crm.ob.channel;
-  return all.filter(t => _crmObIn(t, tab || _crm.ob.tab) && (!ch || t.channel === ch)
-    && (!q || [t.contact_name, t.account_name, t.body, t.channel, t.assignee, t.contact_email].join(' ').toLowerCase().includes(q)));
-}
-// The counts are the server's (summary covers every touch); the list is the first 1000.
-function _crmObCounts() {
-  const s = _crm.summary || {};
-  const to = s.to_approve || 0, bl = s.blocked || 0;
-  return { pending: Math.max(0, to - bl), blocked: bl, history: s.decided || 0, all: (_crm.data.outbound || []).length };
-}
-
 function _crmHeadHtml() {
   const v = _CRM_VIEWS.find(x => x[0] === _crm.view) || _CRM_VIEWS[0];
   let h = '<div class="crm-eyebrow">CRM / ' + esc(v[1]) + '</div><div class="crm-title-row"><h2 class="crm-title">' + esc(v[1]) + '</h2>'
-    + (_crm.view === 'outbound' ? '<span class="cx-pill cx-idle crm-rule" title="A worker drafts; nothing a person outside the company reads goes out until you approve it">You approve every send</span>' : '')
     + '</div><div class="crm-sub">' + esc(v[3]) + '</div>';
-  if (_crm.view === 'outbound') {
-    const c = _crmObCounts();
-    const card = (tab, label, n, hint) => '<button class="crm-stat' + (_crm.ob.tab === tab ? ' on' : '') + '" data-v="' + tab + '" onclick="_crmSet(\'ob\',this.dataset.v)" title="' + esc(hint) + '">'
-      + '<span class="crm-stat-l">' + esc(label) + '</span><span class="crm-stat-n">' + esc(n) + '</span></button>';
-    h += '<div class="crm-stats">' + card('pending', 'Pending review', c.pending, 'Drafts ready for your approve')
-      + card('blocked', 'Needs attention', c.blocked, 'Drafts that cannot go out as they stand')
-      + card('history', 'Approval history', c.history, 'Touches you approved, declined, or a worker recorded')
-      + '</div>';
-  }
   return h;
 }
 
 function _crmNavHtml() {
   const s = _crm.summary || {};
-  const badge = { outbound: s.to_approve, followups: s.followups_due };
+  // Outbound's badge is the Outbound tab's own "Needs approval" for CRM touches.
+  const badge = { outbound: s.outbound_needs, followups: s.followups_due };
   return '<div class="crm-nav-h">Relationships</div>' + _CRM_VIEWS.map(([id, label, glyph]) =>
     '<button class="crm-nav-item' + (_crm.view === id ? ' on' : '') + '" data-v="' + id + '" onclick="_crmSet(\'view\',this.dataset.v)"' + (_crm.view === id ? ' aria-current="page"' : '') + '>'
     + '<span class="crm-nav-g" aria-hidden="true">' + glyph + '</span><span class="crm-nav-l">' + esc(label) + '</span>'
@@ -49540,16 +51377,9 @@ function _crmRender() {
   const chip = (kind, v, label, on, n) => '<button class="cx-filter' + (on ? ' on' : '') + '" data-kind="' + kind + '" data-v="' + esc(v)
     + '" onclick="_crmSet(this.dataset.kind,this.dataset.v)">' + esc(label) + (n != null ? '<span class="crm-chip-n">' + esc(n) + '</span>' : '') + '</button>';
   // On a phone the rail is hidden and the sections are the first chips of the one row.
-  const vcount = { people: s.people, companies: s.companies, deals: s.deals, followups: s.followups_due || null, outbound: s.to_approve || null };
+  const vcount = { people: s.people, companies: s.companies, deals: s.deals, followups: s.followups_due || null, outbound: s.outbound_needs || null };
   let h = _CRM_VIEWS.map(([id, label]) => chip('view', id, label, _crm.view === id, vcount[id] != null ? vcount[id] : null).replace('class="cx-filter', 'class="cx-filter crm-vchip')).join('')
     + '<span class="crm-sep crm-vchip" aria-hidden="true"></span>';
-  if (_crm.view === 'outbound') {
-    const c = _crmObCounts();
-    h += _CRM_OB_TABS.map(([id, label]) => chip('ob', id, label, _crm.ob.tab === id, c[id])).join('');
-    const chans = [...new Set((_crm.data.outbound || []).map(t => t.channel))].sort();
-    h += '<select class="input crm-status" aria-label="Channel" onchange="_crm.ob.channel=this.value;_crmRender()"><option value="">All channels</option>'
-      + chans.map(c => '<option value="' + esc(c) + '"' + (_crm.ob.channel === c ? ' selected' : '') + '>' + esc(_crmChannelName(c)) + '</option>').join('') + '</select>';
-  }
   if (_crm.view === 'funnel') {
     const by = _crm.funnelBy || 'campaign';
     h += chip('funnel', 'campaign', 'By campaign', by === 'campaign') + chip('funnel', 'signal', 'By signal', by === 'signal') + chip('funnel', 'sequence', 'By sequence', by === 'sequence') + chip('funnel', 'cohort', 'By cohort', by === 'cohort');
@@ -49576,25 +51406,6 @@ function _crmRender() {
     + ' onclick="_crmOpen(this.dataset.kind,this.dataset.id)" onkeydown="if(event.key===\'Enter\')_crmOpen(this.dataset.kind,this.dataset.id)">' + inner + '</div>';
   const empty = (msg) => { list.innerHTML = '<div class="crm-empty">' + (_crm.err ? '' : msg) + '</div>'; };
   const filtered = _crm.q || _crm.grade || _crm.status || _crm.stage;
-  if (_crm.view === 'outbound') {
-    const items = _crmObList();
-    if (!items.length) {
-      empty(_crm.q || _crm.ob.channel ? 'Nothing matches.' : _crm.ob.tab === 'pending' ? 'Nothing waiting for you. Workers put drafts here when a sequence step comes due.'
-        : _crm.ob.tab === 'blocked' ? 'Nothing blocked.' : 'Nothing yet.');
-      return;
-    }
-    const bulk = _crm.ob.tab === 'pending';
-    if (!_crm.sel) _crm.sel = new Set();
-    for (const id of [..._crm.sel]) if (!items.some(t => t.id === id)) _crm.sel.delete(id);
-    list.innerHTML = (bulk ? _crmBulkBar(items) : '') + items.map(t => row('touch', t.id, (bulk ? '<input type="checkbox" class="crm-pick" aria-label="Select" data-id="' + esc(t.id) + '"' + (_crm.sel.has(t.id) ? ' checked' : '') + ' onclick="event.stopPropagation()" onchange="_crmPick(this.dataset.id,this.checked)">' : '') + _crmAvatar(t.contact_name || t.account_name)
-      + '<div class="crm-main"><div class="crm-line"><span class="crm-name">' + esc(t.contact_name || t.account_name || 'Unknown') + '</span>'
-      + (t.contact_name && t.account_name ? '<span class="crm-meta crm-co">' + esc(t.account_name) + '</span>' : '') + '</div>'
-      + '<div class="crm-meta crm-subj">' + esc(_crmSubject(t)) + '</div>'
-      + '<div class="crm-meta">' + esc([_crmChannelName(t.channel) + (t.action && t.action !== t.channel ? ' ' + t.action : ''), t.due_date ? 'due ' + t.due_date : '', t.assignee ? 'by ' + t.assignee : ''].filter(Boolean).join(' · ')) + '</div></div>'
-      + _crmTouchPill(t), ' crm-obrow')).join('')
-      + (items.length >= 1000 ? '<div class="crm-meta crm-capnote">Showing the first 1000 touches.</div>' : '');
-    return;
-  }
   if (_crm.view === 'funnel') { list.innerHTML = _crmFunnelHtml(rows); _crmFunnelBars(); return; }
   if (_crm.view === 'activity') {
     const d = rows || {};
@@ -49780,11 +51591,24 @@ function _crmVoiceLine(t) {
     + (v.override ? ' · sent as written because: ' + esc(v.override) : '') + ' · ' + esc(linkText) + ' · ' + esc(slop) + '</span>';
 }
 
+// A sequence step its approved sequence covers needs no one: it is approved
+// on its due day (owner, 12-10: "Follow ups if part of the sequence should
+// not need approval"). One that waits says what it waits for.
+function _crmCoverLine(t) {
+  if (t.covered_by) return '<span class="crm-meta crm-covered">Approved by sequence ' + esc(t.covered_by.sequence) + (t.covered_by.goes_on ? ', sends ' + esc(_crmCoverDay(t.covered_by.goes_on)) : '') + '</span>';
+  if (t.awaiting && ['planned', 'drafted'].includes(t.status)) return '<span class="crm-meta crm-awaiting">Waits: ' + esc(t.awaiting) + '</span>';
+  return '';
+}
+function _crmCoverDay(d) {
+  const x = new Date(d + 'T12:00:00');
+  return isNaN(x) ? d : x.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
 function _crmTouchCard(t, withWho) {
   const open = ['planned', 'drafted', 'approved'].includes(t.status);
   const who = withWho ? '<button class="crm-link" data-id="' + esc(t.contact_id || t.account_id) + '" data-kind="' + (t.contact_id ? 'person' : 'company') + '" onclick="_crmOpen(this.dataset.kind,this.dataset.id)">' + esc(t.contact_name || t.account_name) + '</button> · ' : '';
   return '<div class="crm-ix crm-touch" data-id="' + esc(t.id) + '"><span class="crm-ix-head">' + who + esc([t.channel, t.action, t.sequence ? t.sequence + ' step ' + t.step : '', t.due_date ? 'due ' + t.due_date : '', t.assignee ? 'by ' + t.assignee : ''].filter(Boolean).join(' · '))
-    + ' <span class="cx-pill ' + (_CRM_TOUCH_PILL[t.status] || 'cx-idle') + '">' + esc(t.status) + '</span></span>'
+    + ' <span class="cx-pill ' + (t.covered_by ? 'cx-ok' : (_CRM_TOUCH_PILL[t.status] || 'cx-idle')) + '">' + esc(t.covered_by ? 'approved by sequence' : t.status) + '</span></span>'
+    + _crmCoverLine(t)
     + (open && t.status !== 'approved'
       ? '<textarea class="input crm-ta" aria-label="Touch text" data-id="' + esc(t.id) + '" onchange="_crmTouchText(this.dataset.id,this.value)">' + esc(t.body || '') + '</textarea>'
       : (t.body ? '<span class="crm-ix-text">' + esc(t.body) + '</span>' : ''))
@@ -49793,7 +51617,7 @@ function _crmTouchCard(t, withWho) {
     // A worker writes result_url: only an http(s) link becomes a link (never javascript:).
     + (t.result || t.result_url ? '<span class="crm-meta">' + esc(t.result || '') + (/^https?:\/\//i.test(t.result_url || '') ? ' · <a class="crm-link" target="_blank" rel="noopener" href="' + esc(t.result_url) + '">link</a>' : '') + '</span>' : '')
     + (open ? '<div class="crm-actions">'
-      + (t.status === 'drafted' ? '<button class="btn primary" data-id="' + esc(t.id) + '" onclick="_crmTouchApprove(this.dataset.id)">Approve</button>' : '')
+      + (t.status === 'drafted' && !t.covered_by ? '<button class="btn primary" data-id="' + esc(t.id) + '" onclick="_crmTouchApprove(this.dataset.id)">Approve</button>' : '')
       // An approved touch that happens off a screen (a call, a letter, a meeting) is recorded here.
       + (t.status === 'approved' ? '<button class="btn" data-id="' + esc(t.id) + '" onclick="_crmTouchDone(this.dataset.id)">Done</button>' : '')
       + '<button class="btn" data-id="' + esc(t.id) + '" onclick="_crmTouchSkip(this.dataset.id)">Skip</button></div>' : '')
@@ -49853,7 +51677,13 @@ async function _crmTouchSkip(id) {
 // after a decision the next draft opens, and its buttons stay off for a moment
 // so a double tap cannot decide it too.
 const _CRM_SETTLE_MS = 700;
-function _crmTouchById(id) { return (_crm.data.outbound || []).find(t => t.id === id) || ((_crm.data.followups || {}).touches || []).find(t => t.id === id); }
+function _crmTouchById(id) { return (_crm.touch && _crm.touch.id === id ? _crm.touch : null) || ((_crm.data.followups || {}).touches || []).find(t => t.id === id); }
+
+// Back from a touch's record: to the Outbound list it was opened from.
+function _crmTouchBack() {
+  _crmClose();
+  switchView('outbound');
+}
 
 // The later steps written for this person (crm_outbound `copy`): approving
 // this touch approves them as written, each sent on its own day.
@@ -49877,11 +51707,11 @@ async function _crmTouchHtml(t) {
   const dis = (_crm.busy || settling) ? ' disabled' : '';
   const editing = _crm.editing === t.id;
   const chk = (ok, label, why) => '<span class="crm-check ' + (ok === true ? 'ok' : ok === false ? 'bad' : 'unk') + '"' + (why ? ' title="' + esc(why) + '"' : '') + '>'
-    + (ok === true ? '✓ ' : ok === false ? '✕ ' : '? ') + esc(label) + '</span>';
+    + (ok === true ? (_icon('check') + ' ') : ok === false ? (_icon('x') + ' ') : '? ') + esc(label) + '</span>';
   let h = '<div class="cx-drawer crm-touch-detail" role="dialog" aria-label="' + esc(_crmSubject(t)) + '"><div class="cx-dhead crm-dhead">'
     + _crmTouchPill(t) + '<span class="cx-pill cx-idle">' + esc(_crmChannelName(t.channel)) + (t.action && t.action !== t.channel ? ' ' + esc(t.action) : '') + '</span>'
-    + '<span class="crm-dspacer"></span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div><div class="cx-dbody">';
-  h += '<button class="btn crm-back" onclick="_crmClose()">&#x2039; All drafts</button>';
+    + ('<span class="crm-dspacer"></span><button class="cx-x" aria-label="Close" onclick="_crmClose()">' + _icon('x') + '</button></div><div class="cx-dbody">');
+  h += '<button class="btn crm-back" onclick="_crmTouchBack()">&#x2039; Outbound</button>';
   h += '<h3 class="crm-dtitle">' + esc(_crmSubject(t)) + '</h3>';
   h += '<div class="crm-meta crm-dmeta">' + esc([t.contact_name || t.account_name, t.account_name && t.contact_name ? t.account_name : '', t.due_date ? 'due ' + t.due_date : '', t.created ? 'drafted ' + timeAgo(t.created) : ''].filter(Boolean).join(' · ')) + '</div>';
   if (blocked) h += '<div class="crm-blocked">' + esc(blocked) + '. ' + (v && v.ok === false ? 'Edit the draft, or ask its worker to redraft.' : 'It cannot go out; decline it so the worker moves on.') + '</div>';
@@ -49923,13 +51753,14 @@ async function _crmTouchHtml(t) {
   let foot = '';
   if (open) {
     const id = esc(t.id);
+    foot += _crmCoverLine(t);
     foot += '<div class="crm-actions crm-decide">'
       + (editing
         ? '<button class="btn primary" data-id="' + id + '" onclick="_crmSaveDraft(this.dataset.id)"' + dis + '>Save draft</button><button class="btn" onclick="_crm.editing=\'\';_crmDrawerRender()">Cancel</button>'
-        : (t.status === 'drafted' ? '<button class="btn primary crm-approve" data-id="' + id + '" onclick="_crmDecide(this.dataset.id,\'approve\')"' + (blocked ? ' disabled title="' + esc(blocked) + '"' : dis) + '>&#x2713; Approve<span class="crm-long"> touch</span></button>' : '')
+        : (t.status === 'drafted' ? '<button class="btn primary crm-approve" data-id="' + id + '" onclick="_crmDecide(this.dataset.id,\'approve\')"' + (blocked ? ' disabled title="' + esc(blocked) + '"' : dis) + ('>' + _icon('check') + ' Approve<span class="crm-long"> touch</span></button>') : '')
           + '<button class="btn" data-id="' + id + '" onclick="_crm.editing=this.dataset.id;_crmDrawerRender()"' + dis + '>Edit<span class="crm-long"> draft</span></button>'
           + '<button class="btn" data-id="' + id + '" onclick="_crmDecide(this.dataset.id,\'decline\')"' + dis + '>Decline</button>'
-          + (t.assignee ? '<button class="btn" data-id="' + id + '" onclick="_crmRedraft(this.dataset.id)"' + dis + ' title="Ask ' + esc(t.assignee) + ' to redraft it, with your note">Redraft</button>' : ''))
+          + (t.assignee ? '<button class="btn" data-id="' + id + '" onclick="_crmRedraft(_crmTouchById(this.dataset.id))"' + dis + ' title="Ask ' + esc(t.assignee) + ' to redraft it, with your note">Redraft</button>' : ''))
       + '</div>';
   } else if (t.status === 'approved') {
     foot += '<div class="crm-decide"><div class="crm-meta crm-wrap">Approved' + (t.approved_at ? ' ' + esc(timeAgo(t.approved_at)) : '')
@@ -49941,14 +51772,6 @@ async function _crmTouchHtml(t) {
   return h + foot + '</div>';
 }
 
-// The next draft in the list after this one (or before it, at the end).
-function _crmNextAfter(id) {
-  const list = _crmObList();
-  const i = list.findIndex(t => t.id === id);
-  if (i < 0) return '';
-  return (list[i + 1] || list[i - 1] || {}).id || '';
-}
-
 async function _crmDecide(id, how) {
   if (_crm.busy) return;
   if (Date.now() < _crm.settleUntil) { console.info('[crm] crm_decide_ignored_after_advance', id); return; }
@@ -49958,7 +51781,6 @@ async function _crmDecide(id, how) {
     if (r === null) return;
     reason = String(r || '').trim();
   }
-  const next = _crmNextAfter(id);
   _crm.busy = true; _crmDrawerRender();
   try {
     if (how === 'approve') {
@@ -49977,8 +51799,7 @@ async function _crmDecide(id, how) {
   _crm.busy = false; _crm.editing = '';
   const t = _crmTouchById(id);
   if (t) t.status = how === 'approve' ? 'approved' : 'skipped';
-  if (_crm.view === 'outbound' && next) { _crm.settleUntil = Date.now() + _CRM_SETTLE_MS; _crm.open = { kind: 'touch', id: next }; setTimeout(() => { if (_crm.open && _crm.open.id === next) _crmDrawerRender(); }, _CRM_SETTLE_MS + 20); }
-  else _crmClose();
+  _crmClose();
   _crmRender();
   if (_crm.open) _crmDrawerRender();
   _crmLoad();
@@ -50001,12 +51822,14 @@ async function _crmSaveDraft(id) {
 }
 
 // Agentic loop: the owner's note goes to the worker that wrote the draft.
-async function _crmRedraft(id) {
-  const t = _crmTouchById(id);
+// `t` is a plain touch: { id, assignee, channel, action, contact_id, and
+// contact_name, account_name or name }. The CRM record and the Outbound tab
+// both call this, so the worker gets the same ask from either.
+async function _crmRedraft(t) {
   if (!t || !t.assignee) return;
   const note = await showPrompt('What should ' + t.assignee + ' change?', 'Shorter, mention their recent post, ...');
   if (note === null || !String(note).trim()) return;
-  const text = 'Redraft CRM touch ' + t.id + ' (' + _crmChannelName(t.channel) + ' ' + t.action + ' to ' + (t.contact_name || t.account_name) + '). The owner says: ' + String(note).trim()
+  const text = 'Redraft CRM touch ' + t.id + ' (' + _crmChannelName(t.channel) + ' ' + t.action + ' to ' + (t.contact_name || t.account_name || t.name || 'them') + '). The owner says: ' + String(note).trim()
     + '\nRead the person first (GET /api/crm/contacts/' + t.contact_id + '/brief), then PATCH /api/crm/touches/' + t.id + ' with the new body. It comes back to the owner for approval.';
   try {
     const r = await _directInteractionFetch(API + '/api/sessions/' + encodeURIComponent(t.assignee) + '/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
@@ -50239,43 +52062,6 @@ function _crmFunnelBars() {
   document.querySelectorAll('#crm-view .crm-step-bar[data-w], #crm-drawer .crm-step-bar[data-w]').forEach(b => { b.style.width = Math.min(100, Number(b.dataset.w) || 0) + '%'; });
 }
 
-// Bulk decisions on the Pending list (desktop; a phone decides one at a time).
-function _crmBulkBar(items) {
-  const n = _crm.sel.size, all = items.length > 0 && items.every(t => _crm.sel.has(t.id));
-  return '<div class="crm-bulk"><label class="crm-bulk-all"><input type="checkbox" aria-label="Select all"' + (all ? ' checked' : '') + ' onchange="_crmPickAll(this.checked)"> '
-    + (n ? esc(n) + ' selected' : 'Select all') + '</label>'
-    + '<button class="btn primary" onclick="_crmBulk(\'approve\')"' + (n ? '' : ' disabled') + '>Approve ' + (n || '') + '</button>'
-    + '<button class="btn" onclick="_crmBulk(\'decline\')"' + (n ? '' : ' disabled') + '>Decline ' + (n || '') + '</button></div>';
-}
-function _crmPick(id, on) { if (on) _crm.sel.add(id); else _crm.sel.delete(id); _crmRender(); }
-function _crmPickAll(on) { _crm.sel = new Set(on ? _crmObList().map(t => t.id) : []); _crmRender(); }
-
-async function _crmBulk(how) {
-  const ids = [..._crm.sel];
-  if (!ids.length || _crm.busy) return;
-  let reason = '';
-  if (how === 'decline') {
-    const r = await showPrompt('Decline ' + ids.length + ' drafts? Say why if you like: their workers read it.', 'Why (optional)');
-    if (r === null) return;
-    reason = String(r || '').trim();
-  } else if (!(await showConfirm('Approve ' + ids.length + ' drafts? Each worker sends its own.', 'Approve ' + ids.length))) return;
-  _crm.busy = true;
-  let ok = 0;
-  const refused = [];
-  for (const id of ids) {
-    try {
-      if (how === 'approve') await _crmApi('/touches/' + encodeURIComponent(id) + '/approve', { method: 'POST' });
-      else await _crmApi('/touches/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ status: 'skipped', result: 'declined by the owner' + (reason ? ': ' + reason : '') }) });
-      ok++;
-    } catch (e) { refused.push(e.message); }
-  }
-  _crm.busy = false;
-  _crm.sel.clear();
-  console.info('[crm] crm_bulk_decided', { how, ok, refused: refused.length });
-  showToast((how === 'approve' ? 'Approved ' : 'Declined ') + ok + (refused.length ? '; ' + refused.length + ' refused: ' + refused[0] : ''), refused.length > 0);
-  _crmLoad();
-}
-
 const _CRM_CAMPAIGN_PILL = { active: 'cx-ok', draft: 'cx-idle', paused: 'cx-warn', done: 'cx-idle' };
 
 // A campaign: what it is for, its sequences (add or take one out), its funnel
@@ -50286,7 +52072,7 @@ function _crmCampaignHtml(c, allSeqs, pool) {
   const free = allSeqs.filter(s => !s.campaign_id);
   let h = '<div class="cx-drawer" role="dialog" aria-label="' + esc(c.name) + '"><div class="cx-dhead">'
     + '<span class="cx-pill ' + (_CRM_CAMPAIGN_PILL[c.status] || 'cx-idle') + '">' + esc(c.status) + '</span>'
-    + '<span class="crm-name crm-dname">' + esc(c.name) + '</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div><div class="cx-dbody">';
+    + '<span class="crm-name crm-dname">' + esc(c.name) + ('</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">' + _icon('x') + '</button></div><div class="cx-dbody">');
   h += '<section class="crm-card crm-brief"><div class="crm-card-h">How it is going</div>'
     + '<div class="crm-meta crm-wrap">' + esc([c.sequences + ' sequence' + (c.sequences === 1 ? '' : 's'), c.enrolled + ' enrolled', c.contacted + ' contacted', c.replied + ' replied',
       c.booked + ' booked', c.won + ' won', c.open_deals ? c.open_deals + ' open deal' + (c.open_deals === 1 ? '' : 's') : ''].filter(Boolean).join(' · ')) + '</div>'
@@ -50422,14 +52208,143 @@ const _CRM_STEP_KINDS = [
   ['telegram', 'dm', 'Telegram', 'A Telegram message to the chat on their record, from the amux bot, once you approve it.'],
 ];
 function _crmStepKind(s) { return _CRM_STEP_KINDS.find(k => k[0] === s.channel && k[1] === s.action) || [s.channel, s.action, _crmChannelName(s.channel) + ' ' + s.action, '']; }
-const _CRM_STEP_ICON = { email: '&#9993;', linkedin: 'in', x: '&#120143;', imessage: '&#128172;', sms: '&#128241;', whatsapp: '&#128172;', slack: '#', telegram: '&#9992;' };
+const _CRM_STEP_ICON = { email: (_icon('mail')), linkedin: 'in', x: '&#120143;', imessage: (_icon('message-square')), sms: (_icon('smartphone')), whatsapp: (_icon('message-square')), slack: '#', telegram: (_icon('plane')) };
 
 function _crmSeqSteps(q) {
   if (!_crm.seqEdit || _crm.seqEdit.id !== q.id) _crm.seqEdit = { id: q.id, steps: JSON.parse(JSON.stringify(q.steps || [])), dirty: false, open: -1 };
   return _crm.seqEdit;
 }
 
-function _crmSequenceHtml(q, pool) {
+// Each person in a sequence by step (GET /api/crm/sequences/{id}/progress):
+// what happened to that step's touch, and per step the totals and rates.
+// Counted as the mailbox pool counts, so the numbers agree with From emails.
+// Opens and clicks are not tracked; the note says so once instead of a 0 in
+// every cell.
+function _crmSeqWhen(t) { return t ? new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''; }
+function _crmSeqPct(r) { return r == null ? '' : ' (' + Math.round(r * 100) + '%)'; }
+function _crmSeqCellHtml(c) {
+  if (!c) return '<span class="crm-meta">-</span>';
+  const line = (cls, txt, title) => '<div class="crm-prog-l' + (cls ? ' ' + cls : '') + '"' + (title ? ' title="' + esc(title) + '"' : '') + '>' + esc(txt) + '</div>';
+  if (!c.sent) {
+    const why = c.status === 'planned' && c.due_date ? 'planned, due ' + c.due_date : c.status;
+    return line('crm-prog-wait', why, c.result || '');
+  }
+  let h = '';
+  if (c.action === 'connect') h += line('', 'Connect sent ' + _crmSeqWhen(c.sent_at)) + (c.accepted ? line('crm-prog-ok', 'Accepted ' + _crmSeqWhen(c.accepted_at)) : line('crm-prog-wait', 'Not accepted yet'));
+  else if (c.action === 'dm') h += line('', 'DM sent ' + _crmSeqWhen(c.sent_at));
+  else h += line('', 'Sent ' + _crmSeqWhen(c.sent_at), c.subject || '');
+  if (c.mailbox) h += line('crm-prog-from', c.mailbox, 'Sent from ' + c.mailbox);
+  if (c.bounced) h += line('crm-prog-bad', 'Bounced');
+  if (c.replied) h += line('crm-prog-ok', 'Replied ' + _crmSeqWhen(c.replied_at));
+  return h;
+}
+function _crmSeqStepTotalHtml(s) {
+  const parts = [];
+  if (s.sent) parts.push(s.sent + ' sent');
+  if (s.email_sent) parts.push(s.delivered + ' delivered', s.bounced + ' bounced' + _crmSeqPct(s.bounce_rate));
+  if (s.connects_sent) parts.push(s.accepted + ' accepted' + _crmSeqPct(s.accept_rate));
+  if (s.sent) parts.push(s.replied + ' replied' + _crmSeqPct(s.reply_rate));
+  const open = ['planned', 'drafted', 'approved', 'skipped', 'failed'].filter(k => s[k]).map(k => s[k] + ' ' + k);
+  return (parts.length ? parts : ['none sent']).map(x => '<div class="crm-prog-l">' + esc(x) + '</div>').join('')
+    + (open.length ? '<div class="crm-prog-l crm-prog-wait">' + esc(open.join(', ')) + '</div>' : '');
+}
+function _crmSeqProgressHtml(p) {
+  if (!p) return '<div class="cx-sec">Progress</div><div class="crm-meta">Progress could not be loaded.</div>';
+  const steps = p.per_step || [], people = p.people || [];
+  const t = p.totals || {};
+  let h = '<div class="cx-sec">Progress</div><div class="crm-meta crm-wrap">' + esc(t.reached + ' of ' + t.enrolled + ' reached, ' + t.replied + ' replied' + _crmSeqPct(t.reply_rate)
+    + '. Opens and clicks are not tracked (no open pixel or link redirect in the email amux sends). Replied means a message from them after that step went out.') + '</div>';
+  if (!people.length) return h + '<div class="crm-meta">Nobody enrolled yet.</div>';
+  const head = s => { const k = _crmStepKind({ channel: s.channel || '', action: s.action || '' }); return esc(s.step + '. ' + (s.channel ? k[2] : 'step')); };
+  h += '<div class="metrics-table-wrap crm-prog-wrap"><table class="metrics-table crm-prog"><thead><tr><th>Person</th>' + steps.map(s => '<th>' + head(s) + '</th>').join('') + '</tr>'
+    + '<tr class="crm-prog-total"><th>Totals</th>' + steps.map(s => '<td>' + _crmSeqStepTotalHtml(s) + '</td>').join('') + '</tr></thead><tbody>'
+    + people.slice(0, 500).map(r => '<tr data-id="' + esc(r.contact_id) + '" onclick="_crmOpen(\'person\',this.dataset.id)"><th scope="row"><div class="crm-prog-l">' + esc(r.name || r.contact_id) + '</div>'
+      + (r.enrollment ? '<div class="crm-prog-l crm-prog-wait">' + esc(r.enrollment) + '</div>' : '') + '</th>'
+      + steps.map(s => '<td>' + _crmSeqCellHtml((r.steps || {})[String(s.step)]) + '</td>').join('') + '</tr>').join('')
+    + '</tbody></table></div>';
+  if (people.length > 500) h += '<div class="crm-meta">Showing the first 500 of ' + people.length + '.</div>';
+  return h;
+}
+// ONE APPROVAL PER SEQUENCE (owner, 2026-12-09 22:19: "click approve for the
+// sequence and all go out without me approving individual emails/LinkedIn
+// stuff"). GET /api/crm/sequences/{id}/approval: what one Approve covers, by
+// channel and step, the audience, the send window, the mailboxes and
+// accounts. Rendered the same in the sequence drawer and the Outbound tab.
+const _SEQ_STATE = { unapproved: ['cx-warn', 'Not approved'], approved: ['cx-ok', 'Approved'],
+  changed_since_approval: ['cx-warn', 'Changed since approval'], new_enrollees_pending: ['cx-warn', 'New people to approve'] };
+function _seqApprovalHtml(a, where) {
+  if (!a || !a.id) return '';
+  const st = _SEQ_STATE[a.state] || ['cx-idle', a.state];
+  const aud = a.audience || {};
+  const ch = Object.entries(a.by_channel || {}).map(([k, n]) => n + ' ' + (_obChan(k)[1] || k)).join(', ');
+  const rec = a.approval;
+  const when = t => t ? new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+  const lead = a.state === 'approved' ? 'Every step goes out on schedule. Nothing asks per touch.'
+    : a.state === 'changed_since_approval' ? 'The steps, copy, mailboxes or assignee changed after your approval. Nothing more goes out until you approve this version.'
+    : a.state === 'new_enrollees_pending' ? (aud.pending + ' ' + (aud.pending === 1 ? 'person' : 'people') + ' joined after your approval. The ' + aud.covered + ' you approved keep going; Approve adds the new ones.')
+    : 'One Approve sends every step below to everyone enrolled, on schedule, with no per-touch approvals.';
+  const btn = a.state === 'approved' ? '' : '<button class="btn primary seq-approve" data-id="' + esc(a.id) + '" data-v="' + esc(a.version) + '" data-n="' + Number(aud.active || 0)
+    + '" data-w="' + esc(where || '') + '" onclick="_seqApprove(this)">' + (a.state === 'new_enrollees_pending' ? 'Approve ' + aud.pending + ' new' : 'Approve sequence') + '</button>';
+  const pause = '<button class="btn seq-pause" data-id="' + esc(a.id) + '" data-p="' + (a.paused ? '0' : '1') + '" data-w="' + esc(where || '') + '" onclick="_seqPause(this)">'
+    + (a.paused ? 'Resume sequence' : 'Pause sequence') + '</button>';
+  const steps = (a.steps || []).map(s => '<li class="seq-ap-step"><span class="seq-ap-n">' + esc(String(s.step)) + '</span><span>'
+    + esc(_obChan(s.channel)[1] + ' ' + s.action) + ' · ' + esc(s.only_if_accepted ? 'after they accept' + (s.day ? ', +' + s.day + 'd' : '') : 'day +' + (s.day || 0))
+    + ' · ' + esc((s.outward ? 'up to ' + s.would_go : 'no message') + (s.assignee && s.channel !== 'email' ? ', by ' + s.assignee : ''))
+    + '<span class="crm-meta seq-ap-src">' + esc(s.text) + '</span></span></li>').join('');
+  const camp = (a.send || {}).campaign;
+  const mb = (a.mailboxes || []).map(m => m.address + (m.status && m.status !== 'ready' && m.status !== 'active' ? ' (' + m.status + ')' : '')).join(', ');
+  const acc = (a.accounts || []).map(x => x.how).join('; ');
+  const held = (a.held || []);
+  return '<div class="seq-ap" data-seq="' + esc(a.id) + '"><div class="seq-ap-head"><span class="cx-pill ' + st[0] + '">' + esc(st[1]) + '</span>'
+    + (a.paused ? '<span class="cx-pill cx-bad">Paused</span>' : '')
+    + '<span class="seq-ap-total">' + esc((a.would_go || 0) + ' messages to ' + (aud.active || 0) + ' ' + (aud.active === 1 ? 'person' : 'people') + (ch ? ': ' + ch : '')) + '</span></div>'
+    + '<div class="crm-meta seq-ap-lead">' + esc(a.paused ? 'Paused: nothing is approved, sent or typed until you resume it.' : lead) + '</div>'
+    + '<div class="ob-actions seq-ap-actions">' + btn + pause + '</div>'
+    + '<ol class="seq-ap-steps">' + steps + '</ol>'
+    + '<dl class="seq-ap-dl">'
+    + '<dt>Sends</dt><dd>' + esc((a.send || {}).window || '') + (camp && camp.daily_limit ? esc(', up to ' + camp.daily_limit + ' a day') : '') + '</dd>'
+    + (mb ? '<dt>From</dt><dd>' + esc(mb) + ' (rotating)</dd>' : '')
+    + (acc ? '<dt>Accounts</dt><dd>' + esc(acc) + '</dd>' : '')
+    + '<dt>Still automatic</dt><dd>' + esc((a.rails || []).join('; ')) + '</dd>'
+    + (rec ? '<dt>Approved</dt><dd>' + esc('by ' + rec.by + ' ' + when(rec.at) + ', ' + rec.audience + ' people, version ' + String(rec.version).slice(0, 8) + (rec.current ? '' : ' (not the current version)')) + '</dd>' : '')
+    + (held.length ? '<dt>Held by a rail</dt><dd>' + held.slice(0, 5).map(h => esc(h.touch + ': ' + h.reason)).join('<br>') + (held.length > 5 ? esc(' and ' + (held.length - 5) + ' more') : '') + '</dd>' : '')
+    + (a.held_by_owner ? '<dt>You held</dt><dd>' + esc(a.held_by_owner + ' touch' + (a.held_by_owner === 1 ? '' : 'es') + ', asked one by one') + '</dd>' : '')
+    + '</dl></div>';
+}
+function _seqAfter(where) {
+  if (where === 'crm') {
+    if (_crm.open && _crm.open.kind === 'sequence') { _crm.shown = ''; _crmDrawerRender(); }
+    _crmLoad().catch(e => console.warn('[crm] reload after a sequence decision failed', e));
+  } else _obLoad(true, where || 'main');
+}
+async function _seqApprove(btn) {
+  const id = btn.dataset.id, where = btn.dataset.w;
+  btn.disabled = true; btn.textContent = 'Approving…';
+  try {
+    const r = await _crmApi('/sequences/' + encodeURIComponent(id) + '/approve', { method: 'POST', body: JSON.stringify({ version: btn.dataset.v, audience: Number(btn.dataset.n) }) });
+    showToast('Sequence approved: ' + (r.auto_approved || 0) + ' due now' + (r.held ? ', ' + r.held + ' held by a rail' : '') + '. The rest go out on their days.');
+  } catch (e) {
+    showToast(e.status === 409 ? 'It changed since you looked: ' + e.message + '. Read the new summary and approve again.' : 'Not approved: ' + e.message);
+  }
+  _seqAfter(where);
+}
+async function _seqPause(btn) {
+  const id = btn.dataset.id, where = btn.dataset.w, pause = btn.dataset.p === '1';
+  btn.disabled = true;
+  try {
+    await _crmApi('/sequences/' + encodeURIComponent(id) + (pause ? '/pause' : '/resume'), { method: 'POST' });
+    showToast(pause ? 'Sequence paused: nothing of it goes out.' : 'Sequence resumed.');
+  } catch (e) { showToast('Could not ' + (pause ? 'pause' : 'resume') + ': ' + e.message); }
+  _seqAfter(where);
+}
+function _obOpenSequence(id, where = 'main') {
+  if (!id) return;
+  _obLeavePeek(where);
+  switchView('crm');
+  _crmOpen('sequence', id);
+}
+
+function _crmSequenceHtml(q, pool, prog) {
   const ed = _crmSeqSteps(q);
   const p = '/sequences/' + encodeURIComponent(q.id);
   const enrolled = (q.enrollments || []).length;
@@ -50440,8 +52355,10 @@ function _crmSequenceHtml(q, pool) {
   const rate = q.reply_rate != null ? ' (' + Math.round(q.reply_rate * 100) + '%)' : '';
   let h = '<div class="cx-drawer" role="dialog" aria-label="' + esc(q.name) + '"><div class="cx-dhead">'
     + '<span class="cx-pill ' + (active ? 'cx-ok' : 'cx-idle') + '">' + esc(active ? 'active' : 'idle') + '</span>'
-    + '<span class="crm-name crm-dname">' + esc(q.name) + '</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div><div class="cx-dbody">';
+    + '<span class="crm-name crm-dname">' + esc(q.name) + ('</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">' + _icon('x') + '</button></div><div class="cx-dbody">');
   h += '<div class="crm-stats crm-seq-stats">' + tile(enrolled, 'Enrolled') + tile(q.reached || 0, 'Reached') + tile(replied + rate, 'Replied') + tile(g.booked || 0, 'Booked') + '</div>';
+  if (q.approval) h += '<div class="cx-sec">Approval</div>' + _seqApprovalHtml(q.approval, 'crm');
+  h += _crmSeqProgressHtml(prog);
 
   // Steps
   const pl = q.from_pool || [];
@@ -50484,7 +52401,7 @@ function _crmSequenceHtml(q, pool) {
   // From addresses
   const rules = (pool && pool.health && pool.health.rules) || {};
   h += '<div class="cx-sec">From emails</div><div class="crm-from-chips">' + (q.mailboxes || []).map(a => '<span class="cx-pill cx-idle crm-chip">' + esc(a)
-      + ' <button class="crm-chip-x" aria-label="Remove ' + esc(a) + '" data-id="' + esc(q.id) + '" data-a="' + esc(a) + '" onclick="_crmSeqMailbox(this.dataset.id,this.dataset.a,false)">&#x2715;</button></span>').join('')
+      + ' <button class="crm-chip-x" aria-label="Remove ' + esc(a) + '" data-id="' + esc(q.id) + '" data-a="' + esc(a) + ('" onclick="_crmSeqMailbox(this.dataset.id,this.dataset.a,false)">' + _icon('x') + '</button></span>')).join('')
     + '</div><div class="crm-form-row crm-form"><input id="crm-seq-mbox" class="input" type="email" placeholder="ethan@trymixpeek.com" aria-label="From address to add">'
     + '<button class="btn" data-id="' + esc(q.id) + '" onclick="_crmSeqMailbox(this.dataset.id,document.getElementById(\'crm-seq-mbox\').value,true)">Add</button></div>'
     + '<div class="crm-meta crm-wrap">' + esc(((q.mailboxes || []).length ? 'Each cold email goes from the ready address with the fewest sends today, so they share the load; a follow-up stays in its thread.'
@@ -50527,7 +52444,7 @@ function _crmSeqLocal() {
   const v = _crm.seqView, o = _crm.open;
   if (!v || !o || o.kind !== 'sequence' || v.q.id !== o.id) { _crmSeqRerender(); return; }
   if (_crm.seqEdit) _crmSeqNormalize(_crm.seqEdit);
-  _crmDrawerEl().innerHTML = _crmSequenceHtml(v.q, v.pool);
+  _crmDrawerEl().innerHTML = _crmSequenceHtml(v.q, v.pool, v.prog);
   _crmFunnelBars();
 }
 function _crmSeqToggle(i) { const ed = _crm.seqEdit; if (!ed) return; ed.open = ed.open === i ? -1 : i; _crmSeqLocal(); }
@@ -50597,7 +52514,20 @@ async function _crmSeqEnroll(id) {
   const limit = parseInt((document.getElementById('crm-seq-limit') || {}).value, 10) || 25;
   if (!grade) { showToast('Pick at least one ICP grade', true); return; }
   try {
-    const r = await _crmApi('/sequences/' + encodeURIComponent(id) + '/enroll', { method: 'POST', body: JSON.stringify({ filter: { grade, limit } }) });
+    // SAY WHO BEFORE ADDING ANYONE (mxp-brand-a-day, 12-08): Enroll on SEQ-30,
+    // meant as a test on the owner, put 20 outside prospects into a sequence
+    // whose copy said "this is a test". The server names who the filter
+    // matches and writes nothing; the owner confirms that list, and exactly
+    // those ids are enrolled (the filter is not re-run).
+    const p = await _crmApi('/sequences/' + encodeURIComponent(id) + '/enroll', { method: 'POST', body: JSON.stringify({ filter: { grade, limit }, preview: true }) });
+    const who = (p.would_enroll || []).filter(x => !x.already_enrolled);
+    if (!who.length) { showToast('Nobody to enroll: no one with grade ' + grade + ' is outside this sequence'); return; }
+    const line = x => '- ' + (x.name || x.email || x.contact_id) + (x.company ? ' (' + x.company + ')' : '') + (x.email ? ', ' + x.email : '');
+    const shown = who.slice(0, 25).map(line).join('\n') + (who.length > 25 ? '\n... and ' + (who.length - 25) + ' more' : '');
+    console.info('[amux] crm_enroll_confirm_asked', { sequence: id, would_add: who.length });
+    const ok = await showConfirm('Enroll ' + who.length + ' ' + (who.length === 1 ? 'person' : 'people') + ' in ' + id + '? Each gets this sequence\'s first touch as a draft for your approval.\n\n' + shown, 'Enroll ' + who.length);
+    if (!ok) { showToast('Nobody enrolled'); return; }
+    const r = await _crmApi('/sequences/' + encodeURIComponent(id) + '/enroll', { method: 'POST', body: JSON.stringify({ contact_ids: who.map(x => x.contact_id) }) });
     const n = (r.enrolled || []).length, sk = (r.skipped || []).length;
     showToast(n + ' enrolled' + (sk ? ', ' + sk + ' skipped (already in, opted out or unreachable)' : '') + '; their first touches wait for your approval');
     _crmSeqRerender(); _crmLoad();
@@ -50649,27 +52579,34 @@ async function _crmDrawerRender() {
     const key = 'campaign:' + o.id;
     if (_crm.shown === key && _crmEditing()) return;
     _crm.shown = key;
-    el.innerHTML = c ? _crmCampaignHtml(c, seqs || [], pool) : '<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div></div>';
+    el.innerHTML = c ? _crmCampaignHtml(c, seqs || [], pool) : ('<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">' + _icon('x') + '</button></div></div>');
     _crmFunnelBars();
     return;
   }
   if (o.kind === 'sequence') {
-    let q = null, pool = null;
-    try { [q, pool] = await Promise.all([_crmApi('/sequences/' + encodeURIComponent(o.id)), _crmApi('/mailboxes').catch(() => null)]); } catch (e) { console.warn('[crm] sequence load failed', e); }
+    let q = null, pool = null, prog = null;
+    try {
+      [q, pool, prog] = await Promise.all([_crmApi('/sequences/' + encodeURIComponent(o.id)), _crmApi('/mailboxes').catch(() => null),
+        _crmApi('/sequences/' + encodeURIComponent(o.id) + '/progress').catch(e => { console.warn('[crm] sequence progress load failed', e); return null; })]);
+    } catch (e) { console.warn('[crm] sequence load failed', e); }
     if (!_crm.open || _crm.open.id !== o.id || gen !== _crm.drawerGen) return;
     const key = 'sequence:' + o.id;
     if (_crm.shown === key && _crmEditing()) return;
     _crm.shown = key;
-    _crm.seqView = q ? { q, pool } : null;
-    el.innerHTML = q ? _crmSequenceHtml(q, pool) : '<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div></div>';
+    _crm.seqView = q ? { q, pool, prog } : null;
+    el.innerHTML = q ? _crmSequenceHtml(q, pool, prog) : ('<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">' + _icon('x') + '</button></div></div>');
     _crmFunnelBars();
     return;
   }
   if (o.kind === 'touch') {
+    // Read fresh on every render (a worker may have redrafted it); the
+    // person's touches when the person is known, which is a short list.
     let t = _crmTouchById(o.id);
-    if (!t) { try { t = ((await _crmApi('/touches?limit=1000')) || []).find(x => x.id === o.id); } catch (e) { console.warn('[crm] touch load failed', e); } }
+    const who = (t && t.contact_id) || (_crm.touchHint && _crm.touchHint.id === o.id ? _crm.touchHint.contact_id : '');
+    try { t = ((await _crmApi('/touches?' + (who ? 'contact_id=' + encodeURIComponent(who) : 'limit=1000'))) || []).find(x => x.id === o.id) || t; } catch (e) { console.warn('[crm] touch load failed', e); }
+    if (t) _crm.touch = t;
     if (!_crm.seqs) { try { _crm.seqs = await _crmApi('/sequences'); } catch (_) { _crm.seqs = []; } }
-    const html = t ? await _crmTouchHtml(t) : '<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div></div>';
+    const html = t ? await _crmTouchHtml(t) : ('<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">' + _icon('x') + '</button></div></div>');
     if (!_crm.open || _crm.open.id !== o.id || gen !== _crm.drawerGen) return;
     const key = 'touch:' + o.id;
     if (_crm.shown === key && _crmEditing()) return;
@@ -50699,11 +52636,11 @@ async function _crmDrawerRender() {
   const key = o.kind + ':' + o.id;
   if (_crm.shown === key && _crmEditing()) return;
   _crm.shown = key;
-  if (!x) { el.innerHTML = '<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div></div>'; return; }
+  if (!x) { el.innerHTML = ('<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">' + _icon('x') + '</button></div></div>'); return; }
   const p = (o.kind === 'deal' ? '/deals/' : path) + encodeURIComponent(o.id);
   let h = '<div class="cx-drawer" role="dialog" aria-label="' + esc(x.name || x.title) + '"><div class="cx-dhead">'
     + (o.kind !== 'deal' ? _crmGrade(x.icp_grade) : '') + '<span class="crm-name crm-dname">' + esc(x.name || x.title) + '</span>'
-    + '<button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div><div class="cx-dbody">';
+    + ('<button class="cx-x" aria-label="Close" onclick="_crmClose()">' + _icon('x') + '</button></div><div class="cx-dbody">');
   if (o.kind === 'person') {
     h += '<div class="crm-meta">' + esc([x.id, x.source ? 'added by ' + x.source : ''].filter(Boolean).join(' · ')) + '</div>';
     h += _crmPersonBrief(x, chans, brief);
@@ -50772,7 +52709,7 @@ function _crmNewHtml(kind) {
     : kind === 'deal' ? f('title', 'Deal title') + f('account', 'Company name') + f('amount', 'Amount (USD)', 'number')
     : f('name', 'Full name') + f('email', 'Email', 'email') + f('phone', 'Phone', 'tel') + f('company', 'Company') + f('role', 'Role') + f('linkedin', 'LinkedIn URL');
   return '<div class="cx-drawer" role="dialog" aria-label="New ' + kind + '"><div class="cx-dhead"><span class="crm-name crm-dname">New ' + kind + '</span>'
-    + '<button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div><div class="cx-dbody"><div class="crm-form">' + body
+    + ('<button class="cx-x" aria-label="Close" onclick="_crmClose()">' + _icon('x') + '</button></div><div class="cx-dbody"><div class="crm-form">') + body
     + '<button class="btn primary" data-kind="' + kind + '" onclick="_crmCreate(this.dataset.kind)">Add</button></div></div></div>';
 }
 
@@ -50876,10 +52813,10 @@ function _habitsRender() {
     const done = (h.log || []).includes(today);
     const streak = _habitsStreak(h);
     const streakClass = streak >= 7 ? ' fire' : '';
-    const streakIcon = streak >= 30 ? '🔥🔥' : streak >= 7 ? '🔥' : streak >= 3 ? '⚡' : '';
+    const streakIcon = streak >= 30 ? (_icon('flame') + _icon('flame')) : streak >= 7 ? (_icon('flame')) : streak >= 3 ? (_icon('zap')) : '';
     return '<div class="habit-card" data-idx="' + idx + '">'
       + '<div class="habit-header">'
-      + '<button class="habit-check' + (done ? ' done' : '') + '" onclick="_habitsToggle(' + idx + ',this)" aria-label="Toggle">' + (done ? '✓' : '') + '</button>'
+      + '<button class="habit-check' + (done ? ' done' : '') + '" onclick="_habitsToggle(' + idx + ',this)" aria-label="Toggle">' + (done ? (_icon('check')) : '') + '</button>'
       + '<span class="habit-name">' + esc(h.name) + '</span>'
       + '<span class="habit-streak' + streakClass + '">' + streakIcon + ' ' + streak + 'd</span>'
       + '</div>'
@@ -51489,12 +53426,12 @@ function _mapRenderPins() {
       '<div class="map-pin-dot" style="background:' + color + '"></div>' +
       (thumb ? '<img class="map-pin-thumb" src="' + escHtml(thumb) + '" alt="" loading="lazy" onerror="this.remove()">' : '') +
       '<div class="map-pin-info">' +
-        '<div class="map-pin-name">' + escHtml(pin.name||'Unnamed') + distLabel + (hasNotes ? ' <span style="font-size:var(--fs-2xs);color:var(--dim);font-weight:400;">\uD83D\uDCDD</span>' : '') + '</div>' +
+        '<div class="map-pin-name">' + escHtml(pin.name||'Unnamed') + distLabel + (hasNotes ? (' <span style="font-size:var(--fs-2xs);color:var(--dim);font-weight:400;">' + _icon('notebook-pen') + '</span>') : '') + '</div>' +
         _mapStatusLine(pin) +
         (tagChips ? '<div class="map-pin-tagrow">' + tagChips + '</div>' : '') +
         (preview ? '<div class="map-pin-desc">' + escHtml(preview.substring(0,80)) + (preview.length>80?'\u2026':'') + '</div>' : '') +
       '</div>' +
-      '<button class="map-pin-edit-btn" onclick="event.stopPropagation();_mapOpenPinModal(\x27' + pin.id + '\x27)" title="Edit">&#x270F;</button>' +
+      '<button class="map-pin-edit-btn" onclick="event.stopPropagation();_mapOpenPinModal(\x27' + pin.id + ('\x27)" title="Edit">' + _icon('pencil') + '</button>') +
     '</div>';
   }).join('');
 }
@@ -51627,7 +53564,7 @@ function _mapSetDefaultView() {
   _mapSettings.defaultZoom = _map.getZoom();
   _mapSave();
   const btn = document.querySelector('.map-toolbar .btn:nth-child(3)');
-  if (btn) { const o = btn.textContent; btn.textContent = '\u2713 Saved!'; setTimeout(function(){btn.textContent=o;},1500); }
+  if (btn) { const o = btn.textContent; btn.textContent = 'Saved!'; setTimeout(function(){btn.textContent=o;},1500); }
 }
 
 // "YOU ARE HERE" (Ethan, 2026-10-11: "there should be a clear pin on where
@@ -51863,7 +53800,7 @@ function _mapOpenPinModal(id, latlng) {
   document.getElementById('map-pin-lat').value = pin ? pin.lat : (latlng ? latlng.lat.toFixed(6) : '');
   document.getElementById('map-pin-lng').value = pin ? pin.lng : (latlng ? latlng.lng.toFixed(6) : '');
   const hint = document.getElementById('map-pin-coords-hint');
-  if (latlng) hint.textContent = '\uD83D\uDCCD Dropped at ' + latlng.lat.toFixed(5) + ', ' + latlng.lng.toFixed(5);
+  if (latlng) hint.textContent = 'Dropped at ' + latlng.lat.toFixed(5) + ', ' + latlng.lng.toFixed(5);
   else hint.textContent = '';
   const pinTags = pin ? (pin.tags||[]) : [];
   const tagsRow = document.getElementById('map-pin-tags-row');
@@ -52012,7 +53949,7 @@ async function _mapDeleteTag() {
 }
 
 // ── Map: status, lists, table + bulk edits, duplicates, places (2026-10-20) ──
-function _mapStars(n) { return n ? '★'.repeat(n) + '<span style="opacity:.3">' + '★'.repeat(5 - n) + '</span>' : ''; }
+function _mapStars(n) { return n ? (_icon('star', 'ic-fill')).repeat(n) + '<span style="opacity:.3">' + (_icon('star', 'ic-fill')).repeat(5 - n) + '</span>' : ''; }
 
 // One line under a pin's name: status, your rating, visits, a closed warning.
 function _mapStatusLine(pin) {
@@ -52194,7 +54131,7 @@ function _mapRenderBulkBar() {
     '<select class="input" aria-label="Set status" onchange="if(this.value){_mapBulkApply(\x27status\x27,this.value===\x27none\x27?\x27\x27:this.value)}"><option value="">Status…</option>' +
       Object.keys(_MAP_STATUS).map(function(k) { return '<option value="' + k + '">' + _MAP_STATUS[k] + '</option>'; }).join('') + '<option value="none">No status</option></select>' +
     '<select class="input" aria-label="Set rating" onchange="if(this.value){_mapBulkApply(\x27rating\x27,this.value===\x27none\x27?null:parseInt(this.value,10))}"><option value="">Rating…</option>' +
-      [5,4,3,2,1].map(function(r) { return '<option value="' + r + '">' + '★'.repeat(r) + '</option>'; }).join('') + '<option value="none">No rating</option></select>' +
+      [5,4,3,2,1].map(function(r) { return '<option value="' + r + '">' + r + (r === 1 ? ' star' : ' stars') + '</option>'; }).join('') + '<option value="none">No rating</option></select>' +
     '<select class="input" aria-label="Add group" onchange="if(this.value){_mapBulkApply(\x27add_tags\x27,[this.value])}"><option value="">Add group…</option>' + tagOpts + '</select>' +
     '<select class="input" aria-label="Remove group" onchange="if(this.value){_mapBulkApply(\x27remove_tags\x27,[this.value])}"><option value="">Remove group…</option>' + tagOpts + '</select>' +
     (n === 2 ? '<button type="button" class="btn" onclick="_mapMergeSelected()">Merge</button>' : '') +
@@ -52267,7 +54204,7 @@ function _mapPinFactsHtml(pin) {
   const pl = pin.place;
   if (pl) {
     const st = pl.businessStatus === 'CLOSED_PERMANENTLY' ? 'Permanently closed' : pl.businessStatus === 'CLOSED_TEMPORARILY' ? 'Temporarily closed' : 'Open for business';
-    out.push('Google: ' + st + (pl.rating ? ', ' + pl.rating + '★ (' + (pl.ratingCount || 0) + ')' : '') + (pl.refreshedAt ? ', checked ' + escHtml(String(pl.refreshedAt).slice(0, 10)) : ''));
+    out.push('Google: ' + st + (pl.rating ? ', ' + pl.rating + ' stars (' + (pl.ratingCount || 0) + ')' : '') + (pl.refreshedAt ? ', checked ' + escHtml(String(pl.refreshedAt).slice(0, 10)) : ''));
     if (pl.hours && pl.hours.length) out.push('<details><summary>Hours</summary>' + pl.hours.map(escHtml).join('<br>') + '</details>');
   } else if (pin.placeLink && pin.placeLink.status === 'no_match') {
     out.push('Google: no matching place found nearby');
@@ -52347,17 +54284,17 @@ let _locHighlight = null;
 let _locLoading = 0;
 // Colours follow Ethan's mockup (2026-10-03): drive blue, walk green, bike orange.
 const _LOC_MODE = {
-  driving: {label: 'Driving', short: 'Drive', color: 'color-mix(in srgb, var(--accent) 87%, var(--shade))', icon: '\u{1F697}'},
-  walking: {label: 'Walking', short: 'Walk', color: 'color-mix(in srgb, var(--green) 87%, var(--bg))', icon: '\u{1F6B6}'},
-  cycling: {label: 'Cycling', short: 'Bike', color: 'var(--orange)', icon: '\u{1F6B2}'},
-  running: {label: 'Running', short: 'Run', color: 'color-mix(in srgb, var(--red) 93%, var(--card))', icon: '\u{1F3C3}'},
-  train:   {label: 'Train', short: 'Train', color: 'var(--purple)', icon: '\u{1F686}'},
-  still:   {label: 'Stays', short: 'Stays', color: 'color-mix(in srgb, var(--yellow) 93%, var(--card))', icon: '\u{1F4CD}'},
+  driving: {label: 'Driving', short: 'Drive', color: 'color-mix(in srgb, var(--accent) 87%, var(--shade))', icon: (_icon('car'))},
+  walking: {label: 'Walking', short: 'Walk', color: 'color-mix(in srgb, var(--green) 87%, var(--bg))', icon: (_icon('footprints'))},
+  cycling: {label: 'Cycling', short: 'Bike', color: 'var(--orange)', icon: (_icon('bike'))},
+  running: {label: 'Running', short: 'Run', color: 'color-mix(in srgb, var(--red) 93%, var(--card))', icon: (_icon('footprints'))},
+  train:   {label: 'Train', short: 'Train', color: 'var(--purple)', icon: (_icon('train-front'))},
+  still:   {label: 'Stays', short: 'Stays', color: 'color-mix(in srgb, var(--yellow) 93%, var(--card))', icon: (_icon('map-pin'))},
   unknown: {label: 'Moving', short: 'Moving', color: 'var(--dim)', icon: '•'},
-  stop:    {label: 'Stop', short: 'Stop', color: 'color-mix(in srgb, var(--yellow) 83%, var(--on-solid))', icon: '\u{1F4CD}'},
+  stop:    {label: 'Stop', short: 'Stop', color: 'color-mix(in srgb, var(--yellow) 83%, var(--on-solid))', icon: (_icon('map-pin'))},
   // The server's "gap": two places with no fixes between them (the phone
   // stopped recording). Straight-line distance, drawn dashed, never a trip.
-  gap:     {label: 'Moved, not recorded', short: 'Gap', color: 'var(--dim)', icon: '\u{2754}'},
+  gap:     {label: 'Moved, not recorded', short: 'Gap', color: 'var(--dim)', icon: (_icon('circle-help'))},
 };
 function _mapSidebarTab(tab) {
   _mapTab = tab === 'history' ? 'history' : 'pins';
@@ -52877,14 +54814,14 @@ function _mapGeoFetch(q) {
 
 function _mapGeoTypeIcon(r) {
   var cat = r.category || '', type = r.type || '';
-  if (type === 'restaurant' || type === 'food' || type === 'cafe' || type === 'bar' || type === 'bakery' || type === 'meal_takeaway') return '&#x1F374;';
-  if (type === 'lodging' || type === 'hotel' || type === 'hostel' || type === 'motel') return '&#x1F3E8;';
-  if (type === 'park' || type === 'natural_feature' || cat === 'natural') return '&#x1F333;';
-  if (type === 'tourist_attraction' || type === 'museum' || type === 'art_gallery' || cat === 'tourism') return '&#x1F3DB;';
-  if (type === 'store' || type === 'shopping_mall' || type === 'supermarket' || cat === 'shop') return '&#x1F6CD;';
-  if (type === 'route' || cat === 'highway') return '&#x1F6E3;';
-  if (cat === 'amenity') return '&#x1F3DB;';
-  return '&#x1F4CD;';
+  if (type === 'restaurant' || type === 'food' || type === 'cafe' || type === 'bar' || type === 'bakery' || type === 'meal_takeaway') return (_icon('utensils'));
+  if (type === 'lodging' || type === 'hotel' || type === 'hostel' || type === 'motel') return (_icon('hotel'));
+  if (type === 'park' || type === 'natural_feature' || cat === 'natural') return (_icon('trees'));
+  if (type === 'tourist_attraction' || type === 'museum' || type === 'art_gallery' || cat === 'tourism') return (_icon('landmark'));
+  if (type === 'store' || type === 'shopping_mall' || type === 'supermarket' || cat === 'shop') return (_icon('shopping-bag'));
+  if (type === 'route' || cat === 'highway') return (_icon('route'));
+  if (cat === 'amenity') return (_icon('landmark'));
+  return (_icon('map-pin'));
 }
 
 function _mapGeoStaticUrl(lat, lon, size) {
@@ -52929,7 +54866,7 @@ function _mapPinThumbUrl(pin, maxW) {
 function _mapMetaRow(pin) {
   var parts = [];
   if (typeof pin.rating === 'number') {
-    parts.push('<span style="color:var(--yellow);font-weight:600">★ ' + pin.rating.toFixed(1) + '</span>' +
+    parts.push(('<span style="color:var(--yellow);font-weight:600">' + _icon('star', 'ic-fill') + ' ') + pin.rating.toFixed(1) + '</span>' +
       (pin.ratingCount ? '<span style="color:var(--dim)"> (' + pin.ratingCount + ')</span>' : ''));
   }
   if (typeof pin.priceLevel === 'number') {
@@ -53078,12 +55015,12 @@ let logsSearchQuery = '';
 let _logsTimer = null;
 
 const _LOG_TYPE_CFG = {
-  board:   {icon:'&#x1F4CB;', color:'color-mix(in srgb, var(--green) 66%, var(--shade))',        label:'Board'},
-  session: {icon:'&#x26A1;',  color:'var(--accent)',   label:'Session'},
-  memory:  {icon:'&#x1F9E0;', color:'color-mix(in srgb, var(--purple) 78%, var(--on-solid))',         label:'Memory'},
-  file:    {icon:'&#x1F4CE;', color:'color-mix(in srgb, var(--orange) 92%, var(--on-solid))',         label:'File'},
-  system:  {icon:'&#x2699;',  color:'var(--dim)',       label:'System'},
-  http:    {icon:'&#x1F517;', color:'var(--dim)',       label:'HTTP'},
+  board:   {icon:(_icon('clipboard-list')), color:'color-mix(in srgb, var(--green) 66%, var(--shade))',        label:'Board'},
+  session: {icon:(_icon('zap')),  color:'var(--accent)',   label:'Session'},
+  memory:  {icon:(_icon('brain')), color:'color-mix(in srgb, var(--purple) 78%, var(--on-solid))',         label:'Memory'},
+  file:    {icon:(_icon('paperclip')), color:'color-mix(in srgb, var(--orange) 92%, var(--on-solid))',         label:'File'},
+  system:  {icon:(_icon('settings')),  color:'var(--dim)',       label:'System'},
+  http:    {icon:(_icon('link')), color:'var(--dim)',       label:'HTTP'},
 };
 const _LOG_ACTION_COLOR = {
   created:'color-mix(in srgb, var(--green) 66%, var(--shade))', started:'color-mix(in srgb, var(--green) 66%, var(--shade))', 'status-added':'color-mix(in srgb, var(--green) 66%, var(--shade))',
@@ -53319,12 +55256,12 @@ function renderStats() {
     if (e.type === 'session' && e.action === 'message-sent') msgSent++;
   }
   const cards = [
-    {label:'Events (24h)',    value:h24.length,                icon:'&#x26A1;'},
-    {label:'Total tracked',   value:_logsEvents.length,        icon:'&#x1F4CA;'},
-    {label:'Errors (24h)',    value:errCount,                  icon:'&#x274C;', hi: errCount>0},
-    {label:'Board created',   value:boardCreates,              icon:'&#x1F4CB;'},
+    {label:'Events (24h)',    value:h24.length,                icon:(_icon('zap'))},
+    {label:'Total tracked',   value:_logsEvents.length,        icon:(_icon('chart-column'))},
+    {label:'Errors (24h)',    value:errCount,                  icon:(_icon('x', 'ic-err')), hi: errCount>0},
+    {label:'Board created',   value:boardCreates,              icon:(_icon('clipboard-list'))},
     {label:'Workers started',value:sessionStarts,             icon:'&#x25B6;'},
-    {label:'Messages sent',   value:msgSent,                   icon:'&#x1F4AC;'},
+    {label:'Messages sent',   value:msgSent,                   icon:(_icon('message-square'))},
   ];
   let html = '<div class="stats-grid">';
   for (const c of cards) {
@@ -53780,7 +55717,7 @@ function _schedLastRunHTML(s) {
     ? (+s.last_run > 2e9 ? +s.last_run : +s.last_run * 1000)
     : new Date(String(s.last_run).replace(' ', 'T')).getTime();
   const abs = new Date(ms).toLocaleString();
-  return `<span class="sx-sub sx-dim"><span title="last run: ${esc(abs)}">&#x2713; ${relTime(ms)}</span> &middot; ${total}</span>`;
+  return `<span class="sx-sub sx-dim"><span title="last run: ${esc(abs)}">${_icon('check')} ${relTime(ms)}</span> &middot; ${total}</span>`;
 }
 
 // ── Scheduler page (redesign, 2026-10-11) ─────────────────────────────────────
@@ -53800,8 +55737,8 @@ const _sxSelected = new Set();
 const _SX_ROWS_PER_GROUP = 5;
 const _SX_GROUPS = [
   { key: 'loop', label: 'Active Loops', icon: '&#x21BB;', purpose: 'keep the platform healthy (more often than hourly)' },
-  { key: 'routine', label: 'Daily Routines', icon: '&#x2600;', purpose: 'recurring work to keep things on track (hourly to daily)' },
-  { key: 'weekly', label: 'Weekly &amp; Less', icon: '&#x1F4C5;', purpose: 'longer-term maintenance and audits (weekly, monthly, once)' },
+  { key: 'routine', label: 'Daily Routines', icon: (_icon('sun')), purpose: 'recurring work to keep things on track (hourly to daily)' },
+  { key: 'weekly', label: 'Weekly &amp; Less', icon: (_icon('calendar')), purpose: 'longer-term maintenance and audits (weekly, monthly, once)' },
   { key: 'inactive', label: 'Inactive', icon: '&#x23F8;', purpose: 'paused or finished; nothing here fires' },
 ];
 
@@ -53966,7 +55903,15 @@ function _sxCronText(f) {
   return 'cron: minute ' + mi + ', hour ' + hr + ', day of month ' + dom + ', month ' + mon + ', weekday ' + dow;
 }
 // Short label for the Frequency column ("Every 10m", "Daily 7:00 PM", "Mon 6:00 AM").
+// The event a schedule fires on (`trigger_on`, schedule_trigger.rs), or ''.
+function _sxTrigger(s) { return String((s && s.trigger_on) || '').trim(); }
 function _sxFreq(s) {
+  const on = _sxTrigger(s);
+  if (on && !s.schedule_expr && s.sched_type !== 'once') return 'on ' + on;
+  if (on) return _sxFreqClock(s) + ' + on ' + on;
+  return _sxFreqClock(s);
+}
+function _sxFreqClock(s) {
   if (s.sched_type === 'once' && !s.schedule_expr) {
     const d = s.run_at ? new Date(String(s.run_at).replace(' ', 'T')) : null;
     return 'Once' + (d && !isNaN(d) ? ' ' + d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + _sxFmtClock(d.getHours(), d.getMinutes()) : '');
@@ -53987,7 +55932,10 @@ function _sxFreq(s) {
   return s.schedule_expr;
 }
 // A sentence for the details panel and the create preview.
-function _sxDescribe(expr, stype, runAt) {
+function _sxDescribe(expr, stype, runAt, triggerOn) {
+  if (stype === 'event' && !expr) {
+    return 'Runs each time ' + (triggerOn || 'its event') + ' happens, with the event handed to the run. It never runs on the clock.';
+  }
   if (stype === 'once' && !expr) {
     const d = runAt ? new Date(String(runAt).replace(' ', 'T')) : null;
     return d && !isNaN(d) ? 'Runs once, on ' + d.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ', then disables itself.' : 'Runs once, then disables itself.';
@@ -54008,7 +55956,7 @@ function _sxDescribe(expr, stype, runAt) {
 // Planned runs per day for the create preview. The list uses the server's
 // planned_fires_day; this is only for an expression that is not saved yet.
 function _sxPlannedPerDay(expr, stype) {
-  if (stype === 'once' && !expr) return null;
+  if ((stype === 'once' || stype === 'event') && !expr) return null;
   const p = _sxParseExpr(expr);
   if (!p) return null;
   switch (p.kind) {
@@ -54037,7 +55985,7 @@ function _sxHue(name) { let h = 0; for (const c of String(name)) h = (h * 31 + c
 function _sxTypeIcon(s) {
   return s.kind === 'shell'
     ? `<span class="sx-type-ico sx-ico-shell" role="img" aria-label="Run a command" title="Run a command: runs on this machine, no model turn, no cost per run">$</span>`
-    : `<span class="sx-type-ico sx-ico-tmux" role="img" aria-label="Trigger a worker" title="Trigger a worker: each run is a full model turn for the worker">&#x2709;</span>`;
+    : `<span class="sx-type-ico sx-ico-tmux" role="img" aria-label="Trigger a worker" title="Trigger a worker: each run is a full model turn for the worker">${_icon('mail')}</span>`;
 }
 function _sxWorkerChip(s, sessMap) {
   if (!s.session) {
@@ -54057,6 +56005,7 @@ function _sxWorkerChip(s, sessMap) {
 function _sxNextCell(s, st) {
   if (!s.enabled) return '<span class="sx-dim" title="Paused: no next run">paused</span>';
   const ms = _sxNextMs(s);
+  if (!ms && _sxTrigger(s)) return '<span class="sx-dim" title="Runs when its event happens, not on a clock">on event</span>';
   if (!ms) return '<span class="sx-dim" title="No next run recorded">none</span>';
   const abs = new Date(ms).toLocaleString();
   if (ms < Date.now()) {
@@ -54322,7 +56271,7 @@ function renderScheduler(opts) {
 
   if (!scope.length) {
     listEl.innerHTML = `<div class="sx-empty">
-      <div class="sx-empty-ico">&#x23F0;</div>
+      <div class="sx-empty-ico">${_icon('alarm-clock')}</div>
       <div class="sx-empty-title">No schedules yet</div>
       <div>Run a shell command or send a worker a message on a timer.</div>
       <button class="btn primary" onclick="${main ? '_sxNew()' : '_sxNew(peekSession)'}">+ New schedule</button>
@@ -54445,12 +56394,12 @@ function _evRender(opts) {
   if (!rows.length && type !== 'event') {
     // None yet: one line, not a section that takes half a phone screen.
     el.innerHTML = '<section class="sx-ev-empty" data-group="events">'
-      + '<span class="sx-ev-empty-text"><span aria-hidden="true">&#x26A1;</span> When something happens'
+      + ('<span class="sx-ev-empty-text"><span aria-hidden="true">' + _icon('zap') + '</span> When something happens')
       + (q ? ': nothing matches' : ' &middot; none yet') + '</span>' + newBtn + '</section>';
     return;
   }
   el.innerHTML = '<section class="sx-group" data-group="events">'
-    + '<header class="sx-group-head"><span class="sx-group-ico" aria-hidden="true">&#x26A1;</span>'
+    + ('<header class="sx-group-head"><span class="sx-group-ico" aria-hidden="true">' + _icon('zap') + '</span>')
     + '<div class="sx-group-text"><h3>When something happens <span class="sx-count">' + rows.length + '</span></h3>'
     + '<p>Runs when an event matches, not on a clock.</p></div>' + newBtn + '</header>'
     + (rows.length ? rows.map(_evRowHTML).join('')
@@ -54498,8 +56447,8 @@ async function _sxNew(worker) {
   const pick = await new Promise(resolve => {
     window._sxNewPick = (v) => { resolve(v); _modalClose(false); };
     showFormModal('New', '<div class="sx-ev-choice">'
-      + '<button class="btn sx-ev-choice-btn" onclick="_sxNewPick(\'time\')"><b>&#x23F1; At a time</b><span>every day at 9, every 15 minutes, once on Friday</span></button>'
-      + '<button class="btn sx-ev-choice-btn" onclick="_sxNewPick(\'event\')"><b>&#x26A1; When something happens</b><span>a browser hits a CAPTCHA, a card moves to done</span></button>'
+      + ('<button class="btn sx-ev-choice-btn" onclick="_sxNewPick(\'time\')"><b>' + _icon('timer') + ' At a time</b><span>every day at 9, every 15 minutes, once on Friday</span></button>')
+      + ('<button class="btn sx-ev-choice-btn" onclick="_sxNewPick(\'event\')"><b>' + _icon('zap') + ' When something happens</b><span>a browser hits a CAPTCHA, a card moves to done</span></button>')
       + '</div>', 'Cancel').then(() => resolve(null));
   });
   if (pick === 'time') return worker ? _peekNewSchedule() : openSchedModal();
@@ -54801,7 +56750,7 @@ function _sxRenderDetail() {
       ['Type', s.kind === 'shell'
         ? '<span class="sx-type-line">' + _sxTypeIcon(s) + ' Run a command <span class="sx-dim">(shell, on this machine, no model cost)</span></span>'
         : '<span class="sx-type-line">' + _sxTypeIcon(s) + ' Trigger a worker <span class="sx-dim">(tmux, a full model turn per run)</span></span>'],
-      ['Frequency', `${esc(_sxFreq(s))}<div class="sx-dim sx-sub">${esc(_sxDescribe(s.schedule_expr, s.sched_type, s.run_at))}</div>`
+      ['Frequency', `${esc(_sxFreq(s))}<div class="sx-dim sx-sub">${esc(_sxDescribe(s.schedule_expr, s.sched_type, s.run_at, _sxTrigger(s)))}</div>`
         + (s.schedule_expr ? `<code class="sx-expr">${esc(s.schedule_expr)}</code>` : '')],
       ['Next run', s.enabled ? _sxFmtWhen(s.next_run_ms || s.next_run) : '<span class="sx-dim">paused</span>'],
       ['Runs per day', rs
@@ -55052,7 +57001,7 @@ function renderSystemJobs() {
     ).join('');
     const ctl = toggle + envs;
     const tick = j.last_tick_at
-      ? `<span title="last tick">✓ ${_sysAge(j.last_tick_age_s)} ago</span>`
+      ? `<span title="last tick">${_icon('check')} ${_sysAge(j.last_tick_age_s)} ago</span>`
       : (j.spawned ? `<span title="no tick recorded yet">no tick yet</span>` : '');
     const budget = (j.stale_after_s != null && ['stalled','hung','slow'].includes(j.status))
       ? `<span class="sysjob-budget">budget ${_sysAge(j.stale_after_s)}</span>` : '';
@@ -55476,7 +57425,7 @@ function _mdDiagramOpen(fig) {
   ov.setAttribute('role', 'dialog');
   ov.setAttribute('aria-label', 'Diagram');
   ov.innerHTML = '<div class="md-dv-bar"><span class="md-dv-hint">Pinch or double-tap to zoom, drag to pan</span>'
-    + '<button class="btn md-dv-close" aria-label="Close diagram">&#x2715;</button></div><div class="md-dv-wrap"><div class="md-dv-img"></div></div>';
+    + ('<button class="btn md-dv-close" aria-label="Close diagram">' + _icon('x') + '</button></div><div class="md-dv-wrap"><div class="md-dv-img"></div></div>');
   // The clone keeps Mermaid's id: its <style> and arrow markers are scoped to it.
   const svg = src.cloneNode(true);
   const holder = ov.querySelector('.md-dv-img');
@@ -56060,6 +58009,42 @@ function _egGroupSuggestions(q) {
   return out;
 }
 
+let _egInitial = new Set(), _egExpires = {};
+
+// "in 3d", "in 5h", "in 12m" for a unix-seconds deadline.
+function _egLeft(ts) {
+  // Whole minutes first, so a deadline a second short of an hour reads "1h".
+  const m = Math.max(1, Math.round((ts - Date.now() / 1000) / 60));
+  if (m >= 1440) return 'in ' + Math.round(m / 1440) + 'd';
+  if (m >= 60) return 'in ' + Math.round(m / 60) + 'h';
+  return 'in ' + m + 'm';
+}
+
+// The deadline picked for groups added in this edit, or null.
+function _egPickedDeadline() {
+  const el = document.getElementById('eg-expiry');
+  const secs = el ? parseInt(el.value, 10) : NaN;
+  return secs > 0 ? Math.floor(Date.now() / 1000) + secs : null;
+}
+
+// What the save sends as tag_expires: a deadline for each group added in this
+// edit when one is picked. Existing deadlines stay as stored on the server.
+function _egExpiresToSend(groups) {
+  const at = _egPickedDeadline();
+  if (!at) return null;
+  const out = {};
+  groups.filter(g => !_egInitial.has(g)).forEach(g => { out[g] = at; });
+  return Object.keys(out).length ? out : null;
+}
+
+// Optional per-prefix note shown inside each chip (the groups dialog uses it
+// for a membership's time left). Returns '' for no note.
+const _tagChipNote = {};
+_tagChipNote.eg = (g) => {
+  if (!_egInitial.has(g)) { const at = _egPickedDeadline(); return at ? 'expires ' + _egLeft(at) : ''; }
+  return _egExpires[g] ? 'expires ' + _egLeft(_egExpires[g]) : '';
+};
+
 function _beTagRenderChips(prefix) {
   const tags = _tagState[prefix];
   const wrap = document.getElementById(prefix + '-tag-wrap');
@@ -56077,6 +58062,13 @@ function _beTagRenderChips(prefix) {
     const x = document.createElement('span');
     x.className = 'be-tag-chip-remove';
     x.textContent = '\u00d7';
+    const note = _tagChipNote[prefix] ? _tagChipNote[prefix](t) : '';
+    if (note) {
+      const n = document.createElement('span');
+      n.className = 'be-tag-chip-note';
+      n.textContent = note;
+      chip.appendChild(n);
+    }
     x.addEventListener('click', ev => { ev.stopPropagation(); _beTagRemove(prefix, t); });
     chip.appendChild(x);
     wrap.insertBefore(chip, inp);
@@ -56609,7 +58601,7 @@ function _bqHideArchived(items, q) {
   // it; the fetch re-renders when it lands. Hooking the trigger anywhere else
   // would be a second mechanism, which is exactly how the owner-filter and the
   // query ended up disagreeing.
-  _ensureArchived();
+  _ensureArchived({q});
   return items;
 }
 
@@ -56669,7 +58661,7 @@ function _bfRenderChips() {
   row.innerHTML = ast.terms.map((t, i) =>
     '<span class="bf-chip' + (t.neg ? ' bf-chip-neg' : '') + '">'
     + esc((t.neg ? '-' : '') + t.key + ': ' + t.vals.join(', '))
-    + '<span class="bf-chip-x" onclick="_bfRemoveTerm(' + i + ')" title="Remove filter">\u2715</span></span>'
+    + '<span class="bf-chip-x" onclick="_bfRemoveTerm(' + i + (')" title="Remove filter">' + _icon('x') + '</span></span>')
   ).join('');
 }
 function _bfRemoveTerm(idx) {
@@ -57015,7 +59007,7 @@ function _boardRenderViews() {
     h += '<button class="board-view-chip saved' + (on ? ' active' : '') + '"'
       +  ' title="' + esc(v.q) + '" onclick="_boardApplyView(\'' + v.id + '\')">' + esc(v.name)
       +  (n ? '<span class="bvc-n">' + n + '</span>' : '')
-      +  '<span class="bvc-x" onclick="_boardDeleteView(\'' + v.id + '\',event)" title="Delete view">&#x2715;</span></button>';
+      +  '<span class="bvc-x" onclick="_boardDeleteView(\'' + v.id + ('\',event)" title="Delete view">' + _icon('x') + '</span></button>');
   });
   // Focus button (AMUX-2170): rapid-fire triage of whatever is:needsyou
   // returns — one card at a time, resolve, auto-advance. Shown with a live
@@ -57023,7 +59015,7 @@ function _boardRenderViews() {
   const _nyN = _boardViewCount('is:needsyou');
   if (_nyN) h += '<button class="board-view-chip focus" onclick="_focusStart(\'is:needsyou\')" '
     + 'title="Rapid-fire triage everything blocked on you" '
-    + 'style="border-color:var(--accent);color:var(--accent);font-weight:600;">\u26A1 Focus<span class="bvc-n">' + _nyN + '</span></button>';
+    + ('style="border-color:var(--accent);color:var(--accent);font-weight:600;">' + _icon('zap') + ' Focus<span class="bvc-n">') + _nyN + '</span></button>';
   h += '<button class="board-view-chip add" onclick="_boardSaveCurrentView()" title="Save the current query as a view">+ Save view</button>';
   h += '<button class="board-view-chip add" onclick="_boardQueryHelp()" title="Query syntax">?</button>';
   el.innerHTML = h;
@@ -57088,7 +59080,7 @@ function _focusPrev() { if (_focusIdx > 0) { _focusIdx--; _focusRender(); } }
 function _focusDone() {
   const ov = document.getElementById('focus-overlay');
   if (ov) ov.querySelector('.focus-body').innerHTML =
-    '<div style="text-align:center;padding:var(--space-16) var(--space-5);"><div style="font-size:var(--fs-7xl);">\u2705</div>'
+    ('<div style="text-align:center;padding:var(--space-16) var(--space-5);"><div style="font-size:var(--fs-7xl);">' + _icon('circle-check', 'ic-ok') + '</div>')
     + '<div style="font-size:var(--fs-3xl);font-weight:600;margin-top:var(--space-3);">Inbox zero.</div>'
     + '<div style="color:var(--dim);margin-top:var(--space-1-5);">Nothing else is blocked on you.</div>'
     + '<button class="btn primary" style="margin-top:var(--space-5);" onclick="_focusClose()">Done</button></div>';
@@ -57176,7 +59168,7 @@ function _focusRender() {
   const sess = item.session ? '<span class="focus-sess" onclick="_focusClose();openPeek(\'' + escJs(item.session) + '\',{query:\'' + escJs(item.id) + '\'})" title="Open the worker">' + esc(item.session) + ' \u2197</span>' : '';
   ov.querySelector('.focus-head').innerHTML =
     '<span class="focus-progress">' + (_focusIdx + 1) + ' / ' + _focusList.length + ' blocked on you</span>'
-    + '<button class="focus-x" onclick="_focusClose()" title="Close (Esc)">\u2715</button>';
+    + ('<button class="focus-x" onclick="_focusClose()" title="Close (Esc)">' + _icon('x') + '</button>');
   ov.querySelector('.focus-body').innerHTML =
     '<div class="focus-idrow"><span class="focus-id" onclick="_focusClose();openBoardDetail(\'' + escJs(item.id) + '\')">' + esc(item.id) + '</span>'
     + '<span class="status-badge" style="background:' + sty.bg + ';color:' + sty.color + ';border:1px solid ' + sty.border + ';">' + esc(item.status || 'todo') + '</span>' + sess + '</div>'
@@ -57185,11 +59177,11 @@ function _focusRender() {
     + '<div class="focus-ask">' + _linkifyUrls(_linkifyCardIds(esc(_focusAsk(item)))) + '</div>';
   ov.querySelector('.focus-actions').innerHTML =
     '<button class="btn" onclick="_focusPrev()" title="Previous (k)">\u2190</button>'
-    + '<button class="btn primary" onclick="_focusAnswer()" title="Answer (e)">\u270E Answer</button>'
-    + '<button class="btn" style="color:var(--green);border-color:var(--green);" onclick="_focusDecide(\'approved\')" title="Approve (a)">\u2713 Approve</button>'
-    + '<button class="btn" style="color:var(--red);border-color:var(--red);" onclick="_focusDecide(\'rejected\')" title="Reject (r)">\u2717 Reject</button>'
+    + ('<button class="btn primary" onclick="_focusAnswer()" title="Answer (e)">' + _icon('pencil') + ' Answer</button>')
+    + ('<button class="btn" style="color:var(--green);border-color:var(--green);" onclick="_focusDecide(\'approved\')" title="Approve (a)">' + _icon('check') + ' Approve</button>')
+    + ('<button class="btn" style="color:var(--red);border-color:var(--red);" onclick="_focusDecide(\'rejected\')" title="Reject (r)">' + _icon('x') + ' Reject</button>')
     + '<button class="btn" onclick="_focusUnblock()" title="Just clear the block (u)">Unblock</button>'
-    + '<button class="btn" onclick="_focusNudge()" title="Nudge the owning worker (n)">\uD83D\uDC49 Nudge</button>'
+    + ('<button class="btn" onclick="_focusNudge()" title="Nudge the owning worker (n)">' + _icon('arrow-right') + ' Nudge</button>')
     + '<button class="btn" onclick="_focusNext()" title="Skip (j)">Skip \u2192</button>';
 }
 
@@ -57287,7 +59279,7 @@ function _colMenu(e, st, lane) {
       h += '<div class="card-menu-item" style="cursor:not-allowed;opacity:0.45;" '
         + 'title="' + esc(t.label) + ' has a ' + t.gate.length + '-item gate. A gate is a '
         + 'per-card claim, so it cannot be answered once for a whole column. Move these '
-        + 'individually.">&#128274; Migrate all to ' + esc(t.label) + '</div>';
+        + ('individually.">' + _icon('lock') + ' Migrate all to ') + esc(t.label) + '</div>';
     } else {
       h += '<div class="card-menu-item" onclick="event.stopPropagation();_colMigrateAll(\''
         + escJs(st) + '\',\'' + escJs(t.id) + '\',\'' + escJs(lane) + '\')">&#8594; Migrate all to '
@@ -57427,7 +59419,7 @@ function _boardCtxMenu(e, id) {
   h += '<div class="card-menu-sep"></div>';
   const triaged = _boardInTriage(item);
   h += '<div class="card-menu-item" id="board-ctx-triage" onclick="event.stopPropagation();_boardCtxClose();_boardSetTriage(\''
-    + escJs(id) + '\',' + (!triaged) + ')"><span class="mi">' + (triaged ? '&#x2713;' : '&#x23F8;') + '</span> '
+    + escJs(id) + '\',' + (!triaged) + ')"><span class="mi">' + (triaged ? (_icon('check')) : '&#x23F8;') + '</span> '
     + (triaged ? 'Accept from triage' : 'Put in triage') + '</div>';
   h += '<div class="card-menu-item" onclick="event.stopPropagation();_boardCtxCopy(\''
     + escJs(id) + '\')"><span class="mi">&#x2398;</span> Copy ID</div>';
@@ -57623,6 +59615,15 @@ function _boardWorkerGroupCollapsed(name, items) {
 // title · owner chip · due · status badge, 44px tap target. ONE renderer for
 // the global List view and the peek Board tab, so the two surfaces cannot
 // drift (Ethan 07:17: same UX on both).
+// A status's words. A configured column's label first; then the statuses the
+// server itself sets (needsyou, blocked, armed, quarantined), which have no
+// column on a default board and used to show as a raw id.
+const _BOARD_BUILTIN_STATUS_LABELS = { needsyou: 'Needs you', blocked: 'Blocked', armed: 'Armed', quarantined: 'Quarantined' };
+function _boardStatusLabel(id) {
+  const k = String(id || 'todo');
+  const col = (typeof boardStatuses !== 'undefined' && Array.isArray(boardStatuses)) ? boardStatuses.find(s => s.id === k) : null;
+  return (col && col.label) || _BOARD_BUILTIN_STATUS_LABELS[k] || k;
+}
 function _issueRowHTML(item, opts) {
   opts = opts || {};
   const activity = _boardActivityForCard(item);
@@ -57631,7 +59632,7 @@ function _issueRowHTML(item, opts) {
   const owner = (opts.showOwner && item.session)
     ? '<span class="peek-issue-owner" style="font-size:var(--fs-2xs);color:var(--accent);background:color-mix(in srgb, var(--accent) 12%, transparent);border-radius:var(--radius-lg);padding:1px var(--space-1-5);margin-right:var(--space-1);">' + esc(item.session) + '</span>'
     : '';
-  const badge = '<span class="status-badge" style="background:' + sty.bg + ';color:' + sty.color + ';border:1px solid ' + sty.border + ';font-size:var(--fs-xs);padding:1px var(--space-1-5);border-radius:var(--radius-xl);">' + esc(item.status || 'todo') + '</span>';
+  const badge = '<span class="status-badge" style="background:' + sty.bg + ';color:' + sty.color + ';border:1px solid ' + sty.border + ';font-size:var(--fs-xs);padding:1px var(--space-1-5);border-radius:var(--radius-xl);">' + esc(_boardStatusLabel(item.status || 'todo')) + '</span>';
   const dot = '<span class="board-status-dot" style="background:' + sty.dot + ';flex:0 0 auto;"></span>';
   const _rq = (typeof _peekIssuesQuery !== 'undefined' && _peekIssuesQuery)
     ? _peekIssuesQuery
@@ -57663,16 +59664,19 @@ function _renderBoardCard(item) {
   const _observedNow = !!(_activity && !_activity.linked);
   // item.session, not the pre-rename item.worker — the dead field rendered
   // 'undefined is working on this right now' in the LIVE tooltip.
-  let h = '<div class="board-card' + (pinned ? ' board-card-pinned' : '') + (_liveNow ? ' board-card-live' : _observedNow ? ' board-card-observed' : '') + '" data-id="' + item.id + '"' + (_liveNow ? ' title="' + esc(item.session) + ' is working on this right now"' : '') + ' onclick="openBoardDetail(\'' + item.id + '\')" oncontextmenu="return _boardCtxMenu(event,\'' + escJs(item.id) + '\')">';
+  // The card's status is a class, so the active ones stand out wherever the
+  // card is drawn (owner, 2026-12-13: "make the active issues emphasized").
+  const _stCls = String(item.status || '').replace(/[^a-z0-9_-]/gi, '');
+  let h = '<div class="board-card' + (_stCls ? ' board-card--' + _stCls : '') + (pinned ? ' board-card-pinned' : '') + (_liveNow ? ' board-card-live' : _observedNow ? ' board-card-observed' : '') + '" data-id="' + item.id + '"' + (_liveNow ? ' title="' + esc(item.session) + ' is working on this right now"' : '') + ' onclick="openBoardDetail(\'' + item.id + '\')" oncontextmenu="return _boardCtxMenu(event,\'' + escJs(item.id) + '\')">';
   h += '<div class="board-drag-handle" onclick="event.stopPropagation()" title="Drag to move"><svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor"><circle cx="3.5" cy="2.5" r="1.25"/><circle cx="8.5" cy="2.5" r="1.25"/><circle cx="3.5" cy="6" r="1.25"/><circle cx="8.5" cy="6" r="1.25"/><circle cx="3.5" cy="9.5" r="1.25"/><circle cx="8.5" cy="9.5" r="1.25"/></svg></div>';
-  h += '<button class="board-pin-btn' + (pinned ? ' active' : '') + '" onclick="event.stopPropagation();_togglePin(\'' + item.id + '\')" title="' + (pinned ? 'Unpin' : 'Pin to top') + '">&#x1F4CC;</button>';
+  h += '<button class="board-pin-btn' + (pinned ? ' active' : '') + '" onclick="event.stopPropagation();_togglePin(\'' + item.id + '\')" title="' + (pinned ? 'Unpin' : 'Pin to top') + ('">' + _icon('pin') + '</button>');
   const _bq = typeof boardSearchQuery !== 'undefined' ? boardSearchQuery : '';
   h += '<div class="board-card-key">' + _hlSearch(esc(item.id), _bq)
     + (_liveNow ? '<span class="board-card-live-label"><span class="board-live-dot"></span>Working now</span>' + (() => { const _ws = (sessions || []).find(_x => _x.name === item.session); const _to = _ws && _ws.task_override; return _to ? '<span class="board-card-llm-task" title="LLM-reported task">' + esc(_to) + '</span>' : ''; })() : '')
     + (_observedNow ? '<span class="board-card-live-label">Last linked · out of date</span>' : '')
     + '</div>';
-  if (item.doing_rot) h += '<div class="board-card-rot" title="Rotting: ' + item.doing_rot_days + 'd in doing with no board update and no commit/PR evidence. Evidence it forward or demote it.">&#x26A0; ' + Math.round(item.doing_rot_days) + 'd no evidence</div>';
-  if (item.no_executor) h += '<div class="board-card-noexec" title="In doing, but nobody is executing it: ' + esc(item.no_executor) + '. Shepherding is not ownership.">&#x1F6A8; no executor</div>';
+  if (item.doing_rot) h += '<div class="board-card-rot" title="Rotting: ' + item.doing_rot_days + ('d in doing with no board update and no commit/PR evidence. Evidence it forward or demote it.">' + _icon('triangle-alert', 'ic-warn') + ' ') + Math.round(item.doing_rot_days) + 'd no evidence</div>';
+  if (item.no_executor) h += '<div class="board-card-noexec" title="In doing, but nobody is executing it: ' + esc(item.no_executor) + ('. Shepherding is not ownership.">' + _icon('siren') + ' no executor</div>');
   // ISOLATED OWNER (AMUX-3728). The server computes owner_isolated and a
   // written-out owner_reach for every card whose owning session is a raw agent,
   // precisely so consumers do not each re-derive what isolation implies — and
@@ -57685,7 +59689,7 @@ function _renderBoardCard(item) {
   // sentence is used verbatim rather than paraphrased; that is what the field is
   // for and re-wording it here would be the second spelling the comment warns
   // against.
-  if (item.owner_isolated) h += '<div class="board-card-isolated" title="' + esc(item.owner_reach || 'The owning session is an isolated raw agent.') + '">&#x1F512; isolated owner</div>';
+  if (item.owner_isolated) h += '<div class="board-card-isolated" title="' + esc(item.owner_reach || 'The owning session is an isolated raw agent.') + ('">' + _icon('lock') + ' isolated owner</div>');
   // ARCHIVED WITH A LIVE STATUS (AF-460/AF-461). `archived` is a boolean flag,
   // not a status, so a card can be archived AND still show `backlog`/`doing`/
   // `needsyou` with no visible difference from an ordinary actionable card —
@@ -57702,7 +59706,7 @@ function _renderBoardCard(item) {
   // would put the marker on every archived row instead of the ~15% that are
   // actually stuck, which reads as decoration (ethos rule 5).
   if (item.archived && !_isClosedStatus(item.status)) {
-    h += '<div class="board-card-archived-live" title="Archived, but still shows status \'' + esc(item.status || '') + '\'. Every closing verb refuses with archived_task_immutable until you unarchive it first (amux board unarchive ' + esc(item.id) + ', then done/discard as usual).">&#x1F4E6; archived, cannot close</div>';
+    h += '<div class="board-card-archived-live" title="Archived, but still shows status \'' + esc(item.status || '') + '\'. Every closing verb refuses with archived_task_immutable until you unarchive it first (amux board unarchive ' + esc(item.id) + (', then done/discard as usual).">' + _icon('package') + ' archived, cannot close</div>');
   }
   h += _leaseChip(item);
   h += _blockedByChip(item);
@@ -57716,9 +59720,9 @@ function _renderBoardCard(item) {
   if (firstLine) h += '<div class="board-card-desc">' + _hlSearch(esc(firstLine), typeof boardSearchQuery !== 'undefined' ? boardSearchQuery : '') + (((item.desc !== undefined ? item.desc.length : (item.desc_len || 0)) > 80) ? '\u2026' : '') + '</div>';
   h += '<div class="board-card-footer">';
   if (boardViewMode !== 'worker' && item.session) h += '<span class="board-card-session" data-session="' + esc(item.session) + '">' + (_liveNow ? '<span class="board-live-dot"></span>' : '') + _hlSearch(esc(item.session), _bq) + '</span>';
-  if (item.shepherd) h += '<span class="board-card-shepherd" data-session="' + esc(item.shepherd) + '" title="Shepherd: watching this for the owner. NOT accountable for executing it.">&#x1F441; watched by ' + _hlSearch(esc(item.shepherd), _bq) + '</span>';
+  if (item.shepherd) h += '<span class="board-card-shepherd" data-session="' + esc(item.shepherd) + ('" title="Shepherd: watching this for the owner. NOT accountable for executing it.">' + _icon('eye') + ' watched by ') + _hlSearch(esc(item.shepherd), _bq) + '</span>';
   groups.forEach(function(t) { h += '<span class="board-card-tag" data-tag="' + esc(t) + '">' + _hlSearch(esc(t), _bq) + '</span>'; });
-  if (item.due) { const today = new Date().toISOString().slice(0,10); const overdue = item.due < today && item.status !== 'done'; h += '<span class="board-card-time" style="' + (overdue ? 'color:var(--red)' : 'color:var(--accent)') + '">&#x1F4C5; ' + item.due + '</span>'; }
+  if (item.due) { const today = new Date().toISOString().slice(0,10); const overdue = item.due < today && item.status !== 'done'; h += '<span class="board-card-time" style="' + (overdue ? 'color:var(--red)' : 'color:var(--accent)') + ('">' + _icon('calendar') + ' ') + item.due + '</span>'; }
   h += '<span class="board-card-time">' + timeAgo(item.updated || item.created) + '</span>';
   if (item.creator) h += '<span class="board-card-time">' + _hlSearch(esc(item.creator), _bq) + '</span>';
   h += '</div>';
@@ -57769,7 +59773,7 @@ function _leaseChip(item) {
   const attempt = Number(lease.attempt || 0);
   const label = esc(lease.holder)
     + (attempt > 1 ? ' &middot; attempt ' + attempt : '')
-    + (beat ? ' &middot; \u2665 <span class="lease-beat" data-at="' + beat + '">' + timeAgo(beat) + '</span>' : ' &middot; no heartbeat recorded');
+    + (beat ? (' &middot; ' + _icon('heart', 'ic-fill') + ' <span class="lease-beat" data-at="') + beat + '">' + timeAgo(beat) + '</span>' : ' &middot; no heartbeat recorded');
   const why = expired
     ? 'Lease EXPIRED ' + timeAgo(expires) + '. ' + lease.holder + ' still holds the card on the board, but the hold is no longer alive, so another worker may claim it.'
     : 'Held by ' + lease.holder + ' (attempt ' + (attempt || 1) + ', generation ' + (lease.generation || 1) + ')'
@@ -57779,7 +59783,7 @@ function _leaseChip(item) {
       // leases are ALWAYS in the future, so that arm is the common case here.
       + (expires ? ', lease expires in ' + fmtDuration(Math.round(expires - now)) : '');
   return '<div class="board-card-lease' + (expired ? ' board-card-lease-stale' : '') + '" title="' + esc(why) + '">'
-    + (expired ? '&#x23F1; expired &middot; ' : '&#x1F517; ') + label + '</div>';
+    + (expired ? ('' + _icon('timer') + ' expired &middot; ') : (_icon('link') + ' ')) + label + '</div>';
 }
 
 // Which of this card's dependencies are not finished yet.
@@ -57804,7 +59808,7 @@ function _blockedByChip(item) {
     + (unknown.length ? unknown.length + ' dependency(ies) not in the loaded board, so their status is unknown here: ' + unknown.join(', ') + '. ' : '')
     + 'This card cannot finish until they resolve.';
   const label = blocking.length ? shown : unknown.length + ' unknown';
-  return '<div class="board-card-blocked" title="' + esc(why) + '">&#x26D4; blocked by ' + esc(label) + '</div>';
+  return '<div class="board-card-blocked" title="' + esc(why) + ('">' + _icon('ban', 'ic-err') + ' blocked by ') + esc(label) + '</div>';
 }
 
 async function _togglePin(id) {
@@ -57876,7 +59880,16 @@ function _boardBucketByStatus(items) {
   // Synthesised stObjs carry `stray:true` so the header can say what they are
   // rather than passing for a real column.
   return { cols: cols,
-           renderCols: boardStatuses.concat(strayCols.map(id => ({ id: id, label: id, stray: true }))) };
+           renderCols: (() => {
+             // A status the server sets (Needs you, Blocked) is active work, so
+             // its column sits right after In Progress rather than past Discarded.
+             // `server` columns have no gate or delete control: nothing configured them.
+             const extra = strayCols.map(id => ({ id: id, label: _boardStatusLabel(id), stray: !_BOARD_BUILTIN_STATUS_LABELS[id], server: !!_BOARD_BUILTIN_STATUS_LABELS[id] }));
+             const active = extra.filter(c => !c.stray), rest = extra.filter(c => c.stray);
+             const at = boardStatuses.findIndex(c => c.id === 'doing');
+             return at < 0 ? boardStatuses.concat(active, rest)
+               : boardStatuses.slice(0, at + 1).concat(active, boardStatuses.slice(at + 1), rest);
+           })() };
 }
 
 // Fractional position for a card dropped into a column, computed from its DOM
@@ -58021,19 +60034,19 @@ function _renderBoardColumnsInto(host, items, scope) {
     // write a gate for a status that is not in the list, and deleteBoardStatus
     // would try to remove a column that was never configured. Offering either
     // would be a control that cannot do what it says.
-    if (isGlobal && !stObj.stray) {
+    if (isGlobal && !stObj.stray && !stObj.server) {
       const _hasGate = Array.isArray(stObj.gate) && stObj.gate.length;
-      html += '<button class="col-gate-btn' + (_hasGate ? ' has-gate' : '') + '" onclick="event.stopPropagation();editStatusGate(\'' + st + '\')" title="Edit gate checklist for this column">&#9745;&#xFE0E; Gate</button>';
+      html += '<button class="col-gate-btn' + (_hasGate ? ' has-gate' : '') + '" onclick="event.stopPropagation();editStatusGate(\'' + st + ('\')" title="Edit gate checklist for this column">' + _icon('square-check') + '&#xFE0E; Gate</button>');
       if (!builtIn.has(st)) {
         // TRASH, NOT ✕ (AMUX-2491): the delete affordance must not look like
         // the app's 43 consequence-free dismiss ✕s — the glyph carries the
         // semantics, the confirm dialog is only the last line.
-        html += '<button class="col-del-btn" onclick="event.stopPropagation();deleteBoardStatus(\'' + st + '\')" title="Delete the ' + esc(stObj.label) + ' column">&#128465;</button>';
+        html += '<button class="col-del-btn" onclick="event.stopPropagation();deleteBoardStatus(\'' + st + '\')" title="Delete the ' + esc(stObj.label) + (' column">' + _icon('trash-2') + '</button>');
       }
     }
     if (!isGlobal && scope.session && !stObj.stray) {
       const _sgHas = sessionGates[scope.session] && Array.isArray(sessionGates[scope.session][st]) && sessionGates[scope.session][st].length;
-      html += '<button class="col-gate-btn' + (_sgHas ? ' has-gate' : '') + '" onclick="event.stopPropagation();editSessionGate(\'' + escJs(scope.session) + '\',\'' + st + '\')" title="Edit this worker&#39;s gate for ' + esc(stObj.label) + '">&#9745;&#xFE0E; Gate</button>';
+      html += '<button class="col-gate-btn' + (_sgHas ? ' has-gate' : '') + '" onclick="event.stopPropagation();editSessionGate(\'' + escJs(scope.session) + '\',\'' + st + '\')" title="Edit this worker&#39;s gate for ' + esc(stObj.label) + ('">' + _icon('square-check') + '&#xFE0E; Gate</button>');
     }
     // MIGRATE-ALL, on BOTH boards (Ethan: "the board elipse needs to be on the
     // worker board page"). It sits beside Gate because it is the same class of
@@ -58073,8 +60086,14 @@ function _renderBoardColumnsInto(host, items, scope) {
         const _g = Array.isArray(stObj.gate) ? stObj.gate : [];
         const _explicit = (stObj.mode || 'implicit') === 'explicit';
         if (_g.length || _explicit) {
-          html += '<div class="col-gate-crit">';
-          html += '<div class="col-gate-crit-h">To move a card <b>into ' + esc(stObj.label) + '</b>:</div>';
+          // FOLDED ON A PHONE (Ethan, 2026-12-12: "fix the ux of board view").
+          // Open, the box took 130px at the top of every column and pushed the
+          // first card ~590px down a 812px screen. A phone shows the one-line
+          // summary and opens it on a tap; a wider screen keeps it open.
+          const _critOpen = !(window.matchMedia && window.matchMedia('(max-width: 600px)').matches);
+          html += '<details class="col-gate-crit"' + (_critOpen ? ' open' : '') + '>';
+          html += '<summary class="col-gate-crit-h">To move a card <b>into ' + esc(stObj.label) + '</b>'
+               + (_critOpen ? ':' : ' (' + (_g.length || 'no') + ' rule' + (_g.length === 1 ? '' : 's') + ')') + '</summary>';
           if (_g.length) {
             html += '<ul class="col-gate-crit-l">'
                   + _g.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul>';
@@ -58084,7 +60103,7 @@ function _renderBoardColumnsInto(host, items, scope) {
           html += '<div class="col-gate-crit-f">column default'
                + (_explicit ? ' &middot; <span class="col-gate-optin">opt-in only</span>' : '')
                + ' &middot; a card&rsquo;s type may require different criteria</div>';
-          html += '</div>';
+          html += '</details>';
         }
       }
     }
@@ -58161,7 +60180,7 @@ function _renderBoardBySession(visible, container) {
     html += '<div class="board-session-group board-human-group">';
     html += '<div class="board-session-header" onclick="toggleSessionGroup(\'__human__\',' + (!!collapsed) + ')">';
     html += '<span class="board-session-chevron' + (collapsed ? '' : ' open') + '">\u25B6</span>';
-    html += '<span class="board-session-name">&#x1F464; Yours</span>';
+    html += ('<span class="board-session-name">' + _icon('user') + ' Yours</span>');
     html += '<div class="board-session-counts">' + _sessionCountsHtml(humanItems) + '</div></div>';
     if (!collapsed) {
       html += '<div class="board-session-items">';
@@ -58231,6 +60250,29 @@ function _renderBoardBySession(visible, container) {
 }
 
 let _boardRenderPending = false;
+// When the board was last touched or scrolled, and the render waiting for it to settle.
+let _boardTouchAt = 0, _boardTouchDown = false, _boardSettleTimer = 0;
+const _BOARD_SETTLE_MS = 700;
+function _boardTouchDefer() {
+  const busy = _boardTouchDown || (Date.now() - _boardTouchAt < _BOARD_SETTLE_MS);
+  if (!busy) return false;
+  clearTimeout(_boardSettleTimer);
+  _boardSettleTimer = setTimeout(() => { if (!_boardTouchDefer()) renderBoard(); }, _BOARD_SETTLE_MS);
+  return true;
+}
+// A scroll counts only when a finger was on the board in the last 2 s (that
+// covers iOS momentum); a scroll the page does itself (switching views,
+// restoring a position) does not hold renders back.
+let _boardFingerAt = 0;
+(function _boardWatchTouch() {
+  const onBoard = t => !!(t && t.closest && t.closest('#board-view'));
+  const finger = e => { if (onBoard(e.target)) { _boardFingerAt = _boardTouchAt = Date.now(); return true; } return false; };
+  document.addEventListener('touchstart', e => { if (finger(e)) _boardTouchDown = true; }, { passive: true, capture: true });
+  document.addEventListener('touchmove', finger, { passive: true, capture: true });
+  document.addEventListener('touchend', e => { _boardTouchDown = false; finger(e); }, { passive: true, capture: true });
+  document.addEventListener('touchcancel', () => { _boardTouchDown = false; }, { passive: true, capture: true });
+  document.addEventListener('scroll', () => { if (Date.now() - _boardFingerAt < 2000) _boardTouchAt = Date.now(); }, { passive: true, capture: true });
+})();
 // The board matcher already searches EVERY field, desc and log included — but
 // it scans boardItems, which the SSE cache fills with done_limit=100. So a text
 // search silently searched a PAGE while presenting itself as searching the
@@ -58238,16 +60280,25 @@ let _boardRenderPending = false;
 // (AMUX-2291/2292's complaint, AMUX-2425). When a text term is present, fetch
 // the FULL board once (cached 60s) and let the same matcher scan all of it —
 // FTS by widening the corpus, not by forking the query language.
-let _boardFullTs = 0, _boardFullLoading = false;
+let _boardFullTs = 0, _boardFullLoading = false, _boardFullWords = '';
 function _boardEnsureFull() {
   const q = (boardSearchQuery || '').trim();
   const hasText = q && _bqParse(q).text.length > 0;
-  if (!hasText || _boardFullLoading || Date.now() - _boardFullTs < 60000) return;
+  // Each set of words is its own server search, so the minute's cache is per
+  // words: a new search loads at once, the same one at most once a minute.
+  const wordsNow = hasText ? _bqParse(q).text.filter(t => !t.neg).map(t => t.t).join(' ').toLowerCase() : '';
+  if (!hasText || !wordsNow || _boardFullLoading || (wordsNow === _boardFullWords && Date.now() - _boardFullTs < 60000)) return;
   _boardFullLoading = true;
   // The full set replaces the list, so it must not land over an edit, move
   // or create made while it loaded (it wiped them until the next refresh).
   const epoch = _boardSnapshotEpoch;
-  fetch(API + '/api/board?done_limit=0&full=1', { headers: _authHeaders() })
+  // THE SERVER MATCHES, NOT THE PHONE (2026-12-12). This pulled the whole
+  // board with every desc and log to search it here, hundreds of MB on a
+  // phone. `match=` runs the same every-word test over id, title and desc on
+  // the server; the hits are bounded and MERGED into what the board holds,
+  // never replacing it, so a search cannot drop cards the board showed.
+  const words = _bqParse(q).text.filter(t => !t.neg).map(t => t.t).join(' ');
+  fetch(API + '/api/board?match=' + encodeURIComponent(words) + '&done_limit=0&full=1&limit=500', { headers: _authHeaders() })
     .then(r => r.json())
     .then(d => {
       if (!Array.isArray(d)) return;
@@ -58256,7 +60307,10 @@ function _boardEnsureFull() {
         try { window._clientDebug?.('board-race', {verdict: 'board_full_load_superseded', measured: true, n_considered: d.length}); } catch (_) {}
         return;
       }
-      boardItems = d; _boardFullTs = Date.now(); renderBoard(); _nudgeWorkersOnBoardChange();
+      const byId = new Map((boardItems || []).map(i => [i.id, i]));
+      d.forEach(i => byId.set(i.id, i));
+      boardItems = [...byId.values()]; _boardFullTs = Date.now(); _boardFullWords = wordsNow; renderBoard(); _nudgeWorkersOnBoardChange();
+      try { window._clientDebug?.('board-search-load', {rows: d.length, held: boardItems.length, measured: true, n_considered: d.length}); } catch (e) { console.warn('[board] search-load beacon not sent', e); }
     })
     .catch(() => {})
     .finally(() => { _boardFullLoading = false; });
@@ -58436,6 +60490,9 @@ function renderBoard() {
   _boardEnsureFull();
   // Skip re-render while a drag is in progress — queue it for when drag ends
   if (document.body.classList.contains('board-dragging')) { _boardRenderPending = true; return; }
+  // Nor under a finger: replacing the cards mid-scroll stopped momentum and
+  // moved the list (owner, 2026-12-13). Render once the board is still.
+  if (_boardTouchDefer()) return;
   if (_deferForSortableDrag(renderBoard, 'board')) return;
   renderBoardFilters();
   const container = document.getElementById('board-columns');
@@ -58485,7 +60542,7 @@ function renderBoard() {
     // shared row renderer with the peek Board tab.
     container.classList.remove('board-columns');
     container.classList.add('board-list-mode');
-    const order = ['doing', 'review', 'todo', 'backlog', 'done', 'verified', 'discarded'];
+    const order = ['doing', 'needsyou', 'review', 'todo', 'backlog', 'done', 'verified', 'discarded'];
     const groups = {};
     visible.forEach(i => { const st = _statusCanon(i.status || 'todo'); (groups[st] = groups[st] || []).push(i); });
     let html = '';
@@ -58494,7 +60551,7 @@ function renderBoard() {
       if (!g || !g.length) return;
       const sty = statusStyle(st);
       html += '<div class="board-list-group-head" style="display:flex;align-items:center;gap:var(--space-2);padding:var(--space-2-5) var(--space-1-5) var(--space-1);font-size:var(--fs-sm);font-weight:600;color:' + sty.color + ';text-transform:uppercase;letter-spacing:0.05em;">'
-        + '<span class="board-status-dot" style="background:' + sty.dot + '"></span>' + esc(st)
+        + '<span class="board-status-dot" style="background:' + sty.dot + '"></span>' + esc(_boardStatusLabel(st))
         + '<span style="color:var(--dim);font-weight:400;">' + g.length + '</span></div>';
       html += g.map(i => _issueRowHTML(i, { showOwner: true })).join('');
     });
@@ -58541,6 +60598,8 @@ function renderBoard() {
 
   container.classList.add('board-columns');
   container.classList.remove('board-columns-list');
+  const _keepLeft = container.scrollLeft;
+  requestAnimationFrame(() => { if (_keepLeft && Math.abs(container.scrollLeft - _keepLeft) > 2) container.scrollLeft = _keepLeft; });
 
   // FLIP step 1: snapshot current card positions
   const oldRects = {};
@@ -58580,6 +60639,10 @@ function renderBoard() {
   if (typeof Sortable !== 'undefined') {
     if (_boardColSortable) { try { _boardColSortable.destroy(); } catch(e) {} }
     _boardColSortable = Sortable.create(container, {
+      // A phone's column header is a big block: a scroll that started on it
+      // picked up the whole column (owner, 2026-12-13: "when i scroll it's
+      // buggy"). Reordering columns stays a pointer-and-mouse action.
+      disabled: !!(window.matchMedia && matchMedia('(pointer: coarse)').matches),
       animation: 150,
       handle: '.board-col-header',
       draggable: '.board-col',
@@ -58726,7 +60789,7 @@ function _populateSessionSelect(selectId, current) {
 let _sxPreset = 'everyN';
 let _sxOrig = null;          // the stored schedule fields when editing
 let _sxSchedDirty = false;   // did the user touch the schedule controls?
-const _SX_PRESETS = ['minute', 'everyN', 'hour', 'daily', 'weekdays', 'weekly', 'monthly', 'once', 'custom'];
+const _SX_PRESETS = ['minute', 'everyN', 'hour', 'daily', 'weekdays', 'weekly', 'monthly', 'once', 'event', 'custom'];
 
 function _sxCreateSection(sec) {
   ['basic', 'advanced', 'template'].forEach(k => {
@@ -58764,6 +60827,7 @@ function _sxSetPreset(p, quiet) {
     if (ra && !ra.value) ra.value = _sxLocalInput(new Date(Date.now() + 3600000));
     try { _dpSyncLabel(ra); } catch (e) {}
   }
+  if (p === 'event') _sxLoadTriggerTypes();
   if (p === 'custom') {
     const ex = document.getElementById('sched-expr');
     if (ex && !ex.value) {
@@ -58771,6 +60835,37 @@ function _sxSetPreset(p, quiet) {
       ex.value = cur || '0 9 * * 1-5';
     }
   }
+  _sxRenderPreview();
+}
+// "On an event": the type picker, fed by the event catalog the subscription
+// engine already publishes. LinkedIn first (the request that built this), then
+// the rest by how busy they are. A stored type the catalog does not list stays
+// selectable, so an edit never silently moves the trigger.
+let _sxTriggerTypes = null;
+function _sxSetTriggerValue(v) {
+  const sel = document.getElementById('sched-trigger-on');
+  if (!sel) return;
+  sel.dataset.want = v || '';
+  if (v && ![...sel.options].some(o => o.value === v)) sel.add(new Option(v, v));
+  sel.value = v || sel.value;
+}
+async function _sxLoadTriggerTypes() {
+  const sel = document.getElementById('sched-trigger-on');
+  if (!sel) return;
+  if (!_sxTriggerTypes) {
+    try {
+      const r = await fetch(API + '/api/subscriptions/catalog');
+      const j = r.ok ? await r.json() : {};
+      _sxTriggerTypes = (j.types || []).map(t => ({ type: t.type, meaning: t.meaning || '', count: t.count || 0 }));
+    } catch (e) { _sxTriggerTypes = []; }
+  }
+  const li = _sxTriggerTypes.filter(t => /^linkedin\./.test(t.type));
+  const rest = _sxTriggerTypes.filter(t => !/^linkedin\./.test(t.type)).sort((a, b) => b.count - a.count);
+  const opt = t => `<option value="${esc(t.type)}" title="${esc(t.meaning)}">${esc(t.type)}</option>`;
+  const want = sel.dataset.want || sel.value || 'linkedin.message_received';
+  sel.innerHTML = '<optgroup label="LinkedIn"><option value="linkedin.*">linkedin.* (all LinkedIn activity)</option>'
+    + li.map(opt).join('') + '</optgroup><optgroup label="Other events">' + rest.map(opt).join('') + '</optgroup>';
+  _sxSetTriggerValue(want);
   _sxRenderPreview();
 }
 function _sxAdvExpr(v) {
@@ -58792,7 +60887,9 @@ function _sxVal(id) { const el = document.getElementById(id); return el ? String
 function _sxBuildSchedule() {
   if (_sxOrig && !_sxSchedDirty) {
     const once = _sxOrig.sched_type === 'once' && !_sxOrig.expr;
-    return { stype: once ? 'once' : 'recurring', schedExpr: once ? '' : _sxOrig.expr, run_at: once ? (_sxOrig.run_at || '') : '' };
+    const event = !!_sxOrig.trigger_on && !_sxOrig.expr && !once;
+    return { stype: event ? 'event' : once ? 'once' : 'recurring', schedExpr: once || event ? '' : _sxOrig.expr,
+      run_at: once ? (_sxOrig.run_at || '') : '', trigger_on: _sxOrig.trigger_on || '' };
   }
   const time = _sxVal('sched-time');
   const needTime = ['daily', 'weekdays', 'weekly', 'monthly'].includes(_sxPreset);
@@ -58819,6 +60916,11 @@ function _sxBuildSchedule() {
       if (!ra) return { error: 'Pick a date and time' };
       return { stype: 'once', schedExpr: '', run_at: ra };
     }
+    case 'event': {
+      const on = _sxVal('sched-trigger-on');
+      if (!on) return { error: 'Pick the event that runs it' };
+      return { stype: 'event', schedExpr: '', run_at: '', trigger_on: on, criteria: _sxVal('sched-trigger-criteria') };
+    }
     case 'custom': {
       const e = _sxVal('sched-expr');
       if (!e) return { error: 'Enter a schedule expression' };
@@ -58833,12 +60935,14 @@ function _sxRenderPreview() {
   const b = _sxBuildSchedule();
   const shell = !!document.getElementById('sched-kind-shell')?.checked;
   if (b.error) { el.innerHTML = '<span class="ui-error">' + esc(b.error) + '</span>'; return; }
-  const known = b.stype === 'once' || !!_sxParseExpr(b.schedExpr);
-  const desc = _sxDescribe(b.schedExpr, b.stype, b.run_at);
+  const known = b.stype === 'once' || b.stype === 'event' || !!_sxParseExpr(b.schedExpr);
+  const desc = _sxDescribe(b.schedExpr, b.stype, b.run_at, b.trigger_on)
+    + (b.stype === 'event' && b.criteria ? ' Only when: ' + b.criteria + '.' : '');
   const rate = _sxPlannedPerDay(b.schedExpr, b.stype);
   let cost;
   if (shell) cost = 'Runs on this machine: no model turn and no cost per run.';
   else if (b.stype === 'once') cost = 'One message to the worker: one full model turn.';
+  else if (b.stype === 'event') cost = 'Each matching event sends this message, with the event, to the worker as a full model turn (about $6 a run, measured in AF-216). Repeats of the same item inside the cooldown are dropped.';
   else if (rate != null) cost = 'About ' + _sxFmtRate(rate) + ' run(s) a day. Each one sends this message to the worker as a full model turn (about $6 a run, the figure measured in AF-216), so roughly $' + (rate * 6).toFixed(2) + ' a day.';
   else cost = 'Each run sends this message to the worker as a full model turn (about $6 a run, measured in AF-216).';
   el.innerHTML = `<div class="${known ? '' : 'ui-error'}">${esc(desc)}</div>`
@@ -58905,6 +61009,9 @@ function updateSchedKindUI() {
 function _sxPresetFromSchedule(s) {
   const out = { preset: 'custom', expr: s.schedule_expr || '' };
   if (s.sched_type === 'once' && !s.schedule_expr) { out.preset = 'once'; out.run_at = s.run_at || ''; return out; }
+  if (_sxTrigger(s) && !s.schedule_expr) {
+    out.preset = 'event'; out.trigger_on = _sxTrigger(s); out.criteria = (s.trigger && s.trigger.criteria) || ''; return out;
+  }
   const p = _sxParseExpr(s.schedule_expr);
   if (!p) return out;
   if (p.kind === 'interval') {
@@ -58948,6 +61055,8 @@ function _sxApplyToForm(src, opts) {
   if (pre.dom) setVal('sched-monthday', pre.dom);
   setVal('sched-run-at', pre.run_at && String(pre.run_at).includes('T') ? String(pre.run_at).slice(0, 16) : '');
   setVal('sched-expr', pre.preset === 'custom' ? pre.expr : '');
+  _sxSetTriggerValue(pre.trigger_on || '');
+  setVal('sched-trigger-criteria', pre.criteria || '');
   updateSchedKindUI();
   _sxSetPreset(pre.preset, !!opts.quiet);
   try { _dpSyncLabel(document.getElementById('sched-run-at')); } catch (e) {}
@@ -58963,7 +61072,7 @@ function openSchedModal(editId, opts) {
   const overlay = document.getElementById('sched-overlay');
   // AMUX-3509: the command editor gets the same @-worker dropdown as the
   // main composer (idempotent — _atAttach wires once per element).
-  _atAttach(document.getElementById('sched-command'));
+  _atAttach(document.getElementById('sched-command'), { filesWorker: () => (document.getElementById('sched-session') || {}).value || '' });
   // Defaults: a worker prompt every 30 minutes, the old Loop default.
   const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
   setVal('sched-every-n', 30); setVal('sched-every-unit', 'm'); setVal('sched-time', '09:00');
@@ -58972,7 +61081,8 @@ function openSchedModal(editId, opts) {
   document.querySelectorAll('#sched-overlay [aria-invalid]').forEach(el => el.removeAttribute('aria-invalid'));
   const s = editId ? (schedules || []).find(x => x.id === editId) : null;
   if (s) {
-    _sxOrig = { expr: s.schedule_expr || '', sched_type: s.sched_type || 'recurring', run_at: s.run_at || '' };
+    _sxOrig = { expr: s.schedule_expr || '', sched_type: s.sched_type || 'recurring', run_at: s.run_at || '',
+      trigger_on: _sxTrigger(s), criteria: (s.trigger && s.trigger.criteria) || '' };
     _sxApplyToForm(s, { quiet: true });
     document.getElementById('sched-modal-title').textContent = 'Edit ' + s.id;
     document.getElementById('sched-modal-sub').textContent = 'Changes are recorded in the schedule\'s change history.';
@@ -59072,7 +61182,7 @@ function _sxRenderTemplates() {
   const el = document.getElementById('sched-templates');
   if (el) {
     el.innerHTML = _SX_TEMPLATES.map((t, i) => `<button type="button" class="sx-template" onclick="_sxUseTemplate(${i})">
-      ${t.kind === 'shell' ? '<span class="sx-type-ico sx-ico-shell" aria-hidden="true">$</span>' : '<span class="sx-type-ico sx-ico-tmux" aria-hidden="true">&#x2709;</span>'}
+      ${t.kind === 'shell' ? '<span class="sx-type-ico sx-ico-shell" aria-hidden="true">$</span>' : ('<span class="sx-type-ico sx-ico-tmux" aria-hidden="true">' + _icon('mail') + '</span>')}
       <span><b>${esc(t.name)}</b><span>${esc(t.blurb)}</span></span></button>`).join('');
   }
   const sel = document.getElementById('sched-template-copy');
@@ -59155,16 +61265,23 @@ async function saveSchedModal() {
   const b = _sxBuildSchedule();
   if (b.error) { _sxCreateSection('basic'); showToast(b.error); return; }
 
-  // watch / done_pattern / done_action / watch_timeout / trigger_on /
-  // trigger_cooldown / trigger_sessions / fan_out are refused by the server
-  // (400, AMUX-2680): stored, never read. They are not in the payload for the
-  // same reason they are not on the form.
+  // watch / done_pattern / done_action / watch_timeout / fan_out are refused
+  // by the server (400, AMUX-2680): stored, never read. They are not in the
+  // payload for the same reason they are not on the form. trigger_on is
+  // honoured (schedule_trigger.rs): "On an event" sends it, every other
+  // preset clears it.
   const worktree = document.getElementById('sched-worktree').checked ? 1 : 0;
   const payload = { title, kind, command, sched_type: b.stype, recurrence: null, run_at: b.run_at,
                     schedule_expr: b.schedExpr || null,
+                    trigger_on: b.trigger_on || '',
                     worktree, worker,
                     pass_fail: passFail ? 1 : 0, pass_check: passFail ? passCheck : null,
                     by: 'dashboard' };
+  // The criteria are compiled by the helper model, so they are sent only when
+  // they changed: an unrelated edit does not recompile them.
+  if (b.stype === 'event' && b.criteria !== undefined && b.criteria !== ((_sxOrig && _sxOrig.criteria) || '')) {
+    payload.trigger_criteria = b.criteria;
+  }
   const editId = _schedEditId;
   const gen = _sxModalGen;
   const url = editId ? API + '/api/schedules/' + editId : API + '/api/schedules';
@@ -59173,6 +61290,11 @@ async function saveSchedModal() {
   // with the parser's reason and forms that work. It used to surface only as
   // a "400: unparseable schedule_expr" toast (scheduler e2e, 2026-10-11).
   const onRefused = (status, j) => {
+    if (j && j.code === 'schedule_trigger_invalid') {
+      _sxCreateSection('basic');
+      _sxInvalid(j.field === 'trigger_criteria' ? 'sched-trigger-criteria' : 'sched-trigger-on', j.error);
+      return;
+    }
     if (j && (j.code === 'pass_check_required' || j.code === 'pass_check_invalid')) {
       _sxCreateSection('basic');
       _sxInvalid('sched-pass-check', j.error);
@@ -59925,6 +62047,8 @@ function _bdShowAnswer(item, force) {
   const it = _bdAnswerItem(item.id);
   document.getElementById('bd-answer-ask').textContent = _niClip(it.question || item.title || '', 400);
   document.getElementById('bd-answer-to').textContent = it.worker ? 'Goes to ' + it.worker + ' and is noted on ' + item.id : 'Noted on ' + item.id;
+  const left = document.getElementById('bd-answer-left');
+  if (left) { const n = _bdWaitingQueue().length; left.textContent = n > 1 ? n + ' waiting on you' : ''; }
   const ta = document.getElementById('bd-answer-text');
   if (force && ta) { ta.value = ''; setTimeout(() => ta.focus({ preventScroll: false }), 50); }
 }
@@ -59952,14 +62076,64 @@ async function _bdAnswer(action) {
   _niLog(action, it, errs.length ? (done.length ? 'partial' : 'refused') : 'ok', done.concat(errs).join('; '));
   if (errs.length) { showToast((done.length ? done.join(', ') + '. ' : '') + 'Refused: ' + errs.join(' | ')); return; }
   const label = { approve: 'Approved', decline: 'Declined', reply: 'Answered', dismiss: 'Dismissed' }[action];
-  showToast(label + ': ' + done.join(', '));
+  const said = label + ': ' + done.join(', ');
+  showToast(said);
   _niHandled.set(it.key, Date.now() + 5 * 60_000);
   updateNeedsInputPill();
   _bdAnswerCtx = null;
   if (ta) ta.value = '';
   if (action === 'dismiss') _bdAnswerDismissed = card;   // stays closed while this card is open
   document.getElementById('bd-answer').hidden = true;
-  try { _bdHydrate(card); } catch (_) {}
+  _bdQueueDone.add(card);
+  // ONE BY ONE (owner, 2026-12-13: "when i approve it should go to the next
+  // one so i can go thru 1 by 1"): open the next card waiting on you.
+  _bdGoNext(card, said);
+}
+
+// The cards waiting on you, in the order the board shows them (left to
+// right, top to bottom; the filtered list when the board is not on screen),
+// minus the ones answered in this sitting. Waiting means status needsyou,
+// the same rule that shows the card's answer box (_bdShowAnswer).
+const _bdQueueDone = new Set();
+// The board's order: the cards on screen when the current card is among them,
+// else the filtered list, else every card.
+function _bdBoardOrder(current) {
+  const onScreen = [...document.querySelectorAll('#board-columns .board-card[data-id]')].map(e => e.dataset.id);
+  const visible = (_boardLastVisible || []).map(i => i.id);
+  const order = onScreen.includes(current) ? onScreen : visible.includes(current) ? visible : (boardItems || []).map(i => i.id);
+  return [...new Set(order)];
+}
+function _bdWaiting(id) {
+  const it = (boardItems || []).find(i => i.id === id);
+  return !!it && it.status === 'needsyou' && !_bdQueueDone.has(id);
+}
+function _bdWaitingQueue(current) { return _bdBoardOrder(current || boardDetailId).filter(_bdWaiting); }
+// The next card waiting on you AFTER `from` in board order (wrapping), so the
+// queue moves forward past an answered card as well as a skipped one.
+function _bdNextAfter(from) {
+  const order = _bdBoardOrder(from);
+  const i = order.indexOf(from);
+  const ring = i < 0 ? order : order.slice(i + 1).concat(order.slice(0, i));
+  return ring.find(id => id !== from && _bdWaiting(id)) || null;
+}
+async function _bdGoNext(from, said) {
+  const next = _bdNextAfter(from);
+  const left = _bdWaitingQueue(from).filter(id => id !== from).length;
+  try { amuxTrack('board_answer_next', { measured: true, n_considered: left, had_next: !!next }); } catch (_) {}
+  if (!next) {
+    showToast((said ? said + '. ' : '') + 'Nothing else is waiting on you');
+    closeBoardDetail();
+    return;
+  }
+  if (said) showToast(said + '. Next: ' + next + ' (' + left + ' left)');
+  await openBoardDetail(next);
+}
+// Skip: the next card waiting on you, answering nothing. On the only one left
+// it stays, since this card is still waiting.
+function _bdSkip() {
+  if (!boardDetailId || _bdAnswerBusy) return;
+  if (!_bdNextAfter(boardDetailId)) { showToast('This is the only card waiting on you'); return; }
+  _bdGoNext(boardDetailId, '');
 }
 
 // ── Improved detail: status banner, typed History, permalink (AMUX-2178) ───
@@ -60006,8 +62180,8 @@ function _bdWorkerActivity(item) {
     return true;
   });
 }
-const _BD_KIND_ICON = { status:'\uD83D\uDCCD', transition:'\u2192', commit:'\u2318', claim:'\u270B',
-  request:'\uD83D\uDCAC', decision:'\u2713', warn:'\u26A0', note:'\u00B7' };
+const _BD_KIND_ICON = { status:(_icon('map-pin')), transition:'\u2192', commit:'\u2318', claim:(_icon('hand')),
+  request:(_icon('message-square')), decision:(_icon('check')), warn:(_icon('triangle-alert', 'ic-warn')), note:'\u00B7' };
 const _BD_KIND_COL = { status:'var(--accent)', transition:'var(--text)', commit:'var(--green)',
   claim:'var(--yellow)', request:'var(--accent)', decision:'var(--green)', warn:'var(--red)', note:'var(--dim)' };
 function _bdRenderHistory(item) {
@@ -60038,22 +62212,22 @@ function _bdRenderStatusBanner(item) {
     // evidence, but that evidence is not a replacement for this summary.
     const summary = String(item.last_result || 'No final outcome recorded.');
     el.style.display = '';
-    el.innerHTML = '<div class="bd-sb-label">\uD83D\uDCCD Final outcome</div>'
+    el.innerHTML = ('<div class="bd-sb-label">' + _icon('map-pin') + ' Final outcome</div>')
       + '<div class="bd-sb-text">' + _linkifyUrls(_linkifyCardIds(esc(summary))) + '</div>'
-      + (sess ? '<button class="btn" style="margin-top:var(--space-2);font-size:var(--fs-sm);min-height:36px;" onclick="_askCardStatus(\'' + escJs(item.id) + '\',\'' + escJs(sess) + '\')">\uD83D\uDD04 Refresh from ' + esc(sess) + '</button>' : '');
+      + (sess ? '<button class="btn" style="margin-top:var(--space-2);font-size:var(--fs-sm);min-height:36px;" onclick="_askCardStatus(\'' + escJs(item.id) + '\',\'' + escJs(sess) + ('\')">' + _icon('refresh-cw') + ' Refresh from ') + esc(sess) + '</button>' : '');
     return;
   }
   if (evs.length) {
     const last = evs[evs.length - 1];
     el.style.display = '';
-    el.innerHTML = '<div class="bd-sb-label">\uD83D\uDCCD Latest status'
+    el.innerHTML = ('<div class="bd-sb-label">' + _icon('map-pin') + ' Latest status')
       + (last.ts ? ' \u00B7 ' + esc(last.ts) : '') + '</div>'
       + '<div class="bd-sb-text">' + _linkifyUrls(_linkifyCardIds(esc(last.body.replace(/^STATUS\s*\([^)]*\):\s*/i, '')))) + '</div>'
-      + (sess ? '<button class="btn" style="margin-top:var(--space-2);font-size:var(--fs-sm);min-height:36px;" onclick="_askCardStatus(\'' + escJs(item.id) + '\',\'' + escJs(sess) + '\')">\uD83D\uDD04 Refresh from ' + esc(sess) + '</button>' : '');
+      + (sess ? '<button class="btn" style="margin-top:var(--space-2);font-size:var(--fs-sm);min-height:36px;" onclick="_askCardStatus(\'' + escJs(item.id) + '\',\'' + escJs(sess) + ('\')">' + _icon('refresh-cw') + ' Refresh from ') + esc(sess) + '</button>' : '');
   } else if (sess && !/^(done|verified|discarded)$/i.test(String(item.status || ''))) {
     el.style.display = '';
     el.innerHTML = '<div class="bd-sb-empty">No status posted yet.'
-      + ' <button class="btn" style="font-size:var(--fs-sm);min-height:36px;margin-left:var(--space-1-5);" onclick="_askCardStatus(\'' + escJs(item.id) + '\',\'' + escJs(sess) + '\')">\uD83D\uDCAC Ask ' + esc(sess) + '</button></div>';
+      + ' <button class="btn" style="font-size:var(--fs-sm);min-height:36px;margin-left:var(--space-1-5);" onclick="_askCardStatus(\'' + escJs(item.id) + '\',\'' + escJs(sess) + ('\')">' + _icon('message-square') + ' Ask ') + esc(sess) + '</button></div>';
   } else { el.style.display = 'none'; }
 }
 function _bdCopyLink() {
@@ -60118,6 +62292,10 @@ function boardDetailTab(tab) {
 function _renderDetailStatusBtns() {
   const sty = statusStyle(boardDetailStatus);
   document.getElementById('bd-status-row').innerHTML = '<label class="bd-status-control">Status <select id="bd-status-select" aria-label="Task status" style="background:' + sty.bg + ';color:' + sty.color + '" onchange="boardDetailSetStatus(this.value)">'
+    // The card's own status is always an option: a needsyou card used to show
+    // the first column (Backlog), and Move then sent it there.
+    + (boardStatuses.some(s => s.id === boardDetailStatus) || !boardDetailStatus ? ''
+      : '<option value="' + esc(boardDetailStatus) + '" selected>' + esc(_boardStatusLabel(boardDetailStatus)) + '</option>')
     + boardStatuses.map(s => '<option value="' + esc(s.id) + '"' + (boardDetailStatus === s.id ? ' selected' : '') + '>' + esc(s.label) + '</option>').join('')
     + '</select></label><button type="button" class="btn" onclick="boardDetailSave()">Move</button>'
     + (() => {
@@ -60793,7 +62971,7 @@ function addBoardStatus() {
     ' onkeydown="if(event.key===\'Enter\'){event.preventDefault();saveNewBoardStatus();}if(event.key===\'Escape\')cancelNewBoardStatus();" />' +
     '<div style="display:flex;gap:var(--space-1);margin-top:var(--space-1-5);">' +
     '<button class="btn" style="flex:1;font-size:var(--fs-base);" onclick="saveNewBoardStatus()">Add</button>' +
-    '<button class="btn" style="font-size:var(--fs-base);" onclick="cancelNewBoardStatus()">&#x2715;</button>' +
+    ('<button class="btn" style="font-size:var(--fs-base);" onclick="cancelNewBoardStatus()">' + _icon('x') + '</button>') +
     '</div></div>';
   // Insert before the "+ Add column" button (last child is the button)
   const addColBtn = container.querySelector('.board-add-col-btn');
@@ -61024,7 +63202,7 @@ function _calPanelHtml() {
   const row = (checked, color, label, onchange, sub) => '<label class="cal-row"><input type="checkbox" '
     + (checked ? 'checked ' : '') + 'onchange="' + onchange + '"><span class="cal-swatch" style="--sw:' + esc(color) + '"></span>'
     + '<span class="cal-name">' + esc(label) + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span></label>';
-  let h = '<div class="cal-panel-head"><b>Calendars</b><button class="cal-x" aria-label="Close" onclick="_calPanelClose()">&#x2715;</button></div>';
+  let h = ('<div class="cal-panel-head"><b>Calendars</b><button class="cal-x" aria-label="Close" onclick="_calPanelClose()">' + _icon('x') + '</button></div>');
   h += '<div class="cal-group">amux</div>';
   h += row(_calShowEvents, 'color-mix(in srgb, var(--purple) 92%, var(--shade))', 'Local events', "_fcToggleLayer('events');_calPanelRefresh()", 'synced out via the iCal feed');
   h += row(_calShowIssues, 'color-mix(in srgb, var(--bg-inset) 59%, var(--text))', 'Board due dates', "_fcToggleLayer('issues');_calPanelRefresh()");
@@ -61196,7 +63374,7 @@ function _fcInit() {
     eventClick: function(info) {
       const props = info.event.extendedProps;
       if (props._type === 'event') openEventModal(props.evId);
-      else if (props._type === 'issue') { switchView('board'); }
+      else if (props._type === 'issue') { if (props.issueId) _openIssue(props.issueId); else switchView('board'); }
       else if (props._type === 'gcal') openGcalEventModal(info.event);
     },
     // Clicking/selecting an empty slot creates an EVENT (the primary calendar citizen).
@@ -61378,8 +63556,8 @@ function openGcalEventModal(fcEvent) {
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:var(--space-2);font-size:var(--fs-lg)">
         <div style="color:var(--dim)">${esc(when)}</div>
-        ${p.location ? '<div>📍 <a href="https://maps.google.com/?q=' + encodeURIComponent(p.location) + '" target="_blank" rel="noopener">' + esc(p.location) + '</a></div>' : ''}
-        ${p.calendarName ? '<div style="color:var(--dim)">📅 ' + esc(p.calendarName) + (p.accountId && p.accountId !== p.calendarName ? ' · ' + esc(p.accountId) : '') + '</div>' : ''}
+        ${p.location ? ('<div>' + _icon('map-pin') + ' <a href="https://maps.google.com/?q=') + encodeURIComponent(p.location) + '" target="_blank" rel="noopener">' + esc(p.location) + '</a></div>' : ''}
+        ${p.calendarName ? ('<div style="color:var(--dim)">' + _icon('calendar') + ' ') + esc(p.calendarName) + (p.accountId && p.accountId !== p.calendarName ? ' · ' + esc(p.accountId) : '') + '</div>' : ''}
         ${going ? '<div>Going? <b>' + esc(going) + '</b></div>' : ''}
         ${(p.attendees || []).length ? '<div style="color:var(--dim)">' + p.attendees.length + ' guest' + (p.attendees.length === 1 ? '' : 's') + ' · ' + yes + ' yes</div>' : ''}
         ${p.organizer ? '<div style="color:var(--dim)">Organized by ' + esc(p.organizer) + '</div>' : ''}
@@ -61387,7 +63565,7 @@ function openGcalEventModal(fcEvent) {
         ${attendeesHtml}
       </div>
       <div class="modal-footer" style="display:flex;justify-content:flex-end;gap:var(--space-2);flex-wrap:wrap">
-        ${p.meetingUrl ? '<a class="btn primary" href="' + esc(p.meetingUrl) + '" target="_blank" rel="noopener">📹 Join call</a>' : ''}
+        ${p.meetingUrl ? '<a class="btn primary" href="' + esc(p.meetingUrl) + ('" target="_blank" rel="noopener">' + _icon('video') + ' Join call</a>') : ''}
         ${p.htmlLink ? '<a class="btn" href="' + esc(p.htmlLink) + '" target="_blank" rel="noopener">Open in Google Calendar ↗</a>' : ''}
         <button class="btn" onclick="closeGcalEventModal()">Close</button>
       </div>
@@ -61664,7 +63842,7 @@ function _gpSizeButtons() {
     '<button class="gp-size-btn" title="Third width" onclick="wsSetFraction(this,4,event)">&#x2153;</button>' +
     '<button class="gp-size-btn" title="Half width" onclick="wsSetFraction(this,6,event)">&#xBD;</button>' +
     '<button class="gp-size-btn" title="Two-thirds width" onclick="wsSetFraction(this,8,event)">&#x2154;</button>' +
-    '<button class="gp-size-btn" title="Full width" onclick="wsSetFraction(this,12,event)">&#x26F6;</button>' +
+    ('<button class="gp-size-btn" title="Full width" onclick="wsSetFraction(this,12,event)">' + _icon('maximize') + '</button>') +
   '</div>';
 }
 
@@ -61678,7 +63856,7 @@ function addGridPane(name, x, y, w, h) {
       '<span class="gp-title">' + esc(name) + '</span>' +
       _gpSizeButtons() +
       '<button class="gp-peek-btn" onclick="openPeek(\'' + safeName + '\');event.stopPropagation();" title="Open in peek">&#x2197;</button>' +
-      '<button class="gp-close" onclick="removeGridPane(\'' + safeName + '\')">&#x2715;</button>' +
+      '<button class="gp-close" onclick="removeGridPane(\'' + safeName + ('\')">' + _icon('x') + '</button>') +
     '</div>' +
     '<iframe class="gp-peek-frame" id="' + sid + '-frame" src="?peekEmbed=' + encodeURIComponent(name) + '" title="' + esc(name) + ' peek"></iframe>';
   const widget = _grid.addWidget({ id: name, x, y, w: w || 6, h: h || 8, content });
@@ -61856,7 +64034,7 @@ function _wsRenderProfileBar() {
   el.innerHTML = names.map(n => {
     const safe = n.replace(/'/g, "\\'");
     return `<span class="ws-profile-chip" onclick="wsLoadProfile('${safe}')">${esc(n)
-      }<button class="ws-profile-del" onclick="event.stopPropagation();wsDeleteProfile('${safe}')" title="Delete this browser profile">&#128465;</button></span>`;
+      }<button class="ws-profile-del" onclick="event.stopPropagation();wsDeleteProfile('${safe}')" title="Delete this browser profile">${_icon('trash-2')}</button></span>`;
   }).join('');
 }
 
@@ -62024,7 +64202,7 @@ function wsAddTermPane(x, y, w, h, pid) {
       '<span class="gp-title" id="' + sid + '-title">shell</span>' +
       _gpSizeButtons() +
       '<button class="gp-peek-btn" onclick="wsTermSendTmux(\'' + safeId + '\')" title="Attach / create a tmux session">tmux</button>' +
-      '<button class="gp-close" onclick="wsRemoveTermPane(\'' + safeId + '\')">&#x2715;</button>' +
+      '<button class="gp-close" onclick="wsRemoveTermPane(\'' + safeId + ('\')">' + _icon('x') + '</button>') +
     '</div>' +
     '<div class="gp-term-body" id="' + sid + '-body" style="position:relative;"></div>';
   const widget = _grid.addWidget({ id: pid, x, y, w: w || 6, h: h || 8, content });
@@ -62064,11 +64242,13 @@ async function _initWsTermPane(pid) {
   const container = document.getElementById(sid + '-body');
   if (!container) return;
 
+  try { await document.fonts.load('400 13px "IBM Plex Mono"'); } catch (e) { console.warn('[amux] terminal font: IBM Plex Mono did not load; the grid is measured in the fallback face', e); }   // measure the grid in the real face
+
   const term = new Terminal({
     cursorBlink: true,
     cursorStyle: 'block',
     fontSize: 13,
-    fontFamily: "'JetBrains Mono', 'Menlo', 'Monaco', 'Courier New', monospace",
+    fontFamily: "'IBM Plex Mono', 'Menlo', 'Monaco', 'Courier New', monospace",
     theme: _xtermTheme(),
     scrollback: 5000,
     allowProposedApi: true,
@@ -62895,6 +65075,94 @@ document.addEventListener('visibilitychange', () => {
   _reloadForServerVersion(v, 0);
 });
 
+// ── Live views (docs/design/live-views.md) ──────────────────────────────────
+// Owner, 2026-12-08 (MSG-133820): "Make it so all screens real time update."
+// ONE MECHANISM for every view that is not the board, the fleet or Messages
+// (those three keep their own branches below). A view names the invalidate
+// keys and state entities that change its data, and a loader that renders IN
+// PLACE. The server publishes the keys (api/live.rs: an SQLite table hook on
+// the writer, plus held-email files), the SSE handler hands them here, and the
+// open view reloads once per burst (400 ms), never while the tab is hidden
+// (it reloads once when shown), never under an edit box (it waits for blur),
+// and on the polling fallback's cadence when the stream is down.
+const _liveViews = {};
+const _liveViewStats = {};      // 'view key' -> refreshes run, read by e2e and the beacon
+let _liveViewBeaconAt = 0;
+function _liveView(name, spec) {
+  _liveViews[name] = Object.assign({ name, keys: [], entities: [], minGapMs: 1000,
+    active: () => activeView === name, root: name + '-view', timer: null, dirty: '', lastAt: 0 }, spec);
+}
+// An edit box with focus inside the view's root: a reload would rebuild it.
+function _liveViewEditing(v) {
+  const a = document.activeElement, root = v.root && document.getElementById(v.root);
+  if (!a || !root || !root.contains(a)) return false;
+  if (a.isContentEditable || a.tagName === 'TEXTAREA') return true;
+  return a.tagName === 'INPUT' && !/^(search|checkbox|radio|button|submit)$/.test(a.type || '');
+}
+function _liveViewKick(v, key) {
+  if (!v.active()) return;
+  if (document.hidden) { v.dirty = v.dirty || key; return; }
+  clearTimeout(v.timer);
+  const wait = Math.max(400, v.minGapMs - (Date.now() - v.lastAt));
+  v.timer = setTimeout(() => {
+    v.timer = null;
+    if (!v.active()) return;
+    if (document.hidden) { v.dirty = v.dirty || key; return; }
+    if (_liveViewEditing(v) || (v.busy && v.busy())) { v.dirty = v.dirty || key; v.timer = setTimeout(() => _liveViewKick(v, v.dirty || key), 2000); return; }
+    _liveViewRun(v, key);
+  }, wait);
+}
+function _liveViewRun(v, key) {
+  v.dirty = ''; v.lastAt = Date.now();
+  const k = v.name + ' ' + key;
+  _liveViewStats[k] = (_liveViewStats[k] || 0) + 1;
+  if (_liveViewStats[k] === 1) console.info('[amux] verdict=live_view_refreshed view=' + v.name + ' key=' + key);
+  try { const p = v.load(key); if (p && p.catch) p.catch(e => console.warn('[amux] live view ' + v.name + ' reload failed', e)); }
+  catch (e) { console.warn('[amux] live view ' + v.name + ' reload failed', e); }
+  // Counted, not one line per event: a summary at most every 10 minutes.
+  if (Date.now() - _liveViewBeaconAt > 600000) {
+    _liveViewBeaconAt = Date.now();
+    fetch(API + '/api/client-debug', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+      body: JSON.stringify({ kind: 'live-view', verdict: 'live_view_refreshed', counts: _liveViewStats,
+        measured: true, n_considered: Object.keys(_liveViewStats).length, ver: APP_VER }) }).catch(() => {});
+  }
+}
+function _liveViewOnKey(key) {
+  for (const v of Object.values(_liveViews)) if (v.keys.includes(key)) _liveViewKick(v, key);
+}
+function _liveViewOnEntity(entity) {
+  for (const v of Object.values(_liveViews)) if (v.entities.some(re => re.test(entity))) _liveViewKick(v, 'state:' + entity);
+}
+// Shown again: a view that missed changes while hidden reloads once.
+function _liveViewResume() {
+  for (const v of Object.values(_liveViews)) if (v.dirty && v.active()) _liveViewKick(v, v.dirty);
+}
+// SSE down: the open view reloads on the polling fallback's cadence.
+function _liveViewPollTick() {
+  if (document.hidden) return;
+  for (const v of Object.values(_liveViews)) if (v.active()) _liveViewKick(v, 'poll');
+}
+// Keep the reader where they were: list and detail scroll survive a reload.
+function _liveViewKeepScroll(ids, fn) {
+  const at = ids.map(id => { const e = document.getElementById(id); return e ? e.scrollTop : 0; });
+  return Promise.resolve(fn()).finally(() => ids.forEach((id, i) => { const e = document.getElementById(id); if (e && at[i]) e.scrollTop = at[i]; }));
+}
+_liveView('outbound', { keys: ['outbound'], load: () => _liveViewKeepScroll(['ob-list', 'ob-detail'], () => _obLoad(true)) });
+// A worker's own Outbound tab: the same key, only while it is the open peek tab.
+_liveView('peek-outbound', { keys: ['outbound'], root: 'obp-view', active: () => _obShown('peek'),
+  load: () => _liveViewKeepScroll(['obp-list', 'obp-detail'], () => _obLoad(true, 'peek')) });
+_liveView('social', { keys: ['social'], load: () => _liveViewKeepScroll(['sq-list'], () => _sqLoad()) });
+_liveView('calls', { keys: ['calls'], load: () => _liveViewKeepScroll(['calls-list'], () => _callsLoad()) });
+_liveView('scheduler', { keys: ['schedules'], minGapMs: 3000,
+  load: () => Promise.all([fetchSchedules(), fetchSchedulerRuns(), fetchSchedulerAudit()]).then(() => { renderScheduler(); renderSchedulerAudit(); }) });
+_liveView('calendar', { keys: ['calendar'], load: () => fetchCalEvents() });
+_liveView('crm', { keys: ['crm'], entities: [/^crm_/], load: () => _crmLoad() });
+_liveView('journal', { keys: ['journal'], load: () => _journalLoad() });
+// The held-email banner on every page: a hold or a release elsewhere shows at once
+// instead of on its 60 s poll (that poll stays as the fallback for expiry).
+_liveView('approvals-banner', { keys: ['outbound'], minGapMs: 5000, root: 'email-approvals-banner',
+  active: () => !!document.getElementById('email-approvals-banner'), load: () => _approvalsRefresh() });
+
 function connectSSE() {
   if (_sseFallback || _sse) return;
   _sse = new EventSource(_authUrl(API + '/api/events'));
@@ -62992,7 +65260,7 @@ function connectSSE() {
         }
       } else if (msg.type === 'state' && msg.payload && msg.payload.entity_type
                  && msg.payload.entity_type.kind === 'other' && /^crm_/.test(msg.payload.entity_type.data || '')) {
-        _crmOnEvent();
+        _liveViewOnEntity(msg.payload.entity_type.data);
       } else if (msg.type === 'state' && msg.payload && msg.payload.entity_type
                  && msg.payload.entity_type.kind === 'other' && msg.payload.entity_type.data === 'conversation') {
         let ev = {};
@@ -63010,9 +65278,9 @@ function connectSSE() {
           // invalidate payload with it. The server may still emit either key;
           // ignoring them is correct, because nothing in this client can
           // render a note or a contact.
-          if (key === 'journal') {
-            if (activeView === 'journal') _journalLoad();
-          }
+          // Every other view's key (outbound, social, calls, schedules,
+          // calendar, journal, crm) goes to the live-view registry above.
+          _liveViewOnKey(key);
           // AMUX-3503: the server no longer pushes full board/sessions lists
           // over SSE (1,060KB raw per connect + per change); it sends these
           // keys and the client refetches through the gzipped, ETag'd path.
@@ -63116,6 +65384,7 @@ function enablePollingFallback() {
   _sseRetryFromPollAt = Date.now() + _SSE_RETRY_FROM_POLL_MS;
   if (!_pollTimer) _pollTimer = setInterval(() => {
     fetchSessions(); fetchBoard();
+    _liveViewPollTick();
     if (!_sse && Date.now() >= _sseRetryFromPollAt) {
       _sseRetryFromPollAt = Date.now() + _SSE_RETRY_FROM_POLL_MS;
       _sseFallback = false; _sseRetries = 0;
@@ -63221,13 +65490,42 @@ function _onClientResume(reason) {
   if (_lastDataTime && Date.now() - _lastDataTime > _SSE_REFRESH_MS) {
     _resyncEverything();
   }
+  _liveViewResume();
   // If the SSE connection looks dead (zombie after iOS background), bounce it.
   if (!_sseFallback && (_sseLooksStale() || !_sse)) {
     _forceSseReconnect(reason);
   }
 }
 setTimeout(_resumePendingUploads, 1000);
-setInterval(_resumePendingUploads, 30000);
+// Dormancy (see the top of this file). The stream is closed so the server
+// stops pushing to a tab nobody sees; _onClientResume reopens it and refreshes
+// the data when the tab is shown, as it already does after sleep.
+// localStorage amux_dormant_after_ms shortens it (e2e/tab-dormant.spec.ts).
+const _DORMANT_AFTER_MS = (() => { try { return Number(localStorage.getItem('amux_dormant_after_ms')) || 60000; } catch (e) { return 60000; } })();
+let _dormantTimer = 0, _dormantAt = 0, _dormantSkipsAtSleep = 0, _pageWokeAt = 0;
+function _pageSleep() {
+  _dormantTimer = 0;
+  if (!document.hidden || window._amuxDormant) return;
+  window._amuxDormant = true;
+  _dormantAt = Date.now();
+  _dormantSkipsAtSleep = window._dormantSkips;
+  if (_sse) { try { _sse.close(); } catch (e) { console.warn('[amux] dormant: stream close failed', e); } _sse = null; _liveSSE = false; }
+  // An offline-copy pass in flight stops too; the shown tab's next pass resumes it.
+  if (_prefetchRunning) _prefetchAbort = true;
+}
+function _pageWake() {
+  if (!window._amuxDormant) return;
+  window._amuxDormant = false;
+  _pageWokeAt = Date.now();
+  try { _interactionDiagnostic({kind: 'page-dormant', verdict: 'page_woke', dormant_ms: Date.now() - _dormantAt,
+    ticks_skipped: window._dormantSkips - _dormantSkipsAtSleep, measured: true, n_considered: 1}); } catch (e) { console.warn('[amux] page_woke beacon not sent', e); }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (!_dormantTimer) _dormantTimer = setTimeout(_pageSleep, _DORMANT_AFTER_MS); return; }
+  clearTimeout(_dormantTimer); _dormantTimer = 0;
+  _pageWake();
+});
+setInterval(_amuxWakeful(() => _resumePendingUploads()), 30000);
 document.addEventListener('visibilitychange', () => _onClientResume('visibility'));
 window.addEventListener('pageshow',  e => _onClientResume(e.persisted ? 'bfcache' : 'pageshow'));
 window.addEventListener('focus',     () => _onClientResume('focus'));
@@ -63257,7 +65555,9 @@ setInterval(() => {
   // Silence is the only evidence a hang produces, so latch on silence. This is
   // deliberately generous — well past the 18s zombie threshold and a poll cycle
   // behind it — so an ordinary slow response can never trip it.
-  if (online && (Date.now() - (_lastDataTime || _pageLoadTime)) > _NO_CONTACT_MS) {
+  // A tab just woken from dormancy had no stream on purpose; give the
+  // reconnect 15 s before silence counts as lost contact.
+  if (online && Date.now() - _pageWokeAt > 15000 && (Date.now() - (_lastDataTime || _pageLoadTime)) > _NO_CONTACT_MS) {
     setOnline(false);
   }
   // Repaint every tick. updateConnectionStatus ran on events, and a hung tunnel
@@ -63298,6 +65598,15 @@ _chromeRender();
 { const _ctb = document.getElementById('chrome-tabs-bar'); if (_ctb) _chromeTabDragSetup(_ctb); }
 // This browser tab owns its bar from its first load, so its reload reads its own.
 _chromeSave();
+{
+  let nav = '';
+  try { nav = (performance.getEntriesByType('navigation')[0] || {}).type || ''; } catch (e) { nav = 'unreadable'; }
+  const saved = parseInt(_chromeLoaded.active);
+  _chromeTabBeacon(saved === _chromeActiveId ? 'restored' : 'restored_other_tab', {
+    source: _chromeLoadSource, saved_active: Number.isFinite(saved) ? saved : null, nav,
+    discarded: document.wasDiscarded ? 1 : 0, hidden: document.hidden ? 1 : 0, link_boot_from: _chromeLinkBootFrom,
+    link_added_tab: _chromeLinkBootAdded, took_tab_view: _chromeBootAdopted || '', joined: _chromeStripMerge });
+}
 _chromeUpdateOffsets();
 window.addEventListener('resize', _chromeUpdateOffsets);
 window.addEventListener('orientationchange', () => setTimeout(_chromeUpdateOffsets, 100));
@@ -63521,7 +65830,7 @@ function _timeSince(ts) {
 function renderDebugInfo() {
   const el = document.getElementById('debug-info');
   if (!el) return;
-  const mode = !online ? '🔴 Offline' : _liveSSE ? '🟢 Live (SSE)' : '🟡 Polling (5s)';
+  const mode = !online ? _icon('octagon-x', 'ic-err') + ' Offline' : _liveSSE ? _icon('circle-check', 'ic-ok') + ' Live (SSE)' : _icon('circle-alert', 'ic-warn') + ' Polling (5s)';
   const rows = [
     ['Mode', mode],
     ['Last data', _timeSince(_lastDataTime)],
@@ -63747,7 +66056,7 @@ function _skillsRender(q, countEl, container) {
     const fk = escJs(it.key || '');
     return '<div class="skill-card sk-row sk-' + it.type + (pin ? ' is-pinned' : '') + '" id="' + id + '">' +
       '<div class="sk-row-main" onclick="_skillToggle(\'' + id + '\',\'' + fk + '\')">' +
-        '<button class="sk-pin' + (pin ? ' active' : '') + '" aria-pressed="' + pin + '" aria-label="' + (pin ? 'Unpin ' : 'Pin ') + esc(it.cmd) + '" title="' + (pin ? 'Unpin' : 'Pin to the quick bar') + '" onclick="event.stopPropagation();_skillPinToggle(\'' + safeCmd + '\')">\u{1F4CC}</button>' +
+        '<button class="sk-pin' + (pin ? ' active' : '') + '" aria-pressed="' + pin + '" aria-label="' + (pin ? 'Unpin ' : 'Pin ') + esc(it.cmd) + '" title="' + (pin ? 'Unpin' : 'Pin to the quick bar') + '" onclick="event.stopPropagation();_skillPinToggle(\'' + safeCmd + ('\')">' + _icon('pin') + '</button>') +
         '<span class="skill-card-name sk-name">' + esc(it.cmd) + '</span>' +
         '<span class="sk-desc" title="' + esc(it.desc) + '">' + esc(it.desc || (it.hint ? it.cmd + ' ' + it.hint : '')) + '</span>' +
         '<span class="sk-badge sk-badge-' + it.type + '">' + badge[it.type] + '</span>' +
@@ -64121,7 +66430,7 @@ async function loadBranding() {
 function applyBranding(d) {
   const name = d.name || 'amux';
   const tagline = d.tagline || 'Claude Code Multiplexer';
-  const color = d.color || '#3fb950';   // design-tokens: allow (the brand color is stored data; this is its default)
+  const color = d.color || '#14ffec';   // design-tokens: allow (the brand color is stored data; this is its default, the brand teal)
   // Header
   const nameEl = document.getElementById('brand-name-header');
   if (nameEl) nameEl.textContent = name;
@@ -64151,7 +66460,7 @@ function applyBranding(d) {
     }
   }
   // Accent color
-  themeSetBrandAccent(color);
+  themeSetBrandAccent(d.color || '');   // only a color someone set overrides the theme's accent
   // Favicon
   if (d.icon_url) {
     const _v = '?v=' + Date.now();
@@ -64196,7 +66505,7 @@ async function saveBranding() {
   const color = document.getElementById('brand-color-input').value;
   if (name) body.name = name;
   if (tagline) body.tagline = tagline;
-  if (color && color !== '#3fb950') body.color = color;   // design-tokens: allow (brand data default)
+  if (color && color !== '#14ffec') body.color = color;   // design-tokens: allow (brand data default)
   // Include empty strings to clear values
   if (!name && _brandData.name) body.name = '';
   if (!tagline && _brandData.tagline) body.tagline = '';
@@ -64319,7 +66628,7 @@ function renderServerList() {
     html += '<div style="min-width:0;flex:1;"><div style="font-size:var(--fs-sm);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(c.name || c.url) + '</div>';
     if (c.name) html += '<div style="font-size:var(--fs-3xs);color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(c.url.replace(/^https?:\/\//, '')) + '</div>';
     html += '</div>';
-    html += '<button class="btn" style="font-size:var(--fs-4xs);padding:1px var(--space-1-5);flex-shrink:0;margin-left:var(--space-2);" onclick="event.preventDefault();event.stopPropagation();_removeConnection(' + i + ');renderServerList()">&#x2715;</button>';
+    html += '<button class="btn" style="font-size:var(--fs-4xs);padding:1px var(--space-1-5);flex-shrink:0;margin-left:var(--space-2);" onclick="event.preventDefault();event.stopPropagation();_removeConnection(' + i + (');renderServerList()">' + _icon('x') + '</button>');
     html += '</a>';
   });
   if (!conns.length || conns.every(c => c.url.replace(/\/+$/, '') === current)) {
@@ -64473,10 +66782,10 @@ async function _offlineInfoRefresh() {
   await _storageEstimateRefresh();
   let durability;
   if (_storagePersisted) {
-    durability = `<span style="color:var(--green);">&#x1F512; Protected from eviction</span>`
+    durability = `<span style="color:var(--green);">${_icon('lock')} Protected from eviction</span>`
                + ` — survives restarts and idle time.`;
   } else {
-    durability = `<span style="color:var(--yellow);">&#x26A0; Best-effort storage</span>`
+    durability = `<span style="color:var(--yellow);">${_icon('triangle-alert', 'ic-warn')} Best-effort storage</span>`
                + ` — the browser may clear this when idle or low on space`
                + (window.matchMedia('(display-mode: standalone)').matches
                    ? `.` : `. Add amux to your Home Screen to make it durable.`);
@@ -65243,7 +67552,7 @@ function _vaultGroupChips() {
   const el = document.getElementById('vault-e-group-chips');
   if (!el) return;
   const on = [...document.querySelectorAll('#vault-e-group-list input:checked')].map(c => c.value);
-  el.innerHTML = on.length ? on.map(n => '<span class="vault-ms-chip"><span class="vault-ms-name">' + esc(n) + '</span><button type="button" class="vault-ms-x" aria-label="Remove ' + esc(n) + '" onclick="_vaultGroupUnpick(\'' + escJs(n) + '\')">&#x2715;</button></span>').join('') : '<span class="ui-help">No groups selected</span>';
+  el.innerHTML = on.length ? on.map(n => '<span class="vault-ms-chip"><span class="vault-ms-name">' + esc(n) + '</span><button type="button" class="vault-ms-x" aria-label="Remove ' + esc(n) + '" onclick="_vaultGroupUnpick(\'' + escJs(n) + ('\')">' + _icon('x') + '</button></span>')).join('') : '<span class="ui-help">No groups selected</span>';
 }
 function _vaultEditTarget() {
   const scope = document.querySelector('input[name="vault-e-scope"]:checked')?.value || 'global';
@@ -66162,7 +68471,7 @@ function renderSettingsServerList() {
     html += '<div class="settings-server-name">' + esc(s.name || s.url.replace(/^https?:\/\//, '')) + '</div>';
     if (s.name) html += '<div class="settings-server-url">' + esc(s.url.replace(/^https?:\/\//, '')) + '</div>';
     html += '</div>';
-    html += '<button class="btn" style="font-size:var(--fs-4xs);padding:1px var(--space-1);flex-shrink:0;margin-left:var(--space-1-5);" onclick="event.preventDefault();event.stopPropagation();removeServer(' + i + ');renderSettingsServerList()">&#x2715;</button>';
+    html += '<button class="btn" style="font-size:var(--fs-4xs);padding:1px var(--space-1);flex-shrink:0;margin-left:var(--space-1-5);" onclick="event.preventDefault();event.stopPropagation();removeServer(' + i + (');renderSettingsServerList()">' + _icon('x') + '</button>');
     html += '</a>';
   });
   if (!servers.length || servers.every(s => s.url.replace(/\/+$/, '') === current)) {
@@ -66939,11 +69248,11 @@ function _navCurrent() {
 function _navSame(a, b) { return !!a && !!b && a.k === b.k && a.id === b.id; }
 
 function _navLabel(p) {
-  if (p.k === 'file') return '📄 ' + String(p.id).split('/').pop();
+  if (p.k === 'file') return 'File ' + String(p.id).split('/').pop();
   if (p.k === 'peek') return '▸ ' + p.id;
   if (p.k === 'card') {
     const it = (typeof boardItems !== 'undefined' && boardItems || []).find(i => i.id === p.id);
-    return '☷ ' + p.id + (it && it.title ? ' · ' + it.title : '');
+    return 'Card ' + p.id + (it && it.title ? ' · ' + it.title : '');
   }
   const t = document.getElementById('tab-' + p.id);
   const name = (t && (t.getAttribute('aria-label') || t.title || t.textContent) || p.id).trim();
@@ -67616,6 +69925,8 @@ function _restoreAppScreen() {
   const bootHash = location.hash;
   _handleDeeplink(bootHash);
   _restoreScreen(bootHash);
+  // The page booted on its own address; from here the address bar shows the open tab.
+  try { _chromeAddressReady = true; _chromeAddressShow(); } catch (e) { console.warn('[tabs] address bar not set to the open tab', e); }
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', _restoreAppScreen, {once:true});
 else queueMicrotask(_restoreAppScreen);
@@ -67692,7 +70003,7 @@ function _pullContributeNote(el, d) {
 
 async function pullFromRemote(btn) {
   const el = document.getElementById('pull-status');
-  btn.disabled = true; btn.textContent = '⏳ Pulling...';
+  btn.disabled = true; btn.textContent = 'Pulling...';
   el.textContent = '';
   // `r` is declared out here so the catch can tell a transport failure (no response
   // at all) from a response we could not parse. The old code could not: it reported
@@ -67731,7 +70042,7 @@ async function pullFromRemote(btn) {
     el.style.color = 'var(--red)';
   } finally {
     // finally, because the success path now returns early.
-    btn.disabled = false; btn.textContent = '⬇ Pull from remote';
+    btn.disabled = false; btn.textContent = 'Pull from remote';
   }
 }
 
@@ -67928,7 +70239,7 @@ async function pullFromRemote(btn) {
                   (typeof result === 'object' && result !== null) ? JSON.stringify(result, null, 2) : String(result);
       _dtLogPush('info', '← ' + out);
     } catch(e) {
-      _dtLogPush('error', '✗ ' + e.message);
+      _dtLogPush('error', 'Error: ' + e.message);
     }
   };
 
@@ -68015,7 +70326,7 @@ async function pullFromRemote(btn) {
       body: 'Four short chapters — pick what matters to you. Each is under a minute.' }
   ];
   var _WT_CHAPTERS = {
-    fleet: { label: '\u26A1 Run a fleet, not a chatbot', steps: [
+    fleet: { label: ('' + _icon('zap') + ' Run a fleet, not a chatbot'), steps: [
       { target: '#tab-board', targetFallback: '.tab-bar-outer', pos: 'bottom',
         title: 'The board is the source of truth',
         body: 'Tasks live on a shared kanban. Agents claim work atomically (no duplicates), and status gates keep them honest — “done” requires evidence, “verified” requires proof it works in production.' },
@@ -68023,7 +70334,7 @@ async function pullFromRemote(btn) {
         title: 'Slice the fleet',
         body: 'Filter workers by model or provider, and flip on log search to grep INSIDE every agent\u2019s terminal output at once — “which agent touched the billing code?” is one search.' }
     ]},
-    phone: { label: '\u{1F4F1} Your business, from your phone', steps: [
+    phone: { label: ('' + _icon('smartphone') + ' Your business, from your phone'), steps: [
       { target: '.cards', pos: 'top', padX: 20, padY: 10,
         title: 'The whole thing is a PWA',
         body: 'Add amux to your home screen and this exact dashboard — every terminal, every control — runs from your phone. Peeks open instantly and update about every second.' },
@@ -68034,7 +70345,7 @@ async function pullFromRemote(btn) {
         title: 'Nothing gets lost',
         body: 'Every message to every agent is recorded server-side — browse and search the full history from any device, filtered to the worker you came from.' }
     ]},
-    auto: { label: '\u{1F916} Automate the business itself', steps: [
+    auto: { label: ('' + _icon('bot') + ' Automate the business itself'), steps: [
       { target: '#tab-scheduler', targetFallback: '.tab-bar-outer', pos: 'bottom',
         title: 'Schedules: agents on a clock',
         body: 'Recurring prompts to any agent — daily digests, inbox triage, deploy watchdogs, closed-loop “keep pushing until done” drivers. Every schedule mutation is audit-logged.' },
@@ -68045,7 +70356,7 @@ async function pullFromRemote(btn) {
         title: 'A real browser with your logins',
         body: 'Agents drive a browser with saved auth profiles — pull invoices, publish content, work dashboards that have no API. End-to-end business workflows, unattended.' }
     ]},
-    build: { label: '\u{1F6E0} Set up your command center (guided)', cleanup: function() {
+    build: { label: ('' + _icon('wrench') + ' Set up your command center (guided)'), cleanup: function() {
         try { closeEventModal(); } catch(e) {}
         try { closeSchedModal(); } catch(e) {}
         try { closeBoardEdit(); } catch(e) {}
@@ -68114,7 +70425,7 @@ async function pullFromRemote(btn) {
       html += '<div class="wt-chapters">';
       Object.keys(_WT_CHAPTERS).forEach(function(k) {
         html += '<button class="wt-chapter' + (done[k] ? ' done' : '') + '" onclick="_wtChapter(\'' + k + '\')">' +
-                _WT_CHAPTERS[k].label + (done[k] ? ' <span class="wt-ch-check">\u2713</span>' : '') + '</button>';
+                _WT_CHAPTERS[k].label + (done[k] ? (' <span class="wt-ch-check">' + _icon('check') + '</span>') : '') + '</button>';
       });
       html += '</div><div class="wt-footer"><div></div><div class="wt-btns">' +
               '<button class="wt-btn wt-btn-primary" onclick="_wtDismiss()">Finish</button></div></div>';
@@ -68471,6 +70782,8 @@ function _askNewThread(peek) {
   const metaEl = document.getElementById(peek ? 'peek-ask-meta' : 'ask-meta');
   if (ansEl) ansEl.innerHTML = '';
   if (metaEl) metaEl.textContent = '';
+  const sugEl = document.getElementById(peek ? 'peek-ask-suggestions' : 'ask-suggestions');
+  if (sugEl) sugEl.style.display = '';
   document.getElementById(peek ? 'peek-ask-q' : 'ask-q')?.focus();
 }
 // The thread, oldest first, newest answer last. Earlier turns collapse: the
@@ -68514,15 +70827,34 @@ function _peekAskToggle() {
   p.style.display = open ? '' : 'none';
   if (open) { _askSuggestions(true); document.getElementById('peek-ask-q')?.focus(); }
 }
-/// Light markdown, applied AFTER escaping: **bold**, `code`, and leading
-/// bullet markers. The answer is model output about untrusted message text, so
-/// it is never inserted as HTML; only this fixed set of markers becomes tags.
+/// The answer as rendered Markdown (AF-1652, owner 12-07: "markdown responses
+/// that are rich and viewable and clickable"). It is model output about
+/// untrusted message text, so it goes through renderMarkdown, which sanitizes
+/// with DOMPurify; then every MSG-<id> in its text becomes a button that opens
+/// that message. Ids inside code stay text.
 function _askFormat(answer) {
-  let out = esc(String(answer).replace(/^\s+/, ''));
-  out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/`([^`\n]+)`/g, '<code style="background:var(--bg);padding:1px var(--space-1);border-radius:var(--radius-sm);">$1</code>');
-  out = out.replace(/^[ \t]*[-*][ \t]+/gm, '\u2022 ');
-  return out;
+  const box = document.createElement('div');
+  box.className = 'ask-md markdown md-content';
+  box.innerHTML = renderMarkdown(String(answer || '').replace(/^\s+/, ''));
+  const walk = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+  const hits = [];
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    if (/MSG-\d+/.test(n.nodeValue) && !n.parentElement.closest('code, pre, a, button')) hits.push(n);
+  }
+  for (const n of hits) {
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    n.nodeValue.replace(/MSG-(\d+)/g, (m, id, at) => {
+      frag.append(n.nodeValue.slice(last, at));
+      const b = document.createElement('button');
+      b.className = 'ask-msg-link'; b.type = 'button'; b.textContent = m;
+      b.setAttribute('onclick', '_askOpenCitation(' + JSON.stringify(id) + ')');
+      frag.append(b); last = at + m.length; return m;
+    });
+    frag.append(n.nodeValue.slice(last));
+    n.replaceWith(frag);
+  }
+  return box.outerHTML;
 }
 async function _askRun(peek) {
   const qEl = document.getElementById(peek ? 'peek-ask-q' : 'ask-q');
@@ -68598,6 +70930,11 @@ async function _askRun(peek) {
     + secs;
   askedThread.push({ q: question, a: d.answer || '' });
   if (qEl) qEl.value = '';   // the box is ready for the follow-up
+  // The suggestions are for an empty panel; once a thread runs, the answer gets
+  // their room (AF-1652). New brings them back.
+  const sugEl = document.getElementById(peek ? 'peek-ask-suggestions' : 'ask-suggestions');
+  // style, not the hidden attribute: the row's inline display:flex outranks [hidden].
+  if (sugEl) sugEl.style.display = 'none';
   // One row of message buttons: what the answer cited, and the closest
   // matches by shared words, so a message the prose missed is still one tap away.
   const idRow = (label, ids) => Array.isArray(ids) && ids.length
@@ -68687,7 +71024,7 @@ function _trendsRender() {
         + (verified?('<span class="tr-pill tr-pill-v">' + verified + ' verified</span>'):'')
         + (done?('<span class="tr-pill tr-pill-d">' + done + ' done</span>'):'')
         + (inProg>0?('<span class="tr-pill tr-pill-p">' + inProg + ' in progress</span>'):'')
-        + (needYou?('<span class="tr-pill tr-pill-y" onclick="event.stopPropagation();_trendsFocusTheme(\'' + g.key + '\')">\u26A1 ' + needYou + ' need you</span>'):(openC.length===0?'<span class="tr-pill tr-pill-done">\u2713 all closed</span>':''))
+        + (needYou?('<span class="tr-pill tr-pill-y" onclick="event.stopPropagation();_trendsFocusTheme(\'' + g.key + ('\')">' + _icon('zap') + ' ') + needYou + ' need you</span>'):(openC.length===0?('<span class="tr-pill tr-pill-done">' + _icon('check') + ' all closed</span>'):''))
       + '</span></div>'
       // WHO is responsible — owners inline, no drilling.
       + '<div class="tr-owners"><span class="tr-owners-l">Owners:</span> ' + ([...g.sessions].slice(0,8).map(sn =>
@@ -68712,13 +71049,13 @@ function _trendsRender() {
   // clustering above is the current-window evidence beneath it.
   const summaryTop = '<div id="trends-summary-wrap" style="margin-bottom:var(--space-4);">'
     + '<div style="display:flex;align-items:center;gap:var(--space-2);margin-bottom:var(--space-1-5);flex-wrap:wrap;">'
-    + '<span style="font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:0.05em;color:var(--accent);font-weight:600;">\uD83D\uDCC8 Weekly task-theme summary</span>'
+    + ('<span style="font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:0.05em;color:var(--accent);font-weight:600;">' + _icon('trending-up') + ' Weekly task-theme summary</span>')
     + '<select id="trends-week" onchange="_trendsLoadSummary(this.value)" style="font-size:var(--fs-sm);padding:var(--space-0-5) var(--space-1-5);margin-left:auto;"></select></div>'
     + '<div id="trends-digest" class="rv-digest md-content"><span style="color:var(--dim);">Loading summary\u2026</span></div></div>';
   const totalNeed = groups.reduce((a,g)=>a + [...g.cards].map(id=>byId[id]).filter(c=>c && (c.tags||[]).some(x=>_NEEDS_HUMAN_TAGS.has(String(x).toLowerCase())) && !_isClosedStatus(c.status)).length, 0);
   const answerBar = '<div class="tr-answer">'
-    + (totalNeed ? '<span style="color:var(--red);font-weight:600;">\u26A1 ' + totalNeed + ' item(s) need you</span> <button class="btn" style="font-size:var(--fs-sm);min-height:34px;margin-left:var(--space-1-5);" onclick="_focusStart(\'is:blocked\')">Clear them</button>'
-                 : '<span style="color:var(--green);font-weight:600;">\u2713 Nothing needs you — it\'s all moving.</span>')
+    + (totalNeed ? ('<span style="color:var(--red);font-weight:600;">' + _icon('zap') + ' ') + totalNeed + ' item(s) need you</span> <button class="btn" style="font-size:var(--fs-sm);min-height:34px;margin-left:var(--space-1-5);" onclick="_focusStart(\'is:blocked\')">Clear them</button>'
+                 : ('<span style="color:var(--green);font-weight:600;">' + _icon('check') + ' Nothing needs you — it\'s all moving.</span>'))
     + '</div>';
   html = summaryTop + answerBar + '<div style="font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:0.05em;color:var(--dim);font-weight:600;margin:var(--space-2-5) 0 var(--space-1-5);">By theme \u00B7 what \u00B7 who \u00B7 status \u00B7 needs-you</div>' + html;
   if (bodyEl) bodyEl.innerHTML = html;
@@ -68976,7 +71313,7 @@ function _metricsRender() {
 
   if (!sys.psutil) {
     html += `<div class="metrics-no-psutil">
-      \u26A0\uFE0F Process-level CPU &amp; RAM per worker requires psutil &mdash;
+      ${_icon('triangle-alert', 'ic-warn')} Process-level CPU &amp; RAM per worker requires psutil &mdash;
       run <code>pip3 install psutil</code> then restart the server.
       System metrics are shown via fallback commands.
     </div>`;
@@ -69662,7 +71999,7 @@ function _hostRender() {
 
   // The measured contract: if the probe could not run, say so instead of a blank panel.
   if (d.measured === false) {
-    html += `<div class="metrics-no-psutil">⚠️ Host analysis did not run: ${esc(String(d.why_unmeasured || 'unknown reason'))}</div>`;
+    html += `<div class="metrics-no-psutil">${_icon('triangle-alert', 'ic-warn')} Host analysis did not run: ${esc(String(d.why_unmeasured || 'unknown reason'))}</div>`;
     el.innerHTML = html;
     return;
   }
@@ -70113,7 +72450,7 @@ function _reclaimRender() {
   // stopped answering, and the walk thread is still parked in the kernel on it.
   if (scan.status === 'stalled') {
     html += `<div class="reclaim-warn">
-      <div style="font-weight:600;margin-bottom:var(--space-1);">⚠ Scan stalled on one directory</div>
+      <div style="font-weight:600;margin-bottom:var(--space-1);">${_icon('triangle-alert', 'ic-warn')} Scan stalled on one directory</div>
       <div style="font-size:var(--fs-base);line-height:1.55;">
         ${esc(scan.error || '')}
         <div style="margin-top:var(--space-1-5);">
@@ -70293,7 +72630,7 @@ function _reclaimRender() {
           : `<input type="checkbox"${checked} onchange="_reclaimToggle('${escJs(f.path)}')">`}</td>
         <td style="font-family:var(--font-mono);font-size:var(--fs-sm);word-break:break-all;">${esc(f.path)}${prot
           ? `<div class="reclaim-protected-why"><span class="reclaim-chip protected">Protected</span> ${esc(f.protected.reason || f.protected.class || '')}</div>` : ''}</td>
-        <td style="font-size:var(--fs-sm);">${esc(meta.label)}${f.regenerable ? '' : ' <span style="color:var(--yellow);" title="Not regenerable. Review before removing.">⚠</span>'}</td>
+        <td style="font-size:var(--fs-sm);">${esc(meta.label)}${f.regenerable ? '' : (' <span style="color:var(--yellow);" title="Not regenerable. Review before removing.">' + _icon('triangle-alert', 'ic-warn') + '</span>')}</td>
         <td style="font-weight:600;">${_fmtBytes(f.bytes)}</td>
         <td style="font-size:var(--fs-sm);color:var(--dim);">${(f.file_count||0).toLocaleString()}</td>
         <td style="font-size:var(--fs-xs);color:var(--dim);">${esc(f.detail || '')}</td>
@@ -70580,10 +72917,10 @@ function _torrentRender() {
     const isPaused = t.status === 'paused' || t.status === 'waiting';
     const isDone = t.status === 'complete';
     const ctrlBtns = isDone
-      ? `<button onclick="_torrentRemove('${t.gid}')" style="background:var(--card);border:1px solid var(--border);border-radius:var(--radius-md);color:var(--text);cursor:pointer;font-size:var(--fs-2xl);min-width:44px;min-height:44px;padding:0;" title="Remove" aria-label="Remove">&#x2716;</button>`
+      ? `<button onclick="_torrentRemove('${t.gid}')" style="background:var(--card);border:1px solid var(--border);border-radius:var(--radius-md);color:var(--text);cursor:pointer;font-size:var(--fs-2xl);min-width:44px;min-height:44px;padding:0;" title="Remove" aria-label="Remove">${_icon('x')}</button>`
       : `${isActive ? `<button onclick="_torrentAction('${t.gid}','pause')" style="background:var(--card);border:1px solid var(--border);border-radius:var(--radius-md);color:var(--text);cursor:pointer;font-size:var(--fs-2xl);min-width:44px;min-height:44px;padding:0;" title="Pause" aria-label="Pause">&#x23F8;</button>` : ''}
          ${isPaused ? `<button onclick="_torrentAction('${t.gid}','resume')" style="background:var(--card);border:1px solid var(--border);border-radius:var(--radius-md);color:var(--text);cursor:pointer;font-size:var(--fs-2xl);min-width:44px;min-height:44px;padding:0;" title="Resume" aria-label="Resume">&#x25B6;</button>` : ''}
-         <button onclick="_torrentAction('${t.gid}','remove')" style="background:var(--card);border:1px solid var(--border);border-radius:var(--radius-md);color:var(--text);cursor:pointer;font-size:var(--fs-2xl);min-width:44px;min-height:44px;padding:0;" title="Stop &amp; remove" aria-label="Stop &amp; remove">&#x23F9;</button>`;
+         <button onclick="_torrentAction('${t.gid}','remove')" style="background:var(--card);border:1px solid var(--border);border-radius:var(--radius-md);color:var(--text);cursor:pointer;font-size:var(--fs-2xl);min-width:44px;min-height:44px;padding:0;" title="Stop &amp; remove" aria-label="Stop &amp; remove">${_icon('circle-stop')}</button>`;
     return `<div style="background:var(--card);border:1px solid var(--border);border-radius:var(--radius-lg);padding:var(--space-2-5) var(--space-3-5);">
       <div style="display:flex;align-items:center;gap:var(--space-2);margin-bottom:var(--space-1-5);">
         <strong style="flex:1;font-size:var(--fs-lg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.name || t.gid)}</strong>
@@ -71110,7 +73447,7 @@ function _vpHoverHide() {
 function _vpToggleMute() {
   const v = document.getElementById('video-player');
   v.muted = !v.muted;
-  document.getElementById('vp-mute').innerHTML = v.muted ? '&#x1F507;' : '&#x1F50A;';
+  document.getElementById('vp-mute').innerHTML = v.muted ? (_icon('volume-x')) : (_icon('volume-2'));
   document.getElementById('vp-volume').value = v.muted ? 0 : v.volume;
 }
 
@@ -71118,7 +73455,7 @@ function _vpSetVolume(val) {
   const v = document.getElementById('video-player');
   v.volume = parseFloat(val);
   v.muted = val == 0;
-  document.getElementById('vp-mute').innerHTML = val == 0 ? '&#x1F507;' : '&#x1F50A;';
+  document.getElementById('vp-mute').innerHTML = val == 0 ? (_icon('volume-x')) : (_icon('volume-2'));
 }
 
 function _vpFullscreen() {
@@ -71313,12 +73650,13 @@ async function _termConnect() {
     _termId = null;
   }
 
+  try { await document.fonts.load('400 13px "IBM Plex Mono"'); } catch (e) { console.warn('[amux] terminal font: IBM Plex Mono did not load; the grid is measured in the fallback face', e); }   // measure the grid in the real face
   // Create xterm.js instance
   _term = new Terminal({
     cursorBlink: true,
     cursorStyle: 'block',
     fontSize: fontSize,
-    fontFamily: "'JetBrains Mono', 'Menlo', 'Monaco', 'Courier New', monospace",
+    fontFamily: "'IBM Plex Mono', 'Menlo', 'Monaco', 'Courier New', monospace",
     theme: _xtermTheme(),
     scrollback: 10000,
     allowProposedApi: true,
@@ -71534,7 +73872,7 @@ function _msgsScopeRender() {
   const chips = document.getElementById('msgs-scope-chips');
   if (chips) chips.innerHTML = [...[..._msgsScope.groups].map(n => ['groups', n]), ...[..._msgsScope.workers].map(n => ['workers', n])]
     .map(([k, n]) => '<span class="vault-ms-chip">' + (k === 'groups' ? 'group ' : '') + esc(n)
-      + '<button type="button" class="vault-ms-x" aria-label="Remove ' + esc(n) + '" onclick="_msgsScopeToggle(\'' + k + '\',\'' + escJs(n) + '\',false)">✕</button></span>').join('');
+      + '<button type="button" class="vault-ms-x" aria-label="Remove ' + esc(n) + '" onclick="_msgsScopeToggle(\'' + k + '\',\'' + escJs(n) + ('\',false)">' + _icon('x') + '</button></span>')).join('');
   _msgsScopeFilter();
 }
 function _msgsScopeFilter() {
@@ -72095,7 +74433,7 @@ function _tasksChips(sc, t, key) {
   const n = Number(t.messages || 0);
   let html = '<button type="button" class="task-link task-link-msgs' + (n ? '' : ' none') + '" onclick="event.stopPropagation();_tasksShowMsgs(\'' + sc + '\',\'' + escJs(key) + '\')"'
     + ' title="' + (n ? n + ' message' + (n === 1 ? '' : 's') + ' this worker received while on this task' : 'No messages while on this task') + '">'
-    + '<span aria-hidden="true">&#x2709;</span> ' + n + '</button>';
+    + ('<span aria-hidden="true">' + _icon('mail') + '</span> ') + n + '</button>';
   if (t.card) {
     html += '<button type="button" class="task-link task-link-card task-card-open" onclick="event.stopPropagation();_tasksOpenCard(\'' + escJs(String(t.card)) + '\')" title="Board card this task came from: ' + esc(t.card_title || t.card) + '">'
       + '<span aria-hidden="true">&#x25A3;</span> <code>' + esc(String(t.card)) + '</code>'
@@ -72123,7 +74461,7 @@ function _tasksRender(sc) {
     const m = t.match || null;
     const snip = m && m.message_id && m.snippet
       ? '<button type="button" class="task-hit" onclick="event.stopPropagation();_tasksOpenMessage(\'' + escJs(String(m.message_id)) + '\')" title="Open the matching message in Messages">'
-        + '<span aria-hidden="true">&#x2709;</span> ' + _tasksHl(m.snippet, s.q) + '</button>' : '';
+        + ('<span aria-hidden="true">' + _icon('mail') + '</span> ') + _tasksHl(m.snippet, s.q) + '</button>' : '';
     html += '<div class="task-item' + (open ? ' open' : '') + '" id="' + s.prefix + 'item-' + esc(key) + '" data-task-key="' + esc(key) + '">'
       + '<div class="task-num" title="Task ' + n + ' in sequence">#' + n + '</div>'
       + '<div class="task-main"><div class="task-row' + (t.ended ? '' : ' is-current') + '" role="button" tabindex="0" aria-expanded="' + open + '" title="Show when this task ran, its card and its messages"'
@@ -72309,6 +74647,44 @@ function _tasksLinksHtml(links) {
   }
   return html;
 }
+// What came of the task, first: what the owner asked, what the worker answered
+// (its last finished turn's reply), and what it landed, closed and created.
+// Each part says when it could not be read rather than reading as nothing
+// (owner, 2026-12-10: "these tasks need to have a sense of exactly what was
+// created, done, answered").
+function _tasksOutcomeHtml(t, msgs, links) {
+  const o = (links && links.outcome) || null;
+  const asks = (msgs || []).filter(m => m.type === 'human' || m.sender === 'owner');
+  const rows = [];
+  const row = (label, body) => rows.push('<div class="task-outcome-row"><span class="tasks-dim">' + label + '</span><div class="task-outcome-body">' + body + '</div></div>');
+  if (asks.length) {
+    row('Asked', asks.slice(0, 3).map(m => '<div>' + (m.id ? '<button type="button" class="task-link" onclick="event.stopPropagation();_tasksOpenMessage(\'' + escJs(String(m.id)) + '\')">MSG-' + esc(String(m.id)) + '</button> ' : '')
+      + esc(String(m.text || '').replace(/\s+/g, ' ').slice(0, 240)) + '</div>').join('') + (asks.length > 3 ? '<div class="tasks-dim">and ' + (asks.length - 3) + ' more below</div>' : ''));
+  }
+  const r = o && o.reply;
+  if (r && r.measured && r.text) {
+    const full = String(r.text).trim(), short = full.length > 600 ? full.slice(0, 600) + '…' : full;
+    row(t.ended ? 'Answered' : 'Latest reply', '<div class="task-outcome-reply">' + esc(short) + '</div>'
+      + (full.length > 600 ? '<details onclick="event.stopPropagation()"><summary class="tasks-dim">Show the whole reply</summary><div class="task-outcome-reply">' + esc(full) + '</div></details>' : '')
+      + (r.at ? '<div class="tasks-dim">' + esc(_tasksWhen(r.at)) + '</div>' : ''));
+  } else if (o) {
+    row(t.ended ? 'Answered' : 'Latest reply', '<span class="tasks-dim">' + esc((r && r.why_unmeasured) || 'not read') + '</span>');
+  }
+  const reqs = (links && links.requests) || [], cs = (links && links.commits) || [];
+  const done = [];
+  if (cs.length) done.push(cs.length + ' commit' + (cs.length === 1 ? '' : 's') + ' on main: ' + cs.slice(0, 3).map(c => '<code>' + esc(c.sha.slice(0, 9)) + '</code> ' + esc(c.subject || '')).join('; ') + (cs.length > 3 ? '; …' : ''));
+  reqs.forEach(q => done.push(esc(q.id) + ' ' + (q.how === 'landed' ? 'landed in <code>' + esc(String(q.sha || '').slice(0, 9)) + '</code>' : 'closed: ' + esc(String(q.reason || '').slice(0, 160)))));
+  if (links && links.commits_measured === false) done.push('<span class="tasks-dim">commits not read: ' + esc(String(links.commits_why_unmeasured || '')) + '</span>');
+  if (done.length) row('Done', done.map(d => '<div>' + d + '</div>').join(''));
+  if (o) {
+    const made = [];
+    (o.cards || []).forEach(c => made.push('card <button type="button" class="task-link" onclick="event.stopPropagation();_tasksOpenCard(\'' + escJs(String(c.id)) + '\')">' + esc(c.id) + '</button> ' + esc(c.title || '') + (c.status ? ' <span class="msg-tag">' + esc(c.status) + '</span>' : '')));
+    (o.schedules || []).forEach(x => made.push('schedule <code>' + esc(x.id) + '</code> ' + esc(x.title || '') + (x.when ? ' <span class="tasks-dim">' + esc(x.when) + (x.kind ? ', ' + esc(x.kind) : '') + (x.enabled ? '' : ', off') + '</span>' : '')));
+    if (made.length) row('Created', made.map(d => '<div>' + d + '</div>').join(''));
+  }
+  if (!rows.length) return '';
+  return '<div class="task-outcome" aria-label="What came of this task"><div class="task-outcome-head">What came of it</div>' + rows.join('') + '</div>';
+}
 async function _tasksFillDetail(sc, key, rerender) {
   const s = _tasksScopes[sc];
   const det = _tasksEl(sc, 'detail-' + key);
@@ -72346,6 +74722,7 @@ async function _tasksFillDetail(sc, key, rerender) {
     + (t.previous ? '<div><span class="tasks-dim">Before this</span> ' + esc(t.previous) + '</div>' : '')
     + (t.source ? '<div><span class="tasks-dim">Named from</span> ' + esc(String(t.source).replace(/_/g, ' ')) + '</div>' : '')
     + '</div>';
+  html += _tasksOutcomeHtml(t, msgErr ? [] : msgs, links);
   if (links.handoff && links.handoff.from) {
     html += '<div class="task-handoff"><span class="tasks-dim">Started by</span> a message from '
       + '<button type="button" class="msg-sess-link" onclick="event.stopPropagation();openPeek(\'' + escJs(links.handoff.from) + '\')">' + esc(links.handoff.from) + '</button> '
@@ -72472,7 +74849,7 @@ async function _msgTaskChipsFill(root) {
     const t = _msgTaskCache.get(c.dataset.taskAt);
     if (!t || !t.task) return;
     c.innerHTML = '<button type="button" class="msg-task-link" onclick="event.stopPropagation();_tasksReveal(\'' + escJs(t.session) + '\',' + t.ts + ')" title="The task ' + esc(t.session) + ' was on when this arrived. Open it in Tasks">'
-      + '<span aria-hidden="true">&#x2611;</span> during: ' + esc(String(t.task).slice(0, 80)) + '</button>';
+      + ('<span aria-hidden="true">' + _icon('square-check') + '</span> during: ') + esc(String(t.task).slice(0, 80)) + '</button>';
     c.hidden = false;
   });
 }
@@ -72623,7 +75000,7 @@ let _sqlSchemaLoaded = false;
 // thumbnail is a sandbox="" frame: no script, an opaque origin, no pointer
 // events, so an artifact's own code never runs with the owner's session.
 const _ART_KINDS = [['all', 'All'], ['deck', 'Decks'], ['pdf', 'PDFs'], ['page', 'Pages'], ['doc', 'Docs'], ['image', 'Images'], ['video', 'Video']];
-const _ART_ICONS = { deck: '\u{1F4CA}', pdf: '\u{1F4C4}', page: '\u{1F310}', doc: '\u{1F4DD}', sheet: '\u{1F4C8}', image: '\u{1F5BC}', video: '\u{1F3AC}' };
+const _ART_ICONS = { deck: (_icon('chart-column')), pdf: (_icon('file-text')), page: (_icon('globe')), doc: (_icon('notebook-pen')), sheet: (_icon('trending-up')), image: (_icon('image')), video: (_icon('clapperboard')) };
 // A spreadsheet sits under Docs: there is no Sheets chip.
 const _artChip = k => k === 'sheet' ? 'doc' : k;
 const _ART_RENDER_CAP = 400;
@@ -72908,8 +75285,8 @@ function _pagesEmptyBox(icon, title, text) {
 }
 const _PUB_EMPTY = {
   internal: '',
-  app: _pagesEmptyBox('&#x1F310;', 'Nothing shared.', 'A worker shares an app with <code>amux publish &lt;port&gt;</code> when you ask it to.'),
-  file: _pagesEmptyBox('&#x1F4C1;', 'No public files.', 'Only a file or folder you add here can be opened by others.'),
+  app: _pagesEmptyBox((_icon('globe')), 'Nothing shared.', 'A worker shares an app with <code>amux publish &lt;port&gt;</code> when you ask it to.'),
+  file: _pagesEmptyBox((_icon('folder')), 'No public files.', 'Only a file or folder you add here can be opened by others.'),
 };
 function _pubName(l) {
   return l.title || (l.file ? l.file.split('/').pop() : 'Port ' + l.port);
@@ -72972,7 +75349,7 @@ function _pubFileRow(l) {
   const id = escJs(l.id), href = l.url || l.path, folder = (l.files || 0) !== 1 || !/\.[^/]+$/.test(l.file || '');
   if (l.pending) {
     return `<div class="pub-file pub-pending" data-pub="${esc(l.id)}" data-search="${esc(_pubSearchText(l))}">
-      <span class="pub-file-icon" aria-hidden="true">${folder ? '&#x1F4C1;' : '&#x1F4C4;'}</span>
+      <span class="pub-file-icon" aria-hidden="true">${folder ? (_icon('folder')) : (_icon('file-text'))}</span>
       <div class="pages-row-main"><b>${esc(_pubName(l))}</b><span class="ui-help pub-pending-note">Waiting for your approval: nobody can open it yet.</span>
         <span class="ui-help">${esc(l.file)}</span></div>
       <button class="btn primary" onclick="_pubApprove('${id}')">Approve</button>
@@ -72980,7 +75357,7 @@ function _pubFileRow(l) {
   }
   const size = _pubSize(l.size_bytes) + (folder ? ' &middot; ' + (l.files || 0) + ' file' + (l.files === 1 ? '' : 's') : '');
   return `<div class="pub-file" data-pub="${esc(l.id)}" data-search="${esc(_pubSearchText(l))}">
-    <span class="pub-file-icon" aria-hidden="true">${folder ? '&#x1F4C1;' : '&#x1F4C4;'}</span>
+    <span class="pub-file-icon" aria-hidden="true">${folder ? (_icon('folder')) : (_icon('file-text'))}</span>
     <div class="pages-row-main"><b>${esc(_pubName(l))}</b>
       <a class="ui-help pub-url" href="${esc(href)}" target="_blank" rel="noopener">${esc(href)}</a>
       <span class="ui-help">${esc(l.file)} &middot; ${size}</span></div>
@@ -73000,8 +75377,8 @@ function _pubMenu(e, id) {
   m.className = 'card-menu open'; m.id = 'pub-menu'; m.setAttribute('role', 'menu');
   m.innerHTML = item('open', '&#x2197;', internal ? 'Open' : 'Open link')
     + (internal ? '' : item('copy', '&#x2398;', 'Copy link'))
-    + item('rename', '&#x270E;', 'Rename address')
-    + '<div class="card-menu-sep"></div>' + item('remove', '&#x2715;', internal ? 'Remove from Apps' : 'Turn off');
+    + item('rename', (_icon('pencil')), 'Rename address')
+    + '<div class="card-menu-sep"></div>' + item('remove', (_icon('x')), internal ? 'Remove from Apps' : 'Turn off');
   m.addEventListener('click', ev => {
     const it = ev.target.closest('[data-act]');
     if (!it) return;
@@ -73365,7 +75742,7 @@ async function _pagesList() {
   }
   const pages = d.pages || [];
   if (!pages.length) {
-    el.innerHTML = _pagesEmptyBox('&#x1F4C4;', 'Create your first HTML app', 'An HTML app here has a worker and a database as its backend: the app saves to its database, and the worker does anything that needs judgment or outside data. Create one, then tell its worker what to build.');
+    el.innerHTML = _pagesEmptyBox((_icon('file-text')), 'Create your first HTML app', 'An HTML app here has a worker and a database as its backend: the app saves to its database, and the worker does anything that needs judgment or outside data. Create one, then tell its worker what to build.');
     return;
   }
   const ago = iso => iso ? timeAgo(Date.parse(iso) / 1000) : '';
@@ -74386,7 +76763,7 @@ let _gmailSidebarOpen = true;
 let _gmailSearchTimer = null;
 
 const _LABEL_ICONS = {
-  INBOX:'📥', STARRED:'⭐', SENT:'📤', DRAFTS:'📝', SPAM:'⚠️', TRASH:'🗑️', UNREAD:'●',
+  INBOX:(_icon('inbox')), STARRED:(_icon('star', 'ic-fill')), SENT:(_icon('send')), DRAFTS:(_icon('notebook-pen')), SPAM:(_icon('triangle-alert', 'ic-warn')), TRASH:(_icon('trash-2')), UNREAD:'●',
 };
 
 function _gmailFmtFrom(from) {
@@ -74471,7 +76848,7 @@ async function _gmailLoadLabels() {
   el.innerHTML = labels.map(l => `
     <div class="gmail-label-item \${l.name === _gmailActiveLabel ? 'active' : ''}"
          onclick="_gmailSwitchLabel('\${esc(l.name)}')">
-      <span class="gmail-label-icon">\${_LABEL_ICONS[l.name] || '🏷️'}</span>
+      <span class="gmail-label-icon">\${_LABEL_ICONS[l.name] || '${_icon('tag')}'}</span>
       <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">\${esc(l.name === 'INBOX' ? 'Inbox' : l.name)}</span>
     </div>`).join('');
 }
@@ -75516,7 +77893,7 @@ async function _bwLoadProfiles() {
       // says so, and the title names the workers and groups it is denied to.
       const acc = p.access || null;
       const limited = acc && acc.all_workers === false;
-      o.textContent = (missing ? '⚠' : icon) + ' '
+      o.textContent = (missing ? '(missing) ' : icon ? icon + ' ' : '')
                     + (shortLabel ? shortLabel + ' (' + p.name + ')' : p.name)
                     + (missing ? ' — no profile directory, starts logged out'
                                : (doms ? ' — ' + doms : ''))
@@ -75539,14 +77916,14 @@ async function _bwLoadProfiles() {
       }
       return o;
     };
-    saved.forEach(p => sel.appendChild(opt(p, '⭐')));
+    saved.forEach(p => sel.appendChild(opt(p, '')));
     if (saved.length && scratch.length) {
       const sep = document.createElement('option');
       sep.disabled = true;
       sep.textContent = '─── unsaved / scratch profiles (' + scratch.length + ') ───';
       sel.appendChild(sep);
     }
-    scratch.forEach(p => sel.appendChild(opt(p, '🔓')));
+    scratch.forEach(p => sel.appendChild(opt(p, '(scratch)')));
     for (const [label, rows] of [['QA / synthetic accounts', tests], ['Deprecated / retained for recovery', deprecated]]) {
       if (!rows.length) continue;
       const group = document.createElement('optgroup'); group.label = label;
@@ -75556,7 +77933,7 @@ async function _bwLoadProfiles() {
     (d.chrome_profiles || []).filter(p => !isolatedNames.has(p)).forEach(p => {
       const o = document.createElement('option');
       o.value = p;
-      o.textContent = '🌐 ' + p + ' — import on first use';
+      o.textContent = p + ' — import on first use';
       o.title = 'Copies login state into an isolated amux profile; your normal Chrome can stay open';
       sel.appendChild(o);
     });
@@ -75625,7 +78002,7 @@ async function _bwSaveRouting() {
     const response = await fetch('/api/browser/routing/config', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)});
     const d = await response.json(); if (!response.ok) throw new Error(d.error || 'Save failed');
     _bwRouteConfig = d.config;
-    document.getElementById('bw-routing-status').textContent = 'Saved: Amux → ' + (c.chrome_profile ? 'CDP ' + c.chrome_profile : 'CDP unconfigured') + (c.allow_cua ? ' → CUA' : '');
+    document.getElementById('bw-routing-status').textContent = 'Saved: amux → ' + (c.chrome_profile ? 'CDP ' + c.chrome_profile : 'CDP unconfigured') + (c.allow_cua ? ' → CUA' : '');
   } catch(e) { document.getElementById('bw-routing-status').textContent = 'Save failed: ' + e.message; }
 }
 async function _bwAdvanceRouting() {
@@ -76306,7 +78683,7 @@ async function _bwAgentRun() {
   const out = document.getElementById('bw-agent-result');
   const stopBtn = document.getElementById('bw-agent-stop');
   out.style.display = '';
-  out.textContent = '⏳ Agent working on: ' + task + '\n(this can take a while — vision loop)';
+  out.textContent = 'Agent working on: ' + task + '\n(this can take a while — vision loop)';
   stopBtn.style.display = '';
   _bwStatus('Agent running…');
   _bwAgentCtl = new AbortController();
@@ -76315,7 +78692,7 @@ async function _bwAgentRun() {
     if (_bwCurrentUrl) body.start_url = _bwCurrentUrl;
     const r = await fetch('/api/browser/agent', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body), signal: _bwAgentCtl.signal });
     const d = await r.json();
-    if (d.error) { out.textContent = '⚠️ ' + d.error; }
+    if (d.error) { out.textContent = 'Error: ' + d.error; }
     else {
       let txt = (d.result || '(no summary)') + '\n\n— ' + (d.iterations || 0) + ' steps, stop: ' + (d.stop_reason || '?');
       if (d.log && d.log.length) {
@@ -76326,8 +78703,8 @@ async function _bwAgentRun() {
     _bwStatus('Agent done');
     _bwScreenshot(1);
   } catch(e) {
-    if (e.name === 'AbortError') { out.textContent = '⏹ Stopped (client). The server-side loop finishes its current step.'; _bwStatus('Agent stopped'); }
-    else { out.textContent = '⚠️ ' + e.message; _bwStatus('Agent error'); }
+    if (e.name === 'AbortError') { out.textContent = 'Stopped (client). The server-side loop finishes its current step.'; _bwStatus('Agent stopped'); }
+    else { out.textContent = 'Error: ' + e.message; _bwStatus('Agent error'); }
   } finally {
     stopBtn.style.display = 'none';
     _bwAgentCtl = null;
@@ -76422,12 +78799,12 @@ function _jrnlRenderSidebar() {
     const preview = (e.text || e.prompt1 || e.prompt2 || e.prompt3 || '').substring(0, 120);
     const dateStr = d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
     html += '<div class="jrnl-entry-card' + (e.id === _jrnlActiveId ? ' active' : '') + '" onclick="_jrnlSelect(\'' + e.id + '\')">';
-    html += '<div class="jrnl-entry-date">' + esc(dateStr) + (e.starred ? ' &#9733;' : '') + '</div>';
+    html += '<div class="jrnl-entry-date">' + esc(dateStr) + (e.starred ? (' ' + _icon('star', 'ic-fill')) : '') + '</div>';
     html += '<div class="jrnl-entry-preview">' + esc(preview) + '</div>';
     html += '<div class="jrnl-entry-meta">';
-    if (e.place_name) html += '<span class="loc">&#128205; ' + esc(e.place_name.split(',')[0]) + '</span>';
+    if (e.place_name) html += ('<span class="loc">' + _icon('map-pin') + ' ') + esc(e.place_name.split(',')[0]) + '</span>';
     if (e.tags) for (const t of e.tags.split(',').filter(Boolean).slice(0, 3)) html += '<span class="tag">' + esc(t) + '</span>';
-    if (e.media && e.media.length) html += '<span class="media-count">&#128247; ' + e.media.length + '</span>';
+    if (e.media && e.media.length) html += ('<span class="media-count">' + _icon('camera') + ' ') + e.media.length + '</span>';
     html += '</div></div>';
   }
   list.innerHTML = html;
@@ -76519,7 +78896,7 @@ function _jrnlRenderEditor() {
   html += '<label>Location</label>';
   html += '<div style="display:flex;gap:var(--space-2);align-items:center;">';
   html += '<input type="text" id="jrnl-ed-place" value="' + esc(entry.place_name || '') + '" placeholder="Place name">';
-  html += '<button class="jrnl-loc-btn" onclick="_jrnlGetLocation()">&#128205; Detect</button>';
+  html += ('<button class="jrnl-loc-btn" onclick="_jrnlGetLocation()">' + _icon('map-pin') + ' Detect</button>');
   html += '</div>';
   html += '<input type="hidden" id="jrnl-ed-lat" value="' + (entry.lat || '') + '">';
   html += '<input type="hidden" id="jrnl-ed-lng" value="' + (entry.lng || '') + '">';
@@ -77280,7 +79657,7 @@ function _bdEnhanceRecord(item) {
     const key = item.id + ':' + label;
     disclosure.open = _bdSectionOpen.has(key) ? _bdSectionOpen.get(key) : !['Gate criteria', 'Next action & results', 'Worker actions', 'Retired artifacts'].includes(label);
     const head = document.createElement('summary');
-    head.innerHTML = '<span class="bd-section-icon" aria-hidden="true">' + ({related:'↗',subtasks:'☷',files:'◇',history:'◷'}[kind] || '≡') + '</span><h4>' + esc(label + original.slice(base.length)) + '</h4>';
+    head.innerHTML = '<span class="bd-section-icon" aria-hidden="true">' + ({related:'↗',subtasks:(_icon('square-kanban')),files:'◇',history:'◷'}[kind] || '≡') + '</span><h4>' + esc(label + original.slice(base.length)) + '</h4>';
     heading.remove(); disclosure.appendChild(head);
     const body = document.createElement('div'); body.className = 'bd-section-body';
     while (section.firstChild) body.appendChild(section.firstChild);
@@ -77905,7 +80282,7 @@ async function _recorderScheduleSync() {
   // `recording` counts: another window's recording is adopted here once its lease lapses.
   const liveId = _recorderLive && _recorderLive.id;
   try { pending = (await _recorderList()).filter(m => ['local', 'failed', 'syncing'].includes(m.state) || (m.state === 'recording' && m.id !== liveId)).length; } catch (e) {}
-  if (pending && !_recorderSyncTimer) _recorderSyncTimer = setInterval(() => _recorderSync(), 60000);
+  if (pending && !_recorderSyncTimer) _recorderSyncTimer = setInterval(_amuxWakeful(() => _recorderSync()), 60000);
   if (!pending && _recorderSyncTimer) { clearInterval(_recorderSyncTimer); _recorderSyncTimer = 0; }
 }
 
@@ -78223,10 +80600,12 @@ function _recTitle(row) {
   if (s.notes && s.notes.title) return s.notes.title;
   if (s.meeting && s.meeting.title) return s.meeting.title;
   if (row.id && row.id === _recorderCurrentId()) return 'Recording now';
-  return _recKind(row) === 'meeting' ? 'Meeting' : 'Voice note';
+  const kind = _recKind(row);
+  return kind === 'screen' ? 'Screen recording' : kind === 'meeting' ? 'Meeting' : 'Voice note';
 }
 function _recKind(row) {
   const s = row.server || {};
+  if (s.media === 'video') return 'screen';
   const tracks = (s.session && s.session.tracks) || [];
   return (tracks.includes('system') || (s.meeting && s.meeting.title)) ? 'meeting' : 'voice';
 }
@@ -78313,6 +80692,8 @@ function _recRenderDetail() {
     return;
   }
   if (live) live.hidden = true;
+  const mediaTab = document.querySelector('#rec-detail .rec-tab[data-t="audio"]');
+  if (mediaTab) mediaTab.textContent = d.media === 'video' ? 'Video' : 'Audio';
   const row = {id: d.id, server: d};
   if (title && document.activeElement !== title) { title.value = d.missing ? 'Not synced yet' : _recTitle(row); title.disabled = !!d.missing; }
   if (meta) meta.innerHTML = d.missing ? 'This recording is on this device and syncs when amux is reachable.' : _recMeta(d);
@@ -78343,12 +80724,15 @@ function _recRenderDetail() {
     body.innerHTML = h;
   } else if (_recTab === 'audio') {
     const src = d.path ? _authUrl(API + '/api/file/raw?path=' + encodeURIComponent(d.path)) : '';
-    body.innerHTML = src ? '<audio id="rec-audio" controls preload="metadata" src="' + esc(src) + '" class="rec-audio"></audio>'
-      + '<div class="ui-help">' + esc(d.file || '') + '</div>' : '<div class="recorder-empty">No audio file on the server yet.</div>';
+    // A screen recording plays as video; #rec-audio is the element _recSeek drives either way.
+    const el = d.media === 'video'
+      ? '<video id="rec-audio" controls playsinline preload="metadata" src="' + esc(src) + '" class="rec-video"></video>'
+      : '<audio id="rec-audio" controls preload="metadata" src="' + esc(src) + '" class="rec-audio"></audio>';
+    body.innerHTML = src ? el + '<div class="ui-help">' + esc(d.file || '') + '</div>' : '<div class="recorder-empty">No ' + (d.media === 'video' ? 'video' : 'audio') + ' file on the server yet.</div>';
   } else {
     const ses = d.session || {};
     const rows = [['File', d.path || d.file], ['Recorded', d.recorded_at_local], ['Length', _recClock(d.dur_ms)], ['Size', _recorderSize(d.bytes)],
-      ['Tracks', (ses.tracks || ['mic']).join(', ')], ['Gaps', ses.gaps ? ses.gaps.length + (ses.gap_ms ? ' (' + _recClock(ses.gap_ms) + ')' : '') : '0'],
+      ['Tracks', d.media === 'video' ? 'video' : (ses.tracks || ['mic']).join(', ')], ['Source', d.source || ''], ['Gaps', ses.gaps ? ses.gaps.length + (ses.gap_ms ? ' (' + _recClock(ses.gap_ms) + ')' : '') : '0'],
       ['Partial', d.partial ? 'yes' : 'no'], ['Transcript', (t.engine || '') + (t.live ? ', built live' : '') + (t.md ? ' · ' + t.md : '')],
       ['Notes', (d.notes && d.notes.md) || ''], ['Id', d.id]];
     body.innerHTML = '<table class="rec-details">' + rows.filter(r => r[1]).map(r => '<tr><th>' + esc(r[0]) + '</th><td>' + esc(String(r[1])) + '</td></tr>').join('') + '</table>';
@@ -78403,7 +80787,7 @@ function _recRenderSide() {
     }
     pick.forEach((p, i) => {
       const w = _recWorkerInfo(p.worker);
-      h += '<div class="rec-worker"><div class="rec-worker-name">@' + esc(p.worker) + '<button type="button" class="btn" aria-label="Remove" onclick="_recRemoveWorker(' + i + ')">&#x2715;</button></div>'
+      h += '<div class="rec-worker"><div class="rec-worker-name">@' + esc(p.worker) + '<button type="button" class="btn" aria-label="Remove" onclick="_recRemoveWorker(' + i + (')">' + _icon('x') + '</button></div>')
         + (w.desc ? '<div class="ui-help">' + esc(w.desc) + '</div>' : '')
         + '<input class="input" placeholder="Instructions for this worker (optional)" value="' + esc(p.instructions || '') + '" oninput="_recPick[\'' + esc(d.id) + '\'][' + i + '].instructions=this.value"></div>';
     });
@@ -78546,6 +80930,9 @@ function _recorderRenderSettings() {
   const tr = document.getElementById('recorder-transcriber');
   const loc = document.getElementById('recorder-location');
   try { if (loc) loc.checked = localStorage.getItem('amux_recorder_location') === '1'; } catch (e) {}
+  const smic = document.getElementById('rec-screen-mic'), samux = document.getElementById('rec-screen-amux');
+  if (smic) smic.checked = _scrPref('mic', true);
+  if (samux) samux.checked = _scrPref('include_amux', false);
   if (c.error) { if (help) help.textContent = 'Settings unavailable: ' + c.error; return; }
   if (inp && document.activeElement !== inp) inp.value = c.dir || '';
   if (help) {
@@ -78660,7 +81047,7 @@ async function _recorderRender() {
     const people = s && s.meeting && (s.meeting.attendees || []).length;
     const live = row.id === _recorderCurrentId();
     h += '<div class="recorder-item' + (row.id === _recSel ? ' selected' : '') + (live ? ' live' : '') + '" data-rec-id="' + id + '" data-sync-state="' + esc((l && l.state) || 'synced') + '" onclick="if(!event.target.closest(\'button\'))_recSelect(this.dataset.recId)">'
-      + '<div class="rec-item-title"><span class="rec-item-ico" aria-hidden="true">' + (live ? '&#x1F534;' : _recKind(row) === 'meeting' ? '&#x1F465;' : '&#x1F399;&#xFE0F;') + '</span>' + esc(_recTitle(row))
+      + '<div class="rec-item-title"><span class="rec-item-ico" aria-hidden="true">' + (live ? (_icon('circle', 'ic-fill ic-err')) : _recKind(row) === 'screen' ? (_icon('monitor')) : _recKind(row) === 'meeting' ? (_icon('users')) : (_icon('mic'))) + '</span>' + esc(_recTitle(row))
       + (people ? '<span class="rec-item-people" title="Participants">' + people + '</span>' : '') + '</div>'
       + '<div class="recorder-item-head"><span class="recorder-when">' + esc(d.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'})) + '</span>'
       + '<span class="recorder-meta">' + esc(_recorderClock(dur)) + ' · ' + esc(_recorderSize(bytes)) + (l && l.recovered ? ' · recovered after a reload' : '') + '</span></div>'
@@ -78693,6 +81080,8 @@ function _recAfterList(rows) {
 }
 
 async function _recorderPlay(id) {
+  const sv = _recorderServer.find(x => x.id === id);
+  if (sv && sv.media === 'video') { await _recSelect(id); _recSetTab('audio'); return; }
   try {
     if (_recorderAudioEl) {
       _recorderAudioEl.pause();
@@ -78768,12 +81157,306 @@ async function _recorderInit() {
     _recorderInited = true;
     try { await _recorderRecover(); } catch (e) {}
   }
+  _scrInit();
   _recorderRender();
   _recorderLoadConfig();
   _recorderLoadOptions();
   await _recorderLoadServer();
   await _recorderRender();
   _recorderSync();
+}
+
+// ── Screen recording (owner, 2026-12-10) ────────────────────────────────────
+// "like QuickTime where I can screen record a window, or section or entire
+// desktop ... it also captures all audio". Three engines behind one row of
+// controls, chosen by what this page runs in:
+//   mac:     the amux Mac app (amux-screenrec-core.swift), over the amuxRecorder
+//            bridge: a display, a window or a dragged region, the Mac's sound
+//            and the microphone, saved by the app and uploaded with source=mac-*.
+//   ios:     the amux iOS app's broadcast extension (amuxScreenRecorder bridge):
+//            iOS's own screen-recording sheet starts it; the extension uploads.
+//   browser: getDisplayMedia plus the microphone, mixed with Web Audio and
+//            recorded with MediaRecorder, uploaded with source=browser.
+// Every engine files the video in the recordings folder through
+// /api/recordings/upload and reports started/stopped/failed to
+// /api/recordings/screen/events, so the server log carries one
+// screen_recording_* verdict per event whichever engine ran.
+// Nothing here draws over what is captured. The browser's own sharing bar,
+// macOS's recording indicator and iOS's red pill are theirs and stay.
+const _scr = {state: 'idle', mode: 'display', native: null, ios: null, sources: null, rec: null, streams: [], ctx: null,
+  chunks: [], started: 0, mime: '', id: '', timer: null, failedBlob: null, failedMeta: null, msg: '', lastSavedId: '', iosPending: -1};
+function _scrPref(k, d) { try { const v = localStorage.getItem('amux_screen_' + k); return v == null ? d : v === '1'; } catch (e) { return d; } }
+function _scrSetPref(k, on) {
+  try { localStorage.setItem('amux_screen_' + k, on ? '1' : '0'); } catch (e) { console.warn('[amux] screen recording setting not saved', k, e); }
+  _scrRender();
+}
+function _scrKind() {
+  try { if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.amuxScreenRecorder) return 'ios'; } catch (e) { console.warn('[amux] could not read the iOS bridge', e); }
+  // Only an app that answered: an older Mac app ignores the screen ops.
+  if (_scr.native && _scr.native.available) return 'mac';
+  if (navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function' && typeof MediaRecorder !== 'undefined') return 'browser';
+  return 'none';
+}
+function _scrPost(handler, msg) {
+  try { window.webkit.messageHandlers[handler].postMessage(msg); return true; } catch (e) { return false; }
+}
+function _scrEvent(event, extra) {
+  fetch(API + '/api/recordings/screen/events', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(Object.assign({event, source: 'browser'}, extra || {}))}).catch(() => {});
+}
+function _scrActive() {
+  const k = _scrKind();
+  if (k === 'mac') return !!_scr.native && ['starting', 'recording', 'finishing'].includes(_scr.native.state);
+  if (k === 'ios') return !!_scr.ios && _scr.ios.state === 'recording';
+  return _scr.state !== 'idle';
+}
+function _scrInit() {
+  if (_nativeRecorderAvailable()) _scrPost('amuxRecorder', {op: 'screen_status'});
+  if (_scrKind() === 'ios') _scrPost('amuxScreenRecorder', {op: 'status'});
+  _scrRender();
+}
+window._nativeScreenRecStatus = function(st) {
+  const prev = _scr.native;
+  _scr.native = st || null;
+  const saved = st && st.last_saved && st.last_saved.id;
+  if (saved && saved !== _scr.lastSavedId) {
+    _scr.lastSavedId = saved;
+    if (prev) { showToast('Screen recording saved: ' + (st.last_saved.file || st.last_saved.path || '')); _scrReloadList(saved); }
+  }
+  if (_scr.mode === 'window' && !_scr.sources && st && st.available) _scrPost('amuxRecorder', {op: 'screen_sources'});
+  _scrRender();
+};
+window._nativeScreenSources = function(list) { _scr.sources = list || null; _scrRender(); };
+window._iosScreenRecorderStatus = function(st) {
+  const prev = _scr.ios;
+  _scr.ios = st || null;
+  const pending = st ? Number(st.pending_uploads || 0) : 0;
+  // Something the extension queued has reached the folder: show it.
+  if (prev && (prev.state === 'recording' || Number(prev.pending_uploads || 0) > pending)) _scrReloadList('');
+  _scrRender();
+};
+async function _scrReloadList(selectId) {
+  await _recorderLoadServer();
+  await _recorderRender();
+  if (selectId && _recorderServer.some(r => r.id === selectId)) _recSelect(selectId);
+}
+function _scrSetMode(m) {
+  _scr.mode = m;
+  if (m === 'window' && _scrKind() === 'mac') _scrPost('amuxRecorder', {op: 'screen_sources'});
+  _scrRender();
+}
+function _scrToggle() {
+  const k = _scrKind();
+  if (k === 'ios') { _scrPost('amuxScreenRecorder', {op: 'pick'}); return; }
+  if (k === 'mac') {
+    if (_scrActive()) { _scrPost('amuxRecorder', {op: 'screen_stop'}); return; }
+    const msg = {op: 'screen_start', mode: _scr.mode, mic: _scrPref('mic', true), system: true, include_amux: _scrPref('include_amux', false)};
+    if (_scr.mode === 'window') {
+      const sel = document.getElementById('rec-screen-window');
+      const id = sel && Number(sel.value);
+      if (!id) { _scr.msg = 'Choose a window first.'; _scrRender(); return; }
+      msg.window = id;
+    }
+    _scr.msg = _scr.mode === 'region' ? 'Drag over the part of the screen to record. Esc cancels.' : '';
+    _scrPost('amuxRecorder', msg);
+    return;
+  }
+  if (k === 'browser') { if (_scr.state === 'idle') _scrBrowserStart(); else _scrBrowserStop(); return; }
+  _scr.msg = _scrInOldIosApp() ? 'Update the amux app to record the screen.' : 'This browser cannot record the screen.';
+  _scrRender();
+}
+// The amux iOS app built before its screen recorder (amuxScreenRecorder,
+// 2026-12-10) has no bridge, and the page told the owner, inside the amux
+// app, to "use the amux app" (owner, 2026-12-11 screenshot: "this didn't
+// work ... at all"). Say the app is out of date instead, and beacon it once
+// per page so the logs show how many phones run a copy that predates it.
+let _scrOldAppTold = false;
+function _scrInOldIosApp() {
+  const old = /AmuxApp/.test(navigator.userAgent || '') && _scrKind() === 'none';
+  if (old && !_scrOldAppTold) { _scrOldAppTold = true; _recorderBeacon('screen_recorder_app_too_old', {}); }
+  return old;
+}
+
+async function _scrBrowserStart() {
+  _scr.state = 'starting'; _scr.msg = ''; _scrRender();
+  let display;
+  try {
+    display = await navigator.mediaDevices.getDisplayMedia({
+      video: {frameRate: 30}, audio: true,
+      // Chrome: offer the tab's sound, and the system's where the OS allows it.
+      systemAudio: 'include', selfBrowserSurface: 'exclude', surfaceSwitching: 'include', monitorTypeSurfaces: 'include',
+    });
+  } catch (e) {
+    const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
+    _scr.state = 'idle';
+    _scr.msg = denied ? 'Screen sharing was not allowed, so nothing was recorded.' : 'Could not start: ' + ((e && (e.message || e.name)) || 'unknown');
+    _scrEvent('failed', {reason: (denied ? 'permission_missing: ' : 'start_failed: ') + ((e && (e.name + ' ' + e.message)) || '')});
+    _scrRender();
+    return;
+  }
+  let mic = null, micNote = '';
+  if (_scrPref('mic', true)) {
+    try { mic = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}}); }
+    catch (e) { micNote = 'without your microphone (' + ((e && e.name) || 'not allowed') + ')'; }
+  }
+  const audioIn = display.getAudioTracks();
+  const tracks = display.getVideoTracks().slice();
+  let ctx = null;
+  if (audioIn.length || mic) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const dest = ctx.createMediaStreamDestination();
+    if (audioIn.length) ctx.createMediaStreamSource(new MediaStream(audioIn)).connect(dest);
+    if (mic) ctx.createMediaStreamSource(mic).connect(dest);
+    tracks.push(...dest.stream.getAudioTracks());
+  }
+  const mime = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
+    .find(m => { try { return MediaRecorder.isTypeSupported(m); } catch (e) { return false; } }) || '';
+  let rec;
+  try { rec = new MediaRecorder(new MediaStream(tracks), mime ? {mimeType: mime, videoBitsPerSecond: 4_000_000} : undefined); }
+  catch (e) {
+    [display, mic].forEach(s => s && s.getTracks().forEach(t => t.stop()));
+    if (ctx) ctx.close().catch(() => {});
+    _scr.state = 'idle'; _scr.msg = 'This browser cannot record video: ' + ((e && e.message) || 'unknown');
+    _scrEvent('failed', {reason: 'recorder_unsupported: ' + ((e && e.message) || '')});
+    _scrRender();
+    return;
+  }
+  Object.assign(_scr, {rec, streams: [display, mic].filter(Boolean), ctx, chunks: [], started: Date.now(), mime: rec.mimeType || mime || 'video/webm',
+    id: 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), state: 'recording', failedBlob: null, failedMeta: null});
+  const what = (audioIn.length ? 'with its sound' : 'with no sound from it') + (mic ? ' and your microphone' : micNote ? ', ' + micNote : '');
+  _scr.msg = 'Recording ' + what + '.';
+  rec.ondataavailable = e => { if (e.data && e.data.size) _scr.chunks.push(e.data); };
+  rec.onstop = () => _scrBrowserFinish();
+  // The browser's own "Stop sharing" ends the recording the same way.
+  display.getVideoTracks().forEach(t => t.addEventListener('ended', () => { if (_scr.state === 'recording') _scrBrowserStop(); }));
+  rec.start(1000);
+  _scrEvent('started', {id: _scr.id, reason: (display.getVideoTracks()[0] && display.getVideoTracks()[0].label || '') + ' audio=' + audioIn.length + ' mic=' + (mic ? 1 : 0)});
+  _scr.timer = setInterval(_scrRender, 1000);
+  _scrRender();
+}
+function _scrBrowserStop() {
+  if (!_scr.rec || _scr.state !== 'recording') return;
+  _scr.state = 'saving';
+  try { _scr.rec.stop(); } catch (e) { _scrBrowserFinish(); }
+  _scrRender();
+}
+async function _scrBrowserFinish() {
+  clearInterval(_scr.timer); _scr.timer = null;
+  _scr.streams.forEach(s => s.getTracks().forEach(t => t.stop()));
+  if (_scr.ctx) _scr.ctx.close().catch(() => {});
+  const ended = Date.now();
+  const blob = new Blob(_scr.chunks, {type: _scr.mime.split(';')[0] || 'video/webm'});
+  const meta = {id: _scr.id, started_at: _scr.started, ended_at: ended, dur_ms: ended - _scr.started, mime: _scr.mime};
+  Object.assign(_scr, {rec: null, streams: [], ctx: null, chunks: []});
+  _scrEvent('stopped', {id: meta.id, dur_ms: meta.dur_ms, bytes: blob.size});
+  if (!blob.size) { _scr.state = 'idle'; _scr.msg = 'Nothing was captured.'; _scrEvent('failed', {id: meta.id, reason: 'empty'}); _scrRender(); return; }
+  await _scrBrowserUpload(blob, meta);
+}
+async function _scrBrowserUpload(blob, meta) {
+  _scr.state = 'saving'; _scr.msg = 'Saving ' + _recorderSize(blob.size) + ' to the recordings folder…'; _scrRender();
+  const q = new URLSearchParams({id: meta.id, started_at: String(meta.started_at), ended_at: String(meta.ended_at), dur_ms: String(meta.dur_ms),
+    tz_offset_min: String(-new Date(meta.started_at).getTimezoneOffset()), mime: meta.mime, source: 'browser',
+    device: 'Browser ' + (navigator.userAgentData && navigator.userAgentData.platform || navigator.platform || '')});
+  let r = null, d = null, err = '';
+  try {
+    r = await fetch(API + '/api/recordings/upload?' + q.toString(), {method: 'POST', headers: {'Content-Type': meta.mime.split(';')[0]}, body: blob});
+    d = await r.json().catch(() => null);
+    if (!r.ok) err = (d && d.error) || 'HTTP ' + r.status;
+  } catch (e) { err = (e && e.message) || 'offline'; }
+  _scr.state = 'idle';
+  if (err) {
+    _scr.failedBlob = blob; _scr.failedMeta = meta;
+    _scr.msg = 'Not saved to the folder: ' + err + '. The video is still in this page: retry, or download it.';
+    _scrEvent('failed', {id: meta.id, reason: 'upload_failed: ' + err, bytes: blob.size});
+  } else {
+    _scr.failedBlob = null; _scr.failedMeta = null;
+    _scr.msg = 'Saved ' + (d && d.file ? d.file : '') + ' (' + _recorderSize(blob.size) + ', ' + _recorderClock(meta.dur_ms) + ').';
+    showToast('Screen recording saved');
+    await _scrReloadList(meta.id);
+  }
+  _scrRender();
+}
+function _scrRetry() { if (_scr.failedBlob) _scrBrowserUpload(_scr.failedBlob, _scr.failedMeta); }
+function _scrDownload() {
+  if (!_scr.failedBlob) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(_scr.failedBlob);
+  a.download = 'screen-recording-' + new Date(_scr.failedMeta.started_at).toISOString().replace(/[:.]/g, '-') + (_scr.failedBlob.type.includes('mp4') ? '.mp4' : '.webm');
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+}
+
+function _scrHelp(k) {
+  if (k === 'mac') return 'Records the picture with this Mac\'s sound (the other side of a call and anything they share) and your microphone. '
+    + 'amux leaves its own windows out and shows nothing to anyone on the call; macOS shows its own recording indicator.';
+  if (k === 'ios') return 'Opens iOS screen recording with amux chosen: the screen, app sound and, if you turn it on in the sheet, your microphone. '
+    + 'iOS shows its red indicator. The video is saved to the recordings folder when it stops.';
+  if (k === 'browser') return 'In a browser you pick a tab, window or screen. Chrome and Edge can include a tab\'s sound, and the whole system\'s sound on Windows; '
+    + 'a browser on a Mac cannot hear other apps, so use the amux Mac app to capture a call in Zoom or Teams. Your microphone is mixed in. The browser shows its own sharing bar.';
+  if (_scrInOldIosApp()) return 'This copy of the amux app is from before screen recording. Update it (TestFlight or the App Store) to record the screen here; '
+    + 'until then, the amux Mac app or a computer browser can.';
+  return 'This browser cannot record the screen. On an iPhone or iPad, use the amux app; on a computer, Chrome, Edge, Firefox or Safari, or the amux Mac app.';
+}
+function _scrRender() {
+  const wrap = document.getElementById('rec-screen');
+  if (!wrap) return;
+  const k = _scrKind();
+  wrap.dataset.engine = k;
+  const active = _scrActive();
+  const modeSel = document.getElementById('rec-screen-mode');
+  const winSel = document.getElementById('rec-screen-window');
+  const btn = document.getElementById('rec-screen-btn');
+  const state = document.getElementById('rec-screen-state');
+  const help = document.getElementById('rec-screen-help');
+  const acts = document.getElementById('rec-screen-acts');
+  if (modeSel) {
+    modeSel.hidden = k !== 'mac';
+    modeSel.disabled = active;
+    if (modeSel.value !== _scr.mode) modeSel.value = _scr.mode;
+  }
+  if (winSel) {
+    const show = k === 'mac' && _scr.mode === 'window';
+    winSel.hidden = !show;
+    winSel.disabled = active;
+    if (show) {
+      const wins = (_scr.sources && _scr.sources.windows) || [];
+      const sig = wins.map(w => w.id).join(',');
+      if (winSel.dataset.sig !== sig || !winSel.options.length) {
+        const keep = winSel.value;
+        winSel.innerHTML = (wins.length ? '' : '<option value="">' + esc(_scr.sources ? (_scr.sources.error || 'No windows') : 'Loading windows…') + '</option>')
+          + wins.map(w => '<option value="' + esc(String(w.id)) + '">' + esc((w.app || '?') + (w.title ? ': ' + w.title : '')) + '</option>').join('');
+        winSel.dataset.sig = sig;
+        if (keep && wins.some(w => String(w.id) === keep)) winSel.value = keep;
+      }
+    }
+  }
+  if (btn) {
+    const saving = (k === 'browser' && (_scr.state === 'saving' || _scr.state === 'starting')) || (k === 'mac' && _scr.native && _scr.native.state === 'finishing');
+    btn.disabled = k === 'none' || saving;
+    btn.textContent = k === 'ios' ? (active ? 'Stop screen recording' : 'Record screen') : saving ? 'Saving…' : active ? 'Stop' : 'Record screen';
+    btn.classList.toggle('danger', active);
+    btn.classList.toggle('primary', !active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+  if (state) {
+    let t = '';
+    const started = k === 'mac' ? (_scr.native && _scr.native.started_at) : _scr.started;
+    if (active && started) t = '● ' + _recorderClock(Date.now() - started);
+    else if (k === 'ios' && _scr.ios && Number(_scr.ios.pending_uploads)) t = _scr.ios.pending_uploads + ' waiting to upload';
+    else if (k === 'mac' && _scr.native && Number(_scr.native.pending_upload)) t = _scr.native.pending_upload + ' waiting to upload';
+    state.textContent = t;
+  }
+  if (help) {
+    let err = '';
+    if (k === 'mac' && _scr.native && _scr.native.error) err = _scr.native.error;
+    if (k === 'ios' && _scr.ios && _scr.ios.last_error) err = _scr.ios.last_error;
+    help.textContent = (_scr.msg ? _scr.msg + ' ' : '') + (err ? err + ' ' : '') + (active ? '' : _scrHelp(k));
+  }
+  if (acts) acts.hidden = !_scr.failedBlob;
+  const tab = document.getElementById('tab-record');
+  if (tab && active) tab.classList.add('recording');
+  if (k === 'mac' && active && !_scr.timer) _scr.timer = setInterval(_scrRender, 1000);
+  if (k === 'mac' && !active && _scr.timer && _scr.state === 'idle') { clearInterval(_scr.timer); _scr.timer = null; }
 }
 
 document.addEventListener('visibilitychange', () => {
@@ -78872,7 +81555,7 @@ function _showPinGroupPicker(fp, groups, groupKeys) {
       + 'style="display:flex;align-items:center;gap:var(--space-2);width:100%;padding:var(--space-2-5) var(--space-3);margin-bottom:var(--space-1-5);'
       + 'border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--bg);color:var(--text);'
       + 'cursor:pointer;font-size:var(--fs-md);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">'
-      + '<span style="font-size:1.1em;">\u{1F4CC}</span> Add tab to: ' + esc(label) + '</button>';
+      + ('<span style="font-size:1.1em;">' + _icon('pin') + '</span> Add tab to: ') + esc(label) + '</button>';
   });
 
   html += '</div>';
@@ -78973,7 +81656,7 @@ function _cvAvatar(name, worker, key) {
   const w = who ? ' data-who="' + esc(who) + '" data-who-name="' + esc(name || '') + '"' : '';
   const prof = key && _cvProfiles[key];
   if (prof && prof.avatar) return '<img class="cv-av cv-av-img" alt="" loading="lazy"' + w + ' src="' + esc(_authUrl(API + prof.avatar)) + '">';
-  if (worker) return '<span class="cv-av" style="background:var(--border);color:var(--text)"' + w + '>&#x1F916;</span>';
+  if (worker) return '<span class="cv-av" style="background:var(--border);color:var(--text)"' + w + ('>' + _icon('bot') + '</span>');
   const pic = _avatarUrl(key);
   if (pic) return '<img class="cv-av cv-av-img" src="' + esc(pic) + '" alt="" title="' + esc(name || '') + '"' + w + '>';
   return '<span class="cv-av" style="background:' + _cvColor(name) + '"' + w + '>' + esc((name || '?').charAt(0).toUpperCase()) + '</span>';
@@ -79125,7 +81808,7 @@ function _cvRenderSide() {
   if (allItem) allItem.style.display = L.me && L.me.scope_level && L.me.scope_level !== 'global' ? 'none' : '';
   const admin = !!(L.me && L.me.can_admin_channels);
   document.getElementById('cv-channels').innerHTML = ((L.channels || []).map(c =>
-    _cvItem(c.conv, '<span class="cv-ico">' + (c.private ? '&#x1F512;' : '#') + '</span>', c.title || c.name, c.unread, c.mentions)).join('') || '<div class="cv-empty">No channels yet</div>')
+    _cvItem(c.conv, '<span class="cv-ico">' + (c.private ? (_icon('lock')) : '#') + '</span>', c.title || c.name, c.unread, c.mentions)).join('') || '<div class="cv-empty">No channels yet</div>')
     // Owners and admins manage channels from here (AA-52). The server refuses
     // everyone else, so this only hides a button nobody else could use.
     + (admin ? '<button type="button" class="cv-item" id="cv-manage-channels" onclick="_cvManageChannels()"><span class="cv-ico">+</span><span class="cv-lbl">Manage channels</span></button>' : '');
@@ -79177,7 +81860,7 @@ async function _cvChRender() {
     + '<label class="cv-ch-check"><input type="checkbox" id="cv-ch-new-private"> Private</label>'
     + '<button type="button" class="btn primary" id="cv-ch-create" onclick="_cvChCreate()">Create</button></div>'
     + (d.channels || []).map(c => '<div class="cv-ch-row" data-ch="' + esc(c.name) + '"><span class="cv-ch-name">'
-      + (c.private ? '&#x1F512; ' : '#') + esc(c.title || c.name) + (c.title ? ' <small class="cv-ch-dim">#' + esc(c.name) + '</small>' : '')
+      + (c.private ? (_icon('lock') + ' ') : '#') + esc(c.title || c.name) + (c.title ? ' <small class="cv-ch-dim">#' + esc(c.name) + '</small>' : '')
       + '<small class="cv-ch-dim">' + c.people + (c.people === 1 ? ' person' : ' people') + (c.archived ? ' · archived' : '') + '</small></span>'
       + '<button type="button" class="btn" data-ch="' + esc(c.name) + '" onclick="_cvChOpen(this.dataset.ch)">Settings</button></div>').join('');
 }
@@ -79452,7 +82135,7 @@ function _cvSqRun(now) {
 function _cvSqConvs() {
   const L = _cv.list || {};
   return [].concat(
-    (L.channels || []).map(c => ({ conv: c.conv, name: '#' + (c.title || c.name), kind: 'Channel', key: c.name, ico: '<span class="cv-ico">' + (c.private ? '&#x1F512;' : '#') + '</span>' })),
+    (L.channels || []).map(c => ({ conv: c.conv, name: '#' + (c.title || c.name), kind: 'Channel', key: c.name, ico: '<span class="cv-ico">' + (c.private ? (_icon('lock')) : '#') + '</span>' })),
     (L.people || []).filter(p => !p.me).map(p => ({ conv: p.conv, name: p.name, kind: 'Person', key: String(p.email || p.name).split('@')[0], ico: _cvAvatar(p.name, false, p.email) })),
     (L.direct || []).map(d => ({ conv: d.conv, name: d.worker, kind: 'Direct message', key: d.worker, ico: _cvAvatar(d.worker, true) })),
     (L.workers || []).map(w => ({ conv: w.conv, name: w.name, kind: 'Worker', key: w.name, ico: _cvAvatar(w.name, true) })));
@@ -79489,7 +82172,7 @@ function _cvSqRender() {
       + list.map(([v, name, ico, kind]) => opt(esc(name) + (kind ? '<small>' + esc(kind) + '</small>' : ''), ico, () => _cvSqSetTok(m, v))).join('');
   } else if (!q) {
     const recent = _cvSqRecent();
-    if (recent.length) h += '<div class="cv-sq-sec">Recent searches</div>' + recent.map(r => opt(esc(r), '<span class="cv-ico">&#x1F552;</span>', () => { _cvSqInput().value = r; _cvSearch(r); })).join('');
+    if (recent.length) h += '<div class="cv-sq-sec">Recent searches</div>' + recent.map(r => opt(esc(r), ('<span class="cv-ico">' + _icon('clock-3') + '</span>'), () => { _cvSqInput().value = r; _cvSearch(r); })).join('');
     h += '<div class="cv-sq-tip">Type to search every conversation you can read. Filters: <code>from:doron</code> <code>in:#amux</code> <code>after:7d</code> <code>has:file</code></div>';
   } else {
     const hitConvs = text ? convs.filter(c => c.name.toLowerCase().replace(/^#/, '').includes(text.replace(/^#/, ''))).slice(0, 5) : [];
@@ -79687,7 +82370,7 @@ function _cvRenderHead(sel, d) {
       (g === 'general' ? 'Everyone with workspace access' : ch.private ? 'Private: only people added' : 'Everything in the ' + g + ' group');
     if (_cv.list && _cv.list.me && _cv.list.me.can_admin_channels) {
       document.getElementById('cv-head-people').innerHTML = ppl.slice(0, 4).map(p => _cvAvatar(p.name, false, p.key)).join('')
-        + '<button type="button" class="btn cv-chan-gear" id="cv-chan-gear" data-ch="' + esc(g) + '" onclick="_cvManageChannels(this.dataset.ch)" aria-label="Channel settings" title="Channel settings">&#x2699;</button>';
+        + '<button type="button" class="btn cv-chan-gear" id="cv-chan-gear" data-ch="' + esc(g) + ('" onclick="_cvManageChannels(this.dataset.ch)" aria-label="Channel settings" title="Channel settings">' + _icon('settings') + '</button>');
       return;
     }
   } else if (sel.indexOf('w:') === 0) {
@@ -79726,8 +82409,13 @@ function _cvBodyHtml(p) {
   const body = String(p.body || '');
   let h = _cvLinkPaths(renderMarkdown(body, ''));
   const me = _cvMeKey();
+  // A worker named in the post, with or without @, is a link to that worker
+  // (_linkifyWorkerNames); a worker it @-mentions links even when it is not in
+  // the live list yet. People stay highlighted spans.
+  const mentionedWorkers = (p.mentions || []).filter(k => k.indexOf('worker:') === 0).map(k => k.slice(7));
+  h = _linkifyCardIds(_linkifyWorkerNames(h, mentionedWorkers));
   const names = {};
-  (p.mentions || []).forEach(k => { const n = k.replace(/^(person|worker):/, ''); names[n.split('@')[0].toLowerCase()] = k; });
+  (p.mentions || []).forEach(k => { if (k.indexOf('person:') !== 0) return; const n = k.slice(7); names[n.split('@')[0].toLowerCase()] = k; });
   ((_cv.info && _cv.info.people) || []).forEach(pp => { if ((p.mentions || []).includes(pp.key)) names[pp.name.toLowerCase()] = pp.key; });
   h = h.replace(/(^|[^\w.])@([\w.\-]+)(?![^<]*>)/g, (m, pre, tok) => {
     const k = names[tok.replace(/\.$/, '').toLowerCase()];
@@ -79778,7 +82466,7 @@ function _cvThumbFailed(img) {
   const chip = document.createElement('button');
   chip.type = 'button';
   chip.className = 'cv-thumb-chip';
-  chip.textContent = '\u{1F5BC} ' + (img.alt || 'image') + ' (no preview in this browser; open)';
+  chip.textContent = (img.alt || 'image') + ' (no preview in this browser; open)';
   const path = img.dataset.path, url = img.dataset.url;
   chip.onclick = () => path ? openFilePreview(path) : window.open(url, '_blank', 'noopener');
   img.replaceWith(chip);
@@ -79871,9 +82559,9 @@ function _cvDelivHtml(p) {
     // Where its answer will be: here, its own thread (from a direct message), or its
     // terminal (an isolated worker gets the owner's words with no reply route).
     const where = d.reply === 'pane' ? '; it answers in its terminal' : d.reply === 'thread' ? '; it answers in its thread' : '';
-    if (d.state === 'queued') return '<span title="' + esc(d.detail || '') + '">&#x23F3; queued for ' + esc(w) + esc(where) + '</span>';
-    return d.ok ? '<span class="ok">&#x2713; delivered to ' + esc(w) + esc(where) + '</span>'
-      : '<span class="bad" title="' + esc(d.detail || '') + '">&#x2715; not delivered to ' + esc(w) + (d.detail ? ': ' + esc(String(d.detail).slice(0, 60)) : '') + '</span>';
+    if (d.state === 'queued') return '<span title="' + esc(d.detail || '') + ('">' + _icon('hourglass') + ' queued for ') + esc(w) + esc(where) + '</span>';
+    return d.ok ? ('<span class="ok">' + _icon('check') + ' delivered to ') + esc(w) + esc(where) + '</span>'
+      : '<span class="bad" title="' + esc(d.detail || '') + ('">' + _icon('x') + ' not delivered to ') + esc(w) + (d.detail ? ': ' + esc(String(d.detail).slice(0, 60)) : '') + '</span>';
   });
   return '<div class="cv-deliv">' + chips.join('') + '</div>';
 }
@@ -79903,12 +82591,12 @@ function _cvPostHtml(p, showConv, inThread, opts) {
     + (p.last_reply_ts ? '<span class="cv-thread-last">Last reply ' + esc(new Date(p.last_reply_ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })) + '</span>' : '') + '</button>' : '';
   const acts = real && !p.deleted && !p.pending ? '<div class="cv-acts" role="toolbar" aria-label="Message actions">'
     + _CV_QUICK.slice(0, 3).map(e => '<button type="button" title="React ' + e + '" aria-label="React ' + e + '" onclick="_cvReact(' + p.id + ',\'' + e + '\')">' + e + '</button>').join('')
-    + (!inThread ? '<button type="button" title="Reply in thread" aria-label="Reply in thread" onclick="_cvOpenThread(' + p.id + ')">&#x1F4AC;</button>' : '')
-    + '<button type="button" title="Copy link" aria-label="Copy link" onclick="_cvCopyLink(' + p.id + ',' + (p.parent_id || 0) + ')">&#x1F517;</button>'
-    + (pinned ? '<button type="button" title="Unpin" aria-label="Unpin" onclick="_cvPin(' + p.id + ',false)">&#x1F4CC;&#xFE0E;</button>'
-      : '<button type="button" title="Pin to this conversation" aria-label="Pin" onclick="_cvPin(' + p.id + ',true)">&#x1F4CC;</button>')
-    + (mine ? '<button type="button" title="Edit" aria-label="Edit" onclick="_cvEdit(' + p.id + ')">&#x270F;&#xFE0F;</button>' : '')
-    + (mine || owner ? '<button type="button" title="Delete" aria-label="Delete" onclick="_cvDelete(' + p.id + ')">&#x1F5D1;&#xFE0F;</button>' : '')
+    + (!inThread ? '<button type="button" title="Reply in thread" aria-label="Reply in thread" onclick="_cvOpenThread(' + p.id + (')">' + _icon('message-square') + '</button>') : '')
+    + '<button type="button" title="Copy link" aria-label="Copy link" onclick="_cvCopyLink(' + p.id + ',' + (p.parent_id || 0) + (')">' + _icon('link') + '</button>')
+    + (pinned ? '<button type="button" title="Unpin" aria-label="Unpin" onclick="_cvPin(' + p.id + (',false)">' + _icon('pin') + '&#xFE0E;</button>')
+      : '<button type="button" title="Pin to this conversation" aria-label="Pin" onclick="_cvPin(' + p.id + (',true)">' + _icon('pin') + '</button>'))
+    + (mine ? '<button type="button" title="Edit" aria-label="Edit" onclick="_cvEdit(' + p.id + (')">' + _icon('pencil') + '</button>') : '')
+    + (mine || owner ? '<button type="button" title="Delete" aria-label="Delete" onclick="_cvDelete(' + p.id + (')">' + _icon('trash-2') + '</button>') : '')
     + '</div><button type="button" class="cv-more" aria-label="More actions" onclick="_cvMore(this)">&#x22EF;</button>' : '';
   if (plain) {
     const name = opts.name || p.author_name || '';
@@ -79922,7 +82610,7 @@ function _cvPostHtml(p, showConv, inThread, opts) {
     '<span class="cv-post-who">' + esc(p.author_name) + (mine ? ' <span style="color:var(--dim);font-weight:400">(you)</span>' : '') + '</span>' +
     '<span class="cv-post-ts" title="' + esc(t.toLocaleString()) + '">' + t.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '</span>' +
     (p.edited_at && !p.deleted ? '<span class="cv-edited" title="' + esc(new Date(p.edited_at).toLocaleString()) + '">(edited)</span>' : '') +
-    (pinned && !p.deleted ? '<span class="cv-post-pinned" title="' + esc(_cvPinTitle(p.id)) + '">&#x1F4CC; Pinned</span>' : '') +
+    (pinned && !p.deleted ? '<span class="cv-post-pinned" title="' + esc(_cvPinTitle(p.id)) + ('">' + _icon('pin') + ' Pinned</span>') : '') +
     (showConv ? '<span class="cv-post-conv" data-cv="' + esc(p.conv) + '" onclick="_cvOpenThreadOrScroll(this.dataset.cv,' + (p.parent_id || p.id) + ')">in ' + esc(_cvFindName(p.conv)) + (p.parent_id ? ' (thread)' : '') + '</span>' : '') +
     (p.pending ? '<span class="cv-post-tag">Queued: sends when you are back online</span>' : p.tag ? '<span class="cv-post-tag">' + esc(p.tag) + '</span>' : '') +
     '</div>' + body + (p.snippet ? '<div class="cv-snippet">' + esc(p.snippet).replace(/\[\[/g, '<mark>').replace(/\]\]/g, '</mark>') + '</div>' : '')
@@ -80223,7 +82911,7 @@ async function _cvVoiceDone(where, blob, ms) {
   if (v.token !== token) return;
   if (!path) { bar.innerHTML = 'The audio could not be saved.'; return; }
   v.note = { kind: 'audio', path, mime: blob.type, dur_ms: ms, transcript: '' };
-  bar.innerHTML = '&#x1F3A4; Voice note ' + esc(_recorderClock(ms)) + ' attached<span id="cv-voice-words-' + where + '"> (transcribing)</span>'
+  bar.innerHTML = ('' + _icon('mic') + ' Voice note ') + esc(_recorderClock(ms)) + ' attached<span id="cv-voice-words-' + where + '"> (transcribing)</span>'
     + ' <button type="button" class="btn" onclick="_cvVoiceClear(\'' + where + '\')" aria-label="Remove the audio">Remove audio</button>';
   input.focus();
 }
@@ -80590,7 +83278,7 @@ async function _cvMaybeNotify(ev) {
 }
 
 // The tab badge stays current in every view, not only while Messages is open.
-setInterval(() => { if (!document.hidden && !_cvViewOn()) _cvLoadList(); }, 20000);
+setInterval(() => { if (!_cvViewOn() && _fleetPollOk('conversations')) _cvLoadList(); }, 20000);
 setTimeout(_cvLoadList, 3000);
 setTimeout(_cvLoadProfiles, 3500);
 
@@ -80608,11 +83296,18 @@ setTimeout(_cvLoadProfiles, 3500);
 // a worker cannot interrupt a turn it is in the middle of.
 //
 // ENGINES. "openai" (default when the server has OPENAI_API_KEY): WebRTC
-// speech to speech with OpenAI Realtime. The server mints a short-lived client
-// secret carrying the worker's context and one tool, ask_worker, which this
-// page answers through the chat companion. "browser" (free fallback, also
-// used when minting or connecting fails): Web Speech in, the chat companion's
-// streamed reply spoken sentence by sentence as it arrives.
+// speech to speech with OpenAI Realtime, full duplex (server VAD, barge-in).
+// The server mints a short-lived client secret carrying the worker's context
+// and its tools (api/converse_tools.rs): ask_worker, which this page answers
+// through the chat companion; tell_worker (the worker's own terminal, only
+// when the owner says so); and amux's MCP tools as amux_*, which this page
+// forwards to POST /api/converse/<worker>/tool, where they run AS the worker
+// (Ethan, 2026-12-10: "worker bound, so as if I'm interacting with the
+// worker"). In the iOS app the same engine runs natively (ConverseBridge.swift)
+// so the conversation keeps going with the phone locked; a page's WebRTC mic
+// is suspended on lock. "browser" (free fallback, also used when minting or
+// connecting fails): Web Speech in, the chat companion's streamed reply spoken
+// sentence by sentence as it arrives.
 //
 // LOG. api/converse.rs keeps each conversation (transcript, both audio sides
 // when they can be recorded, billed audio usage and per-reply first-audio
@@ -80711,49 +83406,54 @@ function _vxIsEcho(heard) {
 }
 
 // ── panel skeleton ──────────────────────────────────────────────────────────
-var _VX_ROBOT = '<svg viewBox="0 0 64 64" width="44" height="44" aria-hidden="true"><rect x="12" y="18" width="40" height="30" rx="10" fill="currentColor"/><rect x="29" y="8" width="6" height="10" rx="3" fill="currentColor"/><circle cx="32" cy="8" r="4" fill="currentColor"/><circle cx="24" cy="32" r="5" fill="var(--card)"/><circle cx="40" cy="32" r="5" fill="var(--card)"/><rect x="24" y="40" width="16" height="3" rx="1.5" fill="var(--card)"/><rect x="6" y="28" width="5" height="12" rx="2.5" fill="currentColor"/><rect x="53" y="28" width="5" height="12" rx="2.5" fill="currentColor"/></svg>';
+// No hero (owner, 2026-12-13: "not take over too much with useless stuff
+// like the big robot icon", and "too much real estate" on a phone): one slim
+// status row, then the live transcript and log get the room.
 function _vxSkeleton(worker) {
   const w = esc(worker);
   return '<div class="vx-wrap" data-worker="' + w + '">'
     + '<section class="vx-main">'
     +   '<div class="vx-top"><span class="vx-conn" id="vx-conn"><span class="vx-dot"></span><span id="vx-conn-lbl">Ready</span></span>'
     +   '<span class="vx-powered" id="vx-powered"></span></div>'
-    +   '<div class="vx-hero">'
-    +     '<div class="vx-avatar" id="vx-avatar"><div class="vx-avatar-in">' + _VX_ROBOT + '</div></div>'
-    +     '<h3 class="vx-title">Chat with your worker</h3>'
-    +     '<p class="vx-sub">Have natural, hands-free conversations with <b>' + w + '</b>.</p>'
-    +     '<div class="vx-chips"><span class="vx-chip">&#x1F399; Natural voice</span><span class="vx-chip">&#x26A1; Real-time</span>'
-    +     '<span class="vx-chip">&#x270B; Interrupt anytime</span><span class="vx-chip">&#x2699; Same capabilities</span></div>'
-    +   '</div>'
     +   '<div class="vx-wave-row"><span class="vx-elapsed" id="vx-elapsed">0:00</span>'
     +     '<canvas class="vx-wave" id="vx-wave" height="44" aria-hidden="true"></canvas>'
     +     '<span class="vx-state" id="vx-state">Ready</span></div>'
-    +   '<div class="vx-live" id="vx-live" aria-live="polite"></div>'
+    +   '<div class="vx-live" id="vx-live" aria-live="polite" aria-label="Transcript"></div>'
+    +   '<div class="vx-log" id="vx-log" role="log" aria-label="Log: what happened"></div>'
     +   '<div class="vx-controls">'
-    +     '<div class="vx-ctl"><button class="vx-round" id="vx-mute" data-repeatable onclick="_vxToggleMute()" aria-label="Mute" disabled>&#x1F507;</button><span id="vx-mute-lbl">Mute</span></div>'
+    +     ('<div class="vx-ctl"><button class="vx-round" id="vx-mute" data-repeatable onclick="_vxToggleMute()" aria-label="Mute" disabled>' + _icon('volume-x') + '</button><span id="vx-mute-lbl">Mute</span></div>')
     // data-repeatable: Start/End and Mute are toggles. Without it the shared
     // press contract (state/feedback.mjs) swallowed End-then-Start, because a
     // write the previous press started (the session mint, a save) was still
     // bound to the button.
-    +     '<div class="vx-ctl"><button class="vx-round vx-call" id="vx-call" data-repeatable onclick="_vxCallButton()" aria-label="Start conversation">&#x260E;</button><span id="vx-call-lbl">Start</span></div>'
-    +     '<div class="vx-ctl"><button class="vx-round" id="vx-voice-btn" onclick="_vxToggleSettings()" aria-label="Voice settings" aria-expanded="true">&#x2699;</button><span>Voice</span></div>'
+    +     ('<div class="vx-ctl"><button class="vx-round vx-call" id="vx-call" data-repeatable onclick="_vxCallButton()" aria-label="Start conversation">' + _icon('phone') + '</button><span id="vx-call-lbl">Start</span></div>')
+    +     ('<div class="vx-ctl"><button class="vx-round" id="vx-voice-btn" onclick="_vxToggleSettings()" aria-label="Voice settings" aria-expanded="false">' + _icon('settings') + '</button><span>Voice</span></div>')
+    +     ('<div class="vx-ctl vx-ctl-log"><button class="vx-round" id="vx-log-btn" data-repeatable onclick="_vxToggleLog()" aria-label="Show log" aria-pressed="false">' + _icon('menu') + '</button><span id="vx-log-lbl">Log</span></div>')
+    // On a phone the typing bar takes the controls row's place while open, so
+    // there is still one row below the transcript.
+    +     ('<div class="vx-ctl vx-ctl-type"><button class="vx-round" id="vx-type-btn" data-repeatable onclick="_vxToggleType(true)" aria-label="Type to the voice">' + _icon('message-square') + '</button><span>Type</span></div>')
     +   '</div>'
-    +   '<form class="vx-type" onsubmit="event.preventDefault();_vxTypeSend()"><input class="input" id="vx-type-input" placeholder="Or type to ' + w + '" autocomplete="off"><button class="btn" type="submit">Send</button></form>'
+    +   '<form class="vx-type" onsubmit="event.preventDefault();_vxTypeSend()"><input class="input" id="vx-type-input" placeholder="Type to ' + w + ' (it can do anything you could ask it)" autocomplete="off"><button class="btn" type="submit">Send</button>'
+    +     '<button class="btn vx-type-close" type="button" onclick="_vxToggleType(false)" aria-label="Close typing">' + _icon('x') + '</button></form>'
     +   '<div class="vx-settings" id="vx-settings">'
-    +     '<label class="vx-sel"><span>Voice</span><select class="input" id="vx-voice" onchange="_vxSetPref(\'voice\', this.value)"></select></label>'
-    +     '<label class="vx-sel"><span>Personality</span><select class="input" id="vx-personality" onchange="_vxSetPref(\'personality\', this.value)">'
-    +       Object.entries(_VX_PERSONALITIES).map(([k, p]) => '<option value="' + k + '">' + esc(p.label) + '</option>').join('')
+    +     '<label class="vx-sel"><span>Voice</span><select class="input" id="vx-voice" onchange="_vxVoiceChanged(this.value)"></select></label>'
+    +     '<label class="vx-sel"><span>Personality</span><select class="input" id="vx-personality" onchange="_vxSaveSetting(\'personality\', this.value)">'
+    +       Object.entries(_VX_PERSONALITIES).filter(([k]) => k !== 'raw').map(([k, p]) => '<option value="' + k + '">' + esc(p.label) + '</option>').join('')
     +     '</select></label>'
+    +     '<label class="vx-sel"><span>End when idle</span><select class="input" id="vx-idle" onchange="_vxSaveSetting(\'idle_minutes\', Number(this.value))"></select></label>'
     +     '<label class="vx-sel"><span>Audio device</span><select class="input" id="vx-device" onchange="_vxSetPref(\'device\', this.value)"><option value="">Default microphone</option></select></label>'
     +     '<label class="vx-sel"><span>Engine</span><select class="input" id="vx-engine" onchange="_vxEngineChanged(this.value)"></select></label>'
+    // Retention lives with the other settings, not as a box under the call.
+    +     '<div class="vx-foot"><span id="vx-retention-line">Conversations are stored for 30 days and then automatically deleted.</span>'
+    +       '<button class="btn" onclick="_vxRetentionToggle()">Manage retention</button></div>'
+    +     '<div class="vx-retention" id="vx-retention" hidden></div>'
     +   '</div>'
     +   '<div class="vx-engine-note" id="vx-engine-note"></div>'
-    +   '<div class="vx-foot"><span id="vx-retention-line">Conversations are stored for 30 days and then automatically deleted.</span>'
-    +     '<button class="btn" onclick="_vxRetentionToggle()">Manage retention</button></div>'
-    +   '<div class="vx-retention" id="vx-retention" hidden></div>'
+
     + '</section>'
     + '<aside class="vx-side">'
     +   '<div class="vx-side-head"><h4>Conversation history</h4><button class="btn" id="vx-new" onclick="_vxNew()">+ New</button></div>'
+    +   '<input class="input vx-search" id="vx-search" type="search" placeholder="Search what was said, done and called" aria-label="Search conversations" oninput="_vxSearchSoon(this.value)">'
     +   '<div class="vx-list" id="vx-list"></div>'
     +   '<div class="vx-player" id="vx-player"></div>'
     + '</aside>'
@@ -80770,13 +83470,20 @@ async function _vxRender() {
     _vxP = null; _vxShowAll = false; _vxMenuOpen = null;
     panel.dataset.worker = worker;
     panel.innerHTML = _vxSkeleton(worker);
-    const pers = document.getElementById('vx-personality');
-    if (pers) pers.value = _vxPref('personality', 'default');
+    // The settings start folded behind the Voice button, on every screen:
+    // the conversation gets the room.
+    {
+      const st = document.getElementById('vx-settings'), vb = document.getElementById('vx-voice-btn');
+      if (st) st.classList.add('vx-collapsed');
+      if (vb) vb.setAttribute('aria-expanded', 'false');
+    }
+    _vxSet = null; _vxSearchResults = null;
   }
   _vxPaintLive();
   _vxFillVoices();
   _vxFillDevices();
   _vxLoadConfig(worker);
+  _vxLoadSettings(worker);
   _vxLoadHistory(worker);
   _vxDrawWave();
 }
@@ -80803,7 +83510,96 @@ async function _vxLoadConfig(worker) {
   const line = document.getElementById('vx-retention-line');
   if (line) line.textContent = 'Conversations are stored for ' + days + ' day' + (days === 1 ? '' : 's') + ' and then automatically deleted.';
 }
-function _vxEngineChanged(v) { _vxSetPref('engine', v); _vxEngineNote(); }
+function _vxEngineChanged(v) { _vxSetPref('engine', v); _vxEngineNote(); _vxFillVoices(); }
+
+// PER-WORKER SETTINGS (owner, 2026-12-13): voice, personality and the idle
+// auto end live on the server (GET/PUT /api/converse/<worker>/settings), so
+// they follow the worker to every device and reach the call itself (the mint
+// reads them). The audio device and engine stay per browser.
+var _vxSet = null;
+var _vxSearchResults = null;
+async function _vxLoadSettings(worker) {
+  try {
+    const r = await fetch(API + '/api/converse/' + encodeURIComponent(worker) + '/settings', { headers: _authHeaders() });
+    const d = await r.json();
+    if (!r.ok || !d.settings) throw new Error(d.error || ('HTTP ' + r.status));
+    if (peekSession !== worker) return;
+    _vxSet = d;
+  } catch (e) {
+    _vxTrack('converse_settings_load_failed', { error: String(e && e.message || e) });
+    return;
+  }
+  _vxPaintSettings();
+}
+function _vxPersonality() { return (_vxSet && _vxSet.settings && _vxSet.settings.personality) || 'default'; }
+function _vxIdleMinutes() { const m = _vxSet && _vxSet.settings ? Number(_vxSet.settings.idle_minutes) : 5; return isFinite(m) ? m : 5; }
+function _vxIdleLabel(m) { return !m ? 'Never' : m < 1 ? Math.round(m * 60) + ' seconds' : m + (m === 1 ? ' minute' : ' minutes'); }
+function _vxPaintSettings() {
+  const st = _vxSet && _vxSet.settings;
+  if (!st) return;
+  const pers = document.getElementById('vx-personality');
+  if (pers) pers.value = st.personality;
+  const idle = document.getElementById('vx-idle');
+  if (idle) {
+    const opts = ((_vxSet.options && _vxSet.options.idle_minutes) || [0, 2, 5, 10, 15, 30, 60]).slice();
+    if (!opts.includes(Number(st.idle_minutes))) opts.push(Number(st.idle_minutes));
+    opts.sort((a, b) => a - b);
+    idle.innerHTML = opts.map(m => '<option value="' + m + '">' + esc(_vxIdleLabel(m)) + (m === (_vxSet.defaults || {}).idle_minutes ? ' (default)' : '') + '</option>').join('');
+    idle.value = String(Number(st.idle_minutes));
+  }
+  _vxFillVoices();
+}
+async function _vxSaveSetting(key, value) {
+  const worker = peekSession;
+  if (!worker) return;
+  try {
+    const r = await fetch(API + '/api/converse/' + encodeURIComponent(worker) + '/settings', { method: 'PUT', _skipOutbox: true,
+      headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ [key]: value }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.settings) throw new Error(d.error || ('HTTP ' + r.status));
+    if (peekSession === worker) _vxSet = d;
+    showToast(key === 'voice' ? 'Voice set to ' + d.settings.voice + (_vx.active ? '; it applies from the next call' : '')
+      : key === 'idle_minutes' ? (d.settings.idle_minutes ? 'Calls end after ' + _vxIdleLabel(d.settings.idle_minutes) + ' with no one talking' : 'Calls never end on their own')
+      : 'Personality set to ' + d.settings.personality + (_vx.active ? '; it applies from the next call' : ''));
+    if (key === 'idle_minutes' && _vx.active) _vx.idleMs = d.settings.idle_minutes * 60000;
+  } catch (e) {
+    _vxTrack('converse_settings_save_failed', { key, error: String(e && e.message || e) });
+    showToast('Could not save the setting: ' + (e.message || e));
+  }
+  _vxPaintSettings();
+}
+function _vxEngineChosen() {
+  const sel = document.getElementById('vx-engine');
+  return (_vx && _vx.active && _vx.engine) || (sel ? sel.value : 'browser');
+}
+function _vxVoiceChanged(v) {
+  if (String(_vxEngineChosen()).startsWith('openai')) _vxSaveSetting('voice', v);
+  else _vxSetPref('voice', v);
+}
+
+// SEARCH (owner, 2026-12-13: "the log should be saved and searchable"): what
+// was said, every log event and every tool call of this worker's
+// conversations (GET /api/converse/search).
+var _vxSearchTimer = 0;
+function _vxSearchSoon(q) {
+  clearTimeout(_vxSearchTimer);
+  _vxSearchTimer = setTimeout(() => _vxSearch(q), 250);
+}
+async function _vxSearch(q) {
+  const worker = peekSession;
+  q = String(q || '').trim();
+  if (!q) { _vxSearchResults = null; _vxRenderList(); return; }
+  try {
+    const r = await fetch(API + '/api/converse/search?worker=' + encodeURIComponent(worker) + '&q=' + encodeURIComponent(q), { headers: _authHeaders() });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if (peekSession !== worker || (document.getElementById('vx-search') || {}).value.trim() !== q) return;
+    _vxSearchResults = { q, rows: d.results || [], searched: d.searched || 0 };
+  } catch (e) {
+    _vxSearchResults = { q, rows: [], error: String(e && e.message || e) };
+  }
+  _vxRenderList();
+}
 function _vxEngineNote() {
   const note = document.getElementById('vx-engine-note');
   const badge = document.getElementById('vx-powered');
@@ -80815,7 +83611,8 @@ function _vxEngineNote() {
     ? 'Powered by <b>OpenAI Realtime</b>' + (oa && oa.model ? ' (' + esc(oa.model) + ')' : '')
     : 'Engine: <b>Browser speech</b>';
   if (!note) return;
-  let html = '<div>Questions about the worker go to its chat, which answers beside it, so a conversation never interrupts the worker.</div>';
+  let html = '<div>Questions about the worker go to its chat, which answers beside it, so a conversation never interrupts the worker. With OpenAI Realtime the voice can also use amux as this worker (board, schedules, messages, other workers), and type into the worker itself when you say so.</div>';
+  if (chosen === 'openai' && _vxNativeAvail()) html += '<div>In this app the call runs natively, so it keeps going with the phone locked.</div>';
   if (oa && !oa.available) html += '<div>OpenAI Realtime: ' + esc(oa.reason || 'unavailable') + '</div>';
   if (chosen === 'openai' && oa && oa.available) html += '<div>' + esc(oa.reason || '') + '</div>';
   if (chosen === 'browser' && !_vxRecognitionCtor()) html += '<div>This browser has no speech recognition, so speak-to-send is off. Type below instead, or use Chrome, Edge or Safari.</div>';
@@ -80825,6 +83622,16 @@ function _vxEngineNote() {
 async function _vxFillVoices() {
   const sel = document.getElementById('vx-voice');
   if (!sel) return;
+  if (String(_vxEngineChosen()).startsWith('openai')) {
+    // OpenAI Realtime speaks with the worker's own voice setting.
+    const voices = (_vxSet && _vxSet.options && _vxSet.options.voices) || [];
+    const cur = (_vxSet && _vxSet.settings && _vxSet.settings.voice) || '';
+    const dflt = _vxSet && _vxSet.defaults && _vxSet.defaults.voice;
+    sel.innerHTML = voices.map(v => '<option value="' + esc(v) + '">' + esc(v[0].toUpperCase() + v.slice(1)) + (v === dflt ? ' (default)' : '') + '</option>').join('')
+      || '<option value="">Loading voices...</option>';
+    sel.value = cur;
+    return;
+  }
   const browser = (window.speechSynthesis && speechSynthesis.getVoices) ? (speechSynthesis.getVoices() || []) : [];
   if (_vxServerVoices === null) {
     _vxServerVoices = [];
@@ -80901,6 +83708,8 @@ function _vxSetState(label) {
   }
 }
 function _vxPaintLive() {
+  const wrap = document.querySelector('#peek-converse-panel .vx-wrap');
+  if (wrap) wrap.classList.toggle('vx-on', !!_vx.active);
   const call = document.getElementById('vx-call');
   const callLbl = document.getElementById('vx-call-lbl');
   const mute = document.getElementById('vx-mute');
@@ -80921,7 +83730,7 @@ function _vxPaintLive() {
   if (!live) return;
   const turns = (_vx.active || _vx.lastTurns) ? (_vx.turns || _vx.lastTurns || []) : [];
   const worker = _vx.worker || peekSession || 'Worker';
-  let html = turns.slice(-6).map(t => '<div class="vx-turn vx-turn-' + esc(t.role) + '"><span class="vx-who">'
+  let html = turns.filter(t => t.role !== 'system').slice(-200).map(t => '<div class="vx-turn vx-turn-' + esc(t.role) + '"><span class="vx-who">'
     + (t.role === 'user' ? 'You' : t.role === 'worker' ? esc(worker) : 'Note') + ' <i>' + _vxClock(t.t_ms) + '</i></span>'
     + '<span class="vx-said">' + esc(t.text) + '</span></div>').join('');
   if (_vx.active && _vx.interim) html += '<div class="vx-turn vx-turn-user vx-interim"><span class="vx-who">You</span><span class="vx-said">' + esc(_vx.interim) + '</span></div>';
@@ -80947,10 +83756,22 @@ async function _vxStart() {
   const want = (document.getElementById('vx-engine') || {}).value || 'browser';
   _vx = { active: true, worker, id, startedAt: Date.now(), turns: [], muted: false, speaking: false, speakingText: '',
           interim: '', consumed: 0, resultsLen: 0, chunks: [], saved: false, queue: [], qBusy: false,
-          state: 'Starting...', engine: want, workerVoiceRecorded: false, rtCalls: new Set(), rtTurns: {}, rtUserT: {},
+          state: 'Starting...', engine: want, workerVoiceRecorded: false, rtCalls: new Set(), rtOpen: new Set(), rtCallEv: {}, rtTurns: {}, rtUserT: {}, events: [],
           usage: { audio_in_ms: 0, audio_out_ms: 0, input_audio_tokens: 0, output_audio_tokens: 0,
                    input_text_tokens: 0, output_text_tokens: 0, cached_tokens: 0, responses: 0, tool_calls: 0 } };
   _vxPaintLive();
+  _vxPaintLog();
+  _vx.idleMs = _vxIdleMinutes() * 60000;
+  _vx.lastActiveAt = Date.now();
+  if (want === 'openai' && _vxNativeAvail() && _vxNativeStart(id)) {
+    _vx.timer = setInterval(() => {
+      const el = document.getElementById('vx-elapsed');
+      if (el && _vx.active) el.textContent = _vxClock(_vxT());
+    }, 500);
+    _vxCtxStart(_vx);
+    _vxMediaSession(true);
+    return;
+  }
   const device = _vxPref('device', '');
   const constraints = { audio: Object.assign({ echoCancellation: true, noiseSuppression: true, autoGainControl: true }, device ? { deviceId: { exact: device } } : {}) };
   try {
@@ -80990,6 +83811,7 @@ async function _vxStart() {
   _vx.timer = setInterval(() => {
     const el = document.getElementById('vx-elapsed');
     if (el && _vx.active) el.textContent = _vxClock(_vxT());
+    _vxIdleCheck();
   }, 500);
   // The chat companion is the only way either engine reaches the worker.
   _vxLinkOpen();
@@ -80997,6 +83819,8 @@ async function _vxStart() {
   if (want === 'openai') engine = (await _vxRtStart(id)) ? 'openai' : 'browser';
   if (_vx.id !== id) return;
   _vx.engine = engine;
+  if (engine === 'openai') _vxCtxStart(_vx);
+  _vxEvent('note', _vx.idleMs ? 'Ends by itself after ' + _vxIdleLabel(_vx.idleMs / 60000) + ' with no one talking' : 'Auto end is off for this worker');
   if (engine === 'browser') {
     if (_vxRecognitionCtor()) _vxRecStart();
     else _vxNote('No speech recognition in this browser; type below.');
@@ -81005,11 +83829,86 @@ async function _vxStart() {
   _vxPaintLive();
   _vxEngineNote();
   _vxDrawWave();
+  _vxMediaSession(true);
 }
-function _vxNote(text) {
+// THE LOG IS NOT THE TRANSCRIPT (owner, 2026-12-10: the transcript shows only
+// what was said; the log shows what happened). Tool calls with their
+// arguments and results, sends to the worker, refusals with the reason,
+// reconnects and errors go here, each with its time, and are saved beside the
+// turns as the record's `events`.
+function _vxNote(text, kind) {
   if (!_vx.active) { showToast(text); return; }
-  _vx.turns.push({ role: 'system', text, t_ms: _vxT() });
-  _vxPaintLive();
+  _vxEvent(kind || 'error', text);
+}
+function _vxEvent(kind, text, extra) {
+  if (!_vx || !_vx.events) return null;
+  if (kind !== 'context') _vxTouch();
+  const ev = Object.assign({ t_ms: _vxT(), kind, text: String(text || '') }, extra || {});
+  _vx.events.push(ev);
+  _vxPaintLog();
+  return ev;
+}
+// THE LOG IS LIVE (owner, 12-11: "verbose and updating in real time while
+// Converse works; each step shows as it happens, not after the turn"). A step
+// that takes time is logged when it STARTS, marked pending, and updated in
+// place as it streams and when it ends; a one-second tick keeps its elapsed
+// time moving while anything is pending.
+function _vxEventStart(kind, text, extra) {
+  const ev = _vxEvent(kind, text, Object.assign({ pending: true }, extra || {}));
+  _vxLogTick();
+  return ev;
+}
+function _vxEventUpdate(ev, patch) {
+  if (!ev) return;
+  Object.assign(ev, patch || {});
+  if (patch && 'pending' in patch && !patch.pending) ev.ms = _vxT() - (ev.t_ms || 0);
+  _vxPaintLogSoon();
+}
+function _vxPaintLogSoon() {
+  if (_vx.logRaf) return;
+  _vx.logRaf = requestAnimationFrame(() => { _vx.logRaf = 0; _vxPaintLog(); });
+}
+function _vxLogTick() {
+  if (_vx.logTick) return;
+  _vx.logTick = setInterval(() => {
+    if (!_vx.active || !(_vx.events || []).some(e => e.pending)) { clearInterval(_vx.logTick); _vx.logTick = 0; }
+    _vxPaintLog();
+  }, 1000);
+}
+function _vxLogRows(events, startedAt) {
+  const rows = (events || []).map(e => {
+    // A replayed record has no live clock: a step still pending when it was
+    // saved reads as unfinished, not as running.
+    if (e.pending && !(_vx && _vx.active)) e = Object.assign({}, e, { pending: false, text: e.text + ' (unfinished)' });
+    const at = new Date((startedAt || 0) + (e.t_ms || 0));
+    return '<div class="vx-log-row vx-log-' + esc(e.kind || 'note') + '"><time datetime="' + esc(at.toISOString()) + '" title="' + esc(at.toLocaleString()) + '">'
+      + esc(at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })) + '</time>'
+      + '<span class="vx-log-kind">' + esc(e.kind || 'note') + '</span>'
+      + '<span class="vx-log-text">' + esc(e.text || '')
+      + (e.pending ? ' <span class="vx-log-run">running ' + Math.max(0, Math.round(((_vx && _vx.active ? _vxT() : e.t_ms) - (e.t_ms || 0)) / 1000)) + 's</span>'
+        : e.ms !== undefined ? ' <span class="vx-log-ms">' + (e.ms < 1000 ? e.ms + ' ms' : (e.ms / 1000).toFixed(1) + ' s') + '</span>' : '')
+      + (e.detail ? '<span class="vx-log-detail">' + esc(e.detail) + '</span>' : '') + '</span></div>';
+  }).join('');
+  return rows || '<div class="vx-hint">Nothing has happened yet: tool calls, sends, refusals, reconnects and errors show here.</div>';
+}
+function _vxPaintLog() {
+  const el = document.getElementById('vx-log');
+  if (!el) return;
+  const evs = (_vx.active || _vx.lastEvents) ? (_vx.events || _vx.lastEvents || []) : [];
+  el.innerHTML = _vxLogRows(evs.slice(-80), _vx.startedAt);
+  el.scrollTop = el.scrollHeight;
+  const b = document.getElementById('vx-log-btn');
+  if (b) b.dataset.count = String(evs.length);
+}
+// On a phone the transcript and the log share one area; this swaps them.
+function _vxToggleLog() {
+  const wrap = document.querySelector('#peek-converse-panel .vx-wrap');
+  if (!wrap) return;
+  const on = wrap.classList.toggle('vx-show-log');
+  const b = document.getElementById('vx-log-btn'), l = document.getElementById('vx-log-lbl');
+  if (b) { b.setAttribute('aria-pressed', on ? 'true' : 'false'); b.setAttribute('aria-label', on ? 'Show transcript' : 'Show log'); }
+  if (l) l.textContent = on ? 'Transcript' : 'Log';
+  if (on) _vxPaintLog(); else _vxPaintLive();
 }
 
 // ── the chat companion link: how a conversation reaches the worker ──────────
@@ -81019,7 +83918,9 @@ function _vxNote(text) {
 // reply streams on /api/sessions/<worker>@chat/chat/stream (the Chat tab's
 // stream): `user` names the turn for our msg_id, `delta` carries text, `done`
 // the finished message. The exchange is in the Chat tab's history as well.
-function _vxChatKey(w) { return w + '@chat'; }
+// Converse's own sidecar (owner, 2026-12-12/13): its questions never land in
+// the Chat tab; ask_chat and tell_worker reach the chat and the terminal when asked.
+function _vxChatKey(w) { return w + '@converse'; }
 function _vxLinkOpen() {
   const id = _vx.id, key = _vxChatKey(_vx.worker);
   const L = _vx.link = _vx.link || { cursor: '', waiters: {}, byTurn: {}, es: null };
@@ -81161,6 +84062,13 @@ function _vxTypeSend() {
   const text = (inp && inp.value || '').trim();
   if (!text) return;
   inp.value = '';
+  if (_vx.active && _vx.engine === 'openai-native') {
+    // The app's native call takes typed text too (op "say"); an older app build
+    // ignores it, so say so rather than drop it silently.
+    if (!(_vx.nativeCaps || []).includes('say')) { showToast('Update the amux app to type to the voice during a call.'); return; }
+    _vxNativePost({ op: 'say', text });
+    return;
+  }
   const go = () => _vx.engine === 'openai' ? _vxRtTyped(text) : _vxSendUtterance(text, Date.now());
   if (!_vx.active) { _vxStart().then(go); return; }
   go();
@@ -81188,6 +84096,7 @@ async function _vxSendUtterance(text, utterEndAt) {
   if (!_vx.active) return;
   if (res.text) { show(res.text); chunker.end(res.text); }
   if (res.error && !res.text) _vxNote(_vx.worker + "'s chat did not answer: " + res.error);
+  else _vxEvent('ask', 'Asked ' + _vx.worker + "'s chat", { detail: text.slice(0, 300) });
   delete turn.utterEndAt;
   _vxSave();
   if (!_vx.speaking) _vxSetState(_vx.muted ? 'Muted' : 'Listening...');
@@ -81313,23 +84222,33 @@ function _vxInterrupt() {
 // worker's context and one tool, ask_worker; the browser opens the WebRTC call
 // with it. The real API key never reaches this page. Barge-in is the model's
 // own server VAD (interrupt_response). Both audio sides go into the recording.
-async function _vxRtStart(id) {
+async function _vxRtStart(id, resume) {
   const worker = _vx.worker;
   let d = {};
   try {
     const r = await fetch(API + '/api/converse/' + encodeURIComponent(worker) + '/realtime-session',
-      { method: 'POST', headers: _authHeaders(), _skipOutbox: true });
+      { method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }), _skipOutbox: true,
+        body: JSON.stringify({ transport: 'webrtc', resume: resume || '' }) });
     d = await r.json().catch(() => ({}));
     if (!r.ok || !d.client_secret) throw new Error(d.reason || ('HTTP ' + r.status));
   } catch (e) {
     _vxTrack('converse_realtime_fallback', { stage: 'mint', error: String(e && e.message || e) });
-    _vxNote('OpenAI Realtime is unavailable (' + (e.message || e) + '). Using browser speech instead.');
+    if (!_vx.rtReconnecting) _vxNote('OpenAI Realtime is unavailable (' + (e.message || e) + '). Using browser speech instead.');
     return false;
   }
   if (_vx.id !== id) return false;
   try {
     const pc = new RTCPeerConnection();
     _vx.pc = pc;
+    // A network change (Wi-Fi to cellular, a tunnel) drops the call: re-mint
+    // and carry on with the transcript so far.
+    pc.onconnectionstatechange = () => {
+      if (_vx.id !== id || _vx.pc !== pc || !_vx.active) return;
+      const st = pc.connectionState;
+      clearTimeout(_vx.rtDropTimer);
+      if (st === 'failed') _vxRtReconnect('connection_failed');
+      else if (st === 'disconnected') _vx.rtDropTimer = setTimeout(() => { if (_vx.pc === pc && pc.connectionState === 'disconnected') _vxRtReconnect('connection_disconnected'); }, 4000);
+    };
     const el = document.createElement('audio');
     el.autoplay = true;
     el.setAttribute('playsinline', '');
@@ -81363,11 +84282,127 @@ async function _vxRtStart(id) {
     return true;
   } catch (e) {
     _vxTrack('converse_realtime_fallback', { stage: 'webrtc', error: String(e && e.message || e) });
-    _vxNote('Could not connect to OpenAI Realtime (' + (e.message || e) + '). Using browser speech instead.');
+    if (!_vx.rtReconnecting) _vxNote('Could not connect to OpenAI Realtime (' + (e.message || e) + '). Using browser speech instead.');
     _vxRtClose();
     return false;
   }
 }
+// What a resumed session is told it already said: the newest spoken turns.
+function _vxResumeText() {
+  const worker = _vx.worker || 'worker';
+  const lines = (_vx.turns || []).filter(t => t.role !== 'system' && (t.text || '').trim())
+    .map(t => (t.role === 'user' ? 'Owner: ' : worker + ': ') + t.text.trim());
+  let out = '';
+  for (let i = lines.length - 1; i >= 0; i--) { if (out.length + lines[i].length > 3800) break; out = lines[i] + '\n' + out; }
+  return out.trim();
+}
+async function _vxRtReconnect(reason) {
+  if (!_vx.active || _vx.engine !== 'openai' || _vx.rtReconnecting) return;
+  const id = _vx.id;
+  _vx.rtReconnecting = true;
+  _vxTrack('converse_realtime_reconnect', { reason });
+  _vxEvent('reconnect', 'Connection lost (' + reason + '); reconnecting with the conversation so far');
+  _vxSetState('Reconnecting...');
+  try {
+    for (let attempt = 0; attempt < 5 && _vx.id === id && _vx.active; attempt++) {
+      _vxRtClose();
+      _vx.remoteSrc = null;
+      if (attempt) await new Promise(r => setTimeout(r, Math.min(16000, 1000 * 2 ** (attempt - 1))));
+      if (navigator.onLine === false) continue;
+      if (await _vxRtStart(id, _vxResumeText())) {
+        _vxEvent('reconnect', 'Reconnected after a network change (' + reason + ')');
+        _vxSetState('Listening...');
+        _vxPaintLive();
+        return;
+      }
+    }
+    if (_vx.id === id && _vx.active) { _vxTrack('converse_realtime_reconnect_failed', { reason }); _vxNote('Could not reconnect to OpenAI Realtime. Press End, then Start to try again.'); }
+  } finally { if (_vx.id === id) _vx.rtReconnecting = false; }
+}
+window.addEventListener('online', () => { if (_vx.active && _vx.engine === 'openai' && (!_vx.pc || _vx.pc.connectionState !== 'connected')) _vxRtReconnect('online'); });
+try { if (navigator.connection && navigator.connection.addEventListener) navigator.connection.addEventListener('change', () => { if (_vx.active && _vx.engine === 'openai' && _vx.pc && _vx.pc.connectionState !== 'connected') _vxRtReconnect('network_change'); }); } catch (e) { console.warn('[converse] no network-change events here', e); }
+
+// Lock screen and headset controls (Media Session), and the screen kept on
+// while a page call is live (Wake Lock): a page's mic stops when the phone
+// locks, so the page asks the screen to stay on. The iOS app runs the call
+// natively instead and does not need it.
+function _vxMediaSession(on) {
+  const ms = navigator.mediaSession;
+  if (ms) {
+    try {
+      if (on) {
+        ms.metadata = new MediaMetadata({ title: 'Talking with ' + (_vx.worker || 'worker'), artist: 'amux Converse', album: _vx.muted ? 'Muted' : (_vx.state || '') });
+        ms.playbackState = _vx.muted ? 'paused' : 'playing';
+        // A browser without an action (hangup, togglemicrophone) throws; the
+        // others still apply.
+        const set = (a, f) => { try { ms.setActionHandler(a, f); } catch (e) { console.debug('[converse] media action unsupported:', a, e && e.message); } };
+        set('pause', () => { if (_vx.active && !_vx.muted) _vxToggleMute(); });
+        set('play', () => { if (_vx.active && _vx.muted) _vxToggleMute(); });
+        set('stop', () => { if (_vx.active) _vxEnd(); });
+        set('hangup', () => { if (_vx.active) _vxEnd(); });
+        set('togglemicrophone', () => { if (_vx.active) _vxToggleMute(); });
+      } else {
+        ms.playbackState = 'none';
+        ['pause', 'play', 'stop', 'hangup', 'togglemicrophone'].forEach(a => { try { ms.setActionHandler(a, null); } catch (e) { console.debug('[converse] media action unsupported:', a, e && e.message); } });
+      }
+    } catch (e) { _vxTrack('converse_media_session_failed', { error: String(e && e.message || e) }); }
+  }
+  if (on && !_vx.wakeLock && navigator.wakeLock && _vx.engine !== 'openai-native') {
+    navigator.wakeLock.request('screen').then(l => { if (_vx.active) _vx.wakeLock = l; else l.release().catch(() => {}); }).catch(() => {});
+  } else if (!on && _vx.wakeLock) {
+    try { _vx.wakeLock.release(); } catch (e) { console.debug('[converse] wake lock already released', e && e.message); }
+    _vx.wakeLock = null;
+  }
+}
+// A wake lock is dropped whenever the page hides; take it back on return.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && _vx.active) { _vx.wakeLock = null; _vxMediaSession(true); } });
+
+// ── the iOS app's native call (ConverseBridge.swift) ───────────────────────
+// Same server mint, same tools route, but the app owns the mic and the
+// socket under its audio background mode, so a locked phone keeps talking.
+// The app pushes its state here; it also saves the conversation log itself.
+function _vxNativeAvail() {
+  try { return !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.amuxConverse); } catch (e) { return false; }
+}
+function _vxNativePost(msg) {
+  try { window.webkit.messageHandlers.amuxConverse.postMessage(msg); return true; }
+  catch (e) { _vxTrack('converse_native_post_failed', { op: msg && msg.op, error: String(e && e.message || e) }); return false; }
+}
+window._nativeConverseStatus = function(st) {
+  if (!st || !_vx || _vx.engine !== 'openai-native' || (st.conversation_id && st.conversation_id !== _vx.id)) return;
+  if (Array.isArray(st.turns)) {
+    _vx.turns = st.turns.filter(t => t.role !== 'system').map(t => ({ role: t.role, text: t.text, t_ms: t.t_ms || 0 }));
+    _vx.events = st.turns.filter(t => t.role === 'system').map(t => ({ t_ms: t.t_ms || 0, kind: /refus/i.test(t.text) ? 'refused' : /error|fail/i.test(t.text) ? 'error' : 'tool', text: t.text }));
+    if (Array.isArray(st.events)) _vx.events = st.events;
+    _vxPaintLog();
+  }
+  _vx.muted = !!st.muted;
+  if (Array.isArray(st.caps)) _vx.nativeCaps = st.caps;
+  if (st.error) _vx.nativeError = st.error;
+  if (st.active) {
+    _vxSetState(st.state === 'Listening' || st.state === 'Thinking' || st.state === 'Speaking' || st.state === 'Reconnecting' ? st.state + '...' : (st.state || 'Listening...'));
+    _vx.speaking = st.state === 'Speaking';
+  } else if (_vx.active) {
+    // The app ended it (hung up from the lock screen, or gave up reconnecting).
+    _vx.active = false;
+    _vx.lastTurns = _vx.turns;
+    if (st.error) _vxNote('The app ended the call: ' + st.error);
+    _vxMediaSession(false);
+    _vxSetState('Ready');
+    const w = _vx.worker, cid = _vx.id;
+    setTimeout(() => { if (peekSession === w && !_vx.active) _vxLoadHistory(w).then(() => _vxSelect(cid)).catch(() => {}); }, 1500);
+  }
+  _vxPaintLive();
+};
+function _vxNativeStart(id) {
+  _vx.engine = 'openai-native';
+  if (!_vxNativePost({ op: 'start', worker: _vx.worker, conversation_id: id })) return false;
+  _vxSetState('Connecting...');
+  _vxPaintLive();
+  _vxEngineNote();
+  return true;
+}
+
 function _vxRtSend(ev) {
   try { if (_vx.dc && _vx.dc.readyState === 'open') { _vx.dc.send(JSON.stringify(ev)); return true; } } catch (e) {}
   _vxTrack('converse_realtime_send_failed', { type: ev.type });
@@ -81383,6 +84418,7 @@ function _vxRtClose(c) {
   c.dc = null; c.pc = null; c.remoteEl = null;
 }
 function _vxRtTyped(text) {
+  _vxTouch();
   _vx.turns.push({ role: 'user', text, t_ms: _vxT() });
   _vx.rtUtterEnd = Date.now();
   _vxRtSend({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
@@ -81404,14 +84440,20 @@ function _vxRtEvent(m) {
   const u = _vx.usage;
   switch (m.type) {
     case 'input_audio_buffer.speech_started':
+      // BARGE-IN, heard at once: the server cancels the reply and truncates
+      // what was played (interrupt_response over WebRTC), and the page cuts
+      // the voice locally now rather than a round trip later.
+      if (_vx.speaking && _vx.remoteEl) { _vx.remoteEl.muted = true; _vx.bargeIns = (_vx.bargeIns || 0) + 1; }
       _vx.userSpeechAt = now;
       if (m.item_id) _vx.rtUserT[m.item_id] = _vxT();
+      _vx.hearEv = _vxEventStart('hear', _vx.speaking ? 'You spoke over the reply: it stopped to listen' : 'Hearing you');
       _vxSetState('Listening...');
       break;
     case 'input_audio_buffer.speech_stopped':
       if (_vx.userSpeechAt) u.audio_in_ms += now - _vx.userSpeechAt;
       _vx.userSpeechAt = 0;
       _vx.rtUtterEnd = now;
+      _vxEventUpdate(_vx.hearEv, { pending: false, text: 'Heard you; transcribing' });
       _vxSetState('Thinking...');
       break;
     case 'conversation.item.input_audio_transcription.completed': {
@@ -81419,12 +84461,32 @@ function _vxRtEvent(m) {
       if (text) {
         _vx.turns.push({ role: 'user', text, t_ms: _vx.rtUserT[m.item_id] !== undefined ? _vx.rtUserT[m.item_id] : _vxT() });
         _vx.turns.sort((a, b) => (a.t_ms || 0) - (b.t_ms || 0));
+        _vxEvent('heard', 'You said', { detail: text });
         _vxPaintLive();
         _vxSave();
       }
       break;
     }
+    case 'response.created':
+      _vx.replyEv = _vxEventStart('model', 'Working out a reply');
+      break;
+    case 'response.output_item.added': {
+      // The model has started a tool call: log it now, before its arguments
+      // finish, and stream them into the same row.
+      const it = m.item || {};
+      if (it.type === 'function_call' && it.call_id && !_vx.rtCallEv[it.call_id]) {
+        _vx.rtOpen.add(it.call_id);
+        _vx.rtCallEv[it.call_id] = _vxEventStart('tool', 'Calling ' + (it.name || 'a tool'), { tool: it.name || '', call_id: it.call_id, detail: '' });
+      }
+      break;
+    }
+    case 'response.function_call_arguments.delta': {
+      const ev = _vx.rtCallEv[m.call_id];
+      if (ev) _vxEventUpdate(ev, { detail: ((ev.detail || '') + (m.delta || '')).slice(-2000) });
+      break;
+    }
     case 'output_audio_buffer.started':
+      if (_vx.remoteEl) _vx.remoteEl.muted = false;
       _vx.outAudioAt = now;
       _vx.speaking = true;
       if (_vx.rtUtterEnd) {
@@ -81434,10 +84496,12 @@ function _vxRtEvent(m) {
         const open = Object.values(_vx.rtTurns).filter(t => t.first_audio_ms === undefined && t.t_ms >= _vxT() - 15000).pop();
         if (open) open.first_audio_ms = ms; else _vx.rtLatency = ms;
       }
+      _vxEvent('speak', 'Speaking');
       _vxSetState('Speaking...');
       break;
     case 'output_audio_buffer.stopped':
     case 'output_audio_buffer.cleared':
+      if (_vx.remoteEl) _vx.remoteEl.muted = false;
       if (_vx.outAudioAt) u.audio_out_ms += now - _vx.outAudioAt;
       _vx.outAudioAt = 0;
       _vx.speaking = false;
@@ -81470,6 +84534,10 @@ function _vxRtEvent(m) {
       u.output_audio_tokens += outD.audio_tokens || 0;
       u.output_text_tokens += outD.text_tokens || 0;
       (r.output || []).forEach(o => { if (o.type === 'function_call') _vxRtTool(o.call_id, o.name, o.arguments); });
+      const calls = (r.output || []).filter(o => o.type === 'function_call').length;
+      _vxEventUpdate(_vx.replyEv, { pending: false, kind: r.status === 'cancelled' ? 'cut' : 'model',
+        text: r.status === 'cancelled' ? 'Reply cut off' : calls ? 'Reply needs ' + calls + ' tool call' + (calls > 1 ? 's, running together' : '') : 'Reply finished' });
+      _vx.replyEv = null;
       break;
     }
     case 'error':
@@ -81478,31 +84546,156 @@ function _vxRtEvent(m) {
       break;
   }
 }
+// LIVE CONTEXT (owner, 2026-12-13: Converse answered from the snapshot it was
+// started with). While a Realtime call runs, the page polls the worker's state
+// (GET /api/converse/<worker>/context) and tells the model what changed, as a
+// system item that asks for no reply. Facts are compared with their ages
+// removed (`stable`), so a clock ticking is not a change.
+const _VX_CTX_MS = 12000;
+
+// IDLE AUTO END (owner, 2026-12-13: "the microphone shouldn't stay on forever";
+// per worker, default 5 minutes, 0 = never). Anyone talking, the voice
+// speaking or a tool running counts as activity. The iOS app's native call
+// keeps its own clock (it runs with the page suspended).
+function _vxTouch() { if (_vx && _vx.active) _vx.lastActiveAt = Date.now(); }
+function _vxIdleCheck() {
+  if (!_vx.active || !_vx.idleMs || _vx.engine === 'openai-native') return;
+  const now = Date.now();
+  if (_vx.speaking || (_vx.rtOpen && _vx.rtOpen.size) || (_vx.link && Object.keys(_vx.link.waiters || {}).length)) { _vx.lastActiveAt = now; return; }
+  if (now - (_vx.lastActiveAt || now) < _vx.idleMs) return;
+  const mins = _vx.idleMs / 60000;
+  _vxEvent('note', 'Ended after ' + _vxIdleLabel(mins) + ' with no one talking (auto end; change it in Voice settings)');
+  _vxTrack('converse_idle_ended', { idle_minutes: mins, engine: _vx.engine || '' });
+  _vxEnd();
+}
+function _vxToggleType(open) {
+  const wrap = document.querySelector('#peek-converse-panel .vx-wrap');
+  if (wrap) wrap.classList.toggle('vx-typing', !!open);
+  if (open) { const i = document.getElementById('vx-type-input'); if (i) i.focus(); }
+}
+function _vxCtxStart(c) {
+  clearInterval(c.ctxTimer);
+  c.ctxStable = null;
+  c.ctxPushes = 0;
+  _vxCtxPoll(c);
+  c.ctxTimer = setInterval(() => _vxCtxPoll(c), _VX_CTX_MS);
+}
+async function _vxCtxPoll(c) {
+  if (!c.active || c.ctxBusy || _vx !== c) { if (!c.active) clearInterval(c.ctxTimer); return; }
+  c.ctxBusy = true;
+  try {
+    const r = await fetch(API + '/api/converse/' + encodeURIComponent(c.worker) + '/context', { headers: _authHeaders(), _skipOutbox: true });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.facts || !d.stable) { _vxTrack('converse_context_failed', { status: r.status }); return; }
+    const prev = c.ctxStable;
+    c.ctxStable = d.stable;
+    if (!prev || !c.active || _vx !== c) return;
+    const changed = Object.keys(d.stable).filter(k => k !== 'worker' && k !== 'does' && d.stable[k] !== prev[k]);
+    if (!changed.length) return;
+    // A native call that reads the context itself (app build with "context") is not told twice.
+    if (c.engine === 'openai-native' && (c.nativeCaps || []).includes('context')) return;
+    const text = '[live update ' + new Date().toLocaleTimeString() + '] ' + changed.map(k => d.facts[k]).join('\n');
+    const sent = c.engine === 'openai-native' ? _vxNativePost({ op: 'inject', text })
+      : _vxRtSend({ type: 'conversation.item.create', item: { type: 'message', role: 'system', content: [{ type: 'input_text', text }] } });
+    c.ctxPushes += 1;
+    _vxEvent(sent ? 'context' : 'error', (sent ? 'Told the voice what changed: ' : 'Could not tell the voice what changed: ') + changed.join(', '),
+      { detail: text.slice(0, 2000), ok: !!sent });
+    _vxTrack('converse_context_pushed', { keys: changed.join(','), sent: !!sent, engine: c.engine || '' });
+  } catch (e) {
+    _vxTrack('converse_context_failed', { error: String(e && e.message || e) });
+  } finally { c.ctxBusy = false; }
+}
+// The conversation so far as plain lines, newest kept, for a delegate.
+function _vxHeard(max) {
+  const lines = (_vx.turns || []).filter(t => (t.role === 'user' || t.role === 'worker') && (t.text || '').trim())
+    .map(t => (t.role === 'user' ? 'Owner: ' : 'Voice: ') + t.text.trim());
+  const out = [];
+  let n = 0;
+  for (let i = lines.length - 1; i >= 0; i--) { n += lines[i].length + 1; if (n > max) break; out.unshift(lines[i]); }
+  return out.join('\n');
+}
 // The model's one tool. The request goes to the worker's chat companion, never
 // to the worker's terminal, and the chat's answer goes back to the model.
+// SEVERAL CHANNELS AT ONCE (owner, 12-11): one reply can call ask_worker,
+// read_terminal and worker_board together. Each call runs as soon as it is
+// known and hands its output back on its own; the model is asked to go on only
+// once the LAST open call of the batch has answered, so parallel calls make one
+// follow-up reply, not one per call.
+function _vxRtCallRow(callId, kind, text, extra) {
+  const ev = _vx.rtCallEv[callId];
+  if (ev) { _vxEventUpdate(ev, Object.assign({ kind, text }, extra || {})); return ev; }
+  return (_vx.rtCallEv[callId] = _vxEventStart(kind, text, extra));
+}
+function _vxRtOutput(callId, output) {
+  _vxRtSend({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output } });
+  _vx.rtOpen.delete(callId);
+  if (_vx.rtOpen.size === 0) _vxRtSend({ type: 'response.create' });
+  else _vxEvent('model', 'Waiting for ' + _vx.rtOpen.size + ' more tool call' + (_vx.rtOpen.size > 1 ? 's' : '') + ' before replying');
+}
 async function _vxRtTool(callId, name, args) {
   if (!callId || _vx.rtCalls.has(callId)) return;
   _vx.rtCalls.add(callId);
+  _vx.rtOpen.add(callId);
+  if (name !== 'ask_worker') return _vxRtServerTool(callId, name, args);
   let request = '';
   try { request = String(JSON.parse(args || '{}').request || ''); } catch (e) {}
   if (name !== 'ask_worker') request = request || String(args || '');
   _vx.usage.tool_calls += 1;
   const worker = _vx.worker;
-  _vx.turns.push({ role: 'system', text: 'Asked ' + worker + "'s chat: " + request, t_ms: _vxT() });
+  const row = _vxRtCallRow(callId, 'tool', 'ask_worker: asking ' + worker + "'s chat", { tool: 'ask_worker', call_id: callId, detail: request, pending: true });
   _vxSetState('Asking ' + worker + '...');
   _vxPaintLive();
-  const res = await _vxAskChat((request || 'What is your status?') + '\n\n(Asked by voice from the Converse tab. Answer in a few plain sentences.)');
+  // The chat's answer streams into the same row as it is written.
+  const heard = _vxHeard(3000);
+  const res = await _vxAskChat((request || 'What is your status?') + '\n\n(Asked by voice from the Converse tab. Answer in a few plain sentences.)'
+      + (heard ? '\n\n(The voice conversation so far, for context:\n' + heard + ')' : ''),
+    (sofar) => _vxEventUpdate(row, { text: 'ask_worker: ' + worker + "'s chat is answering", detail: String(sofar || '').slice(-2000) }));
   if (!_vx.active) return;
-  _vx.turns.push({ role: 'system', text: worker + "'s chat answered: " + (res.text || res.error || '(nothing)').slice(0, 600), t_ms: _vxT() });
-  _vxRtSend({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId,
-    output: JSON.stringify(res.text ? { reply: res.text.slice(0, 8000) } : { error: res.error || 'no answer' }) } });
-  _vxRtSend({ type: 'response.create' });
+  // The start row stays (the log keeps the call AND its outcome); it stops
+  // running, and the outcome is its own row.
+  _vxEventUpdate(row, { pending: false, text: 'ask_worker: asked ' + worker + "'s chat", detail: request });
+  _vxEvent(res.text ? 'result' : 'error', worker + "'s chat " + (res.text ? 'answered' : 'did not answer'), { tool: 'ask_worker', call_id: callId, ok: !!res.text, detail: (res.text || res.error || '(nothing)').slice(0, 2000) });
+  _vxRtOutput(callId, JSON.stringify(res.text ? { reply: res.text.slice(0, 8000) } : { error: res.error || 'no answer' }));
+  _vxPaintLive();
+  _vxSave();
+}
+
+// Every other tool runs on the server AS THE WORKER (converse_tools.rs): the
+// worker's scope and boundaries apply, owner-only actions are refused, and the
+// full result is kept in the conversation log while the model hears at most
+// ~2000 characters of it.
+async function _vxRtServerTool(callId, name, args) {
+  const worker = _vx.worker, id = _vx.id;
+  _vx.usage.tool_calls += 1;
+  let label = name;
+  try { const a = JSON.parse(args || '{}'); if (name === 'amux_call') label = (a.method || 'GET') + ' ' + (a.path || ''); else if (name === 'tell_worker') label = 'tell ' + worker + ': ' + (a.text || ''); else if (name === 'worker_board') label = 'board ' + (a.action || '') + (a.id ? ' ' + a.id : '') + (a.title ? ': ' + a.title : ''); else if (name === 'read_terminal') label = 'read ' + worker + "'s terminal"; else if (a.q) label = name + ' ' + a.q; } catch (e) { label = name + ' (arguments were not JSON)'; }
+  const row = _vxRtCallRow(callId, name === 'tell_worker' ? 'send' : 'tool', (name === 'tell_worker' ? label : name + ': ' + label), { tool: name, call_id: callId, detail: String(args || '{}').slice(0, 2000), pending: true });
+  _vxSetState(name === 'tell_worker' ? 'Telling ' + worker + '...' : 'Working...');
+  _vxPaintLive();
+  let d = {};
+  try {
+    const r = await fetch(API + '/api/converse/' + encodeURIComponent(worker) + '/tool', { method: 'POST', _skipOutbox: true,
+      headers: _authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ name, arguments: args || '{}', call_id: callId, conversation_id: id }) });
+    d = await r.json().catch(() => ({}));
+    if (!r.ok && !d.output) d = { ok: false, output: JSON.stringify({ error: d.error || ('HTTP ' + r.status) }) };
+  } catch (e) {
+    d = { ok: false, output: JSON.stringify({ error: 'the amux server did not answer: ' + (e.message || e) }) };
+  }
+  if (!d.ok) _vxTrack('converse_tool_failed', { tool: name, code: d.code || '', refused: !!d.refused });
+  if (_vx.id !== id || !_vx.active) return;
+  const out = typeof d.output === 'string' ? d.output : JSON.stringify(d.output || {});
+  _vxEventUpdate(row, { pending: false });
+  _vxEvent(d.refused ? 'refused' : d.ok ? 'result' : 'error', (d.refused ? 'Refused ' : d.ok ? 'Done ' : 'Failed ') + label + (d.code ? ' (' + d.code + ')' : ''),
+    { tool: name, call_id: callId, ok: !!d.ok, code: d.code || '', detail: out.slice(0, 2000) });
+  _vxRtOutput(callId, out);
   _vxPaintLive();
   _vxSave();
 }
 
 function _vxToggleMute() {
   if (!_vx.active) return;
+  if (_vx.engine === 'openai-native') { _vx.muted = !_vx.muted; _vxNativePost({ op: _vx.muted ? 'mute' : 'unmute' }); _vxSetState(_vx.muted ? 'Muted' : 'Listening...'); _vxPaintLive(); _vxMediaSession(true); return; }
   _vx.muted = !_vx.muted;
   if (_vx.stream) _vx.stream.getAudioTracks().forEach(t => { t.enabled = !_vx.muted; });
   if (_vx.muted) {
@@ -81519,7 +84712,7 @@ function _vxToggleMute() {
 function _vxRecordBody(final, c) {
   const _vx = c;   // the conversation being saved, which may not be the live one
   const now = Date.now();
-  const turns = _vx.turns.filter(t => (t.role !== 'system' || final) && (t.text || '').trim())
+  const turns = _vx.turns.filter(t => t.role !== 'system' && (t.text || '').trim())
     .map(t => Object.assign({ role: t.role, text: t.text, t_ms: t.t_ms || 0 }, t.first_audio_ms !== undefined ? { first_audio_ms: t.first_audio_ms } : {}))
     .sort((a, b) => a.t_ms - b.t_ms);
   const u = Object.assign({}, _vx.usage);
@@ -81532,6 +84725,7 @@ function _vxRecordBody(final, c) {
     ended_at: final ? now : null,
     duration_ms: now - _vx.startedAt,
     turns,
+    events: (_vx.events || []).map(e => ({ t_ms: e.t_ms || 0, kind: e.kind, text: e.text, tool: e.tool, call_id: e.call_id, ok: e.ok, code: e.code, detail: e.detail })),
     usage: u,
   };
 }
@@ -81564,6 +84758,21 @@ async function _vxSaveNow(final, c, rev) {
 async function _vxEnd() {
   if (!_vx.active) return;
   const c = _vx;
+  clearInterval(c.ctxTimer);
+  _vxMediaSession(false);
+  if (c.engine === 'openai-native') {
+    // The app hangs up and saves the log itself (it has the full transcript
+    // even if this page was suspended for part of the call).
+    c.active = false;
+    clearInterval(c.timer);
+    _vxNativePost({ op: 'stop' });
+    c.lastTurns = c.turns;
+    c.lastEvents = c.events;
+    _vxSetState('Ready');
+    _vxPaintLive();
+    setTimeout(() => { if (peekSession === c.worker && !_vx.active) _vxLoadHistory(c.worker).then(() => _vxSelect(c.id)).catch(() => {}); }, 1500);
+    return;
+  }
   clearTimeout(c.sendTimer);
   if (c.interim) { c.turns.push({ role: 'user', text: c.interim, t_ms: Date.now() - c.startedAt }); c.interim = ''; }
   _vxInterrupt();
@@ -81587,7 +84796,8 @@ async function _vxEnd() {
   try { if (c.stream) c.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
   try { if (c.ctx) c.ctx.close(); } catch (e) {}
   c.lastTurns = c.turns;
-  if (_vx === c) { _vxSetState('Saving...'); _vxPaintLive(); }
+  c.lastEvents = c.events;
+  if (_vx === c) { _vxSetState('Saving...'); _vxPaintLive(); _vxPaintLog(); }
   const saved = await _vxSave(true, c);
   if (saved && blob && blob.size) {
     try {
@@ -81674,6 +84884,16 @@ async function _vxLoadHistory(worker) {
 function _vxRenderList() {
   const el = document.getElementById('vx-list');
   if (!el) return;
+  if (_vxSearchResults) {
+    const S = _vxSearchResults;
+    el.innerHTML = (S.error ? '<div class="vx-empty">Search failed: ' + esc(S.error) + '</div>'
+      : !S.rows.length ? '<div class="vx-empty">Nothing matches "' + esc(S.q) + '" in ' + S.searched + ' conversation' + (S.searched === 1 ? '' : 's') + '.</div>'
+      : S.rows.map(c => '<div class="vx-row vx-hit" data-vx-id="' + esc(c.id) + '"><button class="vx-row-main" onclick="_vxSelect(\'' + escJs(c.id) + '\')">'
+          + '<span class="vx-row-title">' + esc(c.title || 'Conversation') + '</span>'
+          + '<span class="vx-row-meta">' + esc(_vxWhen(c.started_at)) + ' &middot; ' + esc(({ turn: 'said', event: 'log', tool: 'tool call', title: 'title' })[(c.match || {}).where] || '') + '</span>'
+          + '<span class="vx-row-exp vx-snippet">' + esc((c.match || {}).snippet || '') + '</span></button></div>').join(''));
+    return;
+  }
   if (!_vxList.length) {
     el.innerHTML = '<div class="vx-empty">No conversations yet. Press Start and talk; each conversation is saved here to replay.</div>';
     return;
@@ -81759,6 +84979,11 @@ async function _vxSelect(id, opts) {
   let rec;
   try { rec = await _vxFetchRecord(id); }
   catch (e) { if (!opts.quiet) showToast('Could not open that conversation: ' + (e.message || e)); return; }
+  // Older records kept notes as system turns; those belong to the log, and
+  // the replay indexes the transcript by position, so move them here once.
+  const notes = (rec.turns || []).filter(t => t.role === 'system').map(t => ({ t_ms: t.t_ms || 0, kind: 'note', text: t.text }));
+  rec.turns = (rec.turns || []).filter(t => t.role !== 'system');
+  rec.events = (rec.events || []).concat(notes).sort((x, y) => (x.t_ms || 0) - (y.t_ms || 0));
   _vxP = { rec, pos: 0, rate: 1, playing: false, audio: null, spoken: new Set(), loading: false };
   _vxMenuOpen = null;
   _vxRenderList();
@@ -81778,6 +85003,8 @@ function _vxRenderPlayer() {
   const r = _vxP.rec, worker = r.worker || peekSession;
   const D = _vxDuration();
   const turns = r.turns || [];
+  const evs = r.events || [];
+  const log = _vxLogRows(evs, r.started_at);
   const transcript = turns.map((t, i) => '<div class="vx-pturn" data-i="' + i + '" onclick="_vxSeek(' + (t.t_ms || 0) + ')">'
     + '<span class="vx-pavatar vx-pavatar-' + esc(t.role) + '">' + (t.role === 'user' ? 'Y' : t.role === 'worker' ? 'W' : 'i') + '</span>'
     + '<div><div class="vx-who">' + (t.role === 'user' ? 'You' : t.role === 'worker' ? esc(worker) : 'Note') + ' <i>' + _vxClock(t.t_ms) + '</i>'
@@ -81804,11 +85031,12 @@ function _vxRenderPlayer() {
     +   '<button class="vx-pbtn" onclick="_vxSeek(_vxP.pos-15000)" aria-label="Back 15 seconds">&#x21BA;15</button>'
     +   '<button class="vx-pbtn vx-pplay" id="vx-pplay" onclick="_vxPlayToggle()" aria-label="' + (_vxP.playing ? 'Pause' : 'Play') + '">' + (_vxP.playing ? '&#x275A;&#x275A;' : '&#x25B6;') + '</button>'
     +   '<button class="vx-pbtn" onclick="_vxSeek(_vxP.pos+15000)" aria-label="Forward 15 seconds">15&#x21BB;</button>'
-    +   '<button class="vx-pbtn" onclick="_vxDownload(\'' + escJs(r.id) + '\',\'' + (a ? 'audio' : 'transcript') + '\')" aria-label="Download">&#x2B07;</button>'
+    +   '<button class="vx-pbtn" onclick="_vxDownload(\'' + escJs(r.id) + '\',\'' + (a ? 'audio' : 'transcript') + ('\')" aria-label="Download">' + _icon('download') + '</button>')
     + '</div>'
     + '<div class="vx-ptabs"><button class="vx-ptab' + (_vxPlayerTab === 'transcript' ? ' active' : '') + '" onclick="_vxPlayerTab=\'transcript\';_vxRenderPlayer()">Transcript</button>'
+    + '<button class="vx-ptab' + (_vxPlayerTab === 'log' ? ' active' : '') + '" onclick="_vxPlayerTab=\'log\';_vxRenderPlayer()">Log (' + evs.length + ')</button>'
     + '<button class="vx-ptab' + (_vxPlayerTab === 'details' ? ' active' : '') + '" onclick="_vxPlayerTab=\'details\';_vxRenderPlayer()">Details</button></div>'
-    + '<div class="vx-pbody" id="vx-pbody">' + (_vxPlayerTab === 'details' ? details : transcript) + '</div>';
+    + '<div class="vx-pbody" id="vx-pbody">' + (_vxPlayerTab === 'details' ? details : _vxPlayerTab === 'log' ? '<div class="vx-log vx-plog">' + log + '</div>' : transcript) + '</div>';
   _vxPaintPos();
 }
 function _vxPaintPos() {
@@ -82868,7 +86096,7 @@ function _drawRenderChrome() {
       const sep = i > 0 && !(i === 1 && segs[0] === '/') ? '<span class="draw-crumb-sep">/</span>' : '';
       return sep + '<button class="draw-crumb" data-path="' + esc(cum) + '" onclick="_drawDirPop(this.dataset.path, this)" title="' + esc(cum) + '">' + esc(s) + '</button>';
     });
-    crumbs.innerHTML = '<span class="draw-crumb-ico" aria-hidden="true">&#x1F5C0;</span>' + parts.join('')
+    crumbs.innerHTML = ('<span class="draw-crumb-ico" aria-hidden="true">' + _icon('folder') + '</span>') + parts.join('')
       + '<span class="draw-crumb-file">' + esc(_drawBase(d.path)) + '</span>';
   }
   _drawRenderSnapbar();
@@ -82934,8 +86162,8 @@ async function _drawDirPop(path, anchor, mode) {
   if (path !== '/') rows.push('<button class="draw-pop-row" data-path="' + esc(parent) + '" onclick="_drawDirPop(this.dataset.path)">&#x2191; Up</button>');
   for (const e of (data.entries || [])) {
     const p = path.replace(/\/+$/, '') + '/' + e.name;
-    if (e.type === 'dir') rows.push('<button class="draw-pop-row" data-path="' + esc(p) + '" onclick="_drawDirPop(this.dataset.path)">&#x1F4C1; ' + esc(e.name) + '</button>');
-    else if (/\.excalidraw$/i.test(e.name)) rows.push('<button class="draw-pop-row draw-pop-file" data-path="' + esc(p) + '" onclick="_drawPopOpen(this.dataset.path)">&#x270E; ' + esc(e.name) + '</button>');
+    if (e.type === 'dir') rows.push('<button class="draw-pop-row" data-path="' + esc(p) + ('" onclick="_drawDirPop(this.dataset.path)">' + _icon('folder') + ' ') + esc(e.name) + '</button>');
+    else if (/\.excalidraw$/i.test(e.name)) rows.push('<button class="draw-pop-row draw-pop-file" data-path="' + esc(p) + ('" onclick="_drawPopOpen(this.dataset.path)">' + _icon('pencil') + ' ') + esc(e.name) + '</button>');
   }
   pop.innerHTML = '<div class="draw-pop-path">' + esc(path) + '</div>'
     + '<div class="draw-pop-list">' + (rows.join('') || '<div class="draw-pop-empty">Empty folder</div>') + '</div>'
@@ -83466,7 +86694,7 @@ async function _drawRenderDrawings(body, q) {
     const files = (data.entries || []).filter(e => e.type !== 'dir' && /\.excalidraw$/i.test(e.name) && (!q || e.name.toLowerCase().includes(q)));
     const html = files.length ? files.map(e => {
       const p = dir.replace(/\/+$/, '') + '/' + e.name;
-      return '<div class="draw-row"><button class="draw-pop-row draw-pop-file' + (p === d.path ? ' current' : '') + '" data-path="' + esc(p) + '" onclick="_drawPopOpen(this.dataset.path)">&#x270E; ' + esc(e.name) + '</button>'
+      return '<div class="draw-row"><button class="draw-pop-row draw-pop-file' + (p === d.path ? ' current' : '') + '" data-path="' + esc(p) + ('" onclick="_drawPopOpen(this.dataset.path)">' + _icon('pencil') + ' ') + esc(e.name) + '</button>'
         + '<button class="draw-row-more" data-key="' + esc(p) + '" onclick="_drawItemMenu(event, \'drawing\', this.dataset.key)" aria-label="Drawing actions" title="Rename or delete">&#x22EF;</button>' + '</div>';
     }).join('') : '<div class="draw-empty">No drawings in this folder yet.</div>';
     if (!q) d.folderHtml = html;
@@ -84261,6 +87489,9 @@ function _cmdkActions() {
     { title: 'Clipboard history', sub: 'What you copied on this Mac; copy any of it again', run: () => openClipboardHistory() },
     { title: 'Settings', sub: 'Dashboard settings', run: () => toggleSettings() },
     { title: 'Toggle light / dark mode', sub: 'Theme', run: () => toggleTheme() },
+    // Last, so the index-based ids above keep their recent/frequent history.
+    // On a phone the top bar's "a" (About) is the 🔍 now (2026-12-11).
+    { title: 'About amux', sub: 'Version and token stats', run: () => openAbout() },
   ].map((a, i) => ({ kind: 'action', id: 'action-' + i, body: a.sub, ...a }));
 }
 
@@ -84740,12 +87971,18 @@ function openCmdk() {
     ov = document.createElement('div');
     ov.id = 'cmdk-overlay';
     ov.className = 'modal-overlay cmdk-overlay';
+    // On a phone the same markup is a full-screen sheet (app.css, max-width
+    // 600px): a grab bar on top, results stacking up from the bottom, and the
+    // search box last, just above the keyboard, with a mic beside it.
     ov.innerHTML = '<div class="modal cmdk" role="dialog" aria-label="Search amux">'
-      + '<input id="cmdk-input" class="input cmdk-input" type="search" autocomplete="off" spellcheck="false" placeholder="Search workers, groups, cards, tabs, actions…" aria-controls="cmdk-list">'
+      + '<div class="cmdk-grab" aria-hidden="true"><span></span></div>'
+      + '<div class="cmdk-inrow"><input id="cmdk-input" class="input cmdk-input" type="search" autocomplete="off" spellcheck="false" enterkeyhint="go" placeholder="Search workers, groups, cards, tabs, actions…" aria-controls="cmdk-list">'
+      + ('<button type="button" id="cmdk-mic" class="btn cmdk-mic" onclick="event.preventDefault();_cvDictate(\'cmdk-input\')" aria-label="Dictate a search" title="Dictate a search">' + _icon('mic') + '</button></div>')
       + '<div id="cmdk-list" class="cmdk-list" role="listbox"></div>'
       + '<div id="cmdk-foot" class="cmdk-foot"></div></div>';
     ov.addEventListener('mousedown', e => { if (e.target === ov) closeCmdk(); });
     document.body.appendChild(ov);
+    _cmdkSwipeToClose(ov.querySelector('.modal.cmdk'));
     const inp = ov.querySelector('#cmdk-input');
     inp.addEventListener('input', () => { _cmdk.q = inp.value; _cmdk.sel = 0; _cmdk.moved = false; _cmdk.more = false; _cmdkRender(); _cmdkQueryServer(); });
     inp.addEventListener('keydown', e => {
@@ -84761,6 +87998,7 @@ function openCmdk() {
   _cmdk.moved = false; _cmdk.more = false; _cmdk.selKey = '';
   _cmdkAskOpen();
   _cmdkRender();
+  _cmdkFitKeyboard(true);
   inp.focus();
   _cmdkLoadLists().then(() => { if (ov.classList.contains('active')) _cmdkRender(); });
   _navLoad().then(() => { if (ov.classList.contains('active')) _cmdkRender(); });
@@ -84769,8 +88007,102 @@ function openCmdk() {
 function closeCmdk() {
   const ov = document.getElementById('cmdk-overlay');
   if (ov) ov.classList.remove('active');
+  _cmdkFitKeyboard(false);
   clearTimeout(_cmdk.timer); _cmdk.seq++;
 }
+
+// ── Cmd+K on a phone (owner, 2026-12-11) ──
+// Three ways in where a phone has no Cmd+K: the 🔍 in the top bar (shown at
+// 600px and under), pulling down on the top bar from any screen, and holding
+// the + button. The sheet closes on a swipe down. `/?search=1` (the manifest's
+// "Search amux" shortcut) opens it at launch.
+const _CMDK_PULL_PX = 56, _CMDK_SWIPE_PX = 90, _CMDK_HOLD_MS = 450;
+function _cmdkPhone() { return window.matchMedia('(max-width: 600px)').matches; }
+
+function _cmdkOpenFrom(how) {
+  amuxTrack('cmdk_open_mobile', { how });
+  openCmdk();
+}
+
+// The sheet's bottom edge follows the keyboard: iOS lays the keyboard over the
+// page, so the visual viewport is what is left above it.
+function _cmdkFitKeyboard(on) {
+  const ov = document.getElementById('cmdk-overlay');
+  const vv = window.visualViewport;
+  if (!ov || !vv) return;
+  if (!_cmdk.fit) _cmdk.fit = () => {
+    if (!_cmdkPhone()) { ov.style.height = ''; ov.style.top = ''; return; }
+    ov.style.height = vv.height + 'px';
+    ov.style.top = vv.offsetTop + 'px';
+  };
+  if (on) { vv.addEventListener('resize', _cmdk.fit); vv.addEventListener('scroll', _cmdk.fit); _cmdk.fit(); }
+  else { vv.removeEventListener('resize', _cmdk.fit); vv.removeEventListener('scroll', _cmdk.fit); ov.style.height = ''; ov.style.top = ''; }
+}
+
+// A downward swipe closes the sheet. One that starts in the results only
+// counts when they are scrolled to their top, so scrolling them still works.
+function _cmdkSwipeToClose(sheet) {
+  let y0 = null, x0 = 0;
+  sheet.addEventListener('touchstart', e => {
+    const list = document.getElementById('cmdk-list');
+    if (!_cmdkPhone() || e.touches.length !== 1) { y0 = null; return; }
+    if (list && list.contains(e.target) && list.scrollTop > 0) { y0 = null; return; }
+    y0 = e.touches[0].clientY; x0 = e.touches[0].clientX;
+  }, { passive: true });
+  sheet.addEventListener('touchend', e => {
+    if (y0 === null) return;
+    const t = e.changedTouches[0], dy = t.clientY - y0, dx = Math.abs(t.clientX - x0);
+    y0 = null;
+    if (dy > _CMDK_SWIPE_PX && dx < dy / 2) { amuxTrack('cmdk_close_swipe', {}); closeCmdk(); }
+  }, { passive: true });
+}
+
+function _cmdkMobileWire() {
+  const bar = document.querySelector('.header-row');
+  if (bar && !bar._cmdkPull) {
+    bar._cmdkPull = true;
+    let y0 = null, x0 = 0;
+    bar.addEventListener('touchstart', e => {
+      y0 = (_cmdkPhone() && e.touches.length === 1) ? e.touches[0].clientY : null;
+      if (y0 !== null) x0 = e.touches[0].clientX;
+    }, { passive: true });
+    bar.addEventListener('touchend', e => {
+      if (y0 === null) return;
+      const t = e.changedTouches[0], dy = t.clientY - y0, dx = Math.abs(t.clientX - x0);
+      y0 = null;
+      if (dy > _CMDK_PULL_PX && dx < dy / 2) _cmdkOpenFrom('pull');
+    }, { passive: true });
+  }
+  const add = document.getElementById('add-btn');
+  if (add && !add._cmdkHold) {
+    add._cmdkHold = true;
+    let timer = 0;
+    const cancel = () => { clearTimeout(timer); timer = 0; };
+    add.addEventListener('pointerdown', () => {
+      cancel();
+      add._cmdkHeld = false;
+      timer = setTimeout(() => {
+        timer = 0; add._cmdkHeld = true; _cmdkOpenFrom('hold-plus');
+        // The sheet covers +, so the hold's own click may land on it instead
+        // and never clear this; a later tap must open the + menu (review F1).
+        setTimeout(() => { add._cmdkHeld = false; }, 600);
+      }, _CMDK_HOLD_MS);
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => add.addEventListener(ev, cancel));
+    // The click that ends a hold must not also open the + menu.
+    add.addEventListener('click', e => { if (add._cmdkHeld) { add._cmdkHeld = false; e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+    add.addEventListener('contextmenu', e => { if (_cmdkPhone()) e.preventDefault(); });
+  }
+  if (new URLSearchParams(location.search).get('search') === '1') {
+    // Only the flag: any other parameter (an embed, a deep link) stays.
+    const q = new URLSearchParams(location.search); q.delete('search');
+    try { history.replaceState(history.state, '', location.pathname + (q.toString() ? '?' + q : '') + location.hash); }
+    catch (e) { console.warn('[cmdk] could not clear ?search=1 from the address; a reload reopens search', e); }
+    _cmdkOpenFrom('shortcut');
+  }
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', _cmdkMobileWire);
+else setTimeout(_cmdkMobileWire, 0);
 
 function _cmdkOpenSchedule(id, tries) {
   if ((schedules || []).some(x => x.id === id && !x.deleted)) { openSchedDetail(id); return; }
@@ -84872,14 +88204,14 @@ document.addEventListener('keydown', e => {
 // Every fire is beaconed as kind=hotkey (verdict hotkey_fired or
 // hotkey_action_failed) so a dead binding shows up in server-rs.log.
 const _HK_ACTIONS = {
-  dictate: { label: 'Start dictation', desc: 'Dictate into the input you are typing in', ico: '🎤', tone: 'purple' },
-  search: { label: 'Search', desc: 'Open search', ico: '🔍', tone: 'blue', run: () => openCmdk() },
+  dictate: { label: 'Start dictation', desc: 'Dictate into the input you are typing in', ico: (_icon('mic')), tone: 'purple' },
+  search: { label: 'Search', desc: 'Open search', ico: (_icon('search')), tone: 'blue', run: () => openCmdk() },
   new_task: { label: 'New task', desc: 'Create a board card (uses the text you typed, if any)', ico: '+', tone: 'green' },
-  new_schedule: { label: 'New schedule', desc: 'Open the schedule editor', ico: '⏱', tone: 'blue', run: () => { switchView('scheduler'); openSchedModal(); } },
+  new_schedule: { label: 'New schedule', desc: 'Open the schedule editor', ico: (_icon('timer')), tone: 'blue', run: () => { switchView('scheduler'); openSchedModal(); } },
   open_workers: { label: 'Open Workers', desc: 'Go to the Workers tab', ico: '▦', tone: 'gray', run: () => switchView('sessions') },
-  open_board: { label: 'Open Board', desc: 'Go to the Board tab', ico: '☷', tone: 'gray', run: () => switchView('board') },
-  open_messages: { label: 'Open Messages', desc: 'Go to the Messages tab', ico: '✉', tone: 'red', run: () => switchView('messages') },
-  open_draw: { label: 'Open Draw', desc: 'Open the drawing canvas', ico: '✎', tone: 'orange', run: () => switchView('draw') },
+  open_board: { label: 'Open Board', desc: 'Go to the Board tab', ico: (_icon('square-kanban')), tone: 'gray', run: () => switchView('board') },
+  open_messages: { label: 'Open Messages', desc: 'Go to the Messages tab', ico: (_icon('mail')), tone: 'red', run: () => switchView('messages') },
+  open_draw: { label: 'Open Draw', desc: 'Open the drawing canvas', ico: (_icon('pencil')), tone: 'orange', run: () => switchView('draw') },
   record: { label: 'Start or stop recording', desc: 'Record from anywhere in amux (the Mac app records natively)', ico: '●', tone: 'red', run: () => _recorderToggle() },
   open_hotkeys: { label: 'Open Hotkeys', desc: 'Come back to this tab', ico: '⌘', tone: 'gray', run: () => switchView('hotkeys') },
   go_back: { label: 'Back', desc: 'Go back to the previous tab, worker, card or file', ico: '‹', tone: 'gray', run: () => navBack() },
@@ -85099,8 +88431,20 @@ document.addEventListener('keydown', e => {
 // to it runs. `info.mac_dictation` is true when macOS also starts its own
 // dictation on 🌐🌐, which the owner is told once.
 let _hkMacDictWarned = false, _hkWisprWarned = false, _hkGlobeStoppedAt = 0;
-window._hkNativeKey = function (combo, info) {
+window._hkNativeKey = function (combo, info, relayed) {
   combo = String(combo || '');
+  // While a take runs the app gives 🌐 to the page it thinks owns the take; an
+  // app build with AF-1783's misroute picked the wrong window, so the stopping
+  // 🌐 landed on a page with no take and the take ran on. It goes to the page
+  // that records. 🌐🌐 is not passed on: it starts a take here, which stops
+  // the other one (one take per client); the tail of a stopping double tap
+  // ("Globe" then "Globe Globe") is swallowed below.
+  if (!relayed && !_dictRecording && !_dictNative && _dictElsewhereLive() && (combo === 'Globe' || combo === 'Globe Release')) {
+    _dictTell({ op: 'hotkey', combo, info: info || {} });
+    if (combo === 'Globe') _hkGlobeStoppedAt = Date.now();
+    _hkBeacon('hotkey_globe_relayed', { trigger: combo });
+    return 'relayed';
+  }
   // Letting go of a held 🌐 ends the take holding it started.
   if (combo === 'Globe Release') {
     if (_dictPtt && _dictRecording) { _dictStopRec(); return 'released'; }
@@ -85236,7 +88580,7 @@ function _hkOpenDialog(id) {
   const opts = Object.entries(_HK_ACTIONS).map(([k, a]) => '<option value="' + k + '">' + esc(a.label) + '</option>').join('');
   ov.innerHTML = '<div class="modal hk-modal" role="dialog" aria-labelledby="hk-dlg-title">'
     + '<div class="hk-modal-head"><h3 id="hk-dlg-title">' + (src ? 'Edit hotkey' : 'Add hotkey') + '</h3>'
-    + '<button class="modal-close" onclick="_hkCloseDialog()" aria-label="Close">&#x2715;</button></div>'
+    + ('<button class="modal-close" onclick="_hkCloseDialog()" aria-label="Close">' + _icon('x') + '</button></div>')
     + '<p class="ui-help">Choose an action and set a key combination or a text trigger.</p>'
     + '<div class="ui-field"><label class="field-label" for="hk-action">Action</label><select id="hk-action" class="input">' + opts + '</select></div>'
     + '<div class="ui-field"><span class="field-label">Trigger type</span><div class="hk-types" role="radiogroup">'
@@ -85653,31 +88997,80 @@ async function _sqSlotsEdit() {
 // each kind's own record; deciding goes through each kind's own path
 // (/api/approvals/decide, or the email approve route for an edit or a
 // schedule), so this tab and the Needs-you cards can never disagree.
-let _obData = null;          // the last feed
+//
+// One renderer, two places (the Artifacts pattern, `_art`): `main` is the
+// Outbound tab across every worker, `peek` is a worker's own Outbound tab in
+// its detail view (owner, 2026-12-09: "in the worker page, include a tab for
+// outbound where it only shows the outbound stuff relevant to that particular
+// worker; make sure you use the same UX"). The peek copy reads the feed with
+// ?worker=, so its counts are that worker's, and it has no worker filter.
+// Every function takes `where` LAST, defaulting to 'main'.
+function _obNewCx(where) {
+  return {
+    where,
+    data: null,          // the last feed
+    state: 'needs',      // the view: needs | scheduled | approved | sent | declined | failed | all
+    channel: '',         // channel filter, '' = all
+    worker: '',          // worker filter, '' = all (main only; the peek's worker is fixed)
+    kind: '',            // source filter, '' = all; 'crm' when the CRM tab's Outbound entry opened it
+    query: '',           // search text
+    open: '',            // ref of the open item
+    selected: new Set(), // refs ticked for a bulk decision
+    editing: '',         // ref whose text is in an edit box (the poll does not repaint under it)
+    // The owner's edited text, kept here rather than read back from the box. Any
+    // repaint rebuilds the box, and Approve repaints to show "Working…" BEFORE it
+    // sends: reading the box after that sent the worker's original draft as an
+    // "edit" (owner, 2026-12-03: "I edited an email and it didnt send the edited one").
+    editText: '',
+    sess: '',            // peek: the worker this copy is for
+    gen: 0,              // peek: drops a reply for a worker no longer shown
+  };
+}
+const _ob = { main: _obNewCx('main'), peek: _obNewCx('peek') };
 let _obConnectors = {};      // connector id -> connector, for "how it goes out"
-let _obState = 'needs';      // the view: needs | scheduled | approved | sent | declined | failed | all
-let _obChannel = '';         // channel filter, '' = all
-let _obWorker = '';          // worker filter, '' = all
-let _obQuery = '';           // search text
-let _obOpen = '';            // ref of the open item
-const _obSelected = new Set();   // refs ticked for a bulk decision
 const _obBusy = new Set();       // refs with a decision in flight
-let _obEditing = '';         // ref whose text is in an edit box (the poll does not repaint under it)
-// The owner's edited text, kept here rather than read back from the box. Any
-// repaint rebuilds the box, and Approve repaints to show "Working…" BEFORE it
-// sends: reading the box after that sent the worker's original draft as an
-// "edit" (owner, 2026-12-03: "I edited an email and it didnt send the edited one").
-let _obEditText = '';
-let _obTimer = null;
+// Element ids: the main tab keeps its `ob-*` ids; the peek copy is `obp-*`.
+function _obId(where, name) { return (where === 'peek' ? 'obp-' : 'ob-') + name; }
+function _obEl(where, name) { return document.getElementById(_obId(where, name)); }
+function _obRoot(where) { return document.getElementById(where === 'peek' ? 'obp-view' : 'outbound-view'); }
+function _obShown(where) {
+  if (where === 'peek') return !!peekSession && _peekTab === 'outbound';
+  const v = _obRoot('main');
+  return !!v && v.style.display !== 'none' && activeView === 'outbound';
+}
+// A quoted `where` for an inline handler.
+function _obQ(where) { return "'" + (where === 'peek' ? 'peek' : 'main') + "'"; }
+// The bar, the list and the two detail panes: the same markup in both places.
+function _obShellHtml(where) {
+  const id = n => ' id="' + _obId(where, n) + '"';
+  const q = _obQ(where);
+  return '<div class="ob-bar" role="toolbar" aria-label="Outbound views and filters">'
+    + '<div' + id('views') + ' class="ob-views" role="tablist" aria-label="Outbound by state"></div>'
+    + '<input class="input ob-search" type="search" placeholder="Search outbound" aria-label="Search outbound" oninput="_obSearch(this.value,' + q + ')">'
+    + '<span' + id('kind') + ' class="ob-kind"></span>'
+    + '<div' + id('channels') + ' class="ob-channels"></div>'
+    + (where === 'peek' ? '' : '<select' + id('worker') + ' class="input ob-worker" aria-label="Worker" onchange="_obSetWorker(this.value,' + q + ')"></select>')
+    + '<button class="btn ob-refresh" onclick="_obLoad(false,' + q + ')" aria-label="Refresh outbound">&#x21BB;</button>'
+    + '</div>'
+    + '<div' + id('note') + ' class="ob-note" hidden></div>'
+    + '<div class="ob-panes"><div class="ob-list-pane">'
+    + '<div' + id('list-head') + ' class="ob-list-head"></div><div' + id('list') + ' class="ob-list"></div></div>'
+    + '<div' + id('detail') + ' class="ob-detail"></div><div' + id('side') + ' class="ob-side"></div></div>';
+}
+function _obEnsureShell(where) {
+  const root = _obRoot(where);
+  if (root && !root.querySelector('.ob-bar')) root.innerHTML = _obShellHtml(where);
+  return root;
+}
 
 const _OB_VIEWS = [
   ['needs', 'Needs approval'], ['scheduled', 'Scheduled'], ['approved', 'Approved'],
   ['sent', 'Sent'], ['declined', 'Declined'], ['failed', 'Failed'], ['all', 'All'],
 ];
 const _OB_CHANNEL = {
-  email: ['✉', 'Email'], x: ['𝕏', 'X'], twitter: ['𝕏', 'X'], linkedin: ['in', 'LinkedIn'], slack: ['#', 'Slack'],
-  telegram: ['✈', 'Telegram'], discord: ['◎', 'Discord'], whatsapp: ['◔', 'WhatsApp'], whatsapp_app: ['◔', 'WhatsApp'],
-  imessage: ['◌', 'iMessage'], reddit: ['◉', 'Reddit'], hn: ['Y', 'Hacker News'], devto: ['D', 'DEV'], youtube: ['▶', 'YouTube'],
+  email: ['@', 'Email'], x: ['𝕏', 'X'], twitter: ['𝕏', 'X'], linkedin: ['in', 'LinkedIn'], slack: ['#', 'Slack'],
+  telegram: ['T', 'Telegram'], discord: ['◎', 'Discord'], whatsapp: ['◔', 'WhatsApp'], whatsapp_app: ['◔', 'WhatsApp'],
+  sequence: ['⇶', 'Sequence'], imessage: ['◌', 'iMessage'], reddit: ['◉', 'Reddit'], hn: ['Y', 'Hacker News'], devto: ['D', 'DEV'], youtube: ['▶', 'YouTube'],
 };
 function _obChan(c) { return _OB_CHANNEL[c] || ['↗', c ? c.charAt(0).toUpperCase() + c.slice(1) : 'Other']; }
 const _OB_STATE_PILL = {
@@ -85687,48 +89080,78 @@ const _OB_STATE_PILL = {
 const _OB_EMAIL_ROUTE = '/api/email/' + 'approve/';
 
 function _obFit() {
-  const view = document.getElementById('outbound-view');
+  const view = _obRoot('main');
   if (!view || view.style.display === 'none') return;
   requestAnimationFrame(() => view.style.setProperty('--ob-top', Math.max(0, view.getBoundingClientRect().top) + 'px'));
 }
 window.addEventListener('resize', _obFit);
 
+// Live: the server publishes the `outbound` key on every write behind the
+// feed (api/live.rs), and _liveView('outbound') reloads it in place. The
+// 30 s timer this replaced was the only refresh (owner, 2026-12-08).
 function _obEnter() {
+  _obEnsureShell('main');
   _obFit();
   _obLoad();
-  if (!_obTimer) _obTimer = setInterval(() => { if (activeView === 'outbound' && !document.hidden) _obLoad(true); }, 30_000);
 }
-function _obLeave() { if (_obTimer) { clearInterval(_obTimer); _obTimer = null; } }
+function _obLeave() {}
 
 // Whether amux is linked to the owner's WhatsApp (GET /api/whatsapp/status).
 let _obWa = null;
 
-async function _obLoad(quiet) {
+async function _obLoad(quiet, where = 'main') {
+  const cx = _ob[where];
+  let sess = '';
+  if (where === 'peek') {
+    sess = peekSession || '';
+    if (!sess) return;
+    // Another worker: start from its own needs view, not the last one's state.
+    if (cx.sess !== sess) {
+      Object.assign(cx, _obNewCx('peek'), { sess, gen: cx.gen });
+      const root = _obRoot('peek'); if (root) { root.innerHTML = ''; root.classList.remove('ob-detail-open'); }
+      _obRender('peek');
+    }
+  }
+  const gen = ++cx.gen;
   if (!quiet || !_obWa) fetch(API + '/api/whatsapp/status', { headers: _authHeaders() })
-    .then(r => r.ok ? r.json() : null).then(w => { _obWa = w; if (w && !_obEditing && activeView === 'outbound') _obRender(); }).catch(() => {});
+    .then(r => r.ok ? r.json() : null).then(w => { _obWa = w; if (w && !cx.editing && _obShown(where)) _obRender(where); }).catch(() => {});
+  let feed;
   try {
     const [r, rc] = await Promise.all([
-      fetch(API + '/api/outbound/feed', { headers: _authHeaders() }),
+      fetch(API + '/api/outbound/feed' + (sess ? '?worker=' + encodeURIComponent(sess) : ''), { headers: _authHeaders() }),
       quiet && Object.keys(_obConnectors).length ? null : fetch(API + '/api/connectors', { headers: _authHeaders() }),
     ]);
     const d = await r.json().catch(() => ({}));
-    _obData = r.ok ? d : { items: [], counts: {}, channels: {}, error: d.why_unmeasured || d.error || ('HTTP ' + r.status) };
+    feed = r.ok ? d : { items: [], counts: {}, channels: {}, error: d.why_unmeasured || d.error || ('HTTP ' + r.status) };
     if (rc && rc.ok) {
       const c = await rc.json().catch(() => ({}));
       _obConnectors = {};
       (c.connectors || []).forEach(x => { _obConnectors[x.id] = x; });
     }
   } catch (e) {
-    _obData = { items: [], counts: {}, channels: {}, error: e.message };
+    feed = { items: [], counts: {}, channels: {}, error: e.message };
   }
-  _obBadge();
+  // A reply for a worker no longer open, or overtaken by a newer load, is dropped.
+  if (gen !== cx.gen || (where === 'peek' && _peekStale(sess, 'outbound'))) return;
+  cx.data = feed;
+  _obBadge(where);
   // Never repaint under an edit: the box holds what the owner is changing.
-  if (_obEditing) return;
-  _obRender();
+  if (cx.editing) return;
+  _obRender(where);
 }
 
-// The count of waiting items on the tab's own label.
-function _obBadge() {
+// The count of waiting items on the tab's own label. The worker's tab uses
+// the peek tabs' own count chip, like Messages and Schedules.
+function _obBadge(where = 'main') {
+  if (where === 'peek') {
+    const el = document.getElementById('peek-tab-outbound-count');
+    if (!el) return;
+    const n = (_ob.peek.data && _ob.peek.data.counts && _ob.peek.data.counts.needs) || 0;
+    el.textContent = n ? (n > 99 ? '99+' : String(n)) : '';
+    el.classList.toggle('has-count', n > 0);
+    return;
+  }
+  const _obData = _ob.main.data;
   const lbl = document.querySelector('#tab-outbound .tab-lbl');
   if (!lbl) return;
   const n = (_obData && _obData.counts && _obData.counts.needs) || 0;
@@ -85738,18 +89161,37 @@ function _obBadge() {
   b.textContent = n > 99 ? '99+' : String(n);
 }
 
-function _obSetView(v) { _obState = v; _obSelected.clear(); _obOpen = ''; _obRender(); }
-function _obSetChannel(c) { _obChannel = _obChannel === c ? '' : c; _obRender(); }
-function _obSetWorker(w) { _obWorker = w; _obRender(); }
-function _obSearch(q) { _obQuery = (q || '').trim().toLowerCase(); _obRender(); }
+function _obSetView(v, where = 'main') { const cx = _ob[where]; cx.state = v; cx.selected.clear(); cx.open = ''; _obRender(where); }
+function _obSetChannel(c, where = 'main') { const cx = _ob[where]; cx.channel = cx.channel === c ? '' : c; _obRender(where); }
+function _obSetWorker(w, where = 'main') { _ob[where].worker = w; _obRender(where); }
+function _obSetKind(k, where = 'main') { const cx = _ob[where]; cx.kind = k || ''; cx.selected.clear(); cx.open = ''; _obRender(where); }
+const _OB_KIND_LABEL = { crm: 'From CRM', email: 'Email', outbound: 'Browser', social: 'Social', chat: 'Chat' };
 
-function _obVisible() {
-  const all = (_obData && _obData.items) || [];
-  return all.filter(it => (_obState === 'all' || it.state === _obState)
-    && (!_obChannel || it.channel === _obChannel)
-    && (!_obWorker || it.worker === _obWorker)
-    && (!_obQuery || [it.worker, it.to, it.subject, it.text, it.account, it.channel, it.reason, it.target]
-      .some(f => (f || '').toLowerCase().includes(_obQuery))));
+// The counts the views show, over the whole record of the kind in view: the
+// feed's per-kind counts when it publishes them (CRM), else the listed items.
+function _obCounts(where = 'main') {
+  const cx = _ob[where];
+  const d = cx.data || {};
+  const _obKind = cx.kind;
+  if (!_obKind) return { counts: d.counts || {}, total: d.n_considered || (d.items || []).length, whole: true };
+  const k = (d.kinds || {})[_obKind];
+  if (k && k.counts) return { counts: k.counts, total: k.n_considered || 0, whole: true };
+  const counts = {};
+  const mine = (d.items || []).filter(it => it.kind === _obKind);
+  mine.forEach(it => { counts[it.state] = (counts[it.state] || 0) + 1; });
+  return { counts, total: mine.length, whole: false };
+}
+function _obSearch(q, where = 'main') { _ob[where].query = (q || '').trim().toLowerCase(); _obRender(where); }
+
+function _obVisible(where = 'main') {
+  const cx = _ob[where];
+  const all = (cx.data && cx.data.items) || [];
+  return all.filter(it => (cx.state === 'all' || it.state === cx.state)
+    && (!cx.kind || it.kind === cx.kind)
+    && (!cx.channel || it.channel === cx.channel)
+    && (!cx.worker || it.worker === cx.worker)
+    && (!cx.query || [it.worker, it.to, it.to_name, it.crm && it.crm.name, it.subject, it.text, it.account, it.channel, it.reason, it.target]
+      .some(f => (f || '').toLowerCase().includes(cx.query))));
 }
 
 function _obWho(it) {
@@ -85780,163 +89222,225 @@ function _obRoute(it) {
   const c = _obConnectors[it.connector];
   if (!c) return { ok: null, text: 'Sent with the ' + (it.connector_label || it.connector) + ' connector', kind: 'api' };
   const ok = c.status === 'connected' || c.usable === true;
-  return { ok, text: (ok ? 'Sent with the ' : 'Needs the ') + (c.label || it.connector_label || it.connector) + ' connector'
+  // Which inbox, when the feed names one (a pooled CRM email's mailbox).
+  const from = it.channel === 'email' && it.account ? ', from ' + it.account : '';
+  return { ok, text: (ok ? 'Sent with the ' : 'Needs the ') + (c.label || it.connector_label || it.connector) + ' connector' + from
     + (ok ? '' : ' (' + String(c.status || 'not connected').replace(/_/g, ' ') + ')'), kind: 'api', connector: it.connector };
 }
 
-function _obRender() {
-  const view = document.getElementById('outbound-view');
-  if (!view || view.style.display === 'none') return;
-  const d = _obData || { items: [], counts: {}, channels: {} };
-  const counts = d.counts || {};
-  // Every message on record; the list itself is capped per source.
-  const total = d.n_considered || (d.items || []).length;
+function _obRender(where = 'main') {
+  const cx = _ob[where];
+  const q = _obQ(where);
+  const view = _obEnsureShell(where);
+  if (!view || (where === 'main' && view.style.display === 'none')) return;
+  const _obState = cx.state, _obKind = cx.kind, _obChannel = cx.channel, _obWorker = cx.worker;
+  const d = cx.data || { items: [], counts: {}, channels: {} };
+  // Every message on record (of the kind in view); the list itself is capped per source.
+  const { counts, total } = _obCounts(where);
   // Row 1: the views. One row; it scrolls sideways on a phone. An empty
   // view other than the one open is left out, so the row stays short.
-  document.getElementById('ob-views').innerHTML = _OB_VIEWS.map(([k, label]) => {
+  _obEl(where, 'views').innerHTML = _OB_VIEWS.map(([k, label]) => {
     const n = k === 'all' ? total : (counts[k] || 0);
     if (k !== 'needs' && k !== 'all' && k !== _obState && !n) return '';
     return '<button class="ob-view' + (_obState === k ? ' on' : '') + '" role="tab" aria-selected="' + (_obState === k) + '" data-v="' + k
-      + '" onclick="_obSetView(this.dataset.v)">' + esc(label) + '<span class="ob-count' + (k === 'needs' && n ? ' hot' : '') + '">' + n + '</span></button>';
+      + '" onclick="_obSetView(this.dataset.v,' + q + ')">' + esc(label) + '<span class="ob-count' + (k === 'needs' && n ? ' hot' : '') + '">' + n + '</span></button>';
   }).join('');
-  // Row 2: channels (with how each goes out) and workers.
-  const chans = Object.entries(d.channels || {}).sort((a, b) => (b[1].needs - a[1].needs) || (b[1].total - a[1].total));
-  const workers = [...new Set((d.items || []).map(i => i.worker).filter(Boolean))].sort();
+  // Row 2: the kind filter, channels (with how each goes out) and workers,
+  // each over the kind in view.
+  const kindItems = (d.items || []).filter(i => !_obKind || i.kind === _obKind);
+  let chanMap = d.channels || {};
+  if (_obKind) {
+    chanMap = {};
+    kindItems.forEach(it => {
+      const e = chanMap[it.channel] || (chanMap[it.channel] = { total: 0, needs: 0, via: it.via, connector: it.connector, connector_label: it.connector_label });
+      e.total++; if (it.state === 'needs') e.needs++;
+    });
+  }
+  const chans = Object.entries(chanMap).sort((a, b) => (b[1].needs - a[1].needs) || (b[1].total - a[1].total));
+  const workers = [...new Set(kindItems.map(i => i.worker).filter(Boolean))].sort();
+  const kindEl = _obEl(where, 'kind');
+  if (kindEl) kindEl.innerHTML = _obKind ? '<button class="cx-filter ob-chip ob-kind-chip on" data-k="' + esc(_obKind) + '" onclick="_obSetKind(\'\',' + q + ')"'
+    + ' title="Showing only ' + esc((_OB_KIND_LABEL[_obKind] || _obKind).toLowerCase()) + ' messages. Tap to show every message." aria-label="Remove the ' + esc(_OB_KIND_LABEL[_obKind] || _obKind) + ' filter">'
+    + esc(_OB_KIND_LABEL[_obKind] || _obKind) + (' <span aria-hidden="true">' + _icon('x') + '</span></button>') : '';
   const chip = (c, info) => {
     const [ico, name] = _obChan(c);
     const r = _obRoute({ via: info.via, connector: info.connector, connector_label: info.connector_label });
     const dot = r.ok === false ? ' ob-dot-bad' : (info.via === 'browser' ? ' ob-dot-browser' : ' ob-dot-ok');
     return '<button class="cx-filter ob-chip' + (_obChannel === c ? ' on' : '') + '" data-c="' + esc(c) + '" title="' + esc(r.text) + '"'
-      + ' onclick="_obSetChannel(this.dataset.c)"><span class="ob-chip-ico">' + esc(ico) + '</span>' + esc(name)
+      + ' onclick="_obSetChannel(this.dataset.c,' + q + ')"><span class="ob-chip-ico">' + esc(ico) + '</span>' + esc(name)
       + (info.needs ? ' <span class="ob-chip-n">' + info.needs + '</span>' : '') + '<span class="ob-dot' + dot + '" aria-hidden="true"></span></button>';
   };
-  document.getElementById('ob-channels').innerHTML =
-    '<button class="cx-filter ob-chip' + (!_obChannel ? ' on' : '') + '" onclick="_obSetChannel(\'\')">All channels</button>'
+  _obEl(where, 'channels').innerHTML =
+    '<button class="cx-filter ob-chip' + (!_obChannel ? ' on' : '') + '" onclick="_obSetChannel(\'\',' + q + ')">All channels</button>'
     + chans.map(([c, info]) => chip(c, info)).join('');
-  const ws = document.getElementById('ob-worker');
-  ws.innerHTML = '<option value="">All workers</option>' + workers.map(w => '<option value="' + esc(w) + '"' + (w === _obWorker ? ' selected' : '') + '>' + esc(w) + '</option>').join('');
-  const note = document.getElementById('ob-note');
-  note.textContent = d.error ? 'Could not load outbound: ' + d.error : '';
-  note.hidden = !d.error;
-  _obRenderList();
-  _obRenderDetail();
+  const ws = _obEl(where, 'worker');
+  if (ws) ws.innerHTML = '<option value="">All workers</option>' + workers.map(w => '<option value="' + esc(w) + '"' + (w === _obWorker ? ' selected' : '') + '>' + esc(w) + '</option>').join('');
+  const note = _obEl(where, 'note');
+  // The peek copy before its first answer says so rather than "nothing waiting".
+  note.textContent = d.error ? 'Could not load outbound: ' + d.error : (!cx.data && where === 'peek' ? 'Loading ' + (cx.sess || 'this worker') + '\'s outbound…' : '');
+  note.hidden = !note.textContent;
+  _obRenderList(where);
+  _obRenderDetail(where);
 }
 
-function _obRenderList() {
-  const list = document.getElementById('ob-list');
-  const rows = _obVisible();
-  if (_obOpen && !rows.some(r => r.ref === _obOpen)) _obOpen = '';
+function _obRenderList(where = 'main') {
+  const cx = _ob[where];
+  const q = _obQ(where);
+  const _obState = cx.state, _obKind = cx.kind, _obSelected = cx.selected;
+  const list = _obEl(where, 'list');
+  if (!list) return;
+  const rows = _obVisible(where);
+  if (cx.open && !rows.some(r => r.ref === cx.open)) cx.open = '';
   // Desktop opens the first item; a phone shows the list until one is tapped.
-  if (!_obOpen && rows.length && !window.matchMedia('(max-width: 600px)').matches) _obOpen = rows[0].ref;
+  if (!cx.open && rows.length && !window.matchMedia('(max-width: 600px)').matches) cx.open = rows[0].ref;
+  const _obOpen = cx.open;
   for (const ref of [..._obSelected]) if (!rows.some(r => r.ref === ref && r.decidable)) _obSelected.delete(ref);
   const decidable = rows.filter(r => r.decidable);
-  const head = document.getElementById('ob-list-head');
+  const head = _obEl(where, 'list-head');
   const allOn = decidable.length && decidable.every(r => _obSelected.has(r.ref));
   head.innerHTML = (decidable.length ? '<input type="checkbox" class="ob-check" aria-label="Select all" ' + (allOn ? 'checked' : '')
-      + ' onchange="_obSelectAll(this.checked)">' : '')
+      + ' onchange="_obSelectAll(this.checked,' + q + ')">' : '')
     + '<span class="ob-list-n">' + rows.length + ' ' + (_obState === 'needs' ? 'to review' : (rows.length === 1 ? 'message' : 'messages'))
-      + (_obCapped(rows.length) ? ' <span class="ob-dim">(the latest of ' + _obCapped(rows.length) + ')</span>' : '') + '</span>'
-    + (_obSelected.size ? '<span class="ob-bulk"><button class="btn primary" onclick="_obBulk(\'approve\')">Approve ' + _obSelected.size + '</button>'
-      + '<button class="btn" onclick="_obBulk(\'reject\')">Discard ' + _obSelected.size + '</button></span>' : '');
+      + (_obCapped(rows.length, where) ? ' <span class="ob-dim">(the latest of ' + _obCapped(rows.length, where) + ')</span>' : '') + '</span>'
+    + (_obSelected.size ? '<span class="ob-bulk"><button class="btn primary" onclick="_obBulk(\'approve\',' + q + ')">Approve ' + _obSelected.size + '</button>'
+      + '<button class="btn" onclick="_obBulk(\'reject\',' + q + ')">Discard ' + _obSelected.size + '</button></span>' : '');
   if (!rows.length) {
-    const empty = { needs: 'Nothing is waiting for you. When a worker wants to message someone outside, it shows up here first.',
+    const who = where === 'peek' ? (cx.sess || 'this worker') : 'a worker';
+    const empty = { needs: 'Nothing is waiting for you. When ' + who + ' wants to message someone outside, it shows up here first.',
       scheduled: 'Nothing is scheduled.', approved: 'Nothing approved is still on its way.', sent: 'Nothing sent yet.' }[_obState] || 'Nothing here.';
-    list.innerHTML = '<div class="ob-empty">' + esc(_obQuery || _obChannel || _obWorker ? 'No messages match these filters.' : empty) + '</div>';
+    list.innerHTML = '<div class="ob-empty">' + esc(cx.query || cx.channel || cx.worker ? 'No messages match these filters.'
+      : (_obKind === 'crm' && _obState === 'needs' ? 'No CRM drafts are waiting for you. Workers put them here when a sequence step comes due.' : empty)) + '</div>';
     return;
   }
   list.innerHTML = rows.map(it => {
     const [ico] = _obChan(it.channel);
     const route = _obRoute(it);
-    const pill = _OB_STATE_PILL[it.state] || ['cx-idle', it.state];
+    const pill = it.withdrawn ? ['cx-idle', 'withdrawn'] : (_OB_STATE_PILL[it.state] || ['cx-idle', it.state]);
     return '<div class="ob-row' + (it.ref === _obOpen ? ' open' : '') + (it.state === 'needs' ? ' waiting' : '') + '" role="button" tabindex="0"'
-      + ' data-ref="' + esc(it.ref) + '" onclick="_obOpenItem(this.dataset.ref)" onkeydown="if(event.key===\'Enter\')_obOpenItem(this.dataset.ref)">'
+      + ' data-ref="' + esc(it.ref) + '" onclick="_obOpenItem(this.dataset.ref,' + q + ')" onkeydown="if(event.key===\'Enter\')_obOpenItem(this.dataset.ref,' + q + ')">'
       + (it.decidable ? '<input type="checkbox" class="ob-check" aria-label="Select" ' + (_obSelected.has(it.ref) ? 'checked' : '')
-        + ' data-ref="' + esc(it.ref) + '" onclick="event.stopPropagation()" onchange="_obSelect(this.dataset.ref,this.checked)">' : '<span class="ob-check-gap"></span>')
+        + ' data-ref="' + esc(it.ref) + '" onclick="event.stopPropagation()" onchange="_obSelect(this.dataset.ref,this.checked,' + q + ')">' : '<span class="ob-check-gap"></span>')
       + '<span class="ob-ico ob-ch-' + esc(it.channel) + '" aria-label="' + esc(_obChan(it.channel)[1]) + '">' + esc(ico) + '</span>'
       + '<div class="ob-row-main">'
-      + '<div class="ob-row-top"><span class="ob-row-worker">' + esc(it.worker || 'unknown worker') + '</span>'
+      + '<div class="ob-row-top"><span class="ob-row-worker">' + esc(it.worker_label || it.worker || 'unknown worker') + '</span>'
       + '<span class="ob-row-when">' + esc(_obWhen(it)) + '</span></div>'
       + '<div class="ob-row-title">' + esc((it.action ? it.action.charAt(0).toUpperCase() + it.action.slice(1) + ': ' : '') + _obTitle(it)) + '</div>'
       + '<div class="ob-row-to">' + esc((it.account ? it.account + ' → ' : '') + _obWho(it))
       + (route.ok === false ? ' <span class="ob-warn" title="' + esc(route.text) + '">' + (route.kind === 'whatsapp' ? 'not linked' : 'connector missing') + '</span>' : '')
       + (it.state !== 'needs' && _obState === 'all' ? ' <span class="cx-pill ' + pill[0] + '">' + esc(pill[1]) + '</span>' : '')
+      + (it.blocked && it.state === 'needs' ? ' <span class="cx-pill cx-bad ob-blocked-pill" title="' + esc(it.blocked) + '">blocked</span>' : '')
       + '</div></div></div>';
   }).join('');
 }
 
 // The view's total when the list holds fewer (history is capped per source);
 // 0 when the list is the whole view or a filter narrows it.
-function _obCapped(shown) {
-  const d = _obData || {};
-  if (_obChannel || _obWorker || _obQuery) return 0;
-  const total = _obState === 'all' ? (d.n_considered || 0) : ((d.counts || {})[_obState] || 0);
+function _obCapped(shown, where = 'main') {
+  const cx = _ob[where];
+  if (cx.channel || cx.worker || cx.query) return 0;
+  const c = _obCounts(where);
+  const total = cx.state === 'all' ? (c.total || 0) : ((c.counts || {})[cx.state] || 0);
   return total > shown ? total : 0;
 }
 
-function _obSelect(ref, on) { if (on) _obSelected.add(ref); else _obSelected.delete(ref); _obRenderList(); }
-function _obSelectAll(on) { _obVisible().filter(r => r.decidable).forEach(r => on ? _obSelected.add(r.ref) : _obSelected.delete(r.ref)); _obRenderList(); }
-function _obOpenItem(ref) {
-  if (_obEditing && _obEditing !== ref) _obEditing = '';
-  _obOpen = ref;
-  document.getElementById('outbound-view').classList.add('ob-detail-open');
-  _obRenderList(); _obRenderDetail();
-  const d = document.getElementById('ob-detail'); if (d) d.scrollTop = 0;
+function _obSelect(ref, on, where = 'main') { const s = _ob[where].selected; if (on) s.add(ref); else s.delete(ref); _obRenderList(where); }
+function _obSelectAll(on, where = 'main') { const s = _ob[where].selected; _obVisible(where).filter(r => r.decidable).forEach(r => on ? s.add(r.ref) : s.delete(r.ref)); _obRenderList(where); }
+function _obOpenItem(ref, where = 'main') {
+  const cx = _ob[where];
+  if (cx.editing && cx.editing !== ref) cx.editing = '';
+  cx.open = ref;
+  _obRoot(where).classList.add('ob-detail-open');
+  _obRenderList(where); _obRenderDetail(where);
+  const d = _obEl(where, 'detail'); if (d) d.scrollTop = 0;
 }
-function _obBack() { _obOpen = ''; _obEditing = ''; document.getElementById('outbound-view').classList.remove('ob-detail-open'); _obRender(); }
-function _obItem(ref) { return ((_obData && _obData.items) || []).find(i => i.ref === ref); }
+function _obBack(where = 'main') { const cx = _ob[where]; cx.open = ''; cx.editing = ''; _obRoot(where).classList.remove('ob-detail-open'); _obRender(where); }
+function _obItem(ref, where = 'main') { const d = _ob[where].data; return ((d && d.items) || []).find(i => i.ref === ref); }
 
 function _obField(label, value) {
   return label && value ? '<div class="ob-field"><span class="ob-field-k">' + esc(label) + '</span><span class="ob-field-v">' + esc(value) + '</span></div>' : '';
 }
 
-function _obRenderDetail() {
-  const pane = document.getElementById('ob-detail');
-  const side = document.getElementById('ob-side');
-  const it = _obItem(_obOpen);
+function _obRenderDetail(where = 'main') {
+  const cx = _ob[where];
+  const q2 = _obQ(where);
+  const pane = _obEl(where, 'detail');
+  const side = _obEl(where, 'side');
+  if (!pane || !side) return;
+  const it = _obItem(cx.open, where);
   if (!it) {
     pane.innerHTML = '<div class="ob-empty">Pick a message to see everything about it before it goes out.</div>';
     side.innerHTML = '';
-    document.getElementById('outbound-view').classList.remove('ob-detail-open');
+    _obRoot(where).classList.remove('ob-detail-open');
+    return;
+  }
+  if (it.is_sequence) {
+    pane.innerHTML = '<div class="ob-detail-head">'
+        + '<button class="btn ob-back" onclick="_obBack(' + q2 + ')" aria-label="Back to the list">‹</button>'
+        + '<span class="ob-ico ob-ch-sequence">' + esc(_obChan('sequence')[0]) + '</span>'
+        + '<span class="ob-detail-title">' + esc(it.to_name || it.id) + ' <span class="ob-dim">· sequence ' + esc(it.id) + '</span></span></div>'
+      + _seqApprovalHtml(it.sequence_approval, where)
+      + '<div class="ob-actions"><button class="btn ob-open-seq" data-id="' + esc(it.id) + '" onclick="_obOpenSequence(this.dataset.id,' + q2 + ')">Open sequence</button></div>'
+      + '<div class="ob-section"><div class="ob-section-h">Waiting drafts (' + (it.touches || []).length + ')</div><div class="ob-section-b">'
+      + esc((it.touches || []).join(', ')) + '</div></div>';
+    side.innerHTML = '';
     return;
   }
   const [ico, chName] = _obChan(it.channel);
-  const st = _OB_STATE_PILL[it.state] || ['cx-idle', it.state];
+  const st = it.withdrawn ? ['cx-idle', 'withdrawn'] : (_OB_STATE_PILL[it.state] || ['cx-idle', it.state]);
   // Disabled while a decision is in flight, and for a moment after the last
   // one opened this message (see _obSettleUntil).
   const busy = _obBusy.has(it.ref) || Date.now() < _obSettleUntil;
-  const editing = _obEditing === it.ref;
+  const editing = cx.editing === it.ref;
   const waited = it.state === 'needs' ? 'waiting ' + timeAgo(Math.floor(it.created)).replace(' ago', '') : '';
   const q = esc(it.ref);
   let actions = '';
   if (it.decidable) {
-    actions = '<button class="btn primary ob-approve" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'approve\')">'
+    actions = '<button class="btn primary ob-approve" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'approve\',' + q2 + ')">'
         + (_obBusy.has(it.ref) ? 'Working…' : (editing ? 'Approve edited' : 'Approve')) + '</button>'
-      + (it.kind === 'email' || it.editable ? '<button class="btn ob-schedule" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obSchedule(this.dataset.ref)">Schedule</button>'
-        + '<button class="btn ob-edit-btn" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obEdit(this.dataset.ref)">' + (editing ? 'Cancel edit' : 'Edit') + '</button>' : '')
-      + '<button class="btn ob-discard" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'reject\')">Discard</button>';
+      // Schedule is for a message amux sends itself; Edit is for any held
+      // message with words (AF-1661: CRM touches and browser posts too).
+      + (it.kind === 'email' || it.schedulable ? '<button class="btn ob-schedule" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obSchedule(this.dataset.ref,' + q2 + ')">Schedule</button>' : '')
+      + (it.kind === 'email' || it.editable ? '<button class="btn ob-edit-btn" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obEdit(this.dataset.ref,' + q2 + ')">' + (editing ? 'Cancel edit' : 'Edit') + '</button>' : '')
+      + '<button class="btn ob-discard" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'reject\',' + q2 + ')">Discard</button>';
+  } else if (it.kind === 'crm' && it.state === 'needs') {
+    // A CRM draft that cannot go out as it stands: Approve says why not, and
+    // Discard tells its worker to move on.
+    actions = '<button class="btn primary ob-approve" disabled title="' + esc(it.blocked || 'Cannot be approved yet') + '">Approve</button>'
+      + '<button class="btn ob-discard" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'reject\',' + q2 + ')">Discard</button>';
   } else if (it.cancellable) {
     // A WhatsApp, iMessage or SMS message amux sends itself, approved or
     // scheduled and not yet out: the owner can still call it off.
-    actions = '<button class="btn ob-discard ob-cancel" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obCancel(this.dataset.ref)">Cancel send</button>';
+    actions = '<button class="btn ob-discard ob-cancel" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obCancel(this.dataset.ref,' + q2 + ')">Cancel send</button>';
+  }
+  // A CRM touch: the person, a redraft by its worker, and the full record
+  // (brief, checks, later steps, edit), the same as the CRM tab offers.
+  if (it.kind === 'crm') {
+    actions += (it.contact_id ? '<button class="btn ob-crm-person" data-id="' + esc(it.contact_id) + '" onclick="_obCrmPerson(this.dataset.id,' + q2 + ')">Open person</button>' : '')
+      + (it.worker && it.state === 'needs' ? '<button class="btn ob-crm-redraft" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obCrmRedraft(this.dataset.ref,' + q2 + ')" title="Ask ' + esc(it.worker) + ' to redraft it, with your note">Redraft</button>' : '')
+      + '<button class="btn ob-crm-review" data-ref="' + q + '" onclick="_obCrmReview(this.dataset.ref,' + q2 + ')" title="The brief, the checks, later steps, and Edit">Full review</button>';
   }
   const parent = it.parent && (it.parent.text || it.parent.author) ? it.parent : null;
   const thread = Array.isArray(it.thread) ? it.thread : [];
   const atts = Array.isArray(it.attachments) ? it.attachments : [];
   const pendingEmail = it.kind === 'email' && (it.state === 'needs' || it.state === 'scheduled');
   const body = editing
-    ? '<textarea id="ob-edit-box" class="input ob-edit" aria-label="Message text" oninput="_obEditText=this.value"' + (busy ? ' readonly' : '') + '>' + esc(_obEditText) + '</textarea>'
-      + '<div class="ob-hint">Approve sends what is in this box. The edit is recorded in the send ledger.</div>'
+    ? '<textarea id="' + _obId(where, 'edit-box') + '" class="input ob-edit" aria-label="Message text" oninput="_ob[' + q2 + '].editText=this.value"' + (busy ? ' readonly' : '') + '>' + esc(cx.editText) + '</textarea>'
+      + '<div class="ob-hint">' + (it.via === 'browser' || (it.kind === 'crm' && it.channel !== 'email')
+        ? 'Approve tells ' + esc(it.worker || 'the worker') + ' to post exactly what is in this box.'
+        : 'Approve sends what is in this box.') + ' The edit is recorded in the send ledger.</div>'
     : '<div class="ob-body">' + esc(it.text || '(no text)') + '</div>';
   const replying = it.kind === 'email' && it.action === 'reply all' ? 'to everyone on the thread'
     : (it.kind === 'email' && it.action === 'reply' ? 'to the sender' : '');
   pane.innerHTML = '<div class="ob-detail-head">'
-      + '<button class="btn ob-back" onclick="_obBack()" aria-label="Back to the list">‹</button>'
+      + '<button class="btn ob-back" onclick="_obBack(' + q2 + ')" aria-label="Back to the list">‹</button>'
       + '<span class="ob-ico ob-ch-' + esc(it.channel) + '">' + esc(ico) + '</span>'
-      + '<span class="ob-detail-title">' + esc(it.worker || 'unknown worker') + ' <span class="ob-dim">· ' + esc(it.action || 'message') + '</span></span>'
+      + '<span class="ob-detail-title">' + esc(it.worker_label || it.worker || 'unknown worker') + ' <span class="ob-dim">· ' + esc(it.action || 'message') + '</span></span>'
       + (waited ? '<span class="ob-dim ob-waited">' + esc(waited) + '</span>' : '<span class="cx-pill ' + st[0] + '">' + esc(st[1]) + '</span>')
       + '</div>'
     + (actions ? '<div class="ob-actions">' + actions + '</div>' : '')
-    + '<div id="ob-sched-row" class="ob-sched" hidden></div>'
+    + (it.blocked && it.state === 'needs' ? '<div class="ob-section ob-error ob-blocked"><div class="ob-section-h">Blocked: ' + esc(it.blocked) + '</div>'
+        + 'Edit it in the full review, ask ' + esc(it.worker || 'its worker') + ' to redraft it, or discard it so the worker moves on.</div>' : '')
+    + '<div id="' + _obId(where, 'sched-row') + '" class="ob-sched" hidden></div>'
     + '<div class="ob-fields">'
       + _obField('From', it.account) + _obField('To', it.to || it.target) + _obField('Cc', it.cc)
       + _obField('Subject', it.subject) + _obField('Where', it.target && it.to ? it.target : '')
@@ -85944,8 +89448,11 @@ function _obRenderDetail() {
       + _obField('Sends', it.state === 'scheduled' && it.scheduled_at ? _apprWhenText(it.scheduled_at) : '')
     + '</div>'
     + body
+    // The later steps an approval approves with it, the CRM's own card (AF-1672).
+    + (it.kind === 'crm' ? _crmLaterCopyHtml(it) : '')
     + '<div class="ob-tags"><span class="ob-tag">' + esc(ico + ' ' + chName) + '</span>'
-      + (it.worker ? '<button class="ob-tag ob-tag-link" data-w="' + esc(it.worker) + '" onclick="openPeek(this.dataset.w)">Worker: ' + esc(it.worker) + '</button>' : '')
+      + (it.worker ? (where === 'peek' ? '<span class="ob-tag">Worker: ' + esc(it.worker) + '</span>'
+        : '<button class="ob-tag ob-tag-link" data-w="' + esc(it.worker) + '" onclick="openPeek(this.dataset.w)">Worker: ' + esc(it.worker) + '</button>') : '')
       + (it.card ? '<span class="ob-tag">Card ' + esc(it.card) + '</span>' : '') + '</div>'
     + (it.draft_text ? '<details class="ob-section"><summary class="ob-section-h">' + esc(it.worker || 'The worker') + '\'s draft, before your edit</summary><div class="ob-quote">' + esc(it.draft_text) + '</div></details>' : '')
     + (it.reason ? '<div class="ob-section"><div class="ob-section-h">Why ' + esc(it.worker || 'the worker') + ' is sending it</div><div class="ob-section-b">' + esc(it.reason) + '</div></div>' : '')
@@ -85961,13 +89468,14 @@ function _obRenderDetail() {
             + '</div>').join('') + '</div>' : '')
     + (it.result_url ? '<div class="ob-section"><div class="ob-section-h">Posted</div><a href="' + esc(it.result_url) + '" target="_blank" rel="noopener">' + esc(it.result_url) + '</a></div>' : '')
     + (it.error ? '<div class="ob-section ob-error"><div class="ob-section-h">Error</div>' + esc(it.error) + '</div>' : '')
-    + (it.decision_reason ? '<div class="ob-section"><div class="ob-section-h">Decision note</div>' + esc(it.decision_reason) + '</div>' : '');
-  _obRenderSide(it);
-  if (editing) { const ta = document.getElementById('ob-edit-box'); if (ta && document.activeElement !== ta) ta.focus(); }
+    + (it.decision_reason && !it.blocked ? '<div class="ob-section"><div class="ob-section-h">Decision note</div>' + esc(it.decision_reason) + '</div>' : '');
+  _obRenderSide(it, where);
+  if (editing) { const ta = _obEl(where, 'edit-box'); if (ta && document.activeElement !== ta) ta.focus(); }
 }
 
-function _obRenderSide(it) {
-  const side = document.getElementById('ob-side');
+function _obRenderSide(it, where = 'main') {
+  const side = _obEl(where, 'side');
+  const q = _obQ(where);
   const c = it.crm;
   const route = _obRoute(it);
   let html = '<div class="ob-card"><div class="ob-card-h">Recipient</div>';
@@ -85991,30 +89499,56 @@ function _obRenderSide(it) {
       + (a.status || c.status ? '<div class="ob-kv"><span>Status</span><span>' + esc(a.status || c.status) + '</span></div>' : '')
       + (a.industry ? '<div class="ob-kv"><span>Industry</span><span>' + esc(a.industry) + '</span></div>' : '')
       + (c.last_touch ? '<div class="ob-kv"><span>Last touch</span><span>' + esc(String(c.last_touch).slice(0, 10)) + '</span></div>' : '')
-      + '<button class="btn ob-card-btn" onclick="switchView(\'crm\')">Open CRM</button></div>';
+      + (it.kind === 'crm' && it.contact_id ? '<button class="btn ob-card-btn" data-id="' + esc(it.contact_id) + '" onclick="_obCrmPerson(this.dataset.id,' + q + ')">Open person</button>'
+        : '<button class="btn ob-card-btn" onclick="_obLeavePeek(' + q + ');switchView(\'crm\')">Open CRM</button>') + '</div>';
   }
   html += '<div class="ob-card"><div class="ob-card-h">How it goes out</div>'
     + '<div class="ob-route' + (route.ok === false ? ' bad' : '') + '">' + esc(route.text) + '</div>'
     + (route.ok === false && route.kind === 'whatsapp' ? '<button class="btn ob-card-btn" onclick="_obWaLink()">Link WhatsApp</button>'
-      : (route.ok === false ? '<button class="btn ob-card-btn" onclick="switchView(\'connectors\')">Connect it</button>' : ''))
+      : (route.ok === false ? '<button class="btn ob-card-btn" onclick="_obLeavePeek(' + q + ');switchView(\'connectors\')">Connect it</button>' : ''))
     + (it.via === 'browser' && it.state === 'approved' && it.window_until ? '<div class="ob-dim">The worker may post until ' + esc(new Date(it.window_until * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })) + '</div>' : '')
     + '</div>';
   html += '<div class="ob-card"><div class="ob-card-h">Worker</div>'
     + '<div class="ob-kv"><span>Worker</span><span>' + esc(it.worker || '-') + '</span></div>'
     + '<div class="ob-kv"><span>Asked</span><span>' + esc(new Date(it.created * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })) + '</span></div>'
     + (it.card ? '<div class="ob-kv"><span>Card</span><span>' + esc(it.card) + '</span></div>' : '')
-    + (it.worker ? '<button class="btn ob-card-btn" data-w="' + esc(it.worker) + '" onclick="openPeek(this.dataset.w)">Open worker</button>' : '') + '</div>';
+    + (it.worker && where !== 'peek' ? '<button class="btn ob-card-btn" data-w="' + esc(it.worker) + '" onclick="openPeek(this.dataset.w)">Open worker</button>' : '') + '</div>';
   html += '<div class="ob-card"><div class="ob-card-h">Scheduling</div><div class="ob-dim">'
     + esc(it.scheduled_at ? (it.state === 'sent' ? 'Was due ' : 'Sends ') + _apprWhenText(it.scheduled_at)
       : (it.sent_at ? 'Sent ' + new Date(it.sent_at * 1000).toLocaleString() : 'Not scheduled')) + '</div></div>';
   side.innerHTML = html;
 }
 
-function _obEdit(ref) {
-  _obEditing = _obEditing === ref ? '' : ref;
-  const it = _obItem(ref);
-  _obEditText = _obEditing && it ? (it.text || '') : '';
-  _obRenderDetail();
+// Going to another tab from the worker's own Outbound closes the worker first,
+// so the tab it opens is on screen.
+function _obLeavePeek(where) { if (where === 'peek' && peekSession && typeof closePeek === 'function') closePeek(); }
+// A CRM touch's person, its record and a redraft, through the CRM's own calls.
+function _obCrmPerson(contactId, where = 'main') {
+  if (!contactId) return;
+  _obLeavePeek(where);
+  switchView('crm');
+  _crmOpen('person', contactId);
+}
+function _obCrmReview(ref, where = 'main') {
+  const it = _obItem(ref, where);
+  if (!it || it.kind !== 'crm') return;
+  _obLeavePeek(where);
+  _crm.touchHint = { id: it.id, contact_id: it.contact_id || '' };
+  switchView('crm');
+  _crmOpen('touch', it.id);
+}
+function _obCrmRedraft(ref, where = 'main') {
+  const it = _obItem(ref, where);
+  if (!it || it.kind !== 'crm') return;
+  return _crmRedraft({ id: it.id, assignee: it.worker, channel: it.channel, action: it.action, contact_id: it.contact_id, name: it.to_name || _obWho(it) });
+}
+
+function _obEdit(ref, where = 'main') {
+  const cx = _ob[where];
+  cx.editing = cx.editing === ref ? '' : ref;
+  const it = _obItem(ref, where);
+  cx.editText = cx.editing && it ? (it.text || '') : '';
+  _obRenderDetail(where);
 }
 
 async function _obAttachment(id, index) {
@@ -86027,37 +89561,48 @@ async function _obAttachment(id, index) {
   } catch (e) { showToast('Could not open the attachment: ' + e.message); }
 }
 
-function _obSchedule(ref) {
-  const row = document.getElementById('ob-sched-row');
+function _obSchedule(ref, where = 'main') {
+  const row = _obEl(where, 'sched-row');
   if (!row) return;
   if (!row.hidden) { row.hidden = true; row.innerHTML = ''; return; }
   const when = new Date(); when.setDate(when.getDate() + 1); when.setHours(9, 0, 0, 0);
   row.innerHTML = '<label class="ob-sched-form"><span>Send at</span>'
-    + '<input type="datetime-local" class="input" id="ob-sched-at" value="' + _apprLocalInput(when) + '" min="' + _apprLocalInput(new Date()) + '">'
-    + '<button class="btn primary" data-ref="' + esc(ref) + '" onclick="_obScheduleConfirm(this.dataset.ref,this)">Schedule send</button></label>';
+    + '<input type="datetime-local" class="input" id="' + _obId(where, 'sched-at') + '" value="' + _apprLocalInput(when) + '" min="' + _apprLocalInput(new Date()) + '">'
+    + '<button class="btn primary" data-ref="' + esc(ref) + '" onclick="_obScheduleConfirm(this.dataset.ref,this,' + _obQ(where) + ')">Schedule send</button></label>';
   row.hidden = false;
 }
 
-async function _obScheduleConfirm(ref, btn) {
-  const it = _obItem(ref);
-  const inp = document.getElementById('ob-sched-at');
+async function _obScheduleConfirm(ref, btn, where = 'main') {
+  const cx = _ob[where];
+  const it = _obItem(ref, where);
+  const inp = _obEl(where, 'sched-at');
   const when = inp && inp.value ? new Date(inp.value) : null;
   if (!it || !when || isNaN(when) || when.getTime() <= Date.now()) { showToast('Pick a time in the future'); return; }
   if (btn) { btn.disabled = true; btn.textContent = 'Scheduling…'; }
   const body = { send_at: when.getTime() / 1000 };
-  if (_obEditing === ref) body.body = _obEditText;
+  if (cx.editing === ref) body.body = cx.editText;
   if (it.kind !== 'email') {
     // A message amux sends itself: the approval carries the time and any edit.
-    const err = await _obDecideOne(it, 'approve', '', body);
-    if (!err) { _obEditing = ''; showToast('Scheduled: sends ' + _apprWhenText(body.send_at)); }
-    else showToast('Not scheduled: ' + err);
-    await _obLoad();
+    let err = await _obDecideOne(it, 'approve', '', body, where);
+    if (err && err.repeat) {
+      // A repeat is scheduled the way it is approved: only on the owner's Send anyway.
+      err = (await showConfirm(_obRepeatText(err), 'Send anyway', true))
+        ? await _obDecideOne(it, 'approve', '', { ...body, override_duplicate: true }, where)
+        : { why: 'it repeats an earlier send; left waiting' };
+    }
+    if (!err) { cx.editing = ''; showToast('Scheduled: sends ' + _apprWhenText(body.send_at)); }
+    else showToast('Not scheduled: ' + (err.why || err));
+    await _obLoad(false, where);
     return;
   }
-  const r = await _obEmailRelease(it.id, body);
-  if (r.ok && r.d.scheduled) { _obEditing = ''; showToast('Scheduled: sends ' + _apprWhenText(r.d.send_at)); }
+  let r = await _obEmailRelease(it.id, body);
+  if (!r.ok && r.d && r.d.code === 'repeat_needs_override'
+      && await showConfirm(_obRepeatText({ repeat: r.d.repeats || [], why: r.d.error }), 'Send anyway', true)) {
+    r = await _obEmailRelease(it.id, { ...body, override_duplicate: true });
+  }
+  if (r.ok && r.d.scheduled) { cx.editing = ''; showToast('Scheduled: sends ' + _apprWhenText(r.d.send_at)); }
   else showToast('Not scheduled: ' + (r.d.error || ('HTTP ' + r.status)));
-  await _obLoad();
+  await _obLoad(false, where);
 }
 
 // The owner's release of a held email, the same request the approvals strip
@@ -86070,21 +89615,35 @@ async function _obEmailRelease(id, body) {
 }
 
 // One decision through the item's own path. Returns '' on success, else why not.
-async function _obDecideOne(it, verb, reason, extra) {
+async function _obDecideOne(it, verb, reason, extra, where = 'main') {
+  const cx = _ob[where];
+  const _obEditing = cx.editing, _obEditText = cx.editText;
   // A CRM touch is decided with the CRM's own approve and skip, the same calls
-  // the CRM tab's Outbound view makes (owner, 2026-11-30: drafted touches were
-  // missing from this flow).
+  // and the same note the CRM record's Approve and Decline make (owner,
+  // 2026-11-30: drafted touches were missing from this flow).
   if (it.kind === 'crm') {
+    // An edited draft is saved through the CRM's own PATCH first (voice check,
+    // the owner's edit kept as an example), so the approve covers those words.
+    // An email touch keeps its subject line, which the feed shows apart.
+    if (verb === 'approve' && it.editable && _obEditing === it.ref && _obEditText.trim() && _obEditText !== (it.text || '')) {
+      const words = it.channel === 'email' && it.subject ? 'Subject: ' + it.subject + '\n' + _obEditText : _obEditText;
+      const r = await fetch(API + '/api/crm/touches/' + encodeURIComponent(it.id), {
+        method: 'PATCH', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ body: words }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d.ok === false) return 'the edit was not saved: ' + (d.error || d.reason || d.code || ('HTTP ' + r.status));
+    }
     const url = API + '/api/crm/touches/' + encodeURIComponent(it.id) + (verb === 'approve' ? '/approve' : '');
     const r = await fetch(url, verb === 'approve'
       ? { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: '{}' }
-      : { method: 'PATCH', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'skipped', result: reason || 'Discarded in Outbound' }) });
+      : { method: 'PATCH', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'skipped', result: 'declined by the owner' + (reason ? ': ' + reason : '') }) });
     const d = await r.json().catch(() => ({}));
     return r.ok && d.ok !== false ? '' : (d.error || d.code || ('HTTP ' + r.status));
   }
   if (it.kind === 'email') {
     if (verb === 'approve') {
-      const r = await _obEmailRelease(it.id, _obEditing === it.ref ? { body: _obEditText } : null);
+      const rel = { ...(_obEditing === it.ref ? { body: _obEditText } : {}), ...((extra && extra.override_duplicate) ? { override_duplicate: true } : {}) };
+      const r = await _obEmailRelease(it.id, Object.keys(rel).length ? rel : null);
+      if (!r.ok && r.d && r.d.code === 'repeat_needs_override') return { repeat: r.d.repeats || [], why: r.d.error };
       return r.ok ? '' : (r.d.error || ('HTTP ' + r.status));
     }
     const r = await fetch(API + '/api/email/reject/' + encodeURIComponent(it.id), {
@@ -86097,13 +89656,31 @@ async function _obDecideOne(it, verb, reason, extra) {
   // A message amux sends itself takes the owner's edit (and a time, from
   // Schedule) with the approval; outbound.rs decide_with applies them.
   const edit = verb === 'approve' && it.editable ? { ...(_obEditing === it.ref ? { body: _obEditText } : {}), ...(extra || {}) } : {};
+  // The owner's override of a repeat travels whatever the channel (AF-1812).
+  if (verb === 'approve' && extra && extra.override_duplicate) edit.override_duplicate = true;
+  // The words the owner was shown: a worker may rewrite a held message, and
+  // the server refuses an approve made on older words (draft_edited_since_viewed).
+  if (verb === 'approve' && String(it.ref || '').startsWith('outbound:') && typeof it.text === 'string') edit.seen = it.text;
   const r = await fetch(API + '/api/approvals/decide', {
     method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' },
     // The kind's own fields travel in `body` (approval_cards DecideBody).
     body: JSON.stringify({ approval_ref: it.ref, decision: verb, reason: reason || undefined, body: Object.keys(edit).length ? edit : undefined }),
   });
   const d = await r.json().catch(() => ({}));
+  if (!r.ok && d.code === 'repeat_needs_override') return { repeat: d.repeats || [], why: d.error };
   return r.ok && d.ok !== false ? '' : (d.error || d.code || ('HTTP ' + r.status));
+}
+
+// A REPEAT IS THE OWNER'S CALL (AF-1812, owner 2026-12-11: "nothing goes out
+// twice"). The server refuses to release a draft that repeats a send to the
+// same person; this names what went out before and asks before overriding.
+function _obRepeatText(rep) {
+  const lines = (rep.repeat || []).slice(0, 6).map(s => {
+    const at = typeof s.at === 'number' ? new Date(s.at * 1000) : new Date(s.at || s.ts || 0);
+    const when = isNaN(at) ? '' : at.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    return '- ' + [s.channel || 'email', s.action || s.endpoint || '', when, s.subject || ''].filter(Boolean).join(' · ');
+  });
+  return 'This repeats what already went to this person:\n' + lines.join('\n') + '\n\nSend it anyway?';
 }
 
 // After a decision the next message opens with its Approve button where the
@@ -86112,8 +89689,9 @@ async function _obDecideOne(it, verb, reason, extra) {
 let _obSettleUntil = 0;
 const _OB_SETTLE_MS = 700;
 
-async function _obDecide(ref, verb) {
-  const it = _obItem(ref);
+async function _obDecide(ref, verb, where = 'main') {
+  const cx = _ob[where];
+  const it = _obItem(ref, where);
   if (!it || _obBusy.has(ref)) return;
   if (Date.now() < _obSettleUntil) { _interactionDiagnostic({ verdict: 'outbound_decide_ignored_after_advance', action: verb, measured: true, n_considered: 1 }); return; }
   let reason = '';
@@ -86122,21 +89700,34 @@ async function _obDecide(ref, verb) {
     if (r === null) return;
     reason = String(r).trim();
   }
-  _obBusy.add(ref); _obRenderDetail();
-  const err = await _obDecideOne(it, verb, reason);
+  _obBusy.add(ref); _obRenderDetail(where);
+  let err = await _obDecideOne(it, verb, reason, undefined, where);
+  if (err && err.repeat) {
+    _interactionDiagnostic({ verdict: 'outbound_repeat_override_asked', action: verb, measured: true, n_considered: err.repeat.length });
+    err = (await showConfirm(_obRepeatText(err), 'Send anyway', true))
+      ? await _obDecideOne(it, verb, reason, { override_duplicate: true }, where)
+      : 'it repeats an earlier send; left waiting';
+    if (err && err.repeat) err = err.why || 'it repeats an earlier send';
+  }
   _obBusy.delete(ref);
   if (err) showToast((verb === 'approve' ? 'Not approved: ' : 'Not discarded: ') + err);
   else {
     showToast(verb === 'approve' ? (it.via === 'browser' ? 'Approved. ' + (it.worker || 'The worker') + ' may post it now.' : 'Approved') : 'Discarded. Nothing was sent.');
-    if (_obEditing === ref) _obEditing = '';
+    if (cx.editing === ref) cx.editing = '';
     // Move to the next item, so a run of approvals is one click each.
-    const rows = _obVisible(); const i = rows.findIndex(r => r.ref === ref);
+    const rows = _obVisible(where); const i = rows.findIndex(r => r.ref === ref);
     const next = rows[i + 1] || rows[i - 1];
-    _obOpen = next ? next.ref : '';
+    cx.open = next ? next.ref : '';
     _obSettleUntil = Date.now() + _OB_SETTLE_MS;
-    setTimeout(() => { if (activeView === 'outbound' && !_obEditing) _obRenderDetail(); }, _OB_SETTLE_MS + 30);
+    setTimeout(() => { if (_obShown(where) && !cx.editing) _obRenderDetail(where); }, _OB_SETTLE_MS + 30);
   }
-  await _obLoad();
+  await _obLoad(false, where);
+  // The other copy (the tab across workers, or this worker's) shows the decision too.
+  _obReloadOther(where);
+}
+function _obReloadOther(where) {
+  const other = where === 'peek' ? 'main' : 'peek';
+  if (_obShown(other) && !_ob[other].editing) _obLoad(true, other);
 }
 
 // Link amux to the owner's WhatsApp as a device: WhatsApp issues a code the
@@ -86149,44 +89740,53 @@ async function _obWaLink() {
   const code = d.status && d.status.pair_code;
   if (code) await showConfirm('On your phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead, then type ' + code + '.', 'Done', false);
   else showToast('No code yet: ' + ((d.status && d.status.pair_error) || d.error || ('HTTP ' + r.status)));
-  _obWa = null; await _obLoad();
+  _obWa = null; await _obLoad(false, _obShown('peek') ? 'peek' : 'main');
 }
 
 // Call off a scheduled (or approved, not yet sent) WhatsApp, iMessage or SMS
 // message. Nothing goes out and the worker is told.
-async function _obCancel(ref) {
-  const it = _obItem(ref);
+async function _obCancel(ref, where = 'main') {
+  const it = _obItem(ref, where);
   if (!it || _obBusy.has(ref)) return;
   const ok = await showConfirm('Cancel this ' + _obChan(it.channel)[1] + ' message? Nothing is sent.', 'Cancel send', true);
   if (!ok) return;
-  _obBusy.add(ref); _obRenderDetail();
+  _obBusy.add(ref); _obRenderDetail(where);
   const r = await fetch(API + '/api/outbound/' + encodeURIComponent(it.id) + '/cancel', {
     method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: '{}',
   });
   const d = await r.json().catch(() => ({}));
   _obBusy.delete(ref);
   showToast(r.ok ? 'Cancelled. Nothing was sent.' : 'Not cancelled: ' + (d.error || d.code || ('HTTP ' + r.status)));
-  await _obLoad();
+  await _obLoad(false, where);
+  _obReloadOther(where);
 }
 
-async function _obBulk(verb) {
+async function _obBulk(verb, where = 'main') {
+  const _obSelected = _ob[where].selected;
   const refs = [..._obSelected];
   if (!refs.length) return;
-  const ok = await showConfirm((verb === 'approve' ? 'Approve and send ' : 'Discard ') + refs.length + ' message' + (refs.length === 1 ? '' : 's') + '?',
-    verb === 'approve' ? 'Approve ' + refs.length : 'Discard ' + refs.length, verb !== 'approve');
-  if (!ok) return;
+  // A discard takes one note for every worker, as the CRM's bulk decline did.
+  let reason = '';
+  if (verb === 'approve') {
+    if (!(await showConfirm('Approve and send ' + refs.length + ' message' + (refs.length === 1 ? '' : 's') + '?', 'Approve ' + refs.length))) return;
+  } else {
+    const r = await showPrompt('Discard ' + refs.length + ' message' + (refs.length === 1 ? '' : 's') + '? Nothing is sent. A note for their workers (optional):', 'Why not');
+    if (r === null) return;
+    reason = String(r).trim();
+  }
   let failed = 0;
   for (const ref of refs) {
-    const it = _obItem(ref);
+    const it = _obItem(ref, where);
     if (!it) continue;
     _obBusy.add(ref);
-    const err = await _obDecideOne(it, verb, '');
+    const err = await _obDecideOne(it, verb, reason, undefined, where);
     _obBusy.delete(ref);
     if (err) failed++;
     else _obSelected.delete(ref);
   }
   showToast((refs.length - failed) + ' ' + (verb === 'approve' ? 'approved' : 'discarded') + (failed ? ', ' + failed + ' failed (still selected)' : ''));
-  await _obLoad();
+  await _obLoad(false, where);
+  _obReloadOther(where);
 }
 
 // ═══════ POLICIES ═══════
@@ -86286,7 +89886,7 @@ function _polRender() {
     caseHtml = '<div class="pol-case-sum ' + (fails.length ? 'bad' : 'good') + '">' + cases.passed + ' of ' + cases.n_considered + ' checks pass'
       + (cases.policy === 'draft' ? ' for your unsaved changes' : '') + '</div>'
       + (fails.length ? fails : cases.results).slice(0, fails.length ? 50 : 200).map(r => '<div class="pol-case ' + (r.pass ? 'pass' : 'fail') + '">'
-        + '<span class="pol-case-mark">' + (r.pass ? '✓' : '✗') + '</span><div><div>' + esc(r.story) + '</div>'
+        + '<span class="pol-case-mark">' + (r.pass ? (_icon('check')) : (_icon('x'))) + '</span><div><div>' + esc(r.story) + '</div>'
         + '<div class="pol-why">' + esc(r.kind === 'guarantee' ? 'Always, under ' + r.under : 'Example policy') + ' · expects ' + esc(_polLabel(_POL_EFFECTS, r.expect))
         + (r.pass ? '' : ', got ' + esc(_polLabel(_POL_EFFECTS, r.got)) + (r.rule_id ? ' (' + esc(r.rule_id) + ')' : '')) + '</div></div></div>').join('');
   }
@@ -86439,4 +90039,196 @@ async function _polTry() {
       + esc(dec.rule_id || 'no rule matched: the default') + ' · ' + esc(dec.rationale)
       + (_polDirty() ? ' <b>(the saved policy; save to check your changes)</b>' : '');
   } catch (e) { out.textContent = 'Could not check: ' + e.message; }
+}
+
+
+// ═══════ BOXES ═══════
+// The Boxes tab (owner, 2026-12-08: "a global tab that has groups and workers scoped using
+// existing primitives ... a way to clearly monitor and interact, and then maybe even a way
+// to SSH and verify this all"). Each box is one goal's cloud machine from `amux box`
+// (docs/design/amux-box.md). It belongs to a worker, so it groups by that worker's groups.
+// Every action runs the same `amux box` verb a worker would (api/boxes.rs).
+const _box = { data: null, error: '', group: '', worker: '', out: {}, busy: {}, timer: null };
+
+function _boxEnter() {
+  _boxFillFilters();
+  _boxLoad();
+  clearInterval(_box.timer);
+  _box.timer = setInterval(() => { if (!document.hidden) _boxLoad(); }, 15000);
+}
+function _boxLeave() { clearInterval(_box.timer); _box.timer = null; }
+
+function _boxFillFilters() {
+  const groups = [...new Set((sessions || []).flatMap(s => s.tags || []))].sort();
+  const workers = (sessions || []).map(s => s.name).sort();
+  const g = document.getElementById('box-group'), w = document.getElementById('box-worker');
+  if (g) g.innerHTML = '<option value="">All groups</option>' + groups.map(x => '<option' + (x === _box.group ? ' selected' : '') + '>' + esc(x) + '</option>').join('');
+  if (w) w.innerHTML = '<option value="">All workers</option>' + workers.map(x => '<option' + (x === _box.worker ? ' selected' : '') + '>' + esc(x) + '</option>').join('');
+}
+function _boxFilter() {
+  _box.group = document.getElementById('box-group')?.value || '';
+  _box.worker = document.getElementById('box-worker')?.value || '';
+  _boxLoad();
+}
+
+async function _boxLoad() {
+  const q = new URLSearchParams();
+  if (_box.group) q.set('group', _box.group);
+  if (_box.worker) q.set('worker', _box.worker);
+  try {
+    const r = await fetch(API + '/api/boxes' + (q.toString() ? '?' + q : ''));
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    _box.data = d; _box.error = '';
+  } catch (e) { _box.error = 'Could not load boxes: ' + e.message; }
+  _boxRender();
+}
+
+function _boxLeft(s) {
+  if (s <= 0) return 'ended';
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return (h ? h + ' h ' : '') + m + ' min left';
+}
+function _boxUsd(v) { return v === null || v === undefined ? 'price unmeasured' : '$' + Number(v).toFixed(2); }
+
+function _boxCard(b) {
+  const id = b.id;
+  const live = !!b.live;
+  const seen = b.last_seen ? b.last_seen.status + ' ' + timeAgo(b.last_seen.at) : 'not checked yet';
+  const v = b.last_verify;
+  const vtxt = v ? (v.ok ? 'verified ' : 'verify failed ') + timeAgo(v.at) + ' (' + v.checks.filter(c => c.ok).length + ' of ' + v.n_considered + ')' : 'never verified';
+  const chk = b.last_check ? 'goal check exit ' + b.last_check.exit + ' ' + timeAgo(b.last_check.at) : (b.check ? 'goal check not run yet' : 'no goal check');
+  const connect = 'amux box ssh ' + id;
+  const busy = _box.busy[id];
+  const out = _box.out[id] || '';
+  return '<div class="box-card' + (live ? '' : ' ended') + '" data-box="' + esc(id) + '">'
+    + '<div class="box-head"><span class="pol-effect ' + (live ? 'pol-allow' : '') + '">' + esc(b.state || '?') + '</span>'
+    + '<b class="box-id">' + esc(id) + '</b>'
+    + '<span class="box-owner" onclick="openPeek(' + esc(JSON.stringify(b.owner)) + ')" title="Open ' + esc(b.owner) + '">' + esc(b.owner) + '</span></div>'
+    + '<div class="box-goal">' + esc(b.goal || '') + '</div>'
+    + '<div class="pol-why">' + esc([b.machine + (b.spot ? ' spot' : ' on-demand'), live ? _boxLeft(b.left_s) : 'ended',
+        _boxUsd(b.usd_so_far) + (live ? ' so far' : ''), b.transport === 'tailscale' ? 'Tailscale' : 'IAP tunnel', b.zone].join(' · ')) + '</div>'
+    + '<div class="pol-why">' + esc([seen, chk, vtxt].join(' · ')) + '</div>'
+    + (b.receipt ? '<div class="pol-why">Ended (' + esc(b.receipt.why) + ') after ' + esc(String(b.receipt.hours)) + ' h, ' + esc(_boxUsd(b.receipt.usd)) + '</div>' : '')
+    + (live ? '<div class="box-connect"><code>' + esc(connect) + '</code>'
+      + '<button class="btn pol-mini" onclick="_boxCopy(' + esc(JSON.stringify(connect)) + ')">Copy</button></div>'
+      + '<div class="box-btns">'
+      + '<button class="btn pol-mini" ' + (busy ? 'disabled' : '') + ' onclick="_boxVerify(' + esc(JSON.stringify(id)) + ')">' + (busy === 'verify' ? 'Verifying…' : 'Verify') + '</button>'
+      + '<button class="btn pol-mini" ' + (busy ? 'disabled' : '') + ' onclick="_boxExec(' + esc(JSON.stringify(id)) + ')">' + (busy === 'exec' ? 'Running…' : 'Run command') + '</button>'
+      + '<button class="btn pol-mini danger" ' + (busy ? 'disabled' : '') + ' onclick="_boxDown(' + esc(JSON.stringify(id)) + ')">' + (busy === 'down' ? 'Stopping…' : 'Stop') + '</button></div>' : '')
+    + (out ? '<pre class="box-out">' + out + '</pre>' : '')
+    + '</div>';
+}
+
+function _boxRender() {
+  const root = document.getElementById('boxes-body');
+  if (!root) return;
+  const d = _box.data;
+  if (!d) { root.innerHTML = '<div class="pol-empty">' + (_box.error ? esc(_box.error) + ' <button class="btn" onclick="_boxLoad()">Retry</button>' : 'Loading boxes…') + '</div>'; return; }
+  const t = d.totals || {};
+  let html = '<section class="pol-sec"><div class="box-sum">'
+    + '<span><b>' + (t.live || 0) + '</b> running</span>'
+    + '<span><b>' + d.boxes.length + '</b> shown of ' + d.n_considered + '</span>'
+    + '<span><b>$' + Number(t.usd || 0).toFixed(2) + '</b> across ' + (t.receipts || 0) + ' receipts' + (t.unpriced ? ', ' + t.unpriced + ' unpriced' : '') + '</span></div>'
+    + (d.project_set ? '' : '<div class="pol-why">No cloud project is set' + (_box.worker ? ' for ' + esc(_box.worker) : '')
+      + '. Set AMUX_BOX_PROJECT for a worker, a group or everyone in the Scope tab (docs/design/amux-box.md).</div>')
+    + (_box.error ? '<div class="pol-why">' + esc(_box.error) + '</div>' : '') + '</section>';
+  const byGroup = {};
+  for (const b of d.boxes) {
+    const g = _box.group || (b.groups && b.groups[0]) || 'No group';
+    (byGroup[g] = byGroup[g] || []).push(b);
+  }
+  const names = Object.keys(byGroup).sort();
+  if (!names.length) html += '<section class="pol-sec"><div class="pol-empty">No boxes' + (_box.group || _box.worker ? ' here' : ' yet')
+    + '. A worker starts one with <code>amux box up --goal "..."</code>, or use + Box.</div></section>';
+  for (const g of names) {
+    html += '<section class="pol-sec"><h3>' + esc(g) + ' <span class="pol-count">' + byGroup[g].length + '</span></h3>' + byGroup[g].map(_boxCard).join('') + '</section>';
+  }
+  if (d.receipts && d.receipts.length) {
+    html += '<section class="pol-sec"><h3>Receipts <span class="pol-count">' + d.receipts.length + '</span></h3>'
+      + d.receipts.slice(0, 50).map(r => '<div class="pol-rec"><span class="pol-effect">' + esc(r.why) + '</span><div><div>' + esc(r.id) + ' · ' + esc(r.owner)
+        + ' · ' + esc(String(r.hours)) + ' h · ' + esc(_boxUsd(r.usd)) + '</div><div class="pol-why">' + esc(r.machine + (r.spot ? ' spot' : '')) + ' · ' + esc(r.goal || '')
+        + (r.cleanup_errors && r.cleanup_errors.length ? ' · cleanup left ' + r.cleanup_errors.length + ' item(s)' : '') + ' · ' + esc(timeAgo(r.ended)) + '</div></div></div>').join('')
+      + '</section>';
+  }
+  root.innerHTML = html;
+}
+
+function _boxCopy(text) {
+  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject(new Error('no clipboard')))
+    .then(() => showToast('Copied: ' + text), e => showToast('Copy failed: ' + e.message));
+}
+
+async function _boxAct(id, kind, path, body) {
+  _box.busy[id] = kind; _box.out[id] = ''; _boxRender();
+  let res = null;
+  try {
+    const r = await fetch(API + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+    res = await r.json();
+    if (!r.ok && !('exit' in res)) throw new Error(res.error || ('HTTP ' + r.status));
+  } catch (e) { res = { ok: false, error: e.message }; }
+  delete _box.busy[id];
+  return res;
+}
+
+async function _boxVerify(id) {
+  const r = await _boxAct(id, 'verify', '/api/boxes/' + encodeURIComponent(id) + '/verify');
+  const v = r && r.result;
+  _box.out[id] = v && v.checks
+    ? v.checks.map(c => (c.ok ? (_icon('check') + ' ') : (_icon('x') + ' ')) + esc(c.name) + (c.detail ? '  <span class="box-dim">' + esc(c.detail) + '</span>' : '')).join('\n')
+      + '\n' + (v.ok ? 'All ' + v.n_considered + ' checks pass.' : (v.checks.filter(c => !c.ok).length + ' of ' + v.n_considered + ' checks fail.'))
+    : esc('Verify did not finish: ' + ((r && (r.error || r.stderr)) || 'no result'));
+  showToast(v ? (v.ok ? 'Box verified' : 'Box verify found problems') : 'Verify failed');
+  _boxLoad();
+}
+
+async function _boxExec(id) {
+  const cmd = await showPrompt('Run on ' + id + ' (over its tunnel, as you)', 'e.g. uptime; df -h /', 'uptime');
+  if (!cmd) return;
+  const r = await _boxAct(id, 'exec', '/api/boxes/' + encodeURIComponent(id) + '/exec', { command: cmd });
+  _box.out[id] = esc('$ ' + cmd + '\n' + ((r.stdout || '') + (r.stderr ? '\n' + r.stderr : '') || r.error || '') + '\n(exit ' + (r.exit ?? '?') + ')');
+  _boxRender();
+}
+
+async function _boxDown(id) {
+  if (!(await showConfirm('Stop ' + id + ' now? The machine, its service account and its grants are removed and a receipt is written.', 'Stop box', true))) return;
+  const r = await _boxAct(id, 'down', '/api/boxes/' + encodeURIComponent(id) + '/down');
+  const line = ((r.stdout || '').split('\n').find(l => l.startsWith('amux box receipt:')) || r.error || r.stderr || '').trim();
+  _box.out[id] = esc(line || ('exit ' + r.exit));
+  showToast(r.ok ? 'Box stopped' : 'Stop did not finish cleanly');
+  _boxLoad();
+}
+
+async function _boxNew() {
+  const workers = (sessions || []).map(s => s.name).sort();
+  const html = '<div class="pol-form">'
+    + '<label class="pol-field"><span>Worker it belongs to</span><select class="input" id="box-f-owner">'
+    + workers.map(w => '<option' + (w === _box.worker ? ' selected' : '') + '>' + esc(w) + '</option>').join('') + '</select></label>'
+    + _polField('box-f-goal', 'Goal (one)', '', 'e.g. run the I20 mongo bench')
+    + _polField('box-f-check', 'Done when this exits 0 (optional)', '', 'e.g. test -f results/i20.json')
+    + '<div class="pol-row"><label class="pol-field"><span>Ends after</span><input class="input" id="box-f-ttl" value="4h"></label>'
+    + '<label class="pol-field"><span>Size</span><select class="input" id="box-f-size">'
+    + [['xs', 'xs: 2 vCPU, 8 GB'], ['s', 's: 4 vCPU, 16 GB'], ['m', 'm: 8 vCPU, 32 GB'], ['hm', 'hm: 8 vCPU, 64 GB'], ['l', 'l: 16 vCPU, 64 GB']]
+      .map(x => '<option value="' + x[0] + '"' + (x[0] === 'm' ? ' selected' : '') + '>' + x[1] + '</option>').join('') + '</select></label></div>'
+    + _polField('box-f-grants', 'Grants, comma separated (optional)', '', 'bucket:<name>:read, registry:<loc>/<repo>:push')
+    + '<label class="pol-field pol-inline"><input type="checkbox" id="box-f-standard"> On-demand instead of spot</label>'
+    + '<div class="pol-why">Private (no public IP), its own service account with only these grants, and it ends at the time above even if amux is down.</div>'
+    + '</div>';
+  if (!(await showFormModal('New box', html, 'Start box'))) return;
+  const val = id => (document.getElementById(id)?.value || '').trim();
+  const body = { owner: val('box-f-owner'), goal: val('box-f-goal'), check: val('box-f-check'), ttl: val('box-f-ttl'), size: val('box-f-size'),
+    grants: val('box-f-grants').split(',').map(x => x.trim()).filter(Boolean), standard: !!document.getElementById('box-f-standard')?.checked };
+  if (!body.goal) { showToast('A box needs a goal'); return; }
+  showToast('Starting a box for ' + body.owner + '…');
+  let r;
+  try {
+    const resp = await fetch(API + '/api/boxes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    r = await resp.json();
+    if (!resp.ok && !('exit' in r)) throw new Error(r.error || ('HTTP ' + resp.status));
+  } catch (e) { showToast('Box not started: ' + e.message); return; }
+  const lines = (r.stdout || '').split('\n');
+  const up = lines.find(l => l.includes('verdict=box_up'));
+  const refused = lines.find(l => l.includes('box_refused_over_cap'));
+  showToast(up ? 'Box started' : refused ? 'Refused: the owner is over its daily cap' : 'Box not started: ' + ((r.stdout || r.stderr || '').trim().split('\n').pop() || 'exit ' + r.exit));
+  _box.worker = ''; _boxLoad();
 }

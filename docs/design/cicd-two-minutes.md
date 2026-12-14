@@ -286,3 +286,92 @@ The Rust path is now the compile on a shared, loaded machine: the Mac runs the f
 115, mixpeek-dev runs Mixpeek at load 20 to 120. The no-spend levers are spent. What would move it
 further needs the owner: a quieter or dedicated build machine (an Apple Silicon one for the Mac
 binary), or splitting amux-server into crates so a change recompiles less.
+
+## 2026-12-13 audit: land gate p50 2202 s, p90 5456 s
+
+`scripts/cicd-audit.py` over 61 lands in 24 h: the land gate p50 is 2202 s (6 under 120 s), and
+the slowest leg is `rust` (p50 2417 s). The tests are not the cost: receipt 8ae62f10 spent 37 s in
+nextest and 2418 s in the leg, so about 98 percent of it is compiling and waiting on a shared
+target directory under load (the Mac sits at load 15 to 20, memory "strained"). A second cost sits
+before any leg: the load wait.
+
+Measured from the 26 receipts that ran loaded (all of `receipts/`): every one waited the full
+1200 s and then ran anyway, 31380 s in total, and 13 of them were "strained" by memory
+while load per core was under 2.0 (7 more were critical). The 20 waits that cleared after more
+than 300 s did so at a median of about 700 s, so a longer wait never made a gate faster than running.
+
+Change: `AMUX_LAND_GATE_LOAD_WAIT_S` defaults to 300 s, not 1200 s.
+
+| | before | after (projected from the receipts) |
+|---|---|---|
+| wait of a gate that runs anyway | 1200 s | 300 s |
+| total waiting of those 26 | 31380 s | 7800 s |
+
+The after column is a projection, not a measurement; the next audit after this lands reports the
+real `legs_p50_s.load_wait` and the p90 land gate. The compile itself stays open: one shared
+target directory serialises every lane's cargo, and a quieter or dedicated build host is the
+owner's call (money).
+
+### 2026-12-13, second audit: the rust leg was under-reported
+
+The audit again names `rust` slowest (p50 2148 s, e2e 752 s). The legs run beside each other
+(`legs_wall_s` is the longest, not the sum), and the receipts disagree with it. Three lands from
+today's log, in seconds:
+
+| land | `legs_wall_s` | leg `secs` in the receipt (rust / e2e / review) |
+|---|---|---|
+| 17:41 amux-frustrations | 4214 | 2829 / 1209 / 134 |
+| 17:52 amux | 3809 | 1852 / 97 / 425 |
+| 17:26 amux | 1439 | 296 / 1019 / 242 |
+
+In the second row nothing in the receipt accounts for the wall clock: the longest leg is 1852 s and
+the gate waited 3809 s. The likely gap is the Rust leg's lib-harness prebuild
+(`prebuild_lib_harnesses`, one `cargo test --no-run -p <crate> --lib` per package, run before the
+nextest build of the whole workspace): `nextest()` started its timer after it, so the receipt's
+`rust.secs` and the audit's `slowest_land_leg` left it out. The next receipts will confirm or
+refute this. The 17:41 and 17:52 lands also logged a memory-stop retry at half the build jobs.
+
+Nextest's own `Summary [..s]` on recent receipts is 18 to 78 s: nearly all of every Rust leg is
+build and wait, none of it test time.
+
+Change: the leg's timer starts before the prebuild, and a prebuild of 5 s or more logs
+`verdict=rust_prebuild_secs prebuild_s=N`. This fixes the measurement, not the speed; it makes the
+next audit's rust number the real one and names the prebuild's share, which is the cost to attack
+next (candidates: skip the prebuild when memory is `ok`, or build lib and integration binaries in
+one invocation on a host with headroom). No before-and-after speed claim is made for this change.
+
+The 12-13 load-wait cut (1200 s to 300 s, e38496958) has not fired since it landed: the 13 gates
+after it all saw load `ok`, waited 0 to 3 s, so it has no after number yet.
+
+### 2026-12-14, third audit: the measurement fix confirmed, the prebuild is the next cost
+
+After 1d97e1b80 the receipts agree with the gate's wall clock. Lands on 12-13 after it, in seconds:
+
+| land | `legs_wall_s` | rust `secs` | `prebuild_s` | nextest run |
+|---|---|---|---|---|
+| 18:59 | 764 | 765 | 345 | 21 |
+| 19:30 | 724 | 725 | 333 | 16 |
+| 22:32 | 853 | 853 | 436 | 23 |
+| 22:51 | 799 | 741 | 195 | 23 |
+
+Before it (17:52 land): wall 3809, longest recorded leg 1852. So the earlier reading was right:
+the unrecorded time was build time, now inside the rust leg. The audit's rust p50 moved from 2148 s
+to 970 s over its window because the window now holds lands without the memory-stop retry; the
+change itself did not speed anything up.
+
+What the leg is, on a typical land: 195 to 436 s lib-harness prebuild (a single rustc process,
+one thread of work, the other cores idle), the rest the workspace test build, and 16 to 23 s of
+tests. Dropping the prebuild when memory is `ok` is the obvious lever and I did not land it:
+`amux resources` reads 93 percent memory used and swap 5.9 of 7.0 GB at the same time as level
+`ok`, and the prebuild exists because two amux-server rustc processes in parallel reached 19 GB
+(RCA 20261213-001140). A parallel build that trips the cargo memory cap costs a halved-jobs rerun
+(51 in 7 days), which is slower than the prebuild it saves. It needs a measurement on a quiet host first.
+
+### Needs the owner (no new spend)
+
+mixpeek-dev (48 vCPU, 377 GB, already paid, section above) built this crate's warm incremental
+test binaries in 81 to 87 s and ran amux-server's lib tests in 250 to 300 s. Running the Rust leg
+of the land gate there, rather than on this Mac at 93 percent memory, would take the leg from
+725 to 853 s to roughly 100 to 300 s by those numbers, and removes the memory stops. It means the
+gate ships the composed tree to another machine, which crosses the Mac-only boundary of the gate
+today. Is that move approved?

@@ -1039,6 +1039,31 @@ const MIGRATIONS: &[Migration] = &[
         name: "0195_social_account_metrics",
         sql: include_str!("../../migrations/0195_social_account_metrics.sql"),
     },
+    Migration {
+        version: 196,
+        name: "0196_cmd_history_intake_called_index",
+        sql: include_str!("../../migrations/0196_cmd_history_intake_called_index.sql"),
+    },
+    Migration {
+        version: 197,
+        name: "0197_dictation_events",
+        sql: include_str!("../../migrations/0197_dictation_events.sql"),
+    },
+    Migration {
+        version: 198,
+        name: "0198_crm_sequence_approval",
+        sql: include_str!("../../migrations/0198_crm_sequence_approval.sql"),
+    },
+    Migration {
+        version: 199,
+        name: "0199_pinned_notes_session",
+        sql: include_str!("../../migrations/0199_pinned_notes_session.sql"),
+    },
+    Migration {
+        version: 200,
+        name: "0200_dictation_history_clip",
+        sql: include_str!("../../migrations/0200_dictation_history_clip.sql"),
+    },
 ];
 
 /// The migration that drops `interaction_log`. Before it runs,

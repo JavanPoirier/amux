@@ -125,6 +125,7 @@ pub mod ids {
     pub const CDC_POLLER: &str = "cdc-poller";
     pub const PANE_SIZE: &str = "pane_size";
     pub const WORKTREE_HYGIENE: &str = "worktree-hygiene";
+    pub const GROUP_EXPIRY: &str = "group-expiry";
     pub const STORAGE: &str = "storage";
     pub const HEARTBEAT: &str = "heartbeat";
     pub const TAILNET_WATCH: &str = "tailnet-watch";
@@ -195,6 +196,7 @@ pub const ALL_IDS: &[&str] = &[
     ids::CDC_POLLER,
     ids::PANE_SIZE,
     ids::WORKTREE_HYGIENE,
+    ids::GROUP_EXPIRY,
     ids::STORAGE,
     ids::HEARTBEAT,
     ids::TAILNET_WATCH,
@@ -448,6 +450,14 @@ pub const CATALOG: &[Doc] = &[
         env: NO_ENV,
         pref: None,
         detail: Some("/api/debug/logs"),
+    },
+    Doc {
+        id: ids::GROUP_EXPIRY,
+        name: "Expiring group membership",
+        purpose: "Takes a worker out of a group when the membership the owner gave it expires (CC_TAG_EXPIRES), through the same groups edit the dashboard makes.",
+        env: NO_ENV,
+        pref: None,
+        detail: None,
     },
     Doc {
         id: ids::WORKTREE_HYGIENE,
@@ -877,7 +887,7 @@ pub const CATALOG: &[Doc] = &[
     Doc {
         id: ids::GOAL_KEEPER,
         name: "Goal keeper",
-        purpose: "Continues a Claude worker whose owner-set /goal is not met (latest transcript goal_status met:false and the footer shows /goal active, or the goal was cleared by an error, or the worker's AMUX_GOAL_CHECK checker says not met) once it has been idle 2 minutes, because Claude Code's own goal loop does not survive a resume. At most one continue per 10 minutes; two continues with no tool call stop it for that goal until the goal changes or the owner writes. Reaches isolated workers as owner configuration (goal: guard). Each tick also runs the goal-loop guard's restore (AMUX-5277): a lane parked on a needsyou card gets `/goal <condition>` back once when the card leaves needsyou, and is never continued while parked.",
+        purpose: "Continues a Claude worker whose owner-set /goal is not met (latest transcript goal_status met:false and the footer shows /goal active, or the goal was cleared by an error, or the worker's AMUX_GOAL_CHECK checker says not met) once it has been idle 2 minutes, because Claude Code's own goal loop does not survive a resume. At most one continue per 10 minutes; two continues without progress stop it for that goal until the goal changes or someone writes to the worker (progress is an edit, commit, message or API write; for a goal with a checker, only the checker moving or a commit, land or push). Reaches isolated workers as owner configuration (goal: guard). Each tick also runs the goal-loop guard's restore (AMUX-5277): a lane parked on a needsyou card gets `/goal <condition>` back once when the card leaves needsyou, and is never continued while parked.",
         env: &[
             EnvControl { var: "AMUX_GOAL_KEEPER_SECS", effect: "0 disables the keeper", off: Some("0") },
             EnvControl { var: "AMUX_GOAL_CONTINUE", effect: "0 opts a worker, group or the fleet out (scoped)", off: None },
@@ -916,8 +926,8 @@ pub const CATALOG: &[Doc] = &[
     Doc {
         id: ids::EMAIL_EVENTS,
         name: "Email events",
-        purpose: "Every 60 s, reads the last day of each connected Gmail inbox and writes each message that arrived since watching began as an email.received event (account, from, to, subject, snippet, thread_id, message_id), so an event subscription can wake a worker when a particular email lands. The first read of an account only records when watching began. Keyed per message, so a re-read never fires twice.",
-        env: &[EnvControl { var: "AMUX_EMAIL_EVENTS_SECS", effect: "seconds between inbox reads, default 60; 0 stops email events", off: Some("0") }],
+        purpose: "Every 15 s, lists the newest mail of the last day in each connected Gmail inbox (one list call) and reads only the messages it has not seen, writing each that arrived since watching began as an email.received event (account, from, to, subject, snippet, thread_id, message_id), so an event subscription can wake a worker when a particular email lands; when it wrote any, the CRM's capture runs at once, so a contact's reply reaches the CRM and stops their sequence in the same tick. The first read of an account only records when watching began. Keyed per message, so a re-read never fires twice.",
+        env: &[EnvControl { var: "AMUX_EMAIL_EVENTS_SECS", effect: "seconds between inbox reads, default 15; 0 stops email events", off: Some("0") }],
         pref: None,
         detail: Some("/api/subscriptions/catalog"),
     },

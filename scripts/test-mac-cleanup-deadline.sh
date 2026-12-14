@@ -57,7 +57,11 @@ IFS='|' read -r rc skipped wt cargo used ct <<<"$got"
 check "the last budgeted arm runs"                    0    "$rc"
 check "no arm is skipped"                             none "$skipped"
 check "it keeps a working budget (its runs took 3-13s)" yes "$([ "$wt" -ge 8 ] && echo yes || echo no)"
-check "the first arm keeps its measured 54-95s"     yes "$([ "$cargo" -ge 70 ] && echo yes || echo no)"
+# Re-measured 2026-12-08: the cargo targets arm took 17-25s in the last 12
+# ticks (it was 54-95s in October). 5492e0bdf gave user tmp a share and this
+# arm's fell from 70s+ to 66s, which the old 70s floor read as a regression.
+# The floor is twice the slowest recent run.
+check "the first arm keeps twice its measured 17-25s"  yes "$([ "$cargo" -ge 50 ] && echo yes || echo no)"
 check "claude tmp is not squeezed below the arms after it" yes "$([ "$ct" -ge 45 ] && echo yes || echo no)"
 check "and the arms still end inside the verdict reserve" yes "$([ "$used" -le 360 ] && echo yes || echo no)"
 out=$(TICK_PATH="$TICK" bash -c 'AMUX_CLEANUP_LIB_ONLY=1 . "$TICK_PATH" >/dev/null; SECONDS=25; TARGET_SCAN_S=90; tick_arm "cargo targets" TARGET_SCAN_S TARGET_BUDGET_S')
@@ -99,7 +103,11 @@ got=$(TICK_PATH="$TICK" bash -c '
   printf "%s|%s|%s" "$TICK_ARM_SHARE" "$WORKTREE_SCAN_S" "$WORKTREE_BUDGET_S"')
 IFS='|' read -r share scan wtb <<<"$got"
 check "the worktree scan and budget together fit its share" yes "$([ $(( scan + wtb )) -le $(( share + 2 )) ] && echo yes || echo no)"
-check "the tick gives the scan to tick_arm"           yes "$(grep -qE '^tick_arm "worktrees" WORKTREE_SCAN_S WORKTREE_BUDGET_S' "$TICK" && echo yes || echo no)"
+# Every call of the worktree arm, wherever the tick puts it: bb97508c2 moved it
+# into a disk-floor block (indented) and after `[ ... ] ||`, and a check anchored
+# at the line start found neither while both still passed the scan.
+wt_calls=$(grep -oE 'tick_arm "worktrees"[^&;|}]*' "$TICK" | sed 's/[[:space:]]*$//' | sort -u)
+check "the tick gives the scan to tick_arm"           yes "$([ -n "$wt_calls" ] && ! grep -qv '^tick_arm "worktrees" WORKTREE_SCAN_S WORKTREE_BUDGET_S$' <<<"$wt_calls" && echo yes || echo no)"
 roots=$(TICK_PATH="$TICK" bash -c 'AMUX_CLEANUP_LIB_ONLY=1 . "$TICK_PATH" >/dev/null; echo "$WORKTREE_ROOTS"')
 check "the user temp dir is scanned after the real worktree roots" yes "$(has "$roots" 'worktrees@1:[^:]*/\.amux/tmp@3:[^:]*@2$')"
 out=$(TICK_PATH="$TICK" bash -c '

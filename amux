@@ -514,6 +514,27 @@ resolve_session() {
       ((i++))
     done
   fi
+  # A RENAMED worker's old name still means the worker it became, for verbs
+  # that talk to or read it (send, peek, info, attach). The server already
+  # follows the rename journal for /api/sessions/<old>/send; the CLI resolved
+  # names from env files alone, so `amux send <old>` died here with "not found
+  # on this machine" while the worker was running under its new name (owner,
+  # 2026-12-10: "make sure renaming a worker degrades nothing"). Verbs that
+  # change the worker (rm, stop, pause) do not follow, matching the server's
+  # rename_follow_refused.
+  if [[ "${2:-}" == "follow" && -n "$query" ]]; then
+    local _renamed
+    _renamed=$(command curl -sk --connect-timeout 2 -m 4 \
+      "${AMUX_API:-$(cmd_url 2>/dev/null || echo https://localhost:8824)}/api/session-renames" 2>/dev/null \
+      | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("renames",{}).get(sys.argv[1],""))
+except Exception: pass' "$query" 2>/dev/null)
+    if [[ -n "$_renamed" && -f "$CC_SESSIONS/$_renamed.env" ]]; then
+      echo "[amux] verdict=renamed_name_followed old=$query new=$_renamed" >&2
+      echo "$_renamed"
+      return
+    fi
+  fi
   # Workers are resolved from THIS machine's sessions dir only; a worker on
   # another amux server (a VM lane sending to a Mac lane) cannot be reached
   # from here, so say which machine was searched rather than implying the
@@ -752,11 +773,27 @@ pane_agent_state() {
   comm=$(ps -p "$pid" -o comm= 2>/dev/null) || return 2
   comm="${comm##*/}"; comm="${comm#-}"
   case "$comm" in bash|zsh|sh|dash|fish|ksh|tcsh|csh) ;; *) return 0 ;; esac
-  kids=$(pgrep -P "$pid" 2>/dev/null | paste -sd, -) || kids=""
-  [[ -n "$kids" ]] || return 1
-  local stats
-  stats=$(ps -p "$kids" -o stat= 2>/dev/null) || return 2
-  grep -qv '^[[:space:]]*Z' <<<"$stats" && return 0
+  # An agent is a live process below the pane that is not itself a shell. The
+  # launch line runs the agent inside `/bin/sh -c "cd ... && claude ..."`, and
+  # after a stop that wrapper can outlive the agent it ran: 2026-12-09, a pane
+  # holding only the wrapper read as an agent, so `amux start` answered
+  # "already running" for a stopped worker (mixpeek-general). Three levels
+  # cover pane shell -> wrapper -> agent with one to spare.
+  local frontier="$pid" next k st kc
+  for _ in 1 2 3; do
+    next=""
+    for k in $(pgrep -P "$frontier" 2>/dev/null | tr '\n' ' '); do
+      st=$(ps -p "$k" -o stat= 2>/dev/null) || continue
+      [[ "$st" == *Z* ]] && continue
+      kc=$(ps -p "$k" -o comm= 2>/dev/null); kc="${kc##*/}"; kc="${kc#-}"
+      case "$kc" in
+        bash|zsh|sh|dash|fish|ksh|tcsh|csh) next="${next:+$next,}$k" ;;
+        *) return 0 ;;
+      esac
+    done
+    [[ -n "$next" ]] || return 1
+    frontier="$next"
+  done
   return 1
 }
 # A worker whose session exists AND whose pane still runs its agent.
@@ -1746,7 +1783,7 @@ EOF
 
 cmd_attach() {
   local name
-  name=$(resolve_session "${1:-}")
+  name=$(resolve_session "${1:-}" follow)
   if [[ "$(session_backend "$name")" == "herdr" ]]; then
     need_herdr
     is_running "$name" || die "worker '$name' is not running. Start with: amux start $name"
@@ -1766,7 +1803,7 @@ cmd_attach() {
 
 cmd_peek() {
   local name
-  name=$(resolve_session "${1:-}")
+  name=$(resolve_session "${1:-}" follow)
   local lines="${2:-30}"
 
   if [[ "$(session_backend "$name")" == "herdr" ]]; then
@@ -2586,7 +2623,7 @@ cmd_send() {
     --help|-h|help) _send_usage; return 0 ;;
   esac
   local name
-  name=$(resolve_session "${1:-}")
+  name=$(resolve_session "${1:-}" follow)
   shift
   # --no-board (AC-183): skip board-card creation for one-off questions and status
   # checks. The flag existed only in the thin /usr/local/bin stub the server writes,
@@ -2863,6 +2900,51 @@ except Exception:
 PY
 }
 
+# REQUESTS FOLLOW A HANDOFF (owner, 2026-12-11, MSG-140892). An orchestrator
+# that forwards an owner request to another worker records where it went, in
+# ~/.amux/requests-routed.json: {"<id>": [{"to", "by", "at"}]}. `amux requests`
+# then closes it from the receiving worker's commit and shows the chain.
+# Recorded by `amux requests route MSG-<id> <worker>`, and by `amux send` when
+# the text names an owner request this worker received (MSG-<id>); a request
+# someone else received is not routed by naming it.
+_record_request_routes() {
+  local to="$1" text="$2" check="${3:-received}"
+  local AMUX_API="${AMUX_API:-$(cmd_url)}"
+  TO="$to" TEXT="$text" CHECK="$check" ME="${AMUX_SESSION:-owner}" API="$AMUX_API" \
+  ROUTES="${AMUX_HOME:-$HOME/.amux}/requests-routed.json" python3 - <<'PY'
+import json, os, re, subprocess, sys, tempfile, time
+to, text, check, me, api, path = (os.environ[k] for k in ("TO", "TEXT", "CHECK", "ME", "API", "ROUTES"))
+ids = sorted(set(re.findall(r"MSG-(\d+)", text)))
+if not ids or not to:
+    sys.exit(0)
+try:
+    data = json.load(open(path))
+except (OSError, ValueError):
+    data = {}
+done = []
+for mid in ids:
+    if check == "received":
+        out = subprocess.run(["curl", "-sk", "--max-time", "10", api + "/api/history/" + mid], capture_output=True, text=True).stdout
+        try:
+            h = json.loads(out)
+        except ValueError:
+            continue
+        if not isinstance(h, dict) or h.get("sender") != "owner" or h.get("session") != me:
+            continue
+    hops = data.setdefault(mid, [])
+    if any(x.get("to") == to for x in hops):
+        continue
+    hops.append({"to": to, "by": me, "at": int(time.time())})
+    done.append("MSG-" + mid)
+if done:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+    print("routed %s to %s (verdict=request_routed): it closes when %s lands a commit citing it" % (", ".join(done), to, to), file=sys.stderr)
+PY
+}
+
 _send_via_api() {
   local name="$1" text="$2" nb="${3:-}"
   _warn_second_person_resend "$name" "$text"
@@ -2915,7 +2997,7 @@ PYEOF
     # answering — so it is the moment to reconcile anything sent unstamped
     # while it was down (AMUX-2670). Best-effort: never let reconciliation
     # affect the result of the send the user actually asked for.
-    [[ $rc -eq 0 ]] && { _flush_unstamped_ledger || true; return 0; }
+    [[ $rc -eq 0 ]] && { _record_request_routes "$name" "$text" || true; _flush_unstamped_ledger || true; return 0; }
     [[ $rc -eq 2 ]] && return 1   # server understood and refused — do NOT fall back
     [[ $rc -eq 4 ]] && return 1   # held but unconfirmed: said so; never resend
   fi
@@ -3006,7 +3088,7 @@ print(
 )
 PYEOF
       # Same reconciliation point as the first attempt: the server answered.
-      [[ $rc -eq 0 ]] && { _flush_unstamped_ledger || true; return 0; }
+      [[ $rc -eq 0 ]] && { _record_request_routes "$name" "$text" || true; _flush_unstamped_ledger || true; return 0; }
       [[ $rc -eq 2 ]] && return 1
       [[ $rc -eq 4 ]] && return 1
       if [[ $rc -eq 3 ]]; then
@@ -3225,7 +3307,7 @@ cmd_rm() {
 
 cmd_info() {
   local name
-  name=$(resolve_session "${1:-}")
+  name=$(resolve_session "${1:-}" follow)
   load_session "$name"
 
   echo "${BOLD}$name${RESET}"
@@ -5272,6 +5354,66 @@ Names the peer this card is handed off to, without moving it onto their board.
       echo "$result" | _board_outcome "$id" "" "shepherd set to ${who:-none}"
       return $?
       ;;
+    grep|search)
+      # AF-1789. Workers searched the board by downloading all of it
+      # (?all=1&slim=0, ~260 MB, ~5 s) and grepping title+desc themselves, 265
+      # times a day on 2026-12-11. The server filters now (?match=); this is
+      # the verb for it. Every word must appear in the id, title or desc.
+      local words=() q_session="" open_only=0 as_json=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --session) q_session="${2:-}"; shift ;;
+          --mine) q_session="${AMUX_SESSION:-}" ;;
+          --open) open_only=1 ;;
+          --json) as_json=1 ;;
+          -*) die "Usage: amux board grep <words...> [--session W|--mine] [--open] [--json]" ;;
+          *) words+=("$1") ;;
+        esac
+        shift
+      done
+      [[ ${#words[@]} -gt 0 ]] || die "Usage: amux board grep <words...> [--session W|--mine] [--open] [--json]"
+      local qs
+      qs=$(python3 -c 'import sys,urllib.parse as u; print(u.quote(" ".join(sys.argv[1:])))' "${words[@]}")
+      local url="$AMUX_API/api/board?slim=0&match=$qs"
+      [[ -n "$q_session" ]] && url="$url&session=$(python3 -c 'import sys,urllib.parse as u; print(u.quote(sys.argv[1]))' "$q_session")"
+      local hdrs body
+      hdrs=$(mktemp "${TMPDIR:-/tmp}/amux-grep-h.XXXXXX"); body=$(mktemp "${TMPDIR:-/tmp}/amux-grep-b.XXXXXX")
+      _curl -sk -m 60 -D "$hdrs" -o "$body" -H "X-Amux-Session: ${AMUX_SESSION:-}" "$url" || { rm -f "$hdrs" "$body"; die "server unreachable"; }
+      python3 - "$hdrs" "$body" "$open_only" "$as_json" "${words[@]}" <<'PY'
+import json, sys
+hdrs, body, open_only, as_json, words = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4] == "1", sys.argv[5:]
+h = {}
+for line in open(hdrs, errors="replace"):
+    k, _, v = line.partition(":")
+    h[k.strip().lower()] = v.strip()
+if "x-amux-match" not in h:
+    sys.exit("amux board grep: this server does not filter (no x-amux-match header); it is older than AF-1789")
+try:
+    rows = json.load(open(body))
+except ValueError:
+    sys.exit("amux board grep: server returned no JSON (restarting?) -- retry in a moment")
+if isinstance(rows, dict):
+    sys.exit("amux board grep: " + str(rows.get("error") or rows))
+if open_only:
+    rows = [r for r in rows if not r.get("archived") and r.get("status") not in ("done", "verified", "discarded")]
+if as_json:
+    json.dump(rows, sys.stdout); print(); sys.exit(0)
+low = [w.lower() for w in words]
+for r in rows:
+    tag = " archived" if r.get("archived") else ""
+    print("%s  [%s%s]  %s  %s" % (r["id"], r.get("status", "?"), tag, r.get("session") or "-", r.get("title") or ""))
+    d = r.get("desc") or ""
+    i = d.lower().find(low[0])
+    if i >= 0 and low[0] not in (r.get("title") or "").lower():
+        s = d[max(0, i - 60): i + 100].replace("\n", " ")
+        print("      ..." + s + "...")
+print("%d card(s) match %r, of %s searched%s" % (len(rows), " ".join(words), h.get("x-amux-match-considered", "?"),
+      " (open only)" if open_only else ""), file=sys.stderr)
+PY
+      local rc=$?
+      rm -f "$hdrs" "$body"
+      return $rc
+      ;;
     show|cat)
       # AF-66. Assignment/idle nudges tell agents to read a card with
       # `amux board show <ID>` -- and the verb did not exist, so it fell through
@@ -6266,6 +6408,8 @@ ${BOLD}amux board${RESET} — manage board issues from the CLI
 
   amux whoami                      Live worker identity vs inherited env (mismatch warns)
   amux board ls [--all]            List open issues (--all includes archived)
+  amux board grep <words...>       Cards whose id, title or desc hold every word, filtered by
+                                   the server (--mine, --session W, --open, --json)
   amux board show <ID>             Print one card in full (title, desc, gate, history)
   amux board add <title>           Create a new todo issue
   amux board request <worker> <title>  File a card on THEIR board, callback to you
@@ -7183,6 +7327,21 @@ d = json.load(sys.stdin)
 if d.get("error"): print("error:", d["error"], "(" + d.get("code", "") + ")", file=sys.stderr); sys.exit(1)
 print(d.get("deal_id"), "->", d.get("to"), "| next:", d.get("next_step"), "| call notes", d.get("call_notes"))'
       ;;
+    window)
+      # amux crm window TCH-1: you are starting a touch its approved sequence
+      # covers; opens the browser window for its site (LinkedIn, X) now, so an
+      # approval from yesterday is not stale. Refused for a touch no approved
+      # sequence covers, or one that is not yours.
+      local tid="${1:-}"; [ -n "$tid" ] || die "Usage: amux crm window TCH-1"
+      _curl -sk -X POST -H "X-Amux-Session: ${AMUX_SESSION:-}" "$AMUX_API/api/crm/touches/$tid/window"; echo
+      ;;
+    seq-approval)
+      # amux crm seq-approval SEQ-1: what one Approve of the sequence covers
+      # (counts by channel and step, audience, send window, mailboxes) and its
+      # recorded approval. Approving is the owner's click in the dashboard.
+      local sid="${1:-}"; [ -n "$sid" ] || die "Usage: amux crm seq-approval SEQ-1"
+      _curl -sk -H "X-Amux-Session: ${AMUX_SESSION:-}" "$AMUX_API/api/crm/sequences/$sid/approval"; echo
+      ;;
     accepted)
       # amux crm accepted TCH-1: a sent LinkedIn connect was accepted. A sequence
       # step that waits for it ("after": "accepted") is planned now; the reply's
@@ -7286,6 +7445,8 @@ Agents (docs/design/crm.md):
   amux crm done TCH-1 [url=U] [failed] --stdin       Record a touch done (outward ones need approval first)
   amux crm skip TCH-1 --stdin                         Close a touch without doing it, with why
   amux crm accepted TCH-1                             A sent LinkedIn connect was accepted; plans a step waiting for it
+  amux crm window TCH-1                               Starting a touch an approved sequence covers: opens its browser window now
+  amux crm seq-approval SEQ-1                         What one Approve of a sequence covers, and its recorded approval
   amux crm demo-done DEAL-1 trial|proposal "next step" [notes="..."]   After the demo: move the deal on, close the owner's demo card
   amux crm brief PPL-1                      Everything known about a person, to make a touch personal
   amux crm voice [VOX-1|add --stdin]        The voice touches are written in; examples from the owner's edits
@@ -7888,6 +8049,70 @@ cmd_computer() {
 # to the server's existing configurable helper-model seam. The server never
 # receives a filesystem path it can open, which matters for remote/Tailscale
 # callers: a label cannot become a read primitive on the host.
+# amux workers [TEXT] [--all] [--json]
+# The fleet as a delegation roster: each worker's status, the provider and
+# model it is running now, and what it does. Owner, 12-11: "make it so workers
+# are aware of the models each worker does which helps with delegation".
+# The model is the live one the server reports (active_model: the worker's own
+# report or its transcript), else the configured one; "?" when neither is known.
+# TEXT keeps rows whose name, model or description contain it.
+cmd_workers() {
+  local AMUX_API="${AMUX_API:-$(cmd_url)}" all=0 json=0 q="" arg
+  while [[ $# -gt 0 ]]; do
+    arg="$1"; shift
+    case "$arg" in
+      --all) all=1 ;;
+      --json) json=1 ;;
+      -h|--help) echo "amux workers [TEXT] [--all] [--json]   each worker's status, provider/model and description"; return 0 ;;
+      -*) die "amux workers: unknown option '$arg'" ;;
+      *) q="$arg" ;;
+    esac
+  done
+  # The list is megabytes at fleet size: it goes through stdin, never argv or env.
+  _curl -sk --max-time 30 -H "X-Amux-Session: ${AMUX_SESSION:-}" "$AMUX_API/api/sessions" \
+    | ALL="$all" JSON="$json" Q="$q" ME="${AMUX_SESSION:-}" python3 -c "$(cat <<'PY'
+import json, os, sys
+try:
+    rows = json.load(sys.stdin)
+    assert isinstance(rows, list)
+except Exception:
+    sys.stderr.write("amux workers: the server did not return a worker list\n")
+    raise SystemExit(1)
+q = os.environ["Q"].lower()
+out = []
+for s in rows:
+    if s.get("archived") and os.environ["ALL"] != "1":
+        continue
+    model = s.get("active_model") or s.get("model") or ""
+    r = {
+        "name": s.get("name", ""),
+        "status": s.get("status", ""),
+        "provider": s.get("provider", ""),
+        "model": model,
+        "model_source": (s.get("model_source") or "") if s.get("active_model") else ("configured" if model else ""),
+        "type": s.get("worker_type", ""),
+        "isolated": bool(s.get("isolated")),
+        "desc": " ".join(str(s.get("desc") or "").split()),
+    }
+    if q and q not in (r["name"] + " " + r["model"] + " " + r["provider"] + " " + r["desc"]).lower():
+        continue
+    out.append(r)
+out.sort(key=lambda r: (r["status"] not in ("active", "working"), r["name"]))
+if os.environ["JSON"] == "1":
+    print(json.dumps(out, indent=1))
+    raise SystemExit(0)
+known = sum(1 for r in out if r["model"])
+for r in out:
+    flag = " (isolated: no peer sends)" if r["isolated"] else ""
+    me = " (you)" if r["name"] == os.environ["ME"] else ""
+    prov = f'{r["provider"]}/{r["model"] or "?"}'
+    print(f'{r["name"]:<28} {r["status"]:<9} {prov:<34} {r["desc"][:90]}{me}{flag}')
+sys.stderr.write(f"amux workers: {len(out)} workers listed, model known for {known} "
+                 f"(live model from the worker's report or transcript; configured otherwise)\n")
+PY
+)"
+}
+
 _delegate_read_body() {
   QUESTION="${QUESTION:-}" python3 - "$@" <<'PY'
 import json, os, pathlib, sys
@@ -8058,6 +8283,7 @@ ${BOLD}Worker management:${RESET}
 ${BOLD}Interaction:${RESET}
   amux attach <name>             Attach to a running worker (detach: Ctrl-b d)
   amux grid [-c N] <name>...     Tile those workers' terminals in a grid (macOS/iTerm2)
+  amux box up --goal "..."       A cloud machine for one goal that expires (TTL, goal check, idle); box --help
   amux peek <name> [lines]       View last N lines without attaching (default: 30)
   amux post <conv> [text]        Post to Messages: g:<group>, #group, w:<worker>, or p:<person> (from a
                                  worker: your 1:1 direct message with that person). Prints where and as whom
@@ -8125,6 +8351,7 @@ ${BOLD}Coordination:${RESET}
 
 ${BOLD}Info:${RESET}
   amux ls                        List all workers with status and previews
+  amux workers [TEXT] [--json]   Every worker's status, provider/model and role: who to delegate to
   amux info <name>               Show worker config details
   amux defaults [show|edit|reset] Manage global default flags
   amux whoami                    Live worker identity vs inherited env (mismatch warns)
@@ -8218,6 +8445,8 @@ ${BOLD}Apps links (apps and files, managed in the Apps tab):${RESET}
 ${BOLD}Boundaries and resources:${RESET}
   amux boundaries [--json]       The worker boundaries (boundaries.toml), their guard, 24h firings
   amux resources [--worker W]    Machine capacity and pressure, and what this worker uses
+  amux vault add KEY [--file F] [--replace]  Store a token you minted in your own vault scope (value on stdin; write-only)
+  amux vault ls                  Keys (never values) of the vault items that reach this worker
   amux directive W --stdin [--from S] [--url U]  Interrupt W with an instruction it must answer (S must be in W's AMUX_DIRECTIVE_SENDERS)
   amux directive ack DIR-<id> "<what stopped, what still runs, first action>"
   amux directive ls [W] [--open]
@@ -8286,9 +8515,13 @@ HELP
       *) die "amux resources: unknown option $1" ;;
     esac
   done
-  local out
+  local out mem
   out=$(_curl -sk --max-time 30 "$AMUX_API/api/resources?worker=${worker}") || die "amux resources: the server did not answer"
   if [[ -n "$raw" ]]; then printf '%s\n' "$out"; return 0; fi
+  # The largest processes by memory footprint (AF-1683), from the host guard's
+  # own sample. Best effort: an older server has no `memory` and the section
+  # says so rather than printing nothing.
+  mem=$(_curl -sk --max-time 10 "$AMUX_API/api/metrics/host/pressure" 2>/dev/null) || mem='{}'
   # The formatter is a quoted heredoc so it can use ordinary quotes, and it
   # stays python 3.9 compatible (/usr/bin/python3 on macOS).
   printf '%s' "$out" | python3 -c "$(cat <<'PY'
@@ -8350,6 +8583,32 @@ if w:
         print('  profile not declared: tools default to a quarter of the cores (set AMUX_WORKER_CPUS / AMUX_WORKER_MEM_GB in the Scope tab)')
     for o in w.get('over_profile') or []:
         print('  OVER    %s' % o)
+PY
+)"
+  printf '%s' "$mem" | python3 -c "$(cat <<'PY'
+import json, sys, time
+try:
+    mm = (json.load(sys.stdin) or {}).get('memory')
+except ValueError:
+    mm = None
+# Footprint is resident plus compressed plus swapped, the number Activity
+# Monitor shows. `ps` RSS leaves out what is compressed or swapped, so a daemon
+# holding 74 GB read as 9.5 GB here until 2026-12 (AF-1683).
+if not mm:
+    print('Memory   unmeasured: this server publishes no footprint sample yet')
+elif not mm.get('measured'):
+    print('Memory   unmeasured: %s' % mm.get('why_unmeasured'))
+else:
+    print('Memory   largest by footprint (resident + compressed + swapped), system processes included; %d read by %s, %ds old' % (
+        mm.get('n_considered', 0), mm.get('source', '?'), int(time.time()) - int(mm.get('sampled_at') or 0)))
+    for h in (mm.get('holders') or [])[:6]:
+        owner = h.get('worker') if h.get('kind') == 'worker' else h.get('kind')
+        print('  %-24s %6.1f GB footprint  %5.1f GB resident  %3.0f%% RAM  %-14s pid %d' % (
+            h['name'][:24], h['footprint_mb'] / 1024, h['resident_mb'] / 1024, 100 * h.get('share_of_ram', 0), (owner or '?')[:14], h['pid']))
+    if mm.get('largest'):
+        print('  ' + mm['largest'])
+    for h in mm.get('hogs') or []:
+        print('  HOLDING %s has held over %.0f%% of RAM for %ss (verdict=memory_holder_held)' % (h['name'], 100 * mm.get('hog_share', 0), h.get('held_over_share_s')))
 PY
 )"
   _resources_guard_line
@@ -8424,6 +8683,91 @@ elif covered:
     print('Isolated workers: covered by the guard (%d workers)' % (d.get('isolated') or {}).get('n_workers', 0))
 PY
 )"
+}
+
+# AF-1801. A worker that mints or receives a token (an API key, a password it
+# just reset) stores it in the vault, in its own worker scope. The value comes
+# from stdin or --file and reaches the server through a pipe: never argv, never
+# a log line. The server checks the worker's AMUX_WORKER_TOKEN (sent by _curl),
+# refuses any scope but the worker's own and any key the owner already set for
+# it, and never sends a value back. The worker receives it at its next start.
+cmd_vault() {
+  local sub="${1:-help}"; shift || true
+  local usage="Usage: amux vault add <KEY> [--file PATH] [--note TEXT] [--replace] [--kind secret|password]   (value on stdin)
+       amux vault ls"
+  case "$sub" in
+    add|set)
+      local key="" file="" note="" replace=0 kind=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --file) file="${2:-}"; shift ;;
+          --note|--description) note="${2:-}"; shift ;;
+          --replace) replace=1 ;;
+          --kind) kind="${2:-}"; shift ;;
+          --value|--value=*) die "amux vault add: a value is never taken as an argument (it would sit in argv and shell history); pipe it on stdin or pass --file" ;;
+          -*) die "$usage" ;;
+          *) [[ -z "$key" ]] || die "$usage"; key="$1" ;;
+        esac
+        shift
+      done
+      [[ -n "$key" ]] || die "$usage"
+      if [[ -n "$file" ]]; then
+        [[ -r "$file" ]] || die "amux vault add: cannot read $file"
+      elif [[ -t 0 ]]; then
+        die "amux vault add: pipe the value on stdin (printf %s \"\$TOKEN\" | amux vault add $key) or pass --file"
+      fi
+      local resp
+      resp=$(
+        { if [[ -n "$file" ]]; then cat -- "$file"; else cat; fi; } \
+        | python3 -c '
+import json, sys
+key, note, replace, kind = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
+v = sys.stdin.read()
+if v.endswith("\n"):
+    v = v[:-1]  # the newline echo or a file adds, not part of the value
+if not v:
+    sys.exit("amux vault add: the value is empty")
+b = {"key": key, "value": v}
+if note: b["note"] = note
+if replace: b["replace"] = True
+if kind: b["kind"] = kind
+sys.stdout.write(json.dumps(b))' "$key" "$note" "$replace" "$kind" \
+        | _curl -sk -m 30 -X POST -H 'Content-Type: application/json' -H "X-Amux-Session: ${AMUX_SESSION:-}" \
+            --data-binary @- "$AMUX_API/api/vault/secrets"
+      ) || die "server unreachable"
+      printf '%s' "$resp" | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    sys.exit("amux vault add: server returned no JSON (restarting?) -- retry in a moment")
+if not d.get("ok"):
+    msg = "amux vault add: " + str(d.get("error") or d)
+    if d.get("how"):
+        msg += "\n  " + str(d["how"])
+    sys.exit(msg)
+it = d.get("item") or {}
+print("stored %s (%s %s, version %s, %s)" % (it.get("key"), it.get("scope"), it.get("target") or "",
+      it.get("version", 1), it.get("id")))
+print("  " + str(d.get("applies") or ""))'
+      ;;
+    ls|list)
+      _curl -sk -m 30 -H "X-Amux-Session: ${AMUX_SESSION:-}" "$AMUX_API/api/vault/secrets" | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    sys.exit("amux vault ls: server returned no JSON")
+if d.get("error"):
+    sys.exit("amux vault ls: " + str(d["error"]))
+for it in d.get("items") or []:
+    print("%-32s %-7s %-20s v%-3s %s" % (it.get("key"), it.get("scope"), it.get("target") or "-",
+          it.get("version", 1), it.get("by") or ""))
+print("%d item(s); values are never shown here" % len(d.get("items") or []), file=sys.stderr)'
+      ;;
+    help|-h|--help) echo "$usage" ;;
+    *) die "$usage" ;;
+  esac
 }
 
 cmd_order() {
@@ -8507,9 +8851,47 @@ print(json.dumps(d))' 2>/dev/null) || die "amux order: bad --amount (must be a n
     if [[ "$submitted" == "yes" && -n "$form_errors" ]]; then
       # AF-1617: run 29 printed "order submitted" while Stripe refused the form.
       echo "amux order: submit was clicked, but the payment form shows: $form_errors (verdict=order_submit_rejected)" >&2
+      # AF-1831: the form's visible fields (names and labels, never values),
+      # so a refusal says which field was left empty or invalid.
+      echo "$result" | python3 -c '
+import json,sys
+s=json.load(sys.stdin).get("submit") or {}
+if s.get("link_unticked"): print("  (the Link save-my-information box was unticked before submit)")
+for f in s.get("fields") or []:
+  flags=[k for k in ("empty","invalid") if f.get(k)]
+  print("  field %s%s%s" % (f.get("name") or "?", " \"%s\"" % f["label"] if f.get("label") else "", " [" + ", ".join(flags) + "]" if flags else ""))
+' >&2 2>/dev/null || true
       return 1
     elif [[ "$submitted" == "yes" ]]; then
-      echo "order submitted"
+      # AF-1831: a click is not a payment. "order submitted" only when the page
+      # confirmed it; a server without the outcome check says so.
+      local outcome after
+      outcome=$(echo "$result" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("submit") or {}).get("outcome") or "")' 2>/dev/null || true)
+      after=$(echo "$result" | python3 -c 'import json,sys; s=json.load(sys.stdin).get("submit") or {}; print(s.get("url_after") or ""); print(s.get("heading") or "")' 2>/dev/null | paste -sd' ' - || true)
+      case "$outcome" in
+        confirmed) echo "order submitted and confirmed by the page ($after)" ;;
+        unconfirmed)
+          # MF-5243: say what the checkout was showing, then the verdict last,
+          # so a caller that keeps only the tail of the output still has both.
+          echo "$result" | python3 -c '
+import json,sys
+s=json.load(sys.stdin).get("submit") or {}
+p=s.get("pending") or {}
+if s.get("button"): print("  clicked: %s%s" % (s["button"], " [%s]" % s["testid"] if s.get("testid") else ""))
+for b in p.get("submit_buttons") or []:
+  st=[k for k in ("disabled","busy") if b.get(k)]
+  print("  submit button now: %s%s" % (b.get("label") or "?", " [" + ", ".join(st) + "]" if st else ""))
+for c in p.get("challenges") or []: print("  challenge showing: %s" % c)
+for d in p.get("dialogs") or []: print("  dialog open: %s" % d)
+for f in s.get("fields") or []:
+  flags=[k for k in ("empty","invalid") if f.get(k)]
+  if flags: print("  field %s%s [%s]" % (f.get("name") or "?", " \"%s\"" % f["label"] if f.get("label") else "", ", ".join(flags)))
+' >&2 2>/dev/null || true
+          echo "amux order: submit was clicked, but the page showed no confirmation and no error within 45s; treat it as NOT paid until the merchant shows it. Page: $after (verdict=order_submit_unconfirmed)" >&2
+          return 1 ;;
+        "") echo "order submitted (this server does not check the page after submit; confirm with the merchant)" ;;
+        *) echo "amux order: submit ended as '$outcome'. Page: $after (verdict=order_submit_$outcome)" >&2; return 1 ;;
+      esac
     elif [[ -n "$auto_submit" ]]; then
       # AF-1617: this used to end on `[[ ... ]] && echo`, so a fill whose submit
       # did not happen returned 1 with no word about why.
@@ -8705,9 +9087,27 @@ cmd_pin() {
   local file="${1:-}"
   if [[ -z "$file" || "$file" == "-h" || "$file" == "--help" ]]; then
     echo "Usage: amux pin <file> [--opacity 0.85] [--x 800] [--y 200] [--width 400] [--height 500]"
+    echo "       amux pin --worker <name> <file> [<file>...]"
     echo "Float a file as an always-on-top macOS overlay window."
     echo "Supports full markdown rendering with interactive checkboxes and editing."
+    echo "--worker pins the files to that worker (its Pinned list) instead of opening them;"
+    echo "several files pin as one group. API: POST /api/pinned {\"file_paths\":[...],\"session\":\"<worker>\"}."
     return 0
+  fi
+  if [[ "$file" == "--worker" ]]; then
+    local worker="${2:-}"
+    [[ -n "$worker" ]] || die "amux pin --worker <name> <file>..."
+    shift 2
+    [[ $# -gt 0 ]] || die "amux pin --worker $worker: name at least one file"
+    local json
+    json=$(python3 -c 'import json,os,sys; print(json.dumps({"session": sys.argv[1], "file_paths": [os.path.abspath(p) for p in sys.argv[2:]]}))' "$worker" "$@") || exit 1
+    _curl -sk -X POST -H 'Content-Type: application/json' -H "X-Amux-Session: ${AMUX_SESSION:-}" -d "$json" "$AMUX_API/api/pinned" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if d.get("error"):
+    sys.exit("amux pin: %s %s" % (d["error"], " ".join(d.get("missing") or [])))
+print("pinned to %s: %d file(s)" % (d.get("session"), len(d.get("file_paths") or [])))'
+    return
   fi
 
   # Resolve relative paths
@@ -9193,6 +9593,35 @@ cmd_grid() {
   "$sh" "$@"
 }
 
+# ── box ──────────────────────────────────────────────────────────────────────
+# A cloud machine for one goal that expires (TTL enforced by the cloud, goal
+# check, idle). The implementation is scripts/amux-box.py beside this CLI, found
+# the same way as grid's helper; `amux box --help` lists the verbs.
+cmd_box() {
+  local src="${BASH_SOURCE[0]}" dir
+  while [ -L "$src" ]; do
+    local target; target="$(readlink "$src")"
+    case "$target" in
+      /*) src="$target" ;;
+      *)  src="$(dirname -- "$src")/$target" ;;
+    esac
+  done
+  dir="$(cd -- "$(dirname -- "$src")" && pwd)"
+  # The helper's own amux API calls come back through here, so they carry the
+  # same identity every CLI request does (_curl: worker token, owner bearer or
+  # door secret). Body on stdin; prints the reply, a newline and the status.
+  if [[ "${1:-}" == _api ]]; then
+    local method="${2:?}" path="${3:?}" body
+    body="$(cat)"
+    _curl -sk -m 30 -X "$method" -H 'Content-Type: application/json' -H "X-Amux-Session: ${AMUX_SESSION:-}" \
+      ${body:+--data-binary "$body"} -w '\n%{http_code}' "$(cmd_url)$path"
+    return
+  fi
+  local py="$dir/scripts/amux-box.py"
+  [ -f "$py" ] || { echo "amux box: missing $py (make install-cli ships it)" >&2; return 1; }
+  AMUX_BOX_CLI="$src" python3 "$py" "$@"
+}
+
 # ── Main dispatch ────────────────────────────────────────────────────────────
 #
 # Source guard: when this script is run normally as `amux ...`, BASH_SOURCE[0]
@@ -9625,7 +10054,16 @@ _land_precheck_admit() {
   # while its place among the live tickets is within the free slots. A gone
   # waiter's ticket is dropped by whoever finds it.
   local w free place live_w
-  _LAND_PC_WAIT="$d/wait-$(printf '%012d' "$(date +%s)")-$$"
+  # A RECHECK GOES FIRST (meta, 12-10, from cicd-p90): a ticket whose first
+  # precheck went unjudged (LAND_PRECHECK_SKIP, an rc 142 timeout) landed in
+  # 53.4 min p50 / 100.2 min p90 against 18.3 / 35.8 for judged ones, mostly
+  # waiting in this line behind first prechecks (studio-plg's recheck started
+  # 1469 s after queueing). A recheck's ticket is wait-0-<ts>-<pid>, which
+  # sorts ahead of every wait-<ts>-<pid> because '-' is below '0'; rechecks
+  # keep arrival order among themselves.
+  local _pfx="wait-"
+  case "$phase" in recheck|skip-recheck) _pfx="wait-0-" ;; esac
+  _LAND_PC_WAIT="$d/${_pfx}$(printf '%012d' "$(date +%s)")-$$"
   ln -sfn "$mine" "$_LAND_PC_WAIT" 2>/dev/null || _LAND_PC_WAIT=""
   while :; do
     free=0
@@ -9648,7 +10086,7 @@ _land_precheck_admit() {
         f="$d/slot-$i"
         if ln -s "$mine" "$f" 2>/dev/null; then
           _LAND_PC_SLOT="$f"; _land_pc_wait_drop
-          [ -z "$said" ] || printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck took slot $i of $n after $(( $(date +%s) - t0 ))s, at place $place of $live_w in line (verdict=land_precheck_slot_taken)" >> "$log"
+          [ -z "$said" ] || printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck took slot $i of $n after $(( $(date +%s) - t0 ))s, at place $place of $live_w in line$([ "$_pfx" = wait-0- ] && printf ', ahead of first prechecks as a recheck') (verdict=land_precheck_slot_taken)" >> "$log"
           return 0
         fi
       done
@@ -9667,13 +10105,13 @@ _land_precheck_admit() {
 }
 _land_pc_wait_drop() {
   [ -n "${_LAND_PC_WAIT:-}" ] || return 0
-  case "$(readlink "$_LAND_PC_WAIT" 2>/dev/null)" in $$|$$@*) rm -f -- "$_LAND_PC_WAIT" ;; esac
+  case "$(readlink "$_LAND_PC_WAIT" 2>/dev/null)" in "$$"|"$$"@*) rm -f -- "$_LAND_PC_WAIT" ;; esac
   _LAND_PC_WAIT=""
 }
 _land_precheck_release() {
   _land_pc_wait_drop
   [ -n "${_LAND_PC_SLOT:-}" ] || return 0
-  case "$(readlink "$_LAND_PC_SLOT" 2>/dev/null)" in $$|$$@*) rm -f -- "$_LAND_PC_SLOT" ;; esac
+  case "$(readlink "$_LAND_PC_SLOT" 2>/dev/null)" in "$$"|"$$"@*) rm -f -- "$_LAND_PC_SLOT" ;; esac
   _LAND_PC_SLOT=""
 }
 
@@ -10480,12 +10918,36 @@ print(d.get("title") or ""); print(d.get("desc") or "")' 2>/dev/null)"
     done
     printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "priority fix-forward unproven: no card in the reason names $me as an owner$([ -n "$url" ] || echo " (no amux url to read cards)"); reason: $reason" >> "$log"
   fi
+  # OWNER BLOCKED (AF-1727): a land that unblocks the owner may go ahead of
+  # ordinary waiters when the card the reason cites is this lane's and says
+  # the owner is held on it (status needsyou, or tagged blocks-owner). On
+  # 12-08 the fix behind 58 refused owner approvals (AF-1704) waited 4h20m
+  # for a gate slot at place 4 of 6, because none of the rules above fit it.
+  if printf '%s' "$reason" | _grep_all -qiE -- "${AMUX_LAND_PRIORITY_OWNER_BLOCKED_RE:-owner[- ]?blocked}"; then
+    local ob_card ob_url ob_why
+    ob_url="${AMUX_URL:-$(amux url 2>/dev/null || true)}"
+    for ob_card in $(printf '%s' "$reason" | grep -oE '\b[A-Z][A-Z0-9]*-[0-9]+\b' | sort -u); do
+      [ -n "$ob_url" ] || break
+      ob_why="$(curl -sk --connect-timeout 5 --max-time 10 "$ob_url/api/board/$ob_card" 2>/dev/null | ME="$me" python3 -c 'import json,os,sys
+try: d=json.load(sys.stdin)
+except Exception: sys.exit(0)
+tags=[str(t).lower() for t in (d.get("tags") or [])]
+if (d.get("session") or "") != os.environ["ME"]: sys.exit(0)
+if d.get("status") == "needsyou": print("status needsyou")
+elif "blocks-owner" in tags: print("tagged blocks-owner")' 2>/dev/null)"
+      if [ -n "$ob_why" ]; then
+        printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "priority allowed: owner blocked, $ob_card is $me's card, $ob_why; reason: $reason" >> "$log"
+        return 0
+      fi
+    done
+    printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "priority owner-blocked unproven: no card in the reason is $me's and in needsyou or tagged blocks-owner$([ -n "$ob_url" ] || echo " (no amux url to read cards)"); reason: $reason" >> "$log"
+  fi
   if printf '%s' "$reason" | _grep_all -qiE -- "${AMUX_LAND_PRIORITY_GRANT_RE:-grant}"; then
     printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "priority allowed by grant; reason: $reason" >> "$log"
     return 0
   fi
   printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "priority refused: range touches no gate path and the reason names no grant; reason: $reason" >> "$log"
-  echo "amux land: --priority refused: this range touches no gate path (${AMUX_LAND_PRIORITY_PATHS:-.githooks/ scripts/ci/ .github/workflows/ scripts/graft-push.sh}) and --reason names no grant. Queue it without --priority, ask the orchestrator for a grant and name it in --reason, or for a fix forward of a red on main cite the card that names you as its owner (--reason \"fix forward <CARD>\"): one line of that card must carry your lane name ($me) with owns, owner, routed to or fix forward, e.g. \"$me owns the red\"." >&2
+  echo "amux land: --priority refused: this range touches no gate path (${AMUX_LAND_PRIORITY_PATHS:-.githooks/ scripts/ci/ .github/workflows/ scripts/graft-push.sh}) and --reason names no grant. Queue it without --priority, ask the orchestrator for a grant and name it in --reason, or for a fix forward of a red on main cite the card that names you as its owner (--reason \"fix forward <CARD>\"): one line of that card must carry your lane name ($me) with owns, owner, routed to or fix forward, e.g. \"$me owns the red\". For a fix the owner is held on, cite your card in needsyou or tagged blocks-owner (--reason \"owner blocked <CARD>\")." >&2
   return 1
 }
 
@@ -11082,7 +11544,7 @@ _land_cancel() {
 # install moved that time, and on 2026-10-01 a lint-only install (b6a1172f)
 # had eight waiters flagged for a cancel-and-requeue that would have cost
 # each its place for nothing.
-LAND_BEHAVIOR_VERSION="2026-12-07.78"
+LAND_BEHAVIOR_VERSION="2026-12-10.81"
 
 # SYNC-CHECKOUT (Ethan, 2026-10-17). `amux land` replays a lane's commits onto
 # origin and never moves the checkout's branch, so a shared checkout only drifts:
@@ -11254,6 +11716,12 @@ print(("linked MSG-%s to %s: %s" % (mid, sha, reason)) if sha else ("closed MSG-
 PY
     return $?
   fi
+  if [[ "${1:-}" == "route" ]]; then
+    local id="${2:-}" to="${3:-}"
+    [[ "$id" =~ ^(MSG-)?[0-9]+$ && -n "$to" ]] || die "usage: amux requests route MSG-<id> <worker>"
+    _record_request_routes "$to" "MSG-${id#MSG-}" any
+    return $?
+  fi
   if [[ "${1:-}" == "reply" ]]; then
     local id="${2:-}"
     [[ "$id" =~ ^(MSG-)?[0-9]+$ ]] || die "usage: amux requests reply MSG-<id>"
@@ -11280,6 +11748,8 @@ if not d.get("ended"): print("(turn still open)")'
 Usage: amux requests [<worker>...|--all] [--days N] [--open] [--json]
        amux requests close [--sha <commit>] MSG-<id> <reason>
        amux requests reply MSG-<id>    what the worker answered, from its transcript
+       amux requests route MSG-<id> <worker>   record that you handed it to <worker>
+                                       (amux send records it when the text names the request)
 
 The owner's requests to a worker (default: $AMUX_SESSION) and where each one
 stands: open, on main, live (in the running build), or closed.
@@ -11491,9 +11961,28 @@ seen_stranded, strays = {}, []
 by_session = {}
 for h in owner_hist:
     by_session.setdefault(h.get("session"), []).append(h)
+# HANDOFFS (owner, 2026-12-11, MSG-140892): requests an orchestrator routed on
+# (`amux requests route`, or `amux send` naming them). A routed request lands
+# from the receiving worker's commit, shows on the receiver's list too, and
+# carries its chain: owner -> receiver -> routed-to worker(s) -> sha.
+try:
+    routed = json.load(open(os.path.join(os.path.dirname(closed_path), "requests-routed.json")))
+except (OSError, ValueError):
+    routed = {}
+def repo_of(sess):
+    if not sess:
+        return ""
+    cand = [str(c) for c in (sess.get("worktree"), sess.get("dir")) if c and os.path.isdir(str(c))]
+    r = cand[0] if cand else ""
+    if r:
+        r = subprocess.run(["git", "-C", r, "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip() or r
+    return r
 for w in workers:
     s = sessions.get(w)
     hist = by_session.get(w, []) if owner_hist else get("/api/history?session=%s&limit=2000" % w)
+    if hist is not None:
+        routed_in = [mid for mid, hops in routed.items() if any(x.get("to") == w for x in hops)]
+        hist = list(hist) + [history_row(mid) for mid in routed_in]
     if s is None or hist is None:
         unmeasured.append(w)
         continue
@@ -11507,24 +11996,37 @@ for w in workers:
     lm = landed(repo)
     sm = stranded(repo)
     for h in hist:
-        if h.get("session") != w or h.get("sender") != "owner" or h.get("kind") != "human":
+        hops = routed.get(str(h.get("id")), [])
+        arrived = h.get("session") != w and any(x.get("to") == w for x in hops)
+        if (h.get("session") != w and not arrived) or h.get("sender") != "owner" or h.get("kind") != "human":
             continue
-        if now - h["ts"] > days * 86400000:
+        if arrived and h.get("session") in workers:
+            continue  # listed once, under the worker that received it
+        if now - h.get("ts", 0) > days * 86400000:
             continue
         text = (h.get("text") or "").strip()
         if len(text) < 4 or ACK.match(text):
             dropped += 1
             continue
         mid = str(h["id"])
+        row_repo = repo
         sha = lm.get(mid) or (closed.get(mid) or {}).get("sha")
+        if not sha:
+            # Routed on: the worker it went to lands it, in its own repo.
+            for hop in hops:
+                rt = repo_of(sessions.get(hop.get("to")))
+                got = landed(rt).get(mid) if rt else None
+                if got:
+                    sha, row_repo = got, rt
+                    break
         if sha:
-            ok = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, "origin/main"], capture_output=True).returncode == 0
+            ok = subprocess.run(["git", "-C", row_repo, "merge-base", "--is-ancestor", sha, "origin/main"], capture_output=True).returncode == 0
             if not ok:
                 sha = None  # a linked sha that is not on origin/main lands nothing
         if mid in closed and not sha:
             st, ev = "closed", closed[mid]["reason"]
         elif sha:
-            lv = live(repo, sha)
+            lv = live(row_repo, sha)
             # A repo this server never deploys cannot become "live": its landed
             # work is finished, not held (AF-1058: amux-gtm read 10 "not live").
             # Decided by the repo, not by live() being None: an unreachable
@@ -11532,7 +12034,7 @@ for w in workers:
             if lv is not None:
                 st = "live" if lv else "on-main"
             else:
-                st = "on-main" if os.path.isdir(os.path.join(repo, "crates", "amux-server")) else "landed"
+                st = "on-main" if os.path.isdir(os.path.join(row_repo, "crates", "amux-server")) else "landed"
             ev = sha[:9]
         elif ("MSG-" + mid) in answered_for(w):
             # The server's rule, not a second copy of it (AF-1059): a question
@@ -11546,8 +12048,14 @@ for w in workers:
             st, ev = "stranded", sm[mid]["stray"][0][0][:9]
             seen_stranded[mid] = True
         rows.append({"worker": w, "id": "MSG-" + mid, "age_h": round((now - h["ts"]) / 3600000, 1),
-                     "status": st, "evidence": ev, "repo": repo, "isolated": bool(s.get("isolated")),
+                     "status": st, "evidence": ev, "repo": row_repo, "isolated": bool(s.get("isolated")),
                      "text": re.sub(r"\s+", " ", text)[:200]})
+        if hops:
+            rows[-1]["routed_to"] = [x.get("to") for x in hops]
+            rows[-1]["chain"] = " -> ".join(["owner", h.get("session") or "?"] + [x.get("to") or "?" for x in hops]
+                                            + ([sha[:9]] if sha else []))
+            if arrived:
+                rows[-1]["routed_from"] = h.get("session")
         if st == "stranded":
             rows[-1]["where"] = sm[mid]["stray"][0][1]
     # Older than the window: still listed, because nothing else will show it.
@@ -11671,6 +12179,8 @@ for r in sorted(rows, key=lambda r: (order[r["status"]], r["worker"], -r["age_h"
                                               "" if answered else r["evidence"][:10], r["text"][:90]))
     if answered:  # the reply is the disposition, too long for the sha column
         print("%59s %s" % ("", r["evidence"][:120]))
+    if r.get("chain"):
+        print("%59s chain: %s" % ("", r["chain"][:110]))
     if r.get("task"):
         print("%59s closed during task: %s" % ("", r["task"][:80]))
     if r.get("e2e"):
@@ -12667,15 +13177,53 @@ Plain markdown with headings, short paragraphs, no filler. Say plainly when some
 # a lane's subagent burst, and load15 reached 196% of the cores. A waiting gate
 # says who holds the slots (verdict=land_gate_slot_wait); a slot whose holder
 # died is taken back (verdict=land_gate_slot_reclaimed).
+#
+# FIFO (12-07): a freed slot went to whichever gate polled first, so a gate
+# that had waited 140 min watched three newer gates take the slots it was
+# waiting for. A waiting gate now leaves a ticket, wait-<start>-<pid>, and
+# takes a free slot only while its place among the live tickets is within the
+# free slots. A gone waiter's ticket is dropped by whoever finds it.
 land_gate_slot_take() { # <slots> <dir> <holder pid> -> prints the slot dir taken
-  local slots=$1 dir=$2 me=$3 i s pid waited=0 said=0 m
+  local slots=$1 dir=$2 me=$3 i s pid waited=0 said=0 m w free place live_w ticket="" eff swp busy narrowed=0
   mkdir -p "$dir"
   while :; do
+    # ONE GATE AT A TIME WHILE SWAP IS HIGH (Mac cpu RCA 20261209-083459). Two
+    # gates each compiled amux-server at 6-11 GB while swap read 90-95%, and
+    # the paging that followed was the system CPU behind a 15-min load of 50 on
+    # 28 cores. Above AMUX_LAND_GATE_ONE_SLOT_SWAP_PCT (85) only one slot is
+    # open; a gate already running keeps its slot. Unreadable swap changes
+    # nothing. AMUX_LAND_GATE_SWAP_PCT overrides the reading (tests).
+    eff=$slots
+    swp="${AMUX_LAND_GATE_SWAP_PCT:-}"
+    if [ -z "$swp" ]; then
+      swp=$(sysctl -n vm.swapusage 2>/dev/null | awk '{t=$3; u=$6; sub(/M/,"",t); sub(/M/,"",u); if (t+0>0) printf "%d", u*100/t}')
+      [ -n "$swp" ] || swp=$(awk '/^SwapTotal:/{t=$2} /^SwapFree:/{f=$2} END{if (t>0) printf "%d", (t-f)*100/t}' /proc/meminfo 2>/dev/null)
+    fi
+    if [ -n "$swp" ] && [ "$slots" -gt 1 ] && [ "$swp" -ge "${AMUX_LAND_GATE_ONE_SLOT_SWAP_PCT:-85}" ]; then
+      eff=1
+      [ "$narrowed" = 1 ] || echo "amux land: swap is at ${swp}%, so one land gate runs at a time, not ${slots} (verdict=land_gate_slots_narrowed)" >&2
+      narrowed=1
+    fi
+    busy=0
+    for i in $(seq 1 "$slots"); do [ -d "$dir/slot-$i" ] && busy=$((busy + 1)); done
+    free=$((eff - busy)); [ "$free" -ge 0 ] || free=0
+    place=1; live_w=0
+    for w in "$dir"/wait-*; do
+      [ -f "$w" ] || continue
+      # pid and start time, so a reused pid does not hold a place forever.
+      pid=$(head -1 "$w" 2>/dev/null)
+      if [ -z "$pid" ] || [ "$(ps -o lstart= -p "$pid" 2>/dev/null)" != "$(sed -n 2p "$w" 2>/dev/null)" ]; then rm -f -- "$w"; continue; fi
+      live_w=$((live_w + 1))
+      [ -n "$ticket" ] && [ "$w" \< "$ticket" ] && place=$((place + 1))
+    done
+    # A newcomer joins the line behind every live ticket.
+    [ -n "$ticket" ] || place=$((live_w + 1))
     for i in $(seq 1 "$slots"); do
       s="$dir/slot-$i"
-      if mkdir "$s" 2>/dev/null; then
+      if [ "$place" -le "$free" ] && mkdir "$s" 2>/dev/null; then
         printf '%s %s %s\n' "$me" "${AMUX_WORKER:-${AMUX_SESSION:-$(whoami)}}" "$(date +%s)" > "$s/owner"
-        [ "$said" = 0 ] || echo "amux land: a gate slot freed after ${waited}s; this gate runs now (verdict=land_gate_slot_taken)" >&2
+        [ -z "$ticket" ] || rm -f -- "$ticket"
+        [ "$said" = 0 ] || echo "amux land: a gate slot freed after ${waited}s; this gate runs now, at place $place of $live_w in line (verdict=land_gate_slot_taken)" >&2
         printf '%s\n' "$s"; return 0
       fi
       pid=$(awk 'NR==1{print $1}' "$s/owner" 2>/dev/null)
@@ -12683,10 +13231,12 @@ land_gate_slot_take() { # <slots> <dir> <holder pid> -> prints the slot dir take
         echo "amux land: gate slot $i was held by pid $pid, which is gone; taking it back (verdict=land_gate_slot_reclaimed)" >&2
         rm -rf "$s"
         # Take it now, rather than saying every slot is busy and waiting a poll.
-        if mkdir "$s" 2>/dev/null; then
+        if [ "$place" -le $((free + 1)) ] && mkdir "$s" 2>/dev/null; then
           printf '%s %s %s\n' "$me" "${AMUX_WORKER:-${AMUX_SESSION:-$(whoami)}}" "$(date +%s)" > "$s/owner"
+          [ -z "$ticket" ] || rm -f -- "$ticket"
           printf '%s\n' "$s"; return 0
         fi
+        free=$((free + 1))
       elif [ -z "$pid" ] && [ -d "$s" ]; then
         # A slot whose owner line was never written (killed between mkdir and
         # write) goes after 60s. GNU stat first: on Linux `stat -f` is the FILE
@@ -12697,8 +13247,13 @@ land_gate_slot_take() { # <slots> <dir> <holder pid> -> prints the slot dir take
         [ $(( $(date +%s) - m )) -le 60 ] || rm -rf "$s"
       fi
     done
+    if [ -z "$ticket" ]; then
+      ticket="$dir/wait-$(printf '%012d' "$(date +%s)")-$me"
+      printf '%s\n%s\n' "$me" "$(ps -o lstart= -p "$me" 2>/dev/null)" > "$ticket"
+      place=$((live_w + 1)); live_w=$place
+    fi
     if [ "$said" = 0 ] || [ $(( waited % 300 )) -lt "${AMUX_LAND_GATE_SLOT_POLL_S:-10}" ]; then
-      echo "amux land: all $slots land gate slots on this machine are busy ($(cat "$dir"/slot-*/owner 2>/dev/null | awk '{printf "%s%s (pid %s)", sep, $2, $1; sep=", "}')); waiting ${waited}s so far (verdict=land_gate_slot_wait)" >&2
+      echo "amux land: $free of $slots land gate slots on this machine are free and this gate is at place $place of $live_w in line; held by $(cat "$dir"/slot-*/owner 2>/dev/null | awk '{printf "%s%s (pid %s)", sep, $2, $1; sep=", "}'); waiting ${waited}s so far (verdict=land_gate_slot_wait)" >&2
       said=1
     fi
     sleep "${AMUX_LAND_GATE_SLOT_POLL_S:-10}"; waited=$(( waited + ${AMUX_LAND_GATE_SLOT_POLL_S:-10} ))
@@ -13747,6 +14302,42 @@ _land_scrub_git_config_env() {
   echo "amux land: an inherited GIT_CONFIG block set core.sshCommand to empty; dropped it for this land (verdict=land_blank_ssh_command_scrubbed dropped=$dropped kept=${#keep_k[@]})" >&2
 }
 
+# _land_app_credential: export GIT_CONFIG_* so git over https to github.com
+# asks a GitHub App token minted at each request, then the stored gh login.
+# Sets _LAND_CRED_VERDICT for the caller to log (no subshell: the exports
+# must reach the caller).
+_land_app_credential_env() {
+  # GIT OVER HTTPS AUTHENTICATES WITH THE GITHUB APP, MINTED AT EACH REQUEST
+  # (mixpeek-meta-worker, 2026-12-08). The owner ordered his personal GitHub
+  # tokens revoked, and one is the gh OAuth grant behind this Mac's stored
+  # login, which every land's HTTPS push used. So git's credential helpers for
+  # github.com are, for this land only (GIT_CONFIG_* in the environment, which
+  # every git it runs inherits, the pre-push hook's included): first a helper
+  # that mints a GitHub App installation token when git asks
+  # (get-token.sh --min-remaining keeps a token that is about to expire from
+  # being handed out), then the stored gh login as a fallback while it exists.
+  # A token minted when git asks cannot expire while the land waits, which is
+  # why exported tokens are dropped above. SSH remotes are unaffected.
+  # AMUX_LAND_APP_CREDENTIAL=0 keeps git's own configuration.
+  local _app_tok="$HOME/.amux/github-app/get-token.sh"
+  if [ "${AMUX_LAND_APP_CREDENTIAL:-1}" != 0 ] && [ -x "$_app_tok" ]; then
+    local _n=${GIT_CONFIG_COUNT:-0}
+    case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+    export "GIT_CONFIG_KEY_$_n=credential.https://github.com.helper" "GIT_CONFIG_VALUE_$_n="
+    export "GIT_CONFIG_KEY_$((_n+1))=credential.https://github.com.helper"
+    export "GIT_CONFIG_VALUE_$((_n+1))=!f() { test \"\$1\" = get || exit 0; t=\$('$_app_tok' --raw --min-remaining 600 2>/dev/null) || exit 0; [ -n \"\$t\" ] || exit 0; echo username=x-access-token; echo \"password=\$t\"; }; f"
+    _n=$((_n+2))
+    if command -v gh >/dev/null 2>&1; then
+      export "GIT_CONFIG_KEY_$_n=credential.https://github.com.helper" "GIT_CONFIG_VALUE_$_n=!$(command -v gh) auth git-credential"
+      _n=$((_n+1))
+    fi
+    export GIT_CONFIG_COUNT=$_n
+    _LAND_CRED_VERDICT="verdict=land_push_credential_app: git over https to github.com asks a GitHub App token minted at each request (the stored gh login is the fallback)"
+  else
+    _LAND_CRED_VERDICT="verdict=land_push_credential_stored: git uses its own credential configuration ($([ -x "$_app_tok" ] && echo 'AMUX_LAND_APP_CREDENTIAL=0' || echo "no $_app_tok"))"
+  fi
+}
+
 cmd_land() {
   if [ "${1:-}" = stats ]; then shift; _land_stats "$@"; return; fi
   # A LAND'S NETWORK GIT HAS A TIME LIMIT (mixpeek-meta-worker, 12-05):
@@ -14352,8 +14943,9 @@ p.communicate(msg.encode())
   # rc 7). Nothing in land needs the variable: _land_mq_gh mints its own.
   if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
     unset GH_TOKEN GITHUB_TOKEN
-    _land_log "verdict=land_env_token_dropped: GH_TOKEN/GITHUB_TOKEN unset for this land; git and gh use the stored login, since an exported token can expire while the land waits"
+    _land_log "verdict=land_env_token_dropped: GH_TOKEN/GITHUB_TOKEN unset for this land; git asks the App credential below at each request, since an exported token can expire while the land waits"
   fi
+  _land_app_credential_env; _land_log "$_LAND_CRED_VERDICT"
   # _land_pushing <pid>: does that process have a live `git push` or pre-push
   # hook among its descendants?
   # Is the lock's holder still the process that took it? `kill -0` alone passes
@@ -14668,7 +15260,15 @@ p.communicate(msg.encode())
             # 2 is an unreadable remote: the waiter's state is unknown, so keep
             # yielding (the cap still ends it) rather than read it as gone (L13).
             if [ "$_orc" = 2 ]; then _land_rl_say "verdict=land_remote_lease_yield_unread: could not read the wait refs after ${_ys}s; still yielding"; continue; fi
-            [ "$_orc" = 0 ] || { _yend="stopped waiting"; break; }
+            if [ "$_orc" != 0 ]; then
+              # The waiter's ref goes when it takes the lease, so the lease read
+              # above can predate the take that emptied the ref (AMUX-560: CI
+              # flaked "stopped waiting" where "took it" was true). Read the
+              # lease once more before naming why the yield ended.
+              _ycur="$(_land_rl_ls "$_r" "$_ref" 2>/dev/null)" || _ycur=""
+              if [ -n "$_ycur" ] && [ "$_ycur" != "$_cur" ]; then _yend="took it"; else _yend="stopped waiting"; fi
+              break
+            fi
           done
           _land_rl_say "verdict=land_remote_lease_yield_done: $_waiter $_yend after ${_ys}s"
           _w=$(( _w + _ys )); continue
@@ -14723,7 +15323,11 @@ p.communicate(msg.encode())
       # $lock/pid names another land (not while this land lends the lock to a
       # --priority ticket, nor in the instant between a mkdir and its pid
       # write), the lease is released and rl-lost set, so this land pushes
-      # nothing. Its push.pid now belongs to the new holder: left alone.
+      # nothing. The lock dir's push.pid now belongs to the new holder and is
+      # left alone. THIS land's push, if one is running (its hook can take
+      # minutes), is stopped by the pid it wrote to its own lease dir: a push
+      # already in its hook when the lock changed hands still landed beside
+      # the new holder (AF-1643, checks shard 2 case 32 on CI's runner).
       local _lp; _lp="$(cat "$_LAND_RL_LOCK/pid" 2>/dev/null || true)"
       if [ -n "$_lp" ] && [ "$_lp" != "$_parent" ] && [ ! -d "$_LAND_RL_LOCK.lent-$_parent" ]; then
         : > "$_LAND_RL_DIR/rl-lost"
@@ -14731,6 +15335,10 @@ p.communicate(msg.encode())
           _land_rl_say "ERROR verdict=land_remote_lease_lost_local_lock: the local lock is now held by pid $_lp (taken over past --max-hold); released $2 and stopped renewing; this land pushes nothing"
         else
           _land_rl_say "ERROR verdict=land_remote_lease_lost_local_lock_release_failed: the local lock is held by pid $_lp; could not delete $2, it expires on its own"
+        fi
+        local _op; _op="$(cat "$_LAND_RL_DIR/own-push.pid" 2>/dev/null || true)"
+        if [ -n "$_op" ] && kill -TERM "$_op" 2>/dev/null; then
+          _land_rl_say "ERROR verdict=land_own_push_stopped_lost_lock: stopped this land's running push (pid $_op) so it cannot land beside pid $_lp"
         fi
         exit 0
       fi
@@ -16683,9 +17291,25 @@ $f"
     if [ -n "${_LAND_PROGRESS:-}" ]; then
       ( while sleep 60; do touch "$_LAND_PROGRESS" 2>/dev/null || exit 0; done ) </dev/null >/dev/null 2>&1 & _ptp=$!
     fi
-    rc=0; out="$(set -o pipefail; { env -u GH_TOKEN -u GITHUB_TOKEN $_fg_env AMUX_LAND_HOLDER_PID=$$ AMUX_LAND_LOCK="$lock" GIT_SSH_COMMAND="$_ssh" git ${_hp[@]+"${_hp[@]}"} push "$remote" "$stack_tip:$branch" 2>&1 & echo $! > "$lock/push.pid"; wait $!; } \
+    rc=0; out="$(set -o pipefail; { env -u GH_TOKEN -u GITHUB_TOKEN $_fg_env AMUX_LAND_HOLDER_PID=$$ AMUX_LAND_LOCK="$lock" GIT_SSH_COMMAND="$_ssh" git ${_hp[@]+"${_hp[@]}"} push "$remote" "$stack_tip:$branch" 2>&1 & echo $! > "$lock/push.pid"; [ -z "${_LAND_RL_DIR:-}" ] || echo $! > "$_LAND_RL_DIR/own-push.pid"; wait $!; } \
       | AMUX_TL="$_tl" perl -MTime::HiRes=time -ne 'BEGIN{$|=1; $t0=time; open($o,">>",$ENV{AMUX_TL}) or die} printf $o "%8.1fs %s", time-$t0, $_; print')" || rc=$?
     [ -z "$_ptp" ] || { kill "$_ptp" 2>/dev/null; wait "$_ptp" 2>/dev/null; } || true
+    [ -z "${_LAND_RL_DIR:-}" ] || rm -f -- "$_LAND_RL_DIR/own-push.pid"
+    # A push the heartbeat stopped because the lease was lost ends this land
+    # the way the pre-push check does (rc 7), never as a retry or a refusal.
+    if [ "$rc" != 0 ] && [ -n "${_LAND_RL_DIR:-}" ] && [ -e "$_LAND_RL_DIR/rl-lost" ]; then
+      # A TERM can arrive after the remote took the pack, so read the branch
+      # back before saying what happened (land review, F2 on 8f2a68e19).
+      local _rb_lost; _rb_lost="$(git ls-remote "$remote" "refs/heads/$branch" 2>/dev/null | awk '{print $1}')"
+      if [ -n "$_rb_lost" ] && [ "$_rb_lost" = "$(git rev-parse "$stack_tip" 2>/dev/null)" ]; then
+        _land_log "ERROR verdict=land_pushed_after_lease_lost: the lease was lost and the push was stopped (rc $rc), but $remote $branch already reads $(git rev-parse --short "$stack_tip"); check $branch for a second machine's push"
+      elif [ -z "$_rb_lost" ]; then
+        _land_log "ERROR verdict=land_push_stopped_lease_lost: the lease was lost and the push was stopped (rc $rc); $remote $branch could not be read back, so whether it landed is unknown"
+      else
+        _land_log "ERROR verdict=land_push_stopped_lease_lost: the lease was lost while this push ran and the push was stopped (rc $rc); $remote $branch still reads ${_rb_lost:0:9}, nothing pushed"
+      fi
+      return 7
+    fi
     _land_leg_summary "$_tl" "$(( $(date +%s) - _t0p ))"
     _land_heal_core_worktree "the push and its hook (rc $rc)"
     if [ $rc -ne 0 ] && printf '%s\n' "$out" | _grep_all -q 'closed by remote host'; then
@@ -17248,6 +17872,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
     exec|run)         shift; cmd_exec "$@" ;;
     attach|a)         shift; cmd_attach "$@" ;;
     grid)             shift; cmd_grid "$@" ;;
+    box)              shift; cmd_box "$@" ;;
     peek|p)           shift; cmd_peek "$@" ;;
     send)             shift; cmd_send "$@" ;;
     post)             shift; cmd_post "$@" ;;
@@ -17297,6 +17922,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
     cdp)              shift; cmd_cdp "$@" ;;
     computer|cu)     shift; cmd_computer "$@" ;;
     delegate)        shift; cmd_delegate "$@" ;;
+    workers|who)     shift; cmd_workers "$@" ;;
     delegate-job|dj) shift; cmd_delegate_job "$@" ;;
     get)              shift; cmd_get "$@" ;;
     crm)              shift; cmd_crm "$@" ;;
@@ -17304,6 +17930,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
     calls)            shift; cmd_calls "$@" ;;
     map)              shift; cmd_map "$@" ;;
     order)            shift; cmd_order "$@" ;;
+    vault)            shift; cmd_vault "$@" ;;
     resources|res)   shift; cmd_resources "$@" ;;
     boundaries)       shift; cmd_boundaries "$@" ;;
     tunnel|t)         shift; cmd_tunnel "$@" ;;

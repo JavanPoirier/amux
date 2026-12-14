@@ -1167,9 +1167,35 @@ pub async fn task_links(
         let owner: std::collections::HashMap<i64, String> = st
             .query_map(rusqlite::params![who, ((start - 30.0 * 86400.0) * 1000.0) as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
             .flatten().collect();
-        Ok(Some((start, serde_json::from_str::<Value>(&d).unwrap_or(json!({})), ended, handoff, owner)))
+        let end = ended.unwrap_or(f64::MAX);
+        // What the task made: the cards and schedules this worker created
+        // while it ran, and its last finished turn, whose reply says what it
+        // answered or reported.
+        let span = ((start - 120.0) as i64, end.min(9e15) as i64);
+        let cards: Vec<Value> = c.prepare(
+            "SELECT id, title, status FROM issues WHERE creator = ?1 AND created >= ?2 AND created < ?3 ORDER BY created LIMIT 50",
+        )
+        .and_then(|mut st| st.query_map(rusqlite::params![who, span.0, span.1], |r| {
+            Ok(json!({"id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "status": r.get::<_, Option<String>>(2)?}))
+        }).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default();
+        let schedules: Vec<Value> = c.prepare(
+            "SELECT id, title, COALESCE(schedule_expr, ''), COALESCE(kind, ''), enabled FROM schedules \
+             WHERE created_by = ?1 AND created >= ?2 AND created < ?3 AND COALESCE(deleted, 0) = 0 ORDER BY created LIMIT 50",
+        )
+        .and_then(|mut st| st.query_map(rusqlite::params![format!("worker:{who}"), span.0, span.1], |r| {
+            Ok(json!({"id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "when": r.get::<_, String>(2)?,
+                "kind": r.get::<_, String>(3)?, "enabled": r.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0}))
+        }).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default();
+        let stop: Option<(f64, String)> = c.query_row(
+            "SELECT ts, COALESCE(json_extract(data,'$.session_id'),'') FROM session_events \
+             WHERE session = ?1 AND type = 'session.native_status' AND json_extract(data,'$.event') = 'Stop' \
+             AND ts >= ?2 AND ts < ?3 ORDER BY ts DESC LIMIT 1",
+            rusqlite::params![who, start, end], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+        Ok(Some((start, serde_json::from_str::<Value>(&d).unwrap_or(json!({})), ended, handoff, owner, (cards, schedules, stop))))
     }).await;
-    let (start, data, ended, handoff, owner) = match task {
+    let (start, data, ended, handoff, owner, (cards, schedules, stop)) = match task {
         Ok(Some(t)) => t,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "no such task", "session": session, "ts": ts, "measured": false, "n_considered": 0}))).into_response(),
         Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"measured": false, "n_considered": 0, "why_unmeasured": e.to_string()}))).into_response(),
@@ -1217,11 +1243,37 @@ pub async fn task_links(
         }
     };
     requests.sort_by(|a, b| a["at"].as_f64().partial_cmp(&b["at"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
-    Json(json!({"measured": true, "n_considered": commits_json.len() + requests.len(), "session": session,
+    let reply = task_reply(start, stop).await;
+    let outcome = json!({"reply": reply, "cards": cards, "schedules": schedules,
+        "note": "cards and schedules this worker created while the task ran; reply is the last thing its last finished turn said"});
+    Json(json!({"measured": true, "n_considered": commits_json.len() + requests.len(), "session": session, "outcome": outcome,
         "task": data["to"], "ts": start, "ended": ended, "repo": repo_s,
         "commits": commits_json, "commits_measured": commits_measured, "commits_why_unmeasured": why,
         "commits_note": "origin/main as last fetched, matched by this worker's Amux-Session trailer and committer time",
         "requests": requests, "handoff": handoff.and_then(|h| serde_json::from_str::<Value>(&h).ok())})).into_response()
+}
+
+/// The task's last finished turn's reply, read from its transcript, or why it
+/// could not be: a running task has no finished turn yet, and a worker with no
+/// Claude Code transcript (Codex, a shell) has nothing to read.
+async fn task_reply(start: f64, stop: Option<(f64, String)>) -> Value {
+    let Some((at, sid)) = stop else {
+        return json!({"measured": false, "why_unmeasured": "no turn of this task has finished yet"});
+    };
+    if sid.is_empty() {
+        return json!({"measured": false, "why_unmeasured": "the turn's stop named no transcript"});
+    }
+    let text = tokio::task::spawn_blocking(move || {
+        let path = transcript_for(&sid)?;
+        last_assistant_text_in_file(&path, start - 5.0, at + 5.0)
+    })
+    .await
+    .ok()
+    .flatten();
+    match text {
+        Some(t) => json!({"measured": true, "at": at, "text": t.chars().take(4000).collect::<String>()}),
+        None => json!({"measured": false, "at": at, "why_unmeasured": "the transcript for that turn could not be read"}),
+    }
 }
 
 /// One owner request and where it stands, as `amux requests <worker>` reports it.
@@ -1487,21 +1539,39 @@ pub async fn owner_requests(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let Some(session) = q.get("session").filter(|s| !s.is_empty()).cloned() else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "session is required", "measured": false, "n_considered": 0}))).into_response();
-    };
     let days = q.get("days").and_then(|v| v.parse::<f64>().ok()).unwrap_or(7.0).clamp(1.0, 30.0);
+    // `sessions=a,b,c`: every worker card in one request (2026-12-09). The
+    // dashboard asked once per card, 235 at a time, and one Mac app ran ~29
+    // dashboards: ~29k requests an hour for answers this cache already held.
+    if let Some(list) = q.get("sessions").filter(|s| !s.is_empty()) {
+        let names: Vec<&str> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).take(500).collect();
+        let mut by = serde_json::Map::new();
+        for name in &names {
+            by.insert((*name).to_string(), owner_requests_one(&state, name.to_string(), days));
+        }
+        return Json(json!({"measured": true, "n_considered": names.len(), "days": days, "by": by})).into_response();
+    }
+    let Some(session) = q.get("session").filter(|s| !s.is_empty()).cloned() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "session or sessions is required", "measured": false, "n_considered": 0}))).into_response();
+    };
+    Json(owner_requests_one(&state, session, days)).into_response()
+}
+
+/// One worker's cached answer, refreshing it behind the reply when it is stale
+/// or missing (AF-1081, AF-1083).
+fn owner_requests_one(state: &AppState, session: String, days: f64) -> Value {
     let key = format!("{session}|{days}");
     let cached = OWNER_REQUESTS_CACHE.lock().ok().and_then(|c| c.get(&key).cloned());
     let verdict = cached_answer(cached.as_ref().map(|(at, _)| at.elapsed()));
     if let (CachedAnswer::Fresh, Some((_, v))) = (&verdict, &cached) {
-        return Json(v.clone()).into_response();
+        return v.clone();
     }
     // Stale or missing: one refresh per key, behind the reply.
     let start = OWNER_REQUESTS_REFRESHING.lock().map(|mut r| r.insert(key.clone())).unwrap_or(false);
     if start {
         let k = key.clone();
         let who = session.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             // AT MOST FOUR COMPUTES AT ONCE (AF-1083). After a restart every
             // worker card asks at once with nothing cached; computing them all
@@ -1521,11 +1591,11 @@ pub async fn owner_requests(
         Some((at, mut v)) => {
             v["cached_age_s"] = json!(at.elapsed().as_secs());
             v["refreshing"] = json!(true);
-            Json(v).into_response()
+            v
         }
         // The dashboard ignores measured:false and asks again on its next pass.
-        None => Json(json!({"measured": false, "n_considered": 0, "session": session, "days": days, "computing": true,
-            "why_unmeasured": "not computed since the server started; computing now, ask again in a few seconds"})).into_response(),
+        None => json!({"measured": false, "n_considered": 0, "session": session, "days": days, "computing": true,
+            "why_unmeasured": "not computed since the server started; computing now, ask again in a few seconds"}),
     }
 }
 
@@ -2305,6 +2375,85 @@ pub(crate) struct BackgroundJob {
     pub label: String,
     pub elapsed_s: i64,
     pub waiting: bool,
+    /// A wait loop on a process pattern (`while pgrep -f X`): the pattern and
+    /// how many processes on the machine match it now, any worker's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits_on: Option<WaitsOn>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct WaitsOn {
+    pub pattern: String,
+    pub matching_now: usize,
+    /// How many of those matches are other Bash-tool shells whose own text
+    /// names the pattern: wait loops like this one, which pgrep sees too.
+    pub other_loops: usize,
+}
+
+/// The process pattern a wait loop polls: `while pgrep -f "X"` / `until !
+/// pgrep X`. AF-1843, 12-12: amux-app read as "land_gate.py, waiting" for six
+/// hours. The job was `while pgrep -f "land_gate.py"; do sleep 15; done`,
+/// which waits until NO lane on the machine runs a gate, and gates run all
+/// day; the label named the script it waited on as if it were the job.
+fn watch_pgrep_pattern(cmd: &str) -> Option<String> {
+    let c = strip_env_settings(cmd);
+    let mut rest = c[c.find("pgrep ")? + 6..].trim_start();
+    // Skip flags (`-f`, `-x`); the first other word is the pattern.
+    while rest.starts_with('-') {
+        rest = rest.split_once(char::is_whitespace).map_or("", |(_, r)| r).trim_start();
+    }
+    // A quoted pattern may hold spaces: take it to its closing quote.
+    let pat = match rest.chars().next()? {
+        q @ ('"' | '\'') => rest[1..].split(q).next()?,
+        _ => rest.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '>' | '&' | '|')).next()?,
+    };
+    (!pat.is_empty()).then(|| pat.to_string())
+}
+
+/// Count, from `ps -axo pid=,args=` over the WHOLE machine, the processes each
+/// pgrep wait loop is waiting out, and say it in the label. A process counts
+/// when its command line holds the pattern and it is neither a pgrep nor a
+/// Bash-tool shell whose own text names the pattern (the loop itself and its
+/// kin). af2ae34c5 counted from the lanes' own shells only and said "0 now"
+/// beside two running gates. A loop past 30 minutes with matches still
+/// running logs wait_loop_on_shared_pattern.
+fn recount_waits(jobs: &mut BTreeMap<String, Vec<BackgroundJob>>, all_args: &str) {
+    let procs: Vec<(&str, &str)> = all_args.lines()
+        .filter_map(|l| l.trim_start().split_once(char::is_whitespace).map(|(pid, a)| (pid, a.trim())))
+        .filter(|(_, a)| !a.is_empty())
+        .collect();
+    for (session, list) in jobs.iter_mut() {
+        for j in list.iter_mut() {
+            let Some(w) = j.waits_on.as_mut() else { continue };
+            // What the loop's own pgrep sees: everything naming the pattern
+            // but pgrep itself and this loop's shell (its ancestor, which BSD
+            // pgrep skips). OTHER wait loops count: on 12-13 five loops of
+            // mxp-solutions-pages, each `while pgrep -f tiles_round.py`, had
+            // waited 7.5-8.3 h with no tiles_round.py running, each kept alive
+            // by the others' shells. decb2790b left those shells out and read
+            // "0 now" beside them.
+            let hits: Vec<&str> = procs.iter()
+                .filter(|(pid, a)| *pid != j.pid && a.contains(w.pattern.as_str()) && !a.starts_with("pgrep") && !a.contains("/pgrep "))
+                .map(|(_, a)| *a)
+                .collect();
+            w.matching_now = hits.len();
+            w.other_loops = hits.iter().filter(|a| a.contains("eval '") && a.contains("pgrep")).count();
+            j.label = if w.other_loops > 0 {
+                format!("waiting until no {} runs ({} now, {} of them wait loops like this one)", w.pattern, w.matching_now, w.other_loops)
+            } else {
+                format!("waiting until no {} runs ({} now)", w.pattern, w.matching_now)
+            };
+            if j.elapsed_s > 300 && w.matching_now > 0 && w.matching_now == w.other_loops {
+                tracing::warn!(session = %session, pid = %j.pid, pattern = %w.pattern, loops = w.other_loops,
+                    waited_s = j.elapsed_s, measured = true, n_considered = procs.len(), verdict = "wait_loops_hold_each_other",
+                    "wait loops on one pattern are keeping each other alive: each pgrep sees the others' shells, and nothing else matches, so none of them will end");
+            } else if j.elapsed_s > 1800 && w.matching_now > 0 {
+                tracing::warn!(session = %session, pid = %j.pid, pattern = %w.pattern, matching_now = w.matching_now,
+                    waited_s = j.elapsed_s, measured = true, n_considered = procs.len(), verdict = "wait_loop_on_shared_pattern",
+                    "a worker's wait loop is waiting for a process pattern to vanish machine-wide, and it is still running; other lanes may keep it alive for good");
+            }
+        }
+    }
 }
 
 /// session -> the pids of the Bash-tool shells directly under its `claude`.
@@ -2361,19 +2510,67 @@ fn shell_command(args: &str) -> String {
 
 /// A watch loop only waits for something else to happen.
 fn is_watch_command(cmd: &str) -> bool {
-    let c = cmd.trim_start();
+    // Settings first (`P=x; L=y; until ...`, mixpeek-docs 12-10) are not the command.
+    let stripped = strip_env_settings(cmd);
+    let c = stripped.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';' || ch == '&');
     ["until ", "while ", "sleep ", "tail -f", "tail -F"].iter().any(|p| c.starts_with(p))
+}
+
+/// `cmd` with every `NAME=value` / `NAME="..."` / `NAME='...'` setting taken
+/// out, so a word inside a setting's value is never read as the job.
+fn strip_env_settings(cmd: &str) -> String {
+    let b = cmd.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(cmd.len()), 0);
+    while i < b.len() {
+        let start_ok = i == 0 || b[i - 1].is_ascii_whitespace() || matches!(b[i - 1], b'\'' | b'"' | b';' | b'&' | b'(');
+        let mut j = i;
+        while j < b.len() && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit() || b[j] == b'_') {
+            j += 1;
+        }
+        if start_ok && j > i && j < b.len() && b[j] == b'=' {
+            let mut k = j + 1;
+            if k < b.len() && (b[k] == b'"' || b[k] == b'\'') {
+                let q = b[k];
+                k += 1;
+                while k < b.len() && b[k] != q {
+                    k += 1;
+                }
+                k = (k + 1).min(b.len());
+            } else {
+                while k < b.len() && !b[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+            }
+            i = k;
+            continue;
+        }
+        let ch = cmd[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// What to call a job: the script it runs, else the start of its command.
 fn job_label(cmd: &str) -> String {
-    for tok in cmd.split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|' || c == '(' || c == ')') {
+    let stripped = strip_env_settings(cmd);
+    let toks: Vec<&str> = stripped
+        .split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|' || c == '(' || c == ')')
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, tok) in toks.iter().enumerate() {
         let t = tok.trim_matches(|c| c == '"' || c == '\'');
         if [".sh", ".py", ".mjs", ".js", ".ts", ".rb"].iter().any(|e| t.ends_with(e)) {
-            return Path::new(t).file_name().and_then(|n| n.to_str()).unwrap_or(t).to_string();
+            let name = Path::new(t).file_name().and_then(|n| n.to_str()).unwrap_or(t);
+            // A build wrapper is labelled by what it runs, not by itself.
+            if name == "safe-cargo.sh" {
+                let sub: Vec<&str> = toks[i + 1..].iter().copied().take_while(|w| !w.starts_with('-')).take(1).collect();
+                return format!("cargo {}", sub.first().copied().unwrap_or("")).trim().to_string();
+            }
+            return name.to_string();
         }
     }
-    let one = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one = stripped.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';' || ch == '&').split_whitespace().collect::<Vec<_>>().join(" ");
     one.chars().take(60).collect()
 }
 
@@ -2390,7 +2587,16 @@ fn background_jobs_from_ps(shells: &BTreeMap<String, Vec<String>>, ps_args: &str
     for (session, pids) in shells {
         let mut jobs: Vec<BackgroundJob> = pids.iter().filter_map(|p| by_pid.get(p).map(|(secs, args)| {
             let cmd = shell_command(args);
-            BackgroundJob { pid: p.clone(), label: job_label(&cmd), elapsed_s: *secs, waiting: is_watch_command(&cmd) }
+            let waiting = is_watch_command(&cmd);
+            // The count needs every process on the machine, which this `ps`
+            // (only the lanes' own shells) does not have: recount_waits fills it.
+            let waits_on = waiting.then(|| watch_pgrep_pattern(&cmd)).flatten()
+                .map(|pattern| WaitsOn { pattern, matching_now: 0, other_loops: 0 });
+            let label = match &waits_on {
+                Some(w) => format!("waiting until no {} runs", w.pattern),
+                None => job_label(&cmd),
+            };
+            BackgroundJob { pid: p.clone(), label, elapsed_s: *secs, waiting, waits_on }
         })).collect();
         jobs.sort_by_key(|j| std::cmp::Reverse(j.elapsed_s));
         if !jobs.is_empty() { out.insert(session.clone(), jobs); }
@@ -2951,6 +3157,15 @@ impl FleetSignals {
                             .stderr(std::process::Stdio::null());
                         if let Some(args_out) = run_bounded(c, probe_budget(), "ps/jobs") {
                             background_jobs = background_jobs_from_ps(&shells, &args_out);
+                            if background_jobs.values().flatten().any(|j| j.waits_on.is_some()) {
+                                let mut all = std::process::Command::new("ps");
+                                all.args(["-axo", "pid=,args="])
+                                    .stdout(std::process::Stdio::piped())
+                                    .stderr(std::process::Stdio::null());
+                                if let Some(all_args) = run_bounded(all, probe_budget(), "ps/wait-patterns") {
+                                    recount_waits(&mut background_jobs, &all_args);
+                                }
+                            }
                             // A shell running a script is work even while that
                             // script sleeps between writes; only lanes whose
                             // every job is a watch loop stay "only waiting".
@@ -3729,9 +3944,28 @@ pub(crate) fn subagent_cache_step(now: f64, cached_at: f64, scanning: bool) -> S
 /// Conversations known to have a `subagents/` dir, from the last full walk.
 struct SubagentDirs {
     walked_at: f64,
-    /// (conversation transcript, its subagents dir)
-    dirs: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    dirs: Vec<SubagentDir>,
 }
+/// One conversation's subagents dir and what the last read of it saw.
+struct SubagentDir {
+    /// The conversation transcript.
+    conv: std::path::PathBuf,
+    /// Its `subagents/` dir.
+    subs: std::path::PathBuf,
+    /// The dir's own mtime at the last read: it moves when a subagent file is
+    /// added, so a new subagent in a cold conversation is still read at once.
+    dir_mtime: f64,
+    /// Newest subagent transcript mtime at the last read (0 when none).
+    newest: f64,
+}
+/// Between full walks a known dir is re-read only when its newest transcript
+/// is this recent or the dir itself changed. Profile 2026-12-07 (desktop):
+/// re-reading all 570 dirs and stat-ing 7,299 transcripts every 30 s was the
+/// server's top active CPU frame (`subagent_mtimes`, 13% of active samples)
+/// while 4 of those dirs had changed in 24 h. The cost: a subagent transcript
+/// idle for over an hour that is APPENDED to again (not a new file) shows on
+/// the next full walk, at most SUBAGENT_FULL_WALK_S later.
+pub(crate) const SUBAGENT_HOT_S: f64 = 3600.0;
 static SUBAGENT_DIRS: std::sync::Mutex<Option<SubagentDirs>> = std::sync::Mutex::new(None);
 /// A full walk of ~/.claude/projects runs at most this often; between, only the
 /// subagent dirs it found are read. Hog RCA 20261030-044026: the walk covered
@@ -3748,7 +3982,7 @@ fn scan_subagent_activity_walk(now: f64) -> (BTreeMap<String, f64>, usize) {
         .join(".claude/projects");
     let claims = crate::api::session_verbs::conversation_claims();
     let mut known = SUBAGENT_DIRS.lock().unwrap_or_else(|p| p.into_inner());
-    let (newest, n_conv, full) = subagent_newest(&projects, now, &mut known, SUBAGENT_FULL_WALK_S);
+    let (newest, n_conv, full, _read) = subagent_newest(&projects, now, &mut known, SUBAGENT_FULL_WALK_S);
     if full {
         tracing::debug!(conversations = n_conv, subagent_dirs = newest.len(), verdict = "subagent_full_walk", "subagent scan walked every conversation");
     }
@@ -3768,14 +4002,16 @@ fn scan_subagent_activity_walk(now: f64) -> (BTreeMap<String, f64>, usize) {
 
 /// Conversation -> newest subagent transcript mtime, for conversations whose
 /// subagents wrote in the last hour. A full walk when `known` is missing or
-/// older than `full_every`, otherwise only the dirs it recorded. Returns the
-/// conversations looked at and whether this was a full walk.
+/// older than `full_every`, otherwise only the recorded dirs that are hot or
+/// changed (SUBAGENT_HOT_S). Returns the conversations (full walk) or known
+/// dirs (between walks) it considered, whether this was a full walk, and how
+/// many subagents dirs it actually read.
 fn subagent_newest(
     projects: &std::path::Path,
     now: f64,
     known: &mut Option<SubagentDirs>,
     full_every: f64,
-) -> (Vec<(std::path::PathBuf, f64)>, usize, bool) {
+) -> (Vec<(std::path::PathBuf, f64)>, usize, bool, usize) {
     let full = known.as_ref().is_none_or(|k| now - k.walked_at >= full_every);
     if full {
         let mut dirs = Vec::new();
@@ -3793,49 +4029,117 @@ fn subagent_newest(
                     n_conv += 1;
                     let subs = conv.with_extension("").join("subagents");
                     if subs.is_dir() {
-                        dirs.push((conv, subs));
+                        dirs.push(SubagentDir { conv, subs, dir_mtime: 0.0, newest: 0.0 });
                     }
                 }
             }
         }
+        for d in dirs.iter_mut() {
+            d.dir_mtime = mtime_secs(&d.subs);
+            d.newest = subagent_dir_newest(&d.subs);
+        }
+        let out = recent_subagents(&dirs, now);
+        let read = dirs.len();
         *known = Some(SubagentDirs { walked_at: now, dirs });
-        let out = subagent_mtimes(known.as_ref().map(|k| &k.dirs[..]).unwrap_or(&[]), now);
-        return (out, n_conv, true);
+        return (out, n_conv, true, read);
     }
-    let k = known.as_ref().expect("checked above");
-    (subagent_mtimes(&k.dirs, now), k.dirs.len(), false)
+    let k = known.as_mut().expect("checked above");
+    let (mut read, mut skipped) = (0usize, 0usize);
+    for d in k.dirs.iter_mut() {
+        let dm = mtime_secs(&d.subs);
+        if now - d.newest <= SUBAGENT_HOT_S || dm != d.dir_mtime {
+            d.dir_mtime = dm;
+            d.newest = subagent_dir_newest(&d.subs);
+            read += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    tracing::trace!(read, skipped, verdict = "subagent_scan_cold_skipped", measured = true, n_considered = read + skipped,
+        "subagent scan re-read only the hot or changed dirs");
+    (recent_subagents(&k.dirs, now), read + skipped, false, read)
 }
 
-fn subagent_mtimes(dirs: &[(std::path::PathBuf, std::path::PathBuf)], now: f64) -> Vec<(std::path::PathBuf, f64)> {
-    let mut out = Vec::new();
-    for (conv, subs) in dirs {
-        let Ok(files) = std::fs::read_dir(subs) else {
+fn mtime_secs(p: &std::path::Path) -> f64 {
+    std::fs::metadata(p)
+        .ok()
+        .and_then(|md| md.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Newest `*.jsonl` mtime in one subagents dir (0 when none can be read).
+fn subagent_dir_newest(subs: &std::path::Path) -> f64 {
+    let Ok(files) = std::fs::read_dir(subs) else {
+        return 0.0;
+    };
+    let mut newest = 0.0f64;
+    for f in files.flatten() {
+        if !f.file_name().to_string_lossy().ends_with(".jsonl") {
             continue;
-        };
-        let mut newest = 0.0f64;
-        for f in files.flatten() {
-            if !f.file_name().to_string_lossy().ends_with(".jsonl") {
-                continue;
-            }
-            if let Some(m) = f
-                .metadata()
-                .ok()
-                .and_then(|md| md.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            {
-                newest = newest.max(m.as_secs_f64());
-            }
         }
-        if newest > 0.0 && now - newest <= 3600.0 {
-            out.push((conv.clone(), newest));
+        if let Some(m) = f
+            .metadata()
+            .ok()
+            .and_then(|md| md.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        {
+            newest = newest.max(m.as_secs_f64());
         }
     }
-    out
+    newest
+}
+
+/// Conversations whose newest subagent transcript is under an hour old.
+fn recent_subagents(dirs: &[SubagentDir], now: f64) -> Vec<(std::path::PathBuf, f64)> {
+    dirs.iter()
+        .filter(|d| d.newest > 0.0 && now - d.newest <= 3600.0)
+        .map(|d| (d.conv.clone(), d.newest))
+        .collect()
 }
 
 #[cfg(test)]
 mod subagent_walk_tests {
     use super::*;
+
+    /// Owner, 2026-12-10: a task says what it created. The cards and
+    /// schedules the worker made while the task ran are in `outcome`, and a
+    /// peer's, or one made before the task, are not; a task with no finished
+    /// turn says why it has no reply rather than reading as an empty one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_names_the_cards_and_schedules_it_created() {
+        use axum::extract::{Query, State};
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState {
+            store: std::sync::Arc::new(crate::db::Store::open(&dir.path().join("t.db")).unwrap()),
+            started: std::time::Instant::now(),
+            build_hash: "test".into(),
+            auth_token: None,
+            reconciled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let t0 = 1_800_000_000.0_f64;
+        state.store.write_async(move |c| {
+            c.execute("INSERT INTO session_events (ts, session, type, data) VALUES (?1, 'w1', 'task.renamed', '{\"to\":\"ship it\"}')", [t0])?;
+            c.execute("INSERT INTO session_events (ts, session, type, data) VALUES (?1, 'w1', 'task.renamed', '{\"to\":\"next\"}')", [t0 + 1000.0])?;
+            for (id, who, at) in [("W-1", "w1", t0 + 10.0), ("W-2", "peer", t0 + 10.0), ("W-3", "w1", t0 - 5000.0), ("W-4", "w1", t0 + 2000.0)] {
+                c.execute("INSERT INTO issues (id, title, status, session, creator, created, updated) VALUES (?1, ?1, 'todo', ?2, ?2, ?3, ?3)",
+                    rusqlite::params![id, who, at as i64])?;
+            }
+            c.execute("INSERT INTO schedules (id, title, session, command, created, updated, created_by, schedule_expr, kind, enabled) \
+                VALUES ('SCHED-9', 'nightly', 'w1', 'x', ?1, ?1, 'worker:w1', 'daily at 3am', 'shell', 1)", [(t0 + 20.0) as i64])?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).await.unwrap();
+        let q: std::collections::HashMap<String, String> = [("session".to_string(), "w1".to_string()), ("ts".to_string(), t0.to_string())].into();
+        let resp = task_links(State(state), Query(q)).await;
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let ids: Vec<&str> = v["outcome"]["cards"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(ids, vec!["W-1"], "only this worker's cards made during the task: {v}");
+        assert_eq!(v["outcome"]["schedules"][0]["id"], "SCHED-9");
+        assert_eq!(v["outcome"]["schedules"][0]["when"], "daily at 3am");
+        assert_eq!(v["outcome"]["reply"]["measured"], false);
+        assert!(v["outcome"]["reply"]["why_unmeasured"].as_str().unwrap().contains("no turn"), "{v}");
+    }
 
     /// AF-1060: the worker card's request line uses the same states as
     /// `amux requests`, including a repo the server never deploys.
@@ -4035,22 +4339,56 @@ mod subagent_walk_tests {
         touch(&projects.join("p1/c1/subagents/a.jsonl"));
         touch(&projects.join("p1/c2.jsonl")); // no subagents
         let mut known = None;
-        let (found, n, full) = subagent_newest(&projects, now, &mut known, 600.0);
+        let (found, n, full, _) = subagent_newest(&projects, now, &mut known, 600.0);
         assert!(full);
         assert_eq!(n, 2, "a full walk looks at every conversation");
         assert_eq!(found.len(), 1);
         // A conversation that starts its first subagent between full walks...
         touch(&projects.join("p2/c3.jsonl"));
         touch(&projects.join("p2/c3/subagents/b.jsonl"));
-        let (found, n, full) = subagent_newest(&projects, now + 30.0, &mut known, 600.0);
+        let (found, n, full, read) = subagent_newest(&projects, now + 30.0, &mut known, 600.0);
         assert!(!full, "a pass inside the window walked everything again");
-        assert_eq!(n, 1, "only the known subagent dir is read");
+        assert_eq!(n, 1, "only the known subagent dir is considered");
+        assert_eq!(read, 1, "the known hot dir is read");
         assert_eq!(found.len(), 1);
         // ...shows on the next full walk.
-        let (found, n, full) = subagent_newest(&projects, now + 601.0, &mut known, 600.0);
+        let (found, n, full, _) = subagent_newest(&projects, now + 601.0, &mut known, 600.0);
         assert!(full);
         assert_eq!(n, 3);
         assert_eq!(found.len(), 2);
+    }
+
+    fn set_mtime(p: &std::path::Path, secs: f64) {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(secs);
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn between_full_walks_a_cold_dir_is_skipped_until_it_gains_a_file() {
+        let t = tempfile::tempdir().unwrap();
+        let projects = t.path().join("projects");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let cold = projects.join("p1/c1/subagents/old.jsonl");
+        touch(&projects.join("p1/c1.jsonl"));
+        touch(&cold);
+        set_mtime(&cold, now - 2.0 * SUBAGENT_HOT_S);
+        touch(&projects.join("p1/c2.jsonl"));
+        touch(&projects.join("p1/c2/subagents/hot.jsonl"));
+        let mut known = None;
+        let (found, _, full, _) = subagent_newest(&projects, now, &mut known, 600.0);
+        assert!(full);
+        assert_eq!(found.len(), 1, "only the hot conversation is recent: {found:?}");
+        let (found, n, full, read) = subagent_newest(&projects, now + 30.0, &mut known, 600.0);
+        assert!(!full);
+        assert_eq!(n, 2, "every known dir is considered, so n_considered stays the population");
+        assert_eq!(read, 1, "the cold dir was re-read between full walks");
+        assert_eq!(found.len(), 1);
+        // A new subagent in the cold conversation moves the dir's mtime, so it is read at once.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        touch(&projects.join("p1/c1/subagents/new.jsonl"));
+        let (found, _, _, read) = subagent_newest(&projects, now + 60.0, &mut known, 600.0);
+        assert_eq!(read, 2, "a cold dir that gained a file was not re-read");
+        assert_eq!(found.len(), 2, "the new subagent did not show: {found:?}");
     }
 }
 
@@ -4233,7 +4571,7 @@ pub(crate) fn is_chrome_line(cl: &str) -> bool {
 /// the SPA calls `.map()` on it (app.js:2602), so the previous line COUNT
 /// failed its `&& s.preview_lines.length` check and previews silently never
 /// rendered on the Rust side (AMUX-2588).
-fn preview_of(raw: &str) -> (String, Vec<String>) {
+fn preview_of(raw: &str) -> (String, Vec<String>, usize) {
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     let preview = lines
         .iter()
@@ -4267,6 +4605,7 @@ fn preview_of(raw: &str) -> (String, Vec<String>) {
         }
         intelligible.push(strip_elapsed_suffix(&chars_truncate(&cl, 200)));
     }
+    let total = intelligible.len();
     let preview_lines: Vec<String> = if intelligible.is_empty() {
         // Fallback: last few non-empty stripped lines (spinner/tool output).
         let start = lines.len().saturating_sub(8);
@@ -4281,7 +4620,7 @@ fn preview_of(raw: &str) -> (String, Vec<String>) {
         let s = intelligible.len().saturating_sub(5);
         intelligible[s..].to_vec()
     };
-    (preview, preview_lines)
+    (preview, preview_lines, total)
 }
 
 /// Drop a trailing elapsed-time counter — `3m 17s`, `47s`, `1h 2m 3s` —
@@ -4350,16 +4689,20 @@ use crate::config::amux_home;
 /// python_fleet_sessions, once in board linkage) — 226 filesystem reads
 /// per request collapsed to ~113.
 fn load_meta(name: &str) -> serde_json::Value {
-    fn meta_cache() -> &'static std::sync::Mutex<(f64, BTreeMap<String, serde_json::Value>)> {
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<(f64, BTreeMap<String, serde_json::Value>)>,
-        > = std::sync::OnceLock::new();
-        CACHE.get_or_init(|| std::sync::Mutex::new((0.0, BTreeMap::new())))
+    // Also keyed on the meta write generation: a list built right after a
+    // write (a model change recorded, then the dashboard refetching within
+    // 2 s) read the pre-write meta from this cache, so the card showed no
+    // pending change (land gate, model-change.spec.ts).
+    type MetaCache = (f64, u64, BTreeMap<String, serde_json::Value>);
+    fn meta_cache() -> &'static std::sync::Mutex<MetaCache> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<MetaCache>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new((0.0, 0, BTreeMap::new())))
     }
     let now = chrono::Utc::now().timestamp() as f64;
+    let generation = crate::api::session_verbs::meta_generation();
     if let Ok(c) = meta_cache().lock() {
-        if now - c.0 < 2.0 {
-            if let Some(v) = c.1.get(name) {
+        if now - c.0 < 2.0 && c.1 == generation {
+            if let Some(v) = c.2.get(name) {
                 return v.clone();
             }
         }
@@ -4372,13 +4715,45 @@ fn load_meta(name: &str) -> serde_json::Value {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(serde_json::Value::Null);
     if let Ok(mut c) = meta_cache().lock() {
-        if now - c.0 >= 2.0 {
-            c.1.clear();
+        if now - c.0 >= 2.0 || c.1 != generation {
+            c.2.clear();
             c.0 = now;
+            c.1 = generation;
         }
-        c.1.insert(name.to_string(), val.clone());
+        c.2.insert(name.to_string(), val.clone());
     }
     val
+}
+
+/// Whether a running model is the one asked for. The picker sends aliases
+/// (`opus`, `sonnet`) while workers report full ids (`claude-opus-5-5`): a
+/// bare alias matches a full id that has it as one dash-separated part. A full
+/// id matches only itself, or itself plus a date suffix (`-20251001`) or a
+/// context tag (`[1m]`): `gpt-4o` is not `gpt-4o-mini` (land review F1).
+pub(crate) fn model_matches(active: &str, want: &str) -> bool {
+    let norm = |s: &str| s.trim().to_ascii_lowercase().split('[').next().unwrap_or("").to_string();
+    let (a, w) = (norm(active), norm(want));
+    if a.is_empty() || w.is_empty() {
+        return false;
+    }
+    if a == w {
+        return true;
+    }
+    let dated = |long: &str, short: &str| {
+        long.strip_prefix(short).and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|d| d.len() >= 6 && d.chars().all(|c| c.is_ascii_digit()))
+    };
+    if dated(&a, &w) || dated(&w, &a) {
+        return true;
+    }
+    let alias = |x: &str| !x.contains('-') && !x.contains('/');
+    (alias(&w) && a.split('-').any(|p| p == w)) || (alias(&a) && w.split('-').any(|p| p == a))
+}
+
+/// True once per (worker, request): a sweep runs every poll, the log line once.
+fn model_change_first_sight(name: &str, at: i64) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, i64)>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default).lock().map(|mut s| s.insert((name.to_string(), at))).unwrap_or(false)
 }
 
 fn confirmed_active_model(meta: &serde_json::Value, provider: &str) -> String {
@@ -4462,7 +4837,14 @@ pub(crate) fn ai_title_from_file(path: &std::path::Path) -> Option<String> {
 
 /// Claude Code's own title for `name`'s current conversation, if it has one.
 fn claude_ai_title(name: &str, report: Option<&Value>) -> Option<String> {
-    let sid = report?.get("session_id")?.as_str().filter(|s| !s.is_empty())?;
+    let report = report?;
+    // A Codex lane's session id names a Codex thread, which has no Claude
+    // transcript; looking for one walked every Claude project directory
+    // (34 of 49 missing transcripts on 2026-12-08).
+    if report.get("provider").and_then(Value::as_str).is_some_and(|p| p != "claude") {
+        return None;
+    }
+    let sid = report.get("session_id")?.as_str().filter(|s| !s.is_empty())?;
     let path = super::session_verbs::lifecycle_transcript_path(name, sid)?;
     ai_title_from_file(&path)
 }
@@ -5497,7 +5879,7 @@ pub(crate) fn invalidate_if_built_before(ts: f64) -> bool {
 /// same isolation and local-member filters apply as on the full list.
 /// True for a Chat tab's companion session, which the share picker hides.
 fn is_chat_companion_row(name: &str, companion_of: Option<&str>) -> bool {
-    name.ends_with("@chat") || companion_of.is_some_and(|c| !c.trim().is_empty())
+    super::chat_worker::companion_parent(name).is_some() || companion_of.is_some_and(|c| !c.trim().is_empty())
 }
 
 async fn picker_sessions() -> String {
@@ -5595,7 +5977,7 @@ pub async fn list_sessions_legacy(
         Ok(json) => {
             let body = filter_isolated_for_peer(&json, &headers);
             let body = filter_for_local_member(&body, &headers);
-            let body = if dashboard_view { dashboard_slim(&body) } else { body };
+            let (body, etag) = sessions_body_etag(body, dashboard_view);
             // CONTENT-hash ETag (AMUX-3504), not a store-rev one: this payload
             // is part store, part scrape (pane previews, token counts), so a
             // rev ETag would serve stale 304s when scrape state moved. The
@@ -5606,12 +5988,6 @@ pub async fn list_sessions_legacy(
             // real changes (age_s/task_board_age churn fixed above); hashed
             // over the FILTERED body, since peers and the owner see different
             // fleets and must never share a validator.
-            let etag = {
-                use sha2::Digest;
-                let mut h = sha2::Sha256::new();
-                h.update(body.as_bytes());
-                format!("\"sess-{}\"", &hex::encode(h.finalize())[..16])
-            };
             if let Some(inm) = headers.get("if-none-match").and_then(|v| v.to_str().ok()) {
                 if inm == etag || inm == format!("W/{etag}") {
                     let mut h = axum::http::HeaderMap::new();
@@ -5629,10 +6005,45 @@ pub async fn list_sessions_legacy(
             if let Ok(v) = etag.parse() {
                 h.insert("etag", v);
             }
-            (StatusCode::OK, h, body).into_response()
+            (StatusCode::OK, h, String::clone(&body)).into_response()
         }
         Err(e) => discovery_failure(&e, e.to_string()),
     }
+}
+
+/// The body to send and its ETag, reused while the list is unchanged
+/// (2026-12-09). Every request, a 304 included, re-parsed and re-serialized the
+/// 1.17 MB list in `dashboard_slim` and SHA-256'd it: 676 ms on average for
+/// the Mac app, which asks on every worker change. A fast hash of the filtered
+/// list now finds the last answer for the same view; only a changed list pays
+/// for the slim and the content hash. Keyed per view, so owner, peer and
+/// member bodies never share an entry's validator unless their bytes match.
+fn sessions_body_etag(body: String, dashboard_view: bool) -> (std::sync::Arc<String>, String) {
+    type Memo = std::collections::HashMap<bool, (u64, usize, std::sync::Arc<String>, String)>;
+    static MEMO: std::sync::LazyLock<std::sync::Mutex<Memo>> = std::sync::LazyLock::new(Default::default);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut h);
+        h.finish()
+    };
+    if let Some((k, len, out, etag)) = MEMO.lock().ok().and_then(|m| m.get(&dashboard_view).cloned()) {
+        if k == key && len == body.len() {
+            return (out, etag);
+        }
+    }
+    let len = body.len();
+    let out = std::sync::Arc::new(if dashboard_view { dashboard_slim(&body) } else { body });
+    let etag = {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(out.as_bytes());
+        format!("\"sess-{}\"", &hex::encode(h.finalize())[..16])
+    };
+    if let Ok(mut m) = MEMO.lock() {
+        m.insert(dashboard_view, (key, len, out.clone(), etag.clone()));
+    }
+    (out, etag)
 }
 
 /// Fields the dashboard never reads, dropped from `?view=dashboard`.
@@ -6655,8 +7066,11 @@ pub(super) fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::V
             // Why a `waiting` lane is waiting, and proof a lane is genuinely
             // busy: the dashboard renders both — a status with no visible
             // reason is a status nobody can act on (ethos rule 4).
-            "composer_stuck_since": meta["composer_stuck_since"].as_i64().unwrap_or(0),
-            "composer_preview": meta["composer_preview"].as_str().unwrap_or(""),
+            // Only while the lane runs: a stopped lane has no composer, and its
+            // last stamp read as stuck text for 43 and 89 days (mxp-gs12
+            // "/exit", lifecycle-haiku-r3-0915 a shell job line; 12-13).
+            "composer_stuck_since": if is_running { meta["composer_stuck_since"].as_i64().unwrap_or(0) } else { 0 },
+            "composer_preview": if is_running { meta["composer_preview"].as_str().unwrap_or("") } else { "" },
             "agents_working": signals.subagents_working(&name),
             // Published so the toggle can render its CURRENT state instead of
             // guessing, and so a value supplied by a group or global layer shows
@@ -6862,6 +7276,11 @@ pub(super) fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::V
                 env.get("CC_BACKEND").map(String::as_str),
             ),
         }));
+        // Set apart from the literal above: that macro is at its recursion limit.
+        if let Some(row) = out.last_mut() {
+            row["model_confirmed_at"] = if confirmed_model.is_empty() { serde_json::Value::Null } else { meta["active_model_confirmed_at"].clone() };
+            row["model_change"] = meta[crate::api::session_verbs::MODEL_CHANGE_KEY].clone();
+        }
         // The worker's Claude Code /goal, measured or why not (the same
         // goal_status record the goal keeper reads). Set after the literal:
         // the json! above is at the macro recursion limit.
@@ -6885,6 +7304,8 @@ pub(super) fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::V
             last["turn_state"] = projection["turn_state"].clone();
             last["activity"] = projection["activity"].clone();
             last["background_jobs"] = projection["background_jobs"].clone();
+            last["background_jobs_total"] = projection["background_jobs_total"].clone();
+            last["background_jobs_running"] = projection["background_jobs_running"].clone();
             last["idle_reason"] = projection["idle_reason"].clone();
             last["status_authority"] = projection["authority"].clone();
             last["telemetry"] = projection["telemetry"].clone();
@@ -7623,7 +8044,11 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
                     // stays empty unless the harness itself said otherwise,
                     // which is the whole point of preferring the report
                     // endpoint over a scraper.
-                    if report_current {
+                    // A switch confirmed AFTER this report is newer than it:
+                    // the report still names the model the worker was on.
+                    let older_than_switch = v["model_source"] == "confirmed-switch"
+                        && (ts as i64) < v["model_confirmed_at"].as_i64().unwrap_or(0);
+                    if report_current && !older_than_switch {
                         if let Some(m) = rep["model"].as_str().filter(|m| !m.is_empty()) {
                             v["active_model"] = json!(m);
                             v["model_source"] = json!("self-report");
@@ -7687,6 +8112,47 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
                 v["tokens"] = json!({"input": t, "output": 0, "total": t});
                 v["tokens_source"] = json!("transcript");
             }
+        }
+    }
+
+    // WHERE A REQUESTED MODEL/PROVIDER CHANGE STANDS (owner, 12-11). The
+    // PATCH recorded `model_change`; here it meets what the worker is seen
+    // running. Seen on it: applied. Still waiting past the turn-end hold, or
+    // started since without it: failed, logged once as
+    // verdict=model_change_not_applied so a sweep catches it.
+    for v in out.iter_mut() {
+        let Some(name) = v["name"].as_str().map(str::to_string) else { continue };
+        let Some(ch) = v["model_change"].as_object().cloned() else { continue };
+        let st = ch.get("state").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let want = ch.get("model").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let at = ch.get("at").and_then(|x| x.as_i64()).unwrap_or(0);
+        let age = signals.now as i64 - at;
+        if st == "applied" || st == "refused" || st == "failed" {
+            // Settled. Kept on the row for a while so the UI can confirm it.
+            if age > 600 && st == "applied" {
+                v["model_change"] = serde_json::Value::Null;
+            }
+            continue;
+        }
+        let active = v["active_model"].as_str().unwrap_or("").to_string();
+        let started = signals.started.get(&name).copied().unwrap_or(0.0) as i64;
+        let (new_state, why) = if !active.is_empty() && model_matches(&active, &want) {
+            ("applied", format!("seen running {active}"))
+        } else if st == "turn_end" && age > 35 * 60 {
+            ("failed", format!("still not on {want} {} minutes after the request", age / 60))
+        } else if st == "next_start" && started > at && !active.is_empty() && age > 120 {
+            ("failed", format!("started since the request but runs {active}, not {want}"))
+        } else {
+            continue;
+        };
+        if let Some(o) = v["model_change"].as_object_mut() {
+            o.insert("state".into(), json!(new_state));
+            o.insert("why".into(), json!(why));
+        }
+        if new_state == "failed" && model_change_first_sight(&name, at) {
+            tracing::warn!(session = %name, model = %want, why = %why, measured = true, n_considered = 1,
+                verdict = "model_change_not_applied",
+                "a requested model/provider change did not take effect");
         }
     }
 
@@ -7881,13 +8347,23 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for v in out.iter_mut() {
-            if let Some(name) = v["name"].as_str() {
+            if let Some(owned) = v["name"].as_str().map(str::to_string) {
+                let name = owned.as_str();
                 if let Some(raw) = raws.get(name) {
-                    let (preview, lines) = preview_of(raw);
+                    let (preview, lines, total) = preview_of(raw);
+                    // A tail must say it is one: a reader of the last five
+                    // lines took a four-option menu for a two-option one
+                    // (owner via Muse, 2026-12-09). The whole menu is in
+                    // `pending_question`.
+                    if let Some(q) = super::pending_question::pending_question(name, &strip_ansi(raw), signals.now) {
+                        v["pending_question"] = q;
+                    }
                     if !lines.is_empty() {
                         sticky.insert(name.to_string(), (preview.clone(), lines.clone()));
                         v["preview"] = json!(preview);
                         v["preview_lines"] = json!(lines);
+                        v["preview_lines_total"] = json!(total.max(lines.len()));
+                        v["preview_truncated"] = json!(total > lines.len());
                     } else if let Some((sp, sl)) = sticky.get(name) {
                         v["preview"] = json!(sp);
                         v["preview_lines"] = json!(sl);
@@ -8091,6 +8567,21 @@ pub(crate) fn api_retry_in(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod status_authority_tests {
+    /// The picker's alias and the worker's reported id are the same model
+    /// (owner, 12-11: a change shows only once it took effect).
+    #[test]
+    fn a_requested_alias_matches_the_full_id_the_worker_reports() {
+        assert!(super::model_matches("claude-opus-5-5", "opus"));
+        assert!(super::model_matches("claude-opus-5-5", "claude-opus-5-5[1m]"));
+        assert!(super::model_matches("gpt-6-luna", "gpt-6-luna"));
+        assert!(!super::model_matches("claude-sonnet-5-5", "opus"));
+        assert!(!super::model_matches("", "opus"), "an unknown running model is not a match");
+        assert!(!super::model_matches("gpt-4o-mini", "gpt-4o"), "a longer id is another model (land review F1)");
+        assert!(super::model_matches("claude-haiku-4-5-20251001", "claude-haiku-4-5"), "a date suffix is the same model");
+        assert!(!super::model_matches("claude-opus-4-8", "claude-opus-5-5"));
+        assert!(super::model_change_first_sight("w-mc", 1) && !super::model_change_first_sight("w-mc", 1), "logged once per request");
+    }
+
     use super::*;
 
     /// Every rule `derive_status_explain` can stamp must have an authority
@@ -9581,7 +10072,7 @@ pub(crate) mod tests {
                    ok\n\
                    Implemented the fix in board.rs\n\
                    x\n";
-        let (preview, lines) = preview_of(raw);
+        let (preview, lines, _) = preview_of(raw);
         // Scalar preview: last intelligible line (skips ⏵⏵, short, low-alnum).
         assert_eq!(preview, "Implemented the fix in board.rs");
         // Array: bars (low alnum ratio), the ⏵⏵ line, and <=2-char lines
@@ -9598,7 +10089,7 @@ pub(crate) mod tests {
                    \u{276f}\u{a0}\n\
                    ──────\n\
                    \u{23f5}\u{23f5} bypass permissions on (shift+tab to cycle)\n";
-        let (preview, _) = preview_of(raw);
+        let (preview, _, _) = preview_of(raw);
         assert_eq!(preview, "Some output text");
     }
 
@@ -9606,7 +10097,7 @@ pub(crate) mod tests {
     fn preview_lines_falls_back_to_raw_tail_when_nothing_intelligible() {
         // Every line >3 chars with alnum ratio < 0.3 -> nothing intelligible.
         let raw = "════\n────\n╭──╮\n";
-        let (_, lines) = preview_of(raw);
+        let (_, lines, _) = preview_of(raw);
         // Fallback keeps the stripped non-empty tail lines (py:20314-20316).
         assert_eq!(lines, vec!["════", "────", "╭──╮"]);
     }
@@ -9614,7 +10105,7 @@ pub(crate) mod tests {
     #[test]
     fn preview_truncates_at_python_lengths() {
         let long = "a".repeat(300);
-        let (preview, lines) = preview_of(&long);
+        let (preview, lines, _) = preview_of(&long);
         assert_eq!(preview.chars().count(), 120);
         assert_eq!(lines[0].chars().count(), 200);
     }
@@ -11504,8 +11995,12 @@ Checked, nothing of mine was at risk, no action needed from you.
         assert_eq!(super::shell_command(&wrap("cd /w && bash etl_rest2.sh --views")), "cd /w && bash etl_rest2.sh --views");
         assert_eq!(super::job_label("cd /w && bash scripts/etl_rest2.sh --views"), "etl_rest2.sh");
         assert_eq!(super::job_label("make build -j 4"), "make build -j 4");
+        assert_eq!(super::job_label("AMUX_RESOURCES_ACK=\"run test.sh later\" bash -c 'cd /w && scripts/safe-cargo.sh test -j 2 -p amux-server'"), "cargo test",
+            "a wrapper is labelled by what it runs, and a NAME=value reason is not the job");
         assert!(super::is_watch_command("until grep -q done log; do sleep 15; done"));
         assert!(!super::is_watch_command("cd /w && bash etl_rest2.sh"));
+        assert!(super::is_watch_command("P='done|fail'; L=/tmp/x.log; until grep -qE \"$P\" $L; do sleep 60; done"), "settings before a watch loop");
+        assert!(super::job_label("P=x; L=y; until grep -q a b; do sleep 1; done").starts_with("until"), "no leading separator");
 
         let roots = vec![("tsp".to_string(), "100".to_string()), ("lfv".to_string(), "200".to_string())];
         let ps = "100 1 S /bin/sh\n101 100 S+ claude\n102 101 Ss /bin/bash\n103 102 S sleep\n\
@@ -11515,8 +12010,41 @@ Checked, nothing of mine was at risk, no action needed from you.
         let args = format!("102 1:02:05 {}\n202 3:00 {}\n",
             wrap("cd /w && bash etl_rest2.sh"), wrap("until grep -q done log; do sleep 15; done"));
         let jobs = super::background_jobs_from_ps(&shells, &args);
-        assert_eq!(jobs["tsp"], vec![super::BackgroundJob { pid: "102".into(), label: "etl_rest2.sh".into(), elapsed_s: 3725, waiting: false }]);
+        assert_eq!(jobs["tsp"], vec![super::BackgroundJob { pid: "102".into(), label: "etl_rest2.sh".into(), elapsed_s: 3725, waiting: false, waits_on: None }]);
         assert!(jobs["lfv"][0].waiting, "an until/sleep loop only waits");
+
+        // AF-1843: a loop waiting for a pattern to vanish machine-wide says
+        // so, with how many processes match now (two other lanes' gates here),
+        // instead of wearing the name of the script it waits on.
+        // The jobs `ps` holds ONLY the lanes' own shells, as in production;
+        // af2ae34c5's fixture put the gates in that same text and passed while
+        // the live count read 0 beside two running gates.
+        let loop_cmd = wrap("while pgrep -f \"land_gate.py\" >/dev/null; do sleep 15; done");
+        let args = format!("102 6:11:39 {loop_cmd}\n");
+        let only_tsp: std::collections::BTreeMap<String, Vec<String>> = [("tsp".to_string(), vec!["102".to_string()])].into();
+        let mut waits = super::background_jobs_from_ps(&only_tsp, &args);
+        assert_eq!(waits["tsp"][0].label, "waiting until no land_gate.py runs", "no count before the machine-wide read");
+        let machine = format!("102 {loop_cmd}\n301 python3 scripts/land_gate.py\n302 /usr/bin/Python scripts/land_gate.py\n303 pgrep -f land_gate.py\n304 /bin/zsh\n");
+        super::recount_waits(&mut waits, &machine);
+        let j = &waits["tsp"][0];
+        assert!(j.waiting);
+        assert_eq!(j.waits_on, Some(super::WaitsOn { pattern: "land_gate.py".into(), matching_now: 2, other_loops: 0 }),
+            "the two gates; not the loop's own shell, not pgrep");
+
+        // Loops that hold each other (12-13, mxp-solutions-pages): with no
+        // tiles_round.py running, each loop still sees the other's shell.
+        let a = wrap("while pgrep -f tiles_round.py >/dev/null; do sleep 30; done");
+        let two: std::collections::BTreeMap<String, Vec<String>> = [("msp".to_string(), vec!["501".to_string(), "502".to_string()])].into();
+        let mut held = super::background_jobs_from_ps(&two, &format!("501 8:00:00 {a}\n502 7:30:00 {a}\n"));
+        super::recount_waits(&mut held, &format!("501 {a}\n502 {a}\n503 pgrep -f tiles_round.py\n"));
+        for j in &held["msp"] {
+            assert_eq!(j.waits_on.as_ref().map(|w| (w.matching_now, w.other_loops)), Some((1, 1)), "{}", j.pid);
+            assert_eq!(j.label, "waiting until no tiles_round.py runs (1 now, 1 of them wait loops like this one)");
+        }
+        assert_eq!(j.label, "waiting until no land_gate.py runs (2 now)");
+        assert_eq!(super::watch_pgrep_pattern("until ! pgrep -f 'cargo test'; do sleep 5; done").as_deref(), Some("cargo test"));
+        assert_eq!(super::watch_pgrep_pattern("while pgrep -x node>/dev/null; do sleep 5; done").as_deref(), Some("node"));
+        assert_eq!(super::watch_pgrep_pattern("until grep -q done log; do sleep 15; done"), None);
 
         // On the row: the jobs, with their age.
         let mut s = signals();
@@ -11524,6 +12052,21 @@ Checked, nothing of mine was at risk, no action needed from you.
         let p = s.status_projection("tsp", "idle", "report", &serde_json::Map::new());
         assert_eq!(p["background_jobs"][0]["label"], "etl_rest2.sh", "{p}");
         assert_eq!(p["background_jobs"][0]["elapsed_s"], 3725);
+        assert_eq!((p["background_jobs_total"].as_u64(), p["background_jobs_running"].as_u64()), (Some(1), Some(1)), "{p}");
+
+        // AF-1730: 89 jobs became a 44-65 KB session read. Running ones first, then the oldest, five at most.
+        let mut many = Vec::new();
+        for i in 0..40 {
+            many.push(super::BackgroundJob { pid: format!("{}", 1000 + i), label: format!("w{i}"), elapsed_s: i, waiting: true, waits_on: None });
+        }
+        many.push(super::BackgroundJob { pid: "9".into(), label: "build".into(), elapsed_s: 1, waiting: false, waits_on: None });
+        let mut s = signals();
+        s.background_jobs.insert("tsp".into(), many);
+        let p = s.status_projection("tsp", "idle", "report", &serde_json::Map::new());
+        let shown = p["background_jobs"].as_array().unwrap();
+        assert_eq!(shown.len(), 5, "{p}");
+        assert_eq!((shown[0]["label"].as_str(), shown[1]["label"].as_str()), (Some("build"), Some("w39")), "the running job, then the oldest");
+        assert_eq!((p["background_jobs_total"].as_u64(), p["background_jobs_running"].as_u64()), (Some(41), Some(1)));
     }
 
     #[test]
@@ -12413,5 +12956,23 @@ mod spawn_group_tests {
         assert!(s.is_success());
         assert_eq!(groups_of("mine"), set(&["gtm"]));
         assert!(!env_of("mine").contains("CC_SPAWNED_BY"));
+    }
+}
+
+#[cfg(test)]
+mod sessions_body_memo_tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_list_reuses_its_body_and_a_changed_one_does_not() {
+        let a = r#"[{"name":"w","status":"idle","status_evidence":{"x":1}}]"#.to_string();
+        let (b1, e1) = sessions_body_etag(a.clone(), true);
+        assert!(!b1.contains("status_evidence"), "the dashboard view is slimmed");
+        let (b2, e2) = sessions_body_etag(a, true);
+        assert!(std::sync::Arc::ptr_eq(&b1, &b2), "an unchanged list is not slimmed again");
+        assert_eq!(e1, e2);
+        let (b3, e3) = sessions_body_etag(r#"[{"name":"w","status":"active"}]"#.to_string(), true);
+        assert_ne!(e1, e3, "a changed list gets a new validator");
+        assert!(b3.contains("active"));
     }
 }

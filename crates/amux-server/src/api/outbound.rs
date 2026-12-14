@@ -18,7 +18,9 @@
 //! Outside a window, the browser refuses a worker's typing on an outbound site
 //! (`outbound_needs_approval`), so the hold is enforced where the send happens.
 //! An approved CRM touch (crm_agent approve_touch) opens the same window for
-//! its target, because the owner already saw that exact message there.
+//! its target, because the owner already saw that exact message there. A
+//! touch approved by its sequence's approval (api/crm_seq_approval.rs) opens
+//! it too, and its worker renews it when it starts the send.
 //!
 //! FULL CONTEXT. Every hold, here and in the other kinds, carries one context
 //! object (see [`context`]): channel, action, account, recipient, target, the
@@ -74,7 +76,7 @@ fn now() -> i64 {
     crate::config::now_f64() as i64
 }
 
-fn window_s() -> i64 {
+pub(crate) fn window_s() -> i64 {
     std::env::var(WINDOW_ENV).ok().and_then(|v| v.trim().parse().ok()).filter(|v: &i64| *v > 0).unwrap_or(1800)
 }
 
@@ -255,9 +257,16 @@ pub fn window_in(conn: &Connection, worker: &str, host: &str, at: i64) -> Option
         .flatten()
         .map(id_label);
     out.or_else(|| {
+        // The window runs from the approval, or from when the worker began a
+        // touch its approved sequence covers (crm_seq_approval: POST
+        // /api/crm/touches/{id}/window), so yesterday's approval is not stale.
+        // A touch with no target URL is matched by its channel's site. A
+        // paused sequence's touches open nothing.
         let mut st = conn
-            .prepare("SELECT id, target_url FROM crm_touches WHERE assignee = ?1 AND status = 'approved'
-                        AND deleted IS NULL AND COALESCE(approved_at, 0) > ?2")
+            .prepare("SELECT t.id, CASE WHEN t.target_url <> '' THEN t.target_url WHEN t.channel = 'linkedin' THEN 'https://www.linkedin.com/'
+                        WHEN t.channel = 'x' THEN 'https://x.com/' ELSE '' END FROM crm_touches t WHERE t.assignee = ?1 AND t.status = 'approved'
+                        AND t.deleted IS NULL AND MAX(COALESCE(t.approved_at, 0), COALESCE(t.window_opened_at, 0)) > ?2
+                        AND NOT EXISTS (SELECT 1 FROM crm_sequences s WHERE s.id = t.sequence AND s.paused_at IS NOT NULL)")
             .ok()?;
         let rows: Vec<(String, String)> = st
             .query_map(rusqlite::params![worker, at - window_s()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -270,6 +279,34 @@ pub fn window_in(conn: &Connection, worker: &str, host: &str, at: i64) -> Option
 
 // ── The browser gate ───────────────────────────────────────────────────────
 
+/// A site's API methods that only read (lowercased). A POST naming one of
+/// these and no send method is not a send.
+const SITE_API_READS: &[&str] = &[
+    "conversations.history", "conversations.replies", "conversations.info", "conversations.list",
+    "conversations.members", "users.conversations", "users.info", "users.list", "search.messages",
+    "auth.test", "team.info", "client.counts", "client.boot",
+];
+
+/// Whether EVERY fetch in a (lowercased) script targets a literal
+/// `.../api/<method>` URL whose method is a read. A fetch whose URL is a
+/// variable, another endpoint, or any write method makes it false, so one
+/// read method in a script cannot cover a write beside it.
+fn fetches_only_reads(lower: &str) -> bool {
+    static FETCH: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    // A pattern that cannot build reads every script as a write: fail closed.
+    let Some(re) = FETCH.get_or_init(|| regex::Regex::new(r#"fetch\s*\(\s*(['"`])([^'"`]*)['"`]"#).ok()) else {
+        return false;
+    };
+    let calls = lower.matches("fetch(").count() + lower.matches("fetch (").count();
+    let urls: Vec<&str> = re.captures_iter(lower).filter_map(|c| c.get(2).map(|m| m.as_str())).collect();
+    calls > 0
+        && urls.len() == calls
+        && urls.iter().all(|u| {
+            let path = u.split(['?', '#']).next().unwrap_or("");
+            path.rsplit_once("/api/").map(|(_, m)| SITE_API_READS.contains(&m)).unwrap_or(false)
+        })
+}
+
 /// Whether a browser action puts text into the page: typing, filling, a
 /// paste, a file upload, or script that writes into a field or clicks.
 pub fn action_writes(action: &str, body: &Value) -> bool {
@@ -281,10 +318,24 @@ pub fn action_writes(action: &str, body: &Value) -> bool {
         }
         "eval" => {
             let s = body.get("script").and_then(Value::as_str).unwrap_or("");
-            ["insertText", "execCommand", ".value=", ".value =", "innerText=", "innerText =", "textContent=",
-             "textContent =", "innerHTML=", "innerHTML =", "dispatchEvent", ".click(", ".submit(", "DataTransfer"]
+            let dom = ["insertText", "execCommand", ".value=", ".value =", "innerText=", "innerText =", "textContent=",
+                "textContent =", "innerHTML=", "innerHTML =", "dispatchEvent", ".click(", ".submit(", "DataTransfer"]
                 .iter()
-                .any(|p| s.contains(p))
+                .any(|p| s.contains(p));
+            // A script can also send without touching the page: a request to
+            // the site's own API with the page's token. On 12-11 a worker
+            // posted Slack DMs as the owner through `cdp eval` with a fetch to
+            // chat.postMessage, and none of the DOM patterns above matched.
+            let lower = s.to_ascii_lowercase();
+            let api = ["chat.postmessage", "chat.update", "chat.memessage", "chat.schedulemessage", "files.upload",
+                "files.completeuploadexternal", "sendbeacon", "xmlhttprequest", "websocket("]
+                .iter()
+                .any(|p| lower.contains(p));
+            // Slack's web API takes even its reads as a POST form, so a POST
+            // that names only read methods is a read (mxp-tubescience, 12-11:
+            // it reads a customer's replies with conversations.history).
+            let posts = (lower.contains("fetch(") || lower.contains("fetch (")) && lower.contains("post") && !fetches_only_reads(&lower);
+            dom || api || posts
         }
         _ => false,
     }
@@ -299,6 +350,11 @@ pub fn browser_gate(state: &AppState, worker: &str, page_url: &str, action: &str
     }
     let host = outbound_host(page_url)?;
     let open = state.store.read().ok().and_then(|c| window_in(&c, worker, host, now()));
+    if let Some(id) = open.as_deref() {
+        if let Some(held) = pace_gate(state, id) {
+            return Some(held);
+        }
+    }
     if let Some(id) = open {
         tracing::info!(worker, host, action, approval = %id, measured = true, n_considered = 1,
             verdict = "outbound_browser_allowed", "outbound: an approved request lets this worker type on this site");
@@ -310,6 +366,46 @@ pub fn browser_gate(state: &AppState, worker: &str, page_url: &str, action: &str
         "ok": false, "code": "outbound_needs_approval", "host": host, "action": action,
         "error": format!("{host} sends messages to people outside; typing there needs the owner's approval of the exact message first"),
         "next": "POST $AMUX_URL/api/outbound {channel, action, target_url, to, text, reason, context: {parent: {author, text, url}, thread: [...]}} with your X-Amux-Session; once the owner approves, you are told and this browser may type there for a while. Then POST /api/outbound/<id>/done {url}.",
+    }))).into_response())
+}
+
+/// The pacing hold for typing under approval `label` (`OUT-<n>`), if this
+/// account sent that kind of thing on that channel too recently or too often
+/// today (api/outbound_pace.rs). The approval window is stretched to cover the
+/// wait, so a paced message is late, never lost.
+fn pace_gate(state: &AppState, label: &str) -> Option<Response> {
+    if !super::outbound_pace::enabled() {
+        return None;
+    }
+    let n = parse_id(label)?;
+    let at = now();
+    let conn = state.store.read().ok()?;
+    let row = get_in(&conn, n).ok().flatten()?;
+    let s = |k: &str| row[k].as_str().unwrap_or("").to_string();
+    let (ch, kind, p) = super::outbound_pace::judge_outbound(&conn, &s("channel"), &s("action"), &s("account"), at, n);
+    drop(conn);
+    if p.allowed {
+        return None;
+    }
+    let until = p.next_at + window_s();
+    let store = state.store.clone();
+    tokio::spawn(async move {
+        if let Err(e) = store
+            .write_async(move |c| {
+                c.execute("UPDATE outbound_requests SET window_until = MAX(COALESCE(window_until, 0), ?2) WHERE id = ?1 AND state = 'approved'",
+                    rusqlite::params![n, until])?;
+                Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+            })
+            .await
+        {
+            tracing::warn!(id = n, error = %e, measured = true, n_considered = 1, verdict = "outbound_paced_window_not_stretched",
+                "outbound pacing: the approval window was not stretched to cover the wait; it may close before the slot");
+        }
+    });
+    super::outbound_pace::log_held("browser_gate", label, &ch, kind, &p);
+    Some((StatusCode::TOO_MANY_REQUESTS, Json(json!({
+        "ok": false, "code": "outbound_paced", "id": label, "retry_at": p.next_at, "pace": p.to_json(&ch, kind),
+        "error": format!("{}. Your approval {label} stays open until then; send it at that time.", p.explain(&ch, kind)),
     }))).into_response())
 }
 
@@ -357,9 +453,50 @@ pub(crate) async fn create(State(state): State<AppState>, headers: HeaderMap, Js
     } else {
         outbound_host(&target).map(str::to_string).or_else(|| host_of(&target)).unwrap_or_default()
     };
-    let ctx = context(&channel, &action, &s("account"), &to, &target, "", &text, &worker, &extra);
+    let mut ctx = context(&channel, &action, &s("account"), &to, &target, "", &text, &worker, &extra);
     let touch = s("crm_touch");
     let at = now();
+    // WHAT THIS PERSON WAS ALREADY SENT, ON EVERY CHANNEL (AF-1812, owner
+    // 2026-12-11: "so nothing goes out twice"). The same channel and action
+    // to the same person inside the window is a repeat: refused, or with a
+    // resend_reason parked as one, which only the owner's override_duplicate
+    // releases (decide below).
+    let history = {
+        let conn = state.store.read().ok();
+        let who: Vec<String> = [to.clone(), target.clone()].into_iter().filter(|w| !w.is_empty()).collect();
+        super::recipient_history::sends(&crate::config::amux_home(), conn.as_deref(), &who, super::recipient_history::DAYS)
+    };
+    let repeats = super::recipient_history::near_duplicate(&history, &channel, &action, &text, super::recipient_history::WINDOW_H, at);
+    let resend_reason = s("resend_reason");
+    if !repeats.is_empty() && resend_reason.is_empty() {
+        tracing::warn!(worker = %worker, channel = %channel, action = %action, measured = true, n_considered = repeats.len(),
+            verdict = "outbound_repeat_refused", "outbound: a request repeats a send to the same person; refused (AF-1812)");
+        return (StatusCode::CONFLICT, Json(json!({
+            "ok": false, "code": "outbound_already_sent",
+            "error": format!("this person already got a {channel} {action} in the last {} hours", super::recipient_history::WINDOW_H),
+            "already_sent": repeats, "sent_elsewhere": history,
+            "next": "If it is deliberate, ask again with \"resend_reason\". That parks it as a repeat the owner must override; it does not send it.",
+        }))).into_response();
+    }
+    ctx["sent_elsewhere"] = history;
+    if !repeats.is_empty() {
+        ctx["repeats"] = json!(repeats);
+        ctx["resend_reason"] = json!(resend_reason);
+    }
+    // Pacing (api/outbound_pace.rs): past the account's daily limit for this
+    // kind of message, the worker hears when the next one may go instead of
+    // queuing another the owner would approve into a burst.
+    if super::outbound_pace::enabled() {
+        if let Some((ch, kind, p)) = state.store.read().ok().map(|c| super::outbound_pace::judge_outbound(&c, &channel, &action, &s("account"), at, 0)) {
+            if p.why == Some("daily_cap") {
+                super::outbound_pace::log_held("outbound_create", &worker, &ch, kind, &p);
+                return (StatusCode::TOO_MANY_REQUESTS, Json(json!({
+                    "ok": false, "code": "outbound_paced", "retry_at": p.next_at, "pace": p.to_json(&ch, kind),
+                    "error": format!("{}. File it after then.", p.explain(&ch, kind)),
+                }))).into_response();
+            }
+        }
+    }
     let cell = std::sync::Arc::new(std::sync::Mutex::new(None::<(i64, bool)>));
     let w = cell.clone();
     let (wk, ch, ac, acct, rcp, tg, hs, tx, cx, tc) =
@@ -425,6 +562,7 @@ pub(crate) async fn create(State(state): State<AppState>, headers: HeaderMap, Js
         } else {
             "wait: you are told when the owner approves or rejects it. Do not post it before then."
         },
+        "edit": format!("to change it before the owner decides, POST /api/outbound/{id}/edit {{\"text\": \"<the whole new message>\"}} with your X-Amux-Session; do not file it again"),
     }))).into_response()
 }
 
@@ -466,6 +604,13 @@ async fn one(State(state): State<AppState>, AxPath(id): AxPath<String>) -> Respo
 pub struct Edit {
     pub body: Option<String>,
     pub send_at: Option<i64>,
+    /// The text the owner was shown when they decided. A worker may rewrite
+    /// a held message ([`edit_route`]); an Approve made on earlier words is
+    /// refused (`draft_edited_since_viewed`) so nothing goes out under the
+    /// owner's approval that they did not see.
+    pub seen: Option<String>,
+    /// The owner sends a request parked as a repeat anyway (AF-1812).
+    pub override_duplicate: bool,
 }
 
 impl Edit {
@@ -473,6 +618,8 @@ impl Edit {
         Edit {
             body: b.get("body").and_then(Value::as_str).map(str::to_string),
             send_at: b.get("send_at").and_then(Value::as_f64).map(|v| v as i64),
+            seen: b.get("seen").and_then(Value::as_str).map(str::to_string),
+            override_duplicate: b.get("override_duplicate").and_then(Value::as_bool) == Some(true),
         }
     }
 }
@@ -500,9 +647,30 @@ pub async fn decide_with(state: &AppState, headers: &HeaderMap, id: &str, approv
     let current = state.store.read().ok().and_then(|c| get_in(&c, n).ok().flatten());
     let channel = current.as_ref().and_then(|r| r["channel"].as_str().map(str::to_string)).unwrap_or_default();
     let direct = server_sends(&channel);
-    if approve && !direct && (edit.body.is_some() || edit.send_at.is_some()) {
-        return bad(StatusCode::BAD_REQUEST, "not_editable",
-            format!("{id} is a {channel} message the worker posts itself; only its exact text can be approved"));
+    // A message the worker posts itself takes the owner's edit (the worker is
+    // told the exact words), not a time: it posts inside the approval window.
+    if approve && !direct && edit.send_at.is_some() {
+        return bad(StatusCode::BAD_REQUEST, "not_schedulable",
+            format!("{id} is a {channel} message the worker posts itself; it cannot be scheduled"));
+    }
+    if let (true, Some(seen), Some(cur)) = (approve, edit.seen.as_deref(), current.as_ref().and_then(|r| r["text"].as_str())) {
+        if seen.trim() != cur.trim() {
+            tracing::info!(id = %id, measured = true, n_considered = 1, verdict = "outbound_approve_refused_edited",
+                "outbound: an approve was made on words the worker has since changed");
+            return (StatusCode::CONFLICT, Json(json!({"ok": false, "code": "draft_edited_since_viewed", "id": id,
+                "error": "the worker changed this message after you opened it; read the new text, then decide again",
+                "text": cur}))).into_response();
+        }
+    }
+    // A request parked as a repeat (create, AF-1812) goes out only on the
+    // owner's explicit override; a plain approve is refused and says why.
+    let repeats = current.as_ref().and_then(|r| r["context"]["repeats"].as_array().cloned()).unwrap_or_default();
+    if approve && !repeats.is_empty() && !edit.override_duplicate {
+        tracing::warn!(id = %id, measured = true, n_considered = repeats.len(), verdict = "outbound_approve_repeat_needs_override",
+            "outbound: approve refused: the request repeats a send, and the approve did not override it (AF-1812)");
+        return (StatusCode::CONFLICT, Json(json!({"ok": false, "code": "repeat_needs_override", "id": id,
+            "error": "this repeats a send that already went to the same person; nothing was sent",
+            "repeats": repeats, "how": "approve again with override_duplicate: true to send it anyway"}))).into_response();
     }
     let new_body = edit.body.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(str::to_string);
     if new_body.as_ref().is_some_and(|b| b.chars().count() > MAX_TEXT) {
@@ -517,6 +685,9 @@ pub async fn decide_with(state: &AppState, headers: &HeaderMap, id: &str, approv
         (true, _, _) => "approved",
     };
     let until = if direct { at } else { at + window_s() };
+    // The seen check is repeated inside the UPDATE, so an edit that lands
+    // between the read above and this write cannot ride the approval out.
+    let seen = if approve { edit.seen.as_deref().map(|t| t.trim().to_string()) } else { None };
     let (by2, note2, nb, st2) = (by.clone(), note.clone().unwrap_or_default(), new_body.clone(), new_state);
     let res = state
         .store
@@ -526,8 +697,8 @@ pub async fn decide_with(state: &AppState, headers: &HeaderMap, id: &str, approv
                    window_until = CASE WHEN ?2 = 'approved' THEN ?6 ELSE NULL END,
                    draft_body = CASE WHEN ?7 IS NOT NULL AND ?7 <> body THEN body ELSE draft_body END,
                    body = COALESCE(?7, body), send_at = ?8
-                 WHERE id = ?1 AND state = 'held'",
-                rusqlite::params![n, st2, at, by2, note2, until, nb, send_at],
+                 WHERE id = ?1 AND state = 'held' AND (?9 IS NULL OR trim(body) = ?9)",
+                rusqlite::params![n, st2, at, by2, note2, until, nb, send_at, seen],
             )?;
             if n_rows > 0 && approve {
                 // A CRM touch filed through here is approved with it.
@@ -547,6 +718,13 @@ pub async fn decide_with(state: &AppState, headers: &HeaderMap, id: &str, approv
     let row = state.store.read().ok().and_then(|c| get_in(&c, n).ok().flatten());
     let Some(row) = row else { return bad(StatusCode::NOT_FOUND, "not_found", format!("no {id}")) };
     if !applied {
+        if row["state"].as_str() == Some("held") && approve && edit.seen.is_some() {
+            tracing::info!(id = %id, measured = true, n_considered = 1, verdict = "outbound_approve_refused_edited",
+                "outbound: an approve raced a worker's edit and was refused");
+            return (StatusCode::CONFLICT, Json(json!({"ok": false, "code": "draft_edited_since_viewed", "id": id,
+                "error": "the worker changed this message after you opened it; read the new text, then decide again",
+                "text": row["text"]}))).into_response();
+        }
         return (StatusCode::CONFLICT, Json(json!({"ok": false, "code": "not_held", "state": row["state"], "id": id}))).into_response();
     }
     let decision = if approve { "approved" } else { "rejected" };
@@ -558,14 +736,15 @@ pub async fn decide_with(state: &AppState, headers: &HeaderMap, id: &str, approv
         format!(
             "[amux outbound] {id} approved by {by}: amux sends your {channel} message itself{}. Do not send it yourself.{}{}",
             send_at.map(|t| format!(" at {}", chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).format("%a %b %-d %-I:%M %p").to_string()).unwrap_or_else(|| t.to_string()))).unwrap_or_else(|| " now".into()),
-            if edited { format!("\nThe owner edited it. Your draft:\n<<<\n{}\n>>>\nWhat goes out:\n<<<\n{}\n>>>", row["draft_body"].as_str().unwrap_or(""), row["text"].as_str().unwrap_or("")) } else { String::new() },
+            edited_notice(&row),
             note.as_deref().map(|n| format!("\nOwner's note: {n}")).unwrap_or_default()
         )
     } else if approve {
         format!(
-            "[amux outbound] {id} approved by {by}: send your {} {} now, exactly as approved, within {} minutes ({} accepts your typing until then). When it is posted: curl -sk -X POST -H 'Content-Type: application/json' -H \"X-Amux-Session: $AMUX_SESSION\" -d '{{\"url\":\"<the post's URL>\"}}' $AMUX_URL/api/outbound/{id}/done{}",
+            "[amux outbound] {id} approved by {by}: send your {} {} now, exactly as approved, within {} minutes ({} accepts your typing until then). When it is posted: curl -sk -X POST -H 'Content-Type: application/json' -H \"X-Amux-Session: $AMUX_SESSION\" -d '{{\"url\":\"<the post's URL>\"}}' $AMUX_URL/api/outbound/{id}/done{}{}",
             row["channel"].as_str().unwrap_or(""), row["action"].as_str().unwrap_or(""), window_s() / 60,
             if host.is_empty() { "the site".to_string() } else { host.clone() },
+            edited_notice(&row),
             note.as_deref().map(|n| format!("\nOwner's note: {n}")).unwrap_or_default()
         )
     } else {
@@ -583,6 +762,17 @@ pub async fn decide_with(state: &AppState, headers: &HeaderMap, id: &str, approv
     }
     Json(json!({"ok": true, "id": id, "state": new_state, "send_at": row["send_at"], "edited": edited, "server_sends": direct,
         "window_until": row["window_until"], "worker_told": told.is_ok(), "worker_told_error": told.err()})).into_response()
+}
+
+/// What the worker is told when the owner changed its words: its draft and the
+/// text that goes out. A worker that posts the message itself must type the
+/// second one (AF-1661). Empty when the owner approved the draft as written.
+fn edited_notice(row: &Value) -> String {
+    let draft = row["draft_body"].as_str().unwrap_or("");
+    if draft.is_empty() {
+        return String::new();
+    }
+    format!("\nThe owner edited it. Your draft:\n<<<\n{draft}\n>>>\nWhat goes out:\n<<<\n{}\n>>>", row["text"].as_str().unwrap_or(""))
 }
 
 /// The server sent an approved message itself (a Telegram send): record it
@@ -660,6 +850,97 @@ async fn cancel_route(State(state): State<AppState>, headers: HeaderMap, AxPath(
         Ok(_) => (StatusCode::CONFLICT, Json(json!({"ok": false, "code": "not_cancellable", "id": id,
             "state": row.as_ref().map(|r| r["state"].clone()).unwrap_or(Value::Null),
             "error": "only a scheduled or approved message that has not started sending can be cancelled"}))).into_response(),
+        Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, "write_failed", e.to_string()),
+    }
+}
+
+/// POST /api/outbound/<id>/edit {text, send_at?, reason?}: the worker that
+/// filed a held message rewrites it before the owner decides (owner,
+/// 2026-12-07: "Workers responsible for an outbound should be able to edit
+/// its outbound pre-approved"). Only that worker, only while it is held. The
+/// owner sees the new words in Outbound and on the card, and an Approve made
+/// on the earlier words is refused ([`Edit::seen`]).
+///
+/// Verdicts: outbound_worker_edited, outbound_edit_refused.
+async fn edit_route(State(state): State<AppState>, headers: HeaderMap, AxPath(id): AxPath<String>, b: Option<Json<Value>>) -> Response {
+    let Some(worker) = caller(&headers) else {
+        return bad(StatusCode::BAD_REQUEST, "worker_required",
+            "send X-Amux-Session: the worker that filed the message edits it; the owner edits as part of Approve in Outbound".into());
+    };
+    let Some(n) = parse_id(&id) else { return bad(StatusCode::BAD_REQUEST, "bad_id", format!("{id} is not OUT-<n>")) };
+    let b = b.map(|Json(v)| v).unwrap_or(Value::Null);
+    let s = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let text = [s("text"), s("body")].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
+    let send_at = b.get("send_at").and_then(Value::as_f64).map(|v| v as i64);
+    let reason = s("reason");
+    if text.is_empty() && send_at.is_none() && reason.is_empty() {
+        return bad(StatusCode::BAD_REQUEST, "nothing_to_change",
+            format!("send {{\"text\": \"<the whole new message>\"}} (and/or send_at, reason). To drop it, ask the owner to reject {id}."));
+    }
+    if text.chars().count() > MAX_TEXT {
+        return bad(StatusCode::BAD_REQUEST, "text_too_long", format!("text is over {MAX_TEXT} characters"));
+    }
+    if send_at.is_some_and(|t| t <= now()) {
+        return bad(StatusCode::BAD_REQUEST, "send_at_past", "send_at is in the past; leave it out to let the owner pick".into());
+    }
+    let Some(row) = state.store.read().ok().and_then(|c| get_in(&c, n).ok().flatten()) else {
+        return bad(StatusCode::NOT_FOUND, "not_found", format!("no {id}"));
+    };
+    let owner_of = row["worker"].as_str().unwrap_or("").to_string();
+    let refuse = |code: StatusCode, why: &'static str, msg: String| {
+        tracing::info!(worker = %worker, id = %id, why, measured = true, n_considered = 1, verdict = "outbound_edit_refused",
+            "outbound: a worker's edit of a held message was refused");
+        bad(code, why, msg)
+    };
+    if !owner_of.eq_ignore_ascii_case(&worker) {
+        return refuse(StatusCode::FORBIDDEN, "not_the_filing_worker", format!("only {owner_of}, the worker that filed {id}, can edit it"));
+    }
+    if row["state"].as_str() != Some("held") {
+        return refuse(StatusCode::CONFLICT, "not_held", format!("{id} is {}: the owner already decided it, so its words are fixed. File a new request if it must change.",
+            row["state"].as_str().unwrap_or("?")));
+    }
+    let mut ctx = row["context"].clone();
+    if !ctx.is_object() {
+        ctx = json!({});
+    }
+    let before = row["text"].as_str().unwrap_or("").to_string();
+    let new_text = if text.is_empty() { before.clone() } else { text };
+    ctx["text"] = json!(new_text);
+    if !reason.is_empty() {
+        ctx["reason"] = json!(clip(&reason, 2000));
+    }
+    let edits = ctx["worker_edits"].as_i64().unwrap_or(0) + 1;
+    ctx["worker_edits"] = json!(edits);
+    ctx["edited_at"] = json!(now());
+    let (nt, cx, sa, wk) = (new_text.clone(), ctx.clone(), send_at, worker.clone());
+    let res = state
+        .store
+        .write_async(move |conn| {
+            let k = conn.execute(
+                "UPDATE outbound_requests SET body = ?3, context = ?4, send_at = COALESCE(?5, send_at)
+                 WHERE id = ?1 AND worker = ?2 AND state = 'held'",
+                rusqlite::params![n, wk, nt, cx.to_string(), sa],
+            )?;
+            if k > 0 {
+                // The card's copy of the message, which Needs you shows.
+                conn.execute(
+                    "UPDATE _amux_approval_cards SET meta = json_set(meta, '$.outbound', json(?2))
+                     WHERE approval_ref = ?1 AND decided_at IS NULL",
+                    rusqlite::params![crate::api::approval_cards::approval_ref("outbound", &id_label(n)), cx.to_string()],
+                )?;
+            }
+            Ok(crate::db::WriteOutcome { applied: k > 0, events: vec![] })
+        })
+        .await;
+    match res {
+        Ok(r) if r.applied => {
+            tracing::info!(worker = %worker, id = %id, edits, before_chars = before.chars().count(), after_chars = new_text.chars().count(),
+                rescheduled = send_at.is_some(), measured = true, n_considered = 1, verdict = "outbound_worker_edited",
+                "outbound: the filing worker rewrote a held message before the owner decided");
+            Json(json!({"ok": true, "id": id, "state": "held", "edits": edits, "unchanged": before == new_text && send_at.is_none() && reason.is_empty(),
+                "note": "still waiting for the owner, who now sees the new text; an approve made on the old text is refused"})).into_response()
+        }
+        Ok(_) => refuse(StatusCode::CONFLICT, "not_held", format!("{id} was decided while you edited it; nothing changed")),
         Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, "write_failed", e.to_string()),
     }
 }
@@ -807,6 +1088,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/outbound/{id}/reject", post(reject_route))
         .route("/api/outbound/{id}/cancel", post(cancel_route))
         .route("/api/outbound/{id}/done", post(done))
+        .route("/api/outbound/{id}/edit", post(edit_route))
 }
 
 #[cfg(test)]
@@ -834,6 +1116,26 @@ mod tests {
         assert!(action_writes("eval", &json!({"script": "document.execCommand('insertText', false, 'hi')"})));
         assert!(action_writes("eval", &json!({"script": "document.querySelector('button').click()"})));
         assert!(!action_writes("eval", &json!({"script": "document.title"})));
+        // 12-11: a Slack DM posted through `cdp eval` with the page's token.
+        let slack = "fetch('/api/chat.postMessage', {method: 'POST', body: new URLSearchParams({token, channel: 'D07', text: 'hi'})})";
+        assert!(action_writes("eval", &json!({"script": slack})));
+        assert!(action_writes("eval", &json!({"script": "x.callMethod('chat.update', {ts, text})"})));
+        assert!(action_writes("eval", &json!({"script": "fetch(u, {method:'POST'})"})));
+        assert!(!action_writes("eval", &json!({"script": "await (await fetch('/api/conversations.history')).json()"})),
+            "a read through the site's API is not a send");
+        let read = "fetch('/api/conversations.history', {method: 'POST', body: new URLSearchParams({token, channel: 'D07'})})";
+        assert!(!action_writes("eval", &json!({"script": read})), "Slack takes its reads as a POST form too");
+        let both = "await fetch('/api/conversations.history', {method:'POST'}); await fetch('/api/chat.postMessage', {method:'POST'})";
+        assert!(action_writes("eval", &json!({"script": both})), "a send method still counts beside a read");
+        // Land review F1-F3: a read beside a write it does not name.
+        for w in ["fetch('/api/conversations.history', {method:'POST'}); fetch('/api/chat.delete', {method:'POST', body:'ts=1'})",
+                  "fetch('/api/conversations.history'); fetch('/api/conversations.setPurpose', {method:'POST'})",
+                  "fetch('/api/conversations.history', {method:'POST'}); fetch('/services/hooks/inbound', {method:'POST'})",
+                  "fetch(url, {method:'POST'}); 'conversations.history'"] {
+            assert!(action_writes("eval", &json!({"script": w})), "{w}");
+        }
+        let two_reads = "await fetch('https://x.slack.com/api/conversations.replies?ts=1', {method:'POST'}); await fetch(`/api/users.info`, {method:'POST'})";
+        assert!(!action_writes("eval", &json!({"script": two_reads})), "only reads, every fetch a literal read URL");
         assert!(!action_writes("click", &json!({"x": 1, "y": 2})));
         assert!(!action_writes("scroll", &json!({"dy": 400})));
     }
@@ -916,6 +1218,38 @@ mod tests {
         (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
     }
 
+    /// AF-1812: a message to someone who already got the same kind on the same
+    /// channel is refused; a resend_reason only parks it as a repeat, which a
+    /// plain approve refuses and the owner's override sends.
+    #[tokio::test]
+    async fn a_repeat_to_the_same_person_needs_the_owners_override() {
+        let (home, st) = state();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        let at = now();
+        st.store.write(move |c| {
+            c.execute("INSERT INTO outbound_requests (worker, channel, action, account, recipient, target_url, host, body, context, state, created_at, decided_at, done_at)
+                       VALUES ('gtm','imessage','message','','+15550102000','','imessage:15550102000','Following up on the pilot','{}','sent',?1,?1,?1)",
+                      [at - 3600])?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        let body = json!({"channel": "imessage", "action": "message", "to": "+1 555 010 2000", "text": "following up on the pilot!", "reason": "sequence step 3"});
+        let (code, v) = json_of(create(State(st.clone()), worker("gtm"), Json(body.clone())).await).await;
+        assert_eq!((code, v["code"].as_str()), (StatusCode::CONFLICT, Some("outbound_already_sent")), "{v}");
+        assert_eq!(v["already_sent"].as_array().map(Vec::len), Some(1), "{v}");
+        let mut again = body.clone();
+        again["resend_reason"] = json!("he asked for it twice");
+        let (code, v) = json_of(create(State(st.clone()), worker("gtm"), Json(again)).await).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let row = get_in(&st.store.read().unwrap(), parse_id(&id).unwrap()).unwrap().unwrap();
+        assert_eq!(row["context"]["repeats"].as_array().map(Vec::len), Some(1), "{row}");
+        let (code, v) = json_of(decide(&st, &HeaderMap::new(), &id, true, None).await).await;
+        assert_eq!((code, v["code"].as_str()), (StatusCode::CONFLICT, Some("repeat_needs_override")), "{v}");
+        let over = Edit { override_duplicate: true, ..Default::default() };
+        let (code, v) = json_of(decide_with(&st, &HeaderMap::new(), &id, true, None, over).await).await;
+        assert_eq!(code, StatusCode::OK, "the owner's override goes through: {v}");
+    }
+
     /// The whole flow: a worker's X reply is held with its context, the
     /// browser refuses its typing on x.com, the owner approves, the browser
     /// lets it type there (and nowhere else), and its report closes the window.
@@ -965,9 +1299,60 @@ mod tests {
         assert!(browser_gate(&st, "gtm", "https://x.com/jane/status/9", "type", &typing).is_some(), "a sent message closes its window");
     }
 
+    /// Pacing (api/outbound_pace.rs): two LinkedIn invitations approved
+    /// together are typed apart (the second waits, its window stretched to
+    /// cover the wait), and a worker past the day's limit is told when.
+    #[tokio::test]
+    async fn approved_linkedin_invitations_go_out_spaced_and_stop_at_the_days_limit() {
+        let (home, st) = state();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        let ask = |_w: &'static str, who: &str| json!({"channel": "linkedin", "action": "connect",
+            "target_url": format!("https://www.linkedin.com/in/{who}"), "to": who, "text": format!("hi {who}"), "reason": "r"});
+        let (_, a) = json_of(create(State(st.clone()), worker("gtm"), Json(ask("gtm", "ann"))).await).await;
+        let (_, b) = json_of(create(State(st.clone()), worker("ops"), Json(ask("ops", "bob"))).await).await;
+        let (a, b) = (a["id"].as_str().unwrap().to_string(), b["id"].as_str().unwrap().to_string());
+        for id in [&a, &b] {
+            let (code, v) = json_of(decide(&st, &HeaderMap::new(), id, true, None).await).await;
+            assert_eq!(code, StatusCode::OK, "the owner's approvals are not refused: {v}");
+        }
+        let typing = json!({"action": "type", "text": "hi"});
+        let url = "https://www.linkedin.com/in/x";
+        // The first approval was decided earlier in the same second as the
+        // second: whichever types second waits.
+        assert!(browser_gate(&st, "gtm", url, "type", &typing).is_some() || browser_gate(&st, "ops", url, "type", &typing).is_some(),
+            "two invitations at once: one of them is held");
+        let held = browser_gate(&st, "ops", url, "type", &typing).or_else(|| browser_gate(&st, "gtm", url, "type", &typing)).unwrap();
+        let (code, v) = json_of(held).await;
+        assert_eq!((code, v["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("outbound_paced")), "{v}");
+        assert_eq!(v["pace"]["why"], "spacing");
+        let retry = v["retry_at"].as_i64().unwrap();
+        assert!(retry > now() && retry <= now() + 180 + 90 + 2, "{retry}");
+        let held_id = parse_id(v["id"].as_str().unwrap()).unwrap();
+        for _ in 0..50 {
+            let w = get_in(&st.store.read().unwrap(), held_id).unwrap().unwrap()["window_until"].as_i64().unwrap_or(0);
+            if w >= retry + window_s() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let w = get_in(&st.store.read().unwrap(), held_id).unwrap().unwrap()["window_until"].as_i64().unwrap_or(0);
+        assert!(w >= retry + window_s(), "the window covers the wait: {w} vs {retry}");
+
+        // Twenty invitations sent today: the twenty-first is refused when asked.
+        st.store.write(|c| {
+            for i in 0..20 {
+                c.execute("INSERT INTO outbound_requests (worker, channel, action, host, body, state, created_at, decided_at, done_at)
+                           VALUES ('gtm', 'linkedin', 'invite', 'linkedin.com', 'x', 'sent', ?1, ?1, ?1)", [now() - 3600 - i])?;
+            }
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        let (code, v) = json_of(create(State(st.clone()), worker("gtm"), Json(ask("gtm", "cat"))).await).await;
+        assert_eq!((code, v["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("outbound_paced")), "{v}");
+        assert_eq!(v["pace"]["why"], "daily_cap");
+        assert!(v["error"].as_str().unwrap().contains("today's limit"), "{v}");
+    }
+
     /// A WhatsApp message amux sends itself: the owner edits and schedules it
     /// with the approval, the worker's draft is kept, the scheduled send can
-    /// be cancelled, and a browser-typed message cannot be edited.
+    /// be cancelled, and a browser-typed message takes an edit but not a time.
     #[tokio::test]
     async fn a_whatsapp_message_is_edited_scheduled_and_cancelled_by_the_owner() {
         let (home, st) = state();
@@ -978,7 +1363,7 @@ mod tests {
         assert!(v["next"].as_str().unwrap_or("").contains("amux sends it itself"), "{v}");
         let id = v["id"].as_str().unwrap().to_string();
         let at = now() + 3600;
-        let edit = Edit { body: Some("Running 10 minutes late, sorry!".into()), send_at: Some(at) };
+        let edit = Edit { body: Some("Running 10 minutes late, sorry!".into()), send_at: Some(at), seen: None, ..Default::default() };
         let (code, v) = json_of(decide_with(&st, &HeaderMap::new(), &id, true, None, edit).await).await;
         assert_eq!((code, v["state"].as_str(), v["edited"].as_bool()), (StatusCode::OK, Some("scheduled"), Some(true)), "{v}");
         let row = get_in(&st.store.read().unwrap(), parse_id(&id).unwrap()).unwrap().unwrap();
@@ -998,8 +1383,68 @@ mod tests {
         let x = json!({"channel": "x", "action": "dm", "to": "@jane", "text": "hi", "reason": "r"});
         let (_, v) = json_of(create(State(st.clone()), worker("ops"), Json(x)).await).await;
         let xid = v["id"].as_str().unwrap().to_string();
-        let (code, v) = json_of(decide_with(&st, &HeaderMap::new(), &xid, true, None, Edit { body: Some("other".into()), send_at: None }).await).await;
-        assert_eq!((code, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("not_editable")), "{v}");
+        // A browser-typed message takes the owner's words but not a time
+        // (AF-1661): the worker posts it inside the approval window.
+        let (code, v) = json_of(decide_with(&st, &HeaderMap::new(), &xid, true, None, Edit { body: Some("other".into()), send_at: Some(now() + 60), seen: None, ..Default::default() }).await).await;
+        assert_eq!((code, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("not_schedulable")), "{v}");
+        let (code, v) = json_of(decide_with(&st, &HeaderMap::new(), &xid, true, None, Edit { body: Some("Hi Jane, thanks for the intro".into()), send_at: None, seen: None, ..Default::default() }).await).await;
+        assert_eq!((code, v["state"].as_str(), v["edited"].as_bool()), (StatusCode::OK, Some("approved"), Some(true)), "{v}");
+        let row = get_in(&st.store.read().unwrap(), parse_id(&xid).unwrap()).unwrap().unwrap();
+        assert_eq!((row["text"].as_str(), row["draft_body"].as_str()), (Some("Hi Jane, thanks for the intro"), Some("hi")));
+        let told = edited_notice(&row);
+        assert!(told.contains("What goes out:\n<<<\nHi Jane, thanks for the intro\n>>>") && told.contains("Your draft:\n<<<\nhi\n>>>"), "{told}");
+    }
+
+    /// Owner, 12-07: the worker that filed a held message rewrites it before
+    /// the owner decides; nobody else can, a decided one cannot change, the
+    /// card shows the new words, and an approve made on the old words is refused.
+    #[tokio::test]
+    async fn the_filing_worker_edits_a_held_message_and_the_owner_approves_only_what_they_saw() {
+        let (home, st) = state();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        let x = json!({"channel": "linkedin", "action": "dm", "to": "doug", "target_url": "https://www.linkedin.com/in/doug", "text": "intro v1", "reason": "the owner asked"});
+        let (code, v) = json_of(create(State(st.clone()), worker("gtm"), Json(x)).await).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{v}");
+        assert!(v["edit"].as_str().unwrap_or("").contains("/edit"), "the worker is told how to edit: {v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        // The card the server files for it (the test state has no global card store).
+        let ask = crate::api::approval_cards::Ask { kind: "outbound", item_id: id.clone(), requester: "gtm".into(), title: "t".into(),
+            question: "q".into(), unblocks: "u".into(), desc: "d".into(), ask_type: "customer_outbound", expires_at: None,
+            meta: json!({"outbound": {"text": "intro v1"}}) };
+        st.store.write_async(move |conn| {
+            crate::api::approval_cards::file_in(conn, &ask, 1.0)?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).await.unwrap();
+        let edit = |who: &'static str, b: Value| edit_route(State(st.clone()), worker(who), AxPath(id.clone()), Some(Json(b)));
+
+        let (code, v) = json_of(edit("other", json!({"text": "hijack"})).await).await;
+        assert_eq!((code, v["error"].as_str().map(|e| e.contains("only gtm"))), (StatusCode::FORBIDDEN, Some(true)), "{v}");
+        let (code, _) = json_of(edit_route(State(st.clone()), HeaderMap::new(), AxPath(id.clone()), Some(Json(json!({"text": "x"})))).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "no session, no edit");
+        let (code, v) = json_of(edit("gtm", json!({})).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+
+        let (code, v) = json_of(edit("gtm", json!({"text": "intro v2: verifiable architecture in production"})).await).await;
+        assert_eq!((code, v["edits"].as_i64()), (StatusCode::OK, Some(1)), "{v}");
+        let n = parse_id(&id).unwrap();
+        let row = get_in(&st.store.read().unwrap(), n).unwrap().unwrap();
+        assert_eq!((row["text"].as_str(), row["state"].as_str(), row["context"]["text"].as_str()),
+            (Some("intro v2: verifiable architecture in production"), Some("held"), Some("intro v2: verifiable architecture in production")));
+        let card = crate::api::approval_cards::get_in(&st.store.read().unwrap(), "outbound", &id).unwrap();
+        let l = card.expect("the held message filed its approval card");
+        assert_eq!(l.meta["outbound"]["text"].as_str(), Some("intro v2: verifiable architecture in production"), "Needs you shows the new words");
+
+        let seen_old = Edit { seen: Some("intro v1".into()), ..Edit::default() };
+        let (code, v) = json_of(decide_with(&st, &HeaderMap::new(), &id, true, None, seen_old).await).await;
+        assert_eq!((code, v["code"].as_str()), (StatusCode::CONFLICT, Some("draft_edited_since_viewed")), "{v}");
+        assert_eq!(get_in(&st.store.read().unwrap(), n).unwrap().unwrap()["state"].as_str(), Some("held"), "still waiting");
+
+        let seen_new = Edit { seen: Some("intro v2: verifiable architecture in production".into()), ..Edit::default() };
+        let (code, v) = json_of(decide_with(&st, &HeaderMap::new(), &id, true, None, seen_new).await).await;
+        assert_eq!((code, v["state"].as_str()), (StatusCode::OK, Some("approved")), "{v}");
+        let (code, v) = json_of(edit("gtm", json!({"text": "too late"})).await).await;
+        assert_eq!((code, v["code"].as_str()), (StatusCode::CONFLICT, Some("not_held")), "a decided message's words are fixed: {v}");
+        assert_eq!(get_in(&st.store.read().unwrap(), n).unwrap().unwrap()["text"].as_str(), Some("intro v2: verifiable architecture in production"));
     }
 
     /// Owner, 12-04 via gtm-campaigns: an iMessage or WhatsApp a worker sends
@@ -1027,8 +1472,11 @@ mod tests {
         assert_eq!((code, v["allowed"].as_bool(), v["id"].as_str()), (StatusCode::OK, Some(true), Some(id.as_str())), "{v}");
         let row = get_in(&st.store.read().unwrap(), parse_id(&id).unwrap()).unwrap().unwrap();
         assert_eq!(row["state"], "sent", "one approval sends one text");
-        let (code, _) = json_of(gate(msg).await).await;
-        assert_eq!(code, StatusCode::FORBIDDEN, "a spent approval does not send it twice");
+        let (code, v) = json_of(gate(msg).await).await;
+        // AF-1812: the same words to the same person again are a repeat now,
+        // refused outright rather than held for a second approval.
+        assert_eq!((code, v["code"].as_str()), (StatusCode::CONFLICT, Some("outbound_already_sent")),
+            "a spent approval does not send it twice: {v}");
 
         // Two sends at once on one approval: exactly one goes.
         let twice = json!({"channel": "sms", "to": "+14155550102", "text": "Running late"});
@@ -1058,6 +1506,33 @@ mod tests {
         assert!(e.contains("target_url or to") && e.contains("reason"), "{e}");
         let (code, _) = json_of(create(State(st.clone()), HeaderMap::new(), Json(json!({}))).await).await;
         assert_eq!(code, StatusCode::BAD_REQUEST, "the owner does not file requests to themself");
+    }
+
+    /// MSG-133820: the Outbound tab updates without a refresh. A request filed
+    /// and decided through the real handlers reaches every open dashboard as
+    /// the `outbound` live-view key (api/live.rs), with no event written at the
+    /// call site: the writer's table hook names it.
+    #[tokio::test]
+    async fn filing_and_deciding_a_request_tells_open_dashboards_the_outbound_view_changed() {
+        let (home, st) = state();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        let saw_outbound = |rx: &mut tokio::sync::broadcast::Receiver<&'static str>| {
+            let mut keys = Vec::new();
+            while let Ok(k) = rx.try_recv() {
+                keys.push(k);
+            }
+            keys.contains(&"outbound")
+        };
+        let mut rx = crate::api::live::channel().subscribe();
+        let body = json!({"channel": "x", "action": "dm", "to": "@live", "target_url": "https://x.com/messages/compose",
+            "text": "live view probe", "reason": "the owner asked for live views"});
+        let (code, v) = json_of(create(State(st.clone()), worker("gtm"), Json(body)).await).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{v}");
+        assert!(saw_outbound(&mut rx), "filing a held request publishes the outbound key");
+        let id = v["id"].as_str().unwrap().to_string();
+        let (code, v) = json_of(decide(&st, &HeaderMap::new(), &id, true, None).await).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert!(saw_outbound(&mut rx), "approving it publishes the outbound key again");
     }
 }
 

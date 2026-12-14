@@ -178,6 +178,11 @@ async fn call(what: &str, rb: reqwest::RequestBuilder, creates: bool) -> Result<
         return Ok(Reply { headers, json: serde_json::from_str(&text).unwrap_or(Value::Null) });
     }
     let msg = format!("{what}: HTTP {status}: {}", api_error(&text));
+    if status.as_u16() == 426 {
+        // The platform retired the API version amux pins (LinkedIn's LI_VERSION).
+        tracing::warn!(what, error = %msg, verdict = "social_api_version_retired", measured = true, n_considered = 1,
+            "social: the platform no longer accepts the API version amux sends; bump it in social_native.rs");
+    }
     Err(if status.as_u16() == 429 {
         Failure::retry(msg)
     } else if status.is_server_error() {
@@ -507,7 +512,13 @@ impl Publisher for XPublisher {
 
 // --------------------------------------------------------- LinkedIn ----
 
-const LI_VERSION: &str = "202411";
+/// LinkedIn's API version (YYYYMM). LinkedIn retires each version after about
+/// a year and then answers 426 NONEXISTENT_VERSION: 202411 stopped working by
+/// 2026-12-13 and failed every queued LinkedIn post. Measured that day with
+/// the stored token: 202601 to 202611 active, 202512 and older and 202612
+/// not. Expect to bump this again by about 2027-11; a 426 logs
+/// verdict=social_api_version_retired. social_api.rs sends the same value.
+pub(crate) const LI_VERSION: &str = "202611";
 const LI_MAX_CHARS: usize = 3000;
 /// The amux company page, which the browser publisher's `amux` account posts as.
 const AMUX_PAGE: &str = "146906104";
@@ -759,7 +770,13 @@ impl Publisher for LinkedInPublisher {
 
 const IG_MAX_CHARS: usize = 2200;
 const IG_MAX_ITEMS: usize = 10;
-const GCLOUD_ACCOUNT: &str = "amux-ops@mixpeek-inference-463103.iam.gserviceaccount.com";
+/// The gcloud account the Instagram media upload runs as, from
+/// `AMUX_SOCIAL_GCLOUD_ACCOUNT`. Unset or blank means no `--account` flag, so
+/// gcloud uses its own active account. Kept out of the source because this
+/// repo is public and an account address names the operator's cloud project.
+fn gcloud_account() -> Option<String> {
+    std::env::var("AMUX_SOCIAL_GCLOUD_ACCOUNT").ok().map(|a| a.trim().to_string()).filter(|a| !a.is_empty())
+}
 
 pub struct Instagram;
 
@@ -787,6 +804,14 @@ fn ig_check(ctx: &SocialCtx, d: &Draft) -> Result<(), Failure> {
         return Err(bad(format!("an Instagram carousel holds at most {IG_MAX_ITEMS} items; this one has {}", files.len())));
     }
     files_exist(&files)?;
+    if let Some(t) = d.trial.as_deref() {
+        if !matches!(t, "MANUAL" | "SS_PERFORMANCE") {
+            return Err(bad(format!("an Instagram trial reel graduates MANUAL or SS_PERFORMANCE; not {t}")));
+        }
+        if files.len() != 1 || kind_of(&files[0]) != Some(Kind::Video) {
+            return Err(bad("an Instagram trial reel is one video"));
+        }
+    }
     for f in &files {
         match (kind_of(f), ext(f).as_str()) {
             (Some(Kind::Video), _) | (Some(Kind::Image), "jpg" | "jpeg") => {}
@@ -823,7 +848,12 @@ fn gcloud_bin() -> String {
 }
 
 async fn gcloud(args: &[&str], secs: u64) -> Result<String, Failure> {
-    let run = tokio::process::Command::new(gcloud_bin()).args(args).arg(format!("--account={GCLOUD_ACCOUNT}")).kill_on_drop(true).output();
+    let mut cmd = tokio::process::Command::new(gcloud_bin());
+    cmd.args(args);
+    if let Some(account) = gcloud_account() {
+        cmd.arg(format!("--account={account}"));
+    }
+    let run = cmd.kill_on_drop(true).output();
     let out = tokio::time::timeout(Duration::from_secs(secs), run)
         .await
         .map_err(|_| Failure::retry(format!("gcloud {} timed out after {secs} s", args.join(" "))))?
@@ -916,7 +946,12 @@ async fn ig_publish(ctx: &SocialCtx, d: &Draft) -> Result<Published, Failure> {
     let caption = d.caption.trim().to_string();
     let video = |f: &str| kind_of(f) == Some(Kind::Video);
     let (kind, params): (&str, Vec<(&str, String)>) = if files.len() == 1 {
-        if video(&files[0]) {
+        if let (true, Some(t)) = (video(&files[0]), d.trial.as_deref()) {
+            // A trial reel goes to non-followers first; it is not shared to
+            // the feed until it graduates (the Graph API's trial_params).
+            ("trial_reel", vec![("media_type", "REELS".into()), ("video_url", urls[0].clone()), ("caption", caption),
+                ("trial_params", json!({"graduation_strategy": t}).to_string())])
+        } else if video(&files[0]) {
             ("reel", vec![("media_type", "REELS".into()), ("video_url", urls[0].clone()), ("caption", caption), ("share_to_feed", "true".into())])
         } else {
             ("image", vec![("image_url", urls[0].clone()), ("caption", caption)])
@@ -1303,6 +1338,38 @@ mod tests {
         assert_eq!(f["caption"], "a reel");
         assert_eq!(form(&c[3].body)["creation_id"], "c-reel");
         assert_eq!(c[0].headers["authorization"], "Bearer it-1");
+    }
+
+    /// short-form-videos, 12-13: Mixpeek reels post as trial reels, as
+    /// gtm/videos/playbooks/scripts/ig-trial-publish.py does with the Graph API.
+    #[tokio::test]
+    async fn instagram_posts_a_trial_reel_with_its_graduation_strategy() {
+        let (origin, log) = fake().await;
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("trial.mp4");
+        std::fs::write(&clip, b"video").unwrap();
+        let ctx = SocialCtx::fake(&origin, "t", &[
+            ("AMUX_SOCIAL_PUBLIC", "1"), ("INSTAGRAM_ACCESS_TOKEN", "it-1"), ("AMUX_SOCIAL_MEDIA_URL_PREFIX", "https://cdn.test/m"),
+        ]);
+        let mut d = draft("instagram", "mixpeek", "a trial");
+        d.file = clip.to_str().unwrap().into();
+        d.trial = Some("MANUAL".into());
+        let p = Instagram.publish(&ctx, &state(), HeaderMap::new(), &d).await.unwrap();
+        assert_eq!(p.extra["media_kind"], "trial_reel");
+        let c = calls(&log);
+        let f = form(&c[0].body);
+        assert_eq!(f["media_type"], "REELS");
+        assert_eq!(f["trial_params"], r#"{"graduation_strategy":"MANUAL"}"#);
+        assert!(!f.contains_key("share_to_feed"), "a trial reel is not shared to the feed: {f:?}");
+
+        let img = dir.path().join("still.jpg");
+        std::fs::write(&img, b"jpg").unwrap();
+        let mut still = draft("instagram", "mixpeek", "a still");
+        still.file = img.to_str().unwrap().into();
+        still.trial = Some("MANUAL".into());
+        assert!(Instagram.check(&ctx, &still).is_err(), "a trial reel is one video");
+        d.trial = Some("SOON".into());
+        assert!(Instagram.check(&ctx, &d).is_err(), "an unknown graduation strategy is refused");
     }
 
     #[tokio::test]

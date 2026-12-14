@@ -216,6 +216,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_bdGoNext": {
+      "kind": "command._bdGoNext",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_bdHydrate": {
       "kind": "command._bdHydrate",
       "feedback_required": true,
@@ -254,6 +260,12 @@
     },
     "_bdRenderMeta": {
       "kind": "command._bdRenderMeta",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_bdSkip": {
+      "kind": "command._bdSkip",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -420,6 +432,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_boardTouchDefer": {
+      "kind": "command._boardTouchDefer",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_boardViewCount": {
       "kind": "command._boardViewCount",
       "feedback_required": true,
@@ -428,6 +446,36 @@
     },
     "_boardViewsSave": {
       "kind": "command._boardViewsSave",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_boxAct": {
+      "kind": "command._boxAct",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_boxDown": {
+      "kind": "command._boxDown",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_boxExec": {
+      "kind": "command._boxExec",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_boxNew": {
+      "kind": "command._boxNew",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_boxVerify": {
+      "kind": "command._boxVerify",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -912,6 +960,18 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_chromeAddTab": {
+      "kind": "command._chromeAddTab",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_chromeAdoptStrip": {
+      "kind": "command._chromeAdoptStrip",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_chromeCloseTab": {
       "kind": "command._chromeCloseTab",
       "feedback_required": true,
@@ -920,6 +980,24 @@
     },
     "_chromePageGoTo": {
       "kind": "command._chromePageGoTo",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_chromeStripCatchUp": {
+      "kind": "command._chromeStripCatchUp",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_chromeViewCatchUp": {
+      "kind": "command._chromeViewCatchUp",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_chromeViewFollow": {
+      "kind": "command._chromeViewFollow",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -1014,8 +1092,20 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_cmdkMobileWire": {
+      "kind": "command._cmdkMobileWire",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_cmdkOpen": {
       "kind": "command._cmdkOpen",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_cmdkOpenFrom": {
+      "kind": "command._cmdkOpenFrom",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -1256,6 +1346,24 @@
     },
     "_crmRedraft": {
       "kind": "command._crmRedraft",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_crmSet": {
+      "kind": "command._crmSet",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_crmToOutbound": {
+      "kind": "command._crmToOutbound",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_crmTouchBack": {
+      "kind": "command._crmTouchBack",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -1578,6 +1686,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_dictLearnedToast": {
+      "kind": "command._dictLearnedToast",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_dictLiveClear": {
       "kind": "command._dictLiveClear",
       "feedback_required": true,
@@ -1610,6 +1724,18 @@
     },
     "_dictNativeDone": {
       "kind": "command._dictNativeDone",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_dictNativeStart": {
+      "kind": "command._dictNativeStart",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_dictNativeWatch": {
+      "kind": "command._dictNativeWatch",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -1664,6 +1790,12 @@
     },
     "_dictRecoverLive": {
       "kind": "command._dictRecoverLive",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_dictReleaseMic": {
+      "kind": "command._dictReleaseMic",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -1728,6 +1860,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_dictTakeStuck": {
+      "kind": "command._dictTakeStuck",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_dictTeach": {
       "kind": "command._dictTeach",
       "feedback_required": true,
@@ -1778,6 +1916,18 @@
     },
     "_dismissQueuedOp": {
       "kind": "command._dismissQueuedOp",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_dockClick": {
+      "kind": "command._dockClick",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_dockInit": {
+      "kind": "command._dockInit",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -2328,6 +2478,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_fdShowRich": {
+      "kind": "command._fdShowRich",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_fdShowText": {
       "kind": "command._fdShowText",
       "feedback_required": true,
@@ -2390,6 +2546,12 @@
     },
     "_fileCtxRun": {
       "kind": "command._fileCtxRun",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_fileCtxSplit": {
+      "kind": "command._fileCtxSplit",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -2976,6 +3138,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_hashInsert": {
+      "kind": "command._hashInsert",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_hkBeacon": {
       "kind": "command._hkBeacon",
       "feedback_required": true,
@@ -3224,6 +3392,42 @@
     },
     "_linkViewerReturn": {
       "kind": "command._linkViewerReturn",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_liveViewKick": {
+      "kind": "command._liveViewKick",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_liveViewOnEntity": {
+      "kind": "command._liveViewOnEntity",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_liveViewOnKey": {
+      "kind": "command._liveViewOnKey",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_liveViewPollTick": {
+      "kind": "command._liveViewPollTick",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_liveViewResume": {
+      "kind": "command._liveViewResume",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_liveViewRun": {
+      "kind": "command._liveViewRun",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -4182,6 +4386,24 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_obCrmPerson": {
+      "kind": "command._obCrmPerson",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_obCrmRedraft": {
+      "kind": "command._obCrmRedraft",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_obCrmReview": {
+      "kind": "command._obCrmReview",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_obDecide": {
       "kind": "command._obDecide",
       "feedback_required": true,
@@ -4196,6 +4418,18 @@
     },
     "_obEmailRelease": {
       "kind": "command._obEmailRelease",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_obLeavePeek": {
+      "kind": "command._obLeavePeek",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_obOpenSequence": {
+      "kind": "command._obOpenSequence",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -4590,6 +4824,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_pageWake": {
+      "kind": "command._pageWake",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_pagesEnter": {
       "kind": "command._pagesEnter",
       "feedback_required": true,
@@ -4700,6 +4940,24 @@
     },
     "_peekClearInput": {
       "kind": "command._peekClearInput",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_peekCliClosed": {
+      "kind": "command._peekCliClosed",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_peekCliEnter": {
+      "kind": "command._peekCliEnter",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_peekCliOpen": {
+      "kind": "command._peekCliOpen",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -5208,6 +5466,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_pmPinPassage": {
+      "kind": "command._pmPinPassage",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_pmResend": {
       "kind": "command._pmResend",
       "feedback_required": true,
@@ -5234,6 +5498,12 @@
     },
     "_pmShowPins": {
       "kind": "command._pmShowPins",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_pmUnpinFile": {
+      "kind": "command._pmUnpinFile",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -6030,6 +6300,90 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_scrBrowserFinish": {
+      "kind": "command._scrBrowserFinish",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrBrowserStart": {
+      "kind": "command._scrBrowserStart",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrBrowserStop": {
+      "kind": "command._scrBrowserStop",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrBrowserUpload": {
+      "kind": "command._scrBrowserUpload",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrEvent": {
+      "kind": "command._scrEvent",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrHelp": {
+      "kind": "command._scrHelp",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrInOldIosApp": {
+      "kind": "command._scrInOldIosApp",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrInit": {
+      "kind": "command._scrInit",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrReloadList": {
+      "kind": "command._scrReloadList",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrRender": {
+      "kind": "command._scrRender",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrRetry": {
+      "kind": "command._scrRetry",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrSetMode": {
+      "kind": "command._scrSetMode",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrSetPref": {
+      "kind": "command._scrSetPref",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_scrToggle": {
+      "kind": "command._scrToggle",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_scratchpadLoad": {
       "kind": "command._scratchpadLoad",
       "feedback_required": true,
@@ -6444,6 +6798,18 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_tapRescueBeacon": {
+      "kind": "command._tapRescueBeacon",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_tapRescueEnd": {
+      "kind": "command._tapRescueEnd",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_tapTraceEv": {
       "kind": "command._tapTraceEv",
       "feedback_required": true,
@@ -6780,6 +7146,18 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_vxCtxPoll": {
+      "kind": "command._vxCtxPoll",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_vxCtxStart": {
+      "kind": "command._vxCtxStart",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_vxDelete": {
       "kind": "command._vxDelete",
       "feedback_required": true,
@@ -6810,6 +7188,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_vxIdleCheck": {
+      "kind": "command._vxIdleCheck",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_vxLinkOpen": {
       "kind": "command._vxLinkOpen",
       "feedback_required": true,
@@ -6818,6 +7202,30 @@
     },
     "_vxLoadHistory": {
       "kind": "command._vxLoadHistory",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_vxLoadSettings": {
+      "kind": "command._vxLoadSettings",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_vxMediaSession": {
+      "kind": "command._vxMediaSession",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_vxNativePost": {
+      "kind": "command._vxNativePost",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_vxNativeStart": {
+      "kind": "command._vxNativeStart",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -6870,8 +7278,26 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_vxRtOutput": {
+      "kind": "command._vxRtOutput",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_vxRtReconnect": {
+      "kind": "command._vxRtReconnect",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_vxRtSend": {
       "kind": "command._vxRtSend",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_vxRtServerTool": {
+      "kind": "command._vxRtServerTool",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -6902,6 +7328,12 @@
     },
     "_vxSaveNow": {
       "kind": "command._vxSaveNow",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_vxSaveSetting": {
+      "kind": "command._vxSaveSetting",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -6954,6 +7386,12 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_vxVoiceChanged": {
+      "kind": "command._vxVoiceChanged",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_watchPeekTabAnchor": {
       "kind": "command._watchPeekTabAnchor",
       "feedback_required": true,
@@ -6986,6 +7424,12 @@
     },
     "_wkHoverShow": {
       "kind": "command._wkHoverShow",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_wkNameLinkClick": {
+      "kind": "command._wkNameLinkClick",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -7070,6 +7514,12 @@
     },
     "_xlsxEditorTeardown": {
       "kind": "command._xlsxEditorTeardown",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_xlsxRenderReadonly": {
+      "kind": "command._xlsxRenderReadonly",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"
@@ -7310,6 +7760,18 @@
     },
     "closePeek": {
       "kind": "command.closePeek",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "closePeekTabCustomizer": {
+      "kind": "command.closePeekTabCustomizer",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "closeTabCustomizer": {
+      "kind": "command.closeTabCustomizer",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"

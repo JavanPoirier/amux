@@ -96,6 +96,20 @@ grep -q 'AMUX_CLEANUP_LANE_TMP=0' "$ROOT/scripts/test-mac-cleanup-tick.sh" && ec
 # 2026-10-14: an unbounded find over a lane's 23 build checkouts ran the whole
 # tick past the scheduler's 600s kill, six ticks in a row. A `find` stub that is
 # slow for chosen entries stands in for a huge tree under load.
+# macOS checks every newly written executable the first time it runs, and on
+# this host that check took 0.5-60s under load (measured 12-12, a two-line sh
+# script). The cells below time their stubs against 1-10s budgets, so a stub's
+# first exec landing inside a cell failed it on main for a reason the tick never
+# saw. warm runs each stub once, untimed, as soon as it is written, and says so
+# when the check was slow.
+warm() {
+  local f t0 dt
+  for f in "$@"; do
+    t0=$SECONDS; perl -e 'alarm shift; exec @ARGV' 180 "$f" --amux-warm </dev/null >/dev/null 2>&1 || true
+    dt=$(( SECONDS - t0 )); [ "$dt" -ge 2 ] && echo "note: macOS first-exec check held $(basename "$f") for ${dt}s before it ran (verdict=test_stub_first_exec_slow)"
+  done
+  return 0
+}
 STUB="$T/stub"; mkdir -p "$STUB"
 cat > "$STUB/find" <<'SH'
 #!/bin/bash
@@ -103,19 +117,22 @@ cat > "$STUB/find" <<'SH'
 case "$*" in *SLOW*) sleep "${SLOW_FIND_S:-5}" </dev/null >/dev/null 2>&1 ;; esac
 exec /usr/bin/find "$@"
 SH
-chmod +x "$STUB/find"
+chmod +x "$STUB/find"; warm "$STUB/find"
 R6="$T/root6"; mkdir -p "$R6/lane/aSLOW" "$R6/lane/bold"; touch -t 202609300000 "$R6/lane/aSLOW" "$R6/lane/bold"
 out6="$(PATH="$STUB:$PATH" LANE_TMP_ROOT="$R6" LANE_TMP_IDLE_MIN=1440 LANE_TMP_WALK_S=1 bash -c ". '$F'; reap_lane_tmp 0")"
 [ -d "$R6/lane/aSLOW" ] && echo "ok   an entry whose idle walk runs past the walk limit is kept" || { echo "FAIL a slow-walk entry was removed"; fail=1; }
 [ ! -e "$R6/lane/bold" ] && echo "ok   and the pass goes on to judge the next entry" || { echo "FAIL the pass stopped at the slow entry: $out6"; fail=1; }
 printf '%s' "$out6" | grep -q 'kept 1 whose idle walk ran past 1s' && echo "ok   the unknown entry is counted in the log" || { echo "FAIL unknown count: $out6"; fail=1; }
+# A 10s step floor: these cells test where the pass stops and resumes, not
+# timing, and with the 5s default two 2s stubbed finds under a loaded pre-push
+# (12 suites at once, load 22-28) ran out of floor and kept the entry (12-08).
 R7="$T/root7"; ST7="$T/state7"; mkdir -p "$R7/lane/aSLOW" "$R7/lane/bSLOW" "$R7/lane/cSLOW"
 touch -t 202609300000 "$R7/lane/aSLOW" "$R7/lane/bSLOW" "$R7/lane/cSLOW"
-out7="$(PATH="$STUB:$PATH" SLOW_FIND_S=2 STATE_DIR="$ST7" LANE_TMP_ROOT="$R7" LANE_TMP_IDLE_MIN=1440 LANE_TMP_WALK_S=10 LANE_TMP_BUDGET_S=1 bash -c ". '$F'; reap_lane_tmp 0")"
+out7="$(PATH="$STUB:$PATH" SLOW_FIND_S=2 LANE_TMP_STEP_MIN_S=10 STATE_DIR="$ST7" LANE_TMP_ROOT="$R7" LANE_TMP_IDLE_MIN=1440 LANE_TMP_WALK_S=10 LANE_TMP_BUDGET_S=1 bash -c ". '$F'; reap_lane_tmp 0")"
 [ ! -e "$R7/lane/aSLOW" ] && [ -d "$R7/lane/bSLOW" ] && [ -d "$R7/lane/cSLOW" ] && echo "ok   a pass stops judging once its budget is spent" || { echo "FAIL budget: $(ls "$R7/lane" | tr '\n' ' ') $out7"; fail=1; }
 printf '%s' "$out7" | grep -q '2 not reached inside the 1s budget, the next tick starts at lane/bSLOW' && echo "ok   and says where the next tick resumes" || { echo "FAIL budget log: $out7"; fail=1; }
 mkdir -p "$R7/lane/0first"; touch -t 202609300000 "$R7/lane/0first"
-PATH="$STUB:$PATH" SLOW_FIND_S=2 STATE_DIR="$ST7" LANE_TMP_ROOT="$R7" LANE_TMP_IDLE_MIN=1440 LANE_TMP_WALK_S=10 LANE_TMP_BUDGET_S=1 bash -c ". '$F'; reap_lane_tmp 0" >/dev/null
+PATH="$STUB:$PATH" SLOW_FIND_S=2 LANE_TMP_STEP_MIN_S=10 STATE_DIR="$ST7" LANE_TMP_ROOT="$R7" LANE_TMP_IDLE_MIN=1440 LANE_TMP_WALK_S=10 LANE_TMP_BUDGET_S=1 bash -c ". '$F'; reap_lane_tmp 0" >/dev/null
 [ ! -e "$R7/lane/bSLOW" ] && [ -d "$R7/lane/0first" ] && echo "ok   the next pass resumes at the cursor, ahead of an earlier entry" || { echo "FAIL cursor: $(ls "$R7/lane" | tr '\n' ' ')"; fail=1; }
 # Mac self RCA 20261130-140620: once the budget was spent, each step of the
 # entry in progress still got a 5s floor, so one slow entry ran the arm 51-63s
@@ -125,11 +142,14 @@ R7b="$T/root7b"; ST7b="$T/state7b"; mkdir -p "$R7b/lane/dSLOW/x"; head -c 200000
 touch -t 202609300000 "$R7b/lane/dSLOW/x/big" "$R7b/lane/dSLOW/x" "$R7b/lane/dSLOW"
 # The timing is the step floor's, so a stub lsof keeps the full open-file scan
 # (about 1s on a busy Mac) out of it.
-printf '#!/bin/sh\nprintf "p1\\nn/\\n"\n' > "$T/fast-lsof"; chmod +x "$T/fast-lsof"
+printf '#!/bin/sh\nprintf "p1\\nn/\\n"\n' > "$T/fast-lsof"; chmod +x "$T/fast-lsof"; warm "$T/fast-lsof"
 s7b=$SECONDS
 out7b="$(LSOF_BIN="$T/fast-lsof" PATH="$STUB:$PATH" SLOW_FIND_S=4 STATE_DIR="$ST7b" LANE_TMP_ROOT="$R7b" LANE_TMP_IDLE_MIN=1440 LANE_TMP_WALK_S=10 LANE_TMP_BUDGET_S=1 LANE_TMP_STEP_MIN_S=5 bash -c ". '$F'; reap_lane_tmp 0")"
 e7b=$(( SECONDS - s7b ))
-[ "$e7b" -le 6 ] && echo "ok   past its budget, the entry in progress gets one step floor in all, not one per step (${e7b}s)" || { echo "FAIL step floor: ${e7b}s for one slow entry; $(printf '%s' "$out7b" | tail -1 | cut -c1-200)"; fail=1; }
+# Under 10s, which is two 5s floors: one floor per step would take at least
+# that long. The old bound of 6s left 1s for a loaded host and failed a
+# pre-push at 7s on 12-12 (load ~30) with the code working.
+[ "$e7b" -lt 10 ] && echo "ok   past its budget, the entry in progress gets one step floor in all, not one per step (${e7b}s)" || { echo "FAIL step floor: ${e7b}s for one slow entry; $(printf '%s' "$out7b" | tail -1 | cut -c1-200)"; fail=1; }
 # backend, 2026-11-03: hand labels beside big embeddings were removed with only
 # a count logged. Each removal names its path, size and floor, in the output
 # and in a ledger; a .amux-keep file at an entry's top keeps the entry.
@@ -188,6 +208,23 @@ mkdir -p "$R10/iso/cache"; head -c 2000000 /dev/zero > "$R10/iso/cache/x.bin"; f
 o5="$(LANE_TMP_ROOT="$R10" LANE_TMP_IDLE_MIN=1440 STATE_DIR="$ST10" LANE_TMP_NOTICE_KB=1500 LANE_TMP_NOTICE_CMD=false bash -c ". '$F'; reap_lane_tmp 0")"
 [ -d "$R10/iso/cache" ] && printf '%s' "$o5" | grep -qF 'could not tell iso about 1 entr(ies); they still wait 360 min (verdict=lane_tmp_notice_undelivered)' \
   && echo "ok   a lane that cannot be told is logged and its entry still waits" || { echo "FAIL undelivered: $o5"; fail=1; }
+# 2026-12-09: a lane outside the sender's groups was refused every hour, and
+# each refusal reached it and filed the owner a grant ask. A refusal at the
+# group boundary is remembered for a week; the notice goes into the lane's
+# TMPDIR instead of being sent again.
+mkdir -p "$R10/far/cache"; head -c 2000000 /dev/zero > "$R10/far/cache/x.bin"; find "$R10/far" -exec touch -t 202609300000 {} +
+SENT12="$T/sent12"; mkdir -p "$SENT12"
+refuse="cp FILE $SENT12/TARGET.\$\$.msg; echo 'refused (worker_group_boundary)' >&2; false"
+tick12() { LANE_TMP_ROOT="$R10" LANE_TMP_IDLE_MIN=1440 STATE_DIR="$ST10" LANE_TMP_NOTICE_KB=1500 LANE_TMP_NOTICE_CMD="$refuse" bash -c ". '$F'; reap_lane_tmp 0"; }
+rm -f "$ST10/lane-tmp-notice.tsv"; o6="$(tick12)"; rm -f "$ST10/lane-tmp-notice.tsv"; o7="$(tick12)"
+[ "$(ls "$SENT12" | grep -c '^far\.')" = 1 ] && grep -q '^far	' "$ST10/lane-tmp-unreachable.tsv" && [ -s "$R10/far/CLEANUP-NOTICE.txt" ] \
+  && printf '%s' "$o7" | grep -qF 'did not message far about 1 entr(ies): the group boundary refused it in the last 30 days' \
+  && echo "ok   a lane the group boundary refused is not messaged again for 30 days; its notice is in its TMPDIR" || { echo "FAIL unreachable: $(ls "$SENT12") $o6 $o7"; fail=1; }
+# A refusal older than the window is tried again: a group the owner changed
+# reaches the lane on the next tick after it.
+printf 'far\t%s\n' "$(( $(date +%s) - 31*86400 ))" > "$ST10/lane-tmp-unreachable.tsv"; rm -f "$ST10/lane-tmp-notice.tsv"; o8="$(tick12)"
+[ "$(ls "$SENT12" | grep -c '^far\.')" = 2 ] && printf '%s' "$o8" | grep -qF 'could not tell far' \
+  && echo "ok   a boundary refusal older than 30 days is tried again" || { echo "FAIL unreachable expiry: $(ls "$SENT12") $o8"; fail=1; }
 # mxp-presales, 2026-11-28: burst.HnLZ (103 MB, a customer proof's only raw
 # evidence) idled 13 h and was deleted with no word to its lane. An entry under
 # the notice size is held in .held for LANE_TMP_HOLD_H, its lane is told where,
@@ -212,6 +249,37 @@ mkdir -p "$R11/pre/now/html"; for i in $(seq 1 80); do echo $i > "$R11/pre/now/h
 o11d="$(tick11 env LANE_TMP_HOLD_H=0)"
 [ ! -e "$R11/pre/now" ] && ! ls -d "$R11"/.held/pre/now.* >/dev/null 2>&1 && printf '%s' "$o11d" | grep -qF "lane tmp removed $R11/pre/now" \
   && echo "ok   LANE_TMP_HOLD_H=0 deletes at once, as before" || { echo "FAIL hold off: $o11d"; fail=1; }
+# Mac self RCA 20261208-014626: the budget started after the held purge and the
+# two open-file scans, which had no bound of their own, so the arm took 73s of
+# an 8s share and the worktrees arm after it was skipped in three ticks. Setup
+# now spends the same budget: a slow lsof waits one step floor and reaps
+# nothing, and held entries past their hold wait once the budget is spent.
+printf '#!/bin/sh\n[ "$1" = --amux-warm ] && exit 0\nexec sleep 20\n' > "$T/slow-lsof"; chmod +x "$T/slow-lsof"; warm "$T/slow-lsof"
+s12=$SECONDS
+o12="$(tick11 env LSOF_BIN="$T/slow-lsof" LANE_TMP_BUDGET_S=1 LANE_TMP_STEP_MIN_S=2)"
+e12=$(( SECONDS - s12 ))
+[ "$e12" -le 6 ] && printf '%s' "$o12" | grep -q 'verdict=lane_tmp_cwd_unmeasured' \
+  && echo "ok   a slow open-file scan waits what the budget leaves, one step floor, and reaps nothing (${e12}s)" || { echo "FAIL setup bound: ${e12}s; $(printf '%s' "$o12" | tail -1 | cut -c1-200)"; fail=1; }
+mkdir -p "$R11/.held/pre/a.1000" "$R11/.held/pre/b.1000"
+o12b="$(tick11 env LSOF_BIN="$T/fast-lsof" LANE_TMP_BUDGET_S=0)"
+[ -d "$R11/.held/pre/a.1000" ] && [ -d "$R11/.held/pre/b.1000" ] && printf '%s' "$o12b" | grep -qF '2 held past 48 h left for the next tick, the 0s budget spent (verdict=lane_tmp_held_purge_deferred)' \
+  && printf '%s' "$o12b" | grep -qE 'setup \(held purge, schedules, open files\) [0-9]+s of the 0s budget' \
+  && echo "ok   held entries past their hold wait for the next tick once the budget is spent, and the summary says so" || { echo "FAIL held purge bound: $(printf '%s' "$o12b" | tail -1 | cut -c1-300)"; fail=1; }
+o12c="$(tick11 env LSOF_BIN="$T/fast-lsof")"
+[ ! -e "$R11/.held/pre/a.1000" ] && [ ! -e "$R11/.held/pre/b.1000" ] && echo "ok   the next tick with time deletes them" || { echo "FAIL deferred purge never ran: $(printf '%s' "$o12c" | tail -1 | cut -c1-200)"; fail=1; }
+# One delete is bounded too: on 12-08 08:43Z six held trees took the arm to
+# 275s of 47s. An rm that hangs is cut at the step floor and the entry waits.
+RMSTUB="$T/rmstub"; mkdir -p "$RMSTUB"
+printf '#!/bin/sh\ncase "$*" in *SLOWRM*) exec sleep 20 ;; esac\nexec /bin/rm "$@"\n' > "$RMSTUB/rm"; chmod +x "$RMSTUB/rm"; warm "$RMSTUB/rm"
+mkdir -p "$R11/.held/pre/SLOWRM.1000/x"
+s13=$SECONDS
+o13="$(tick11 env PATH="$RMSTUB:$PATH" LSOF_BIN="$T/fast-lsof" LANE_TMP_BUDGET_S=1 LANE_TMP_STEP_MIN_S=2)"
+e13=$(( SECONDS - s13 ))
+[ "$e13" -le 8 ] && [ -d "$R11/.held/pre/SLOWRM.1000" ] && printf '%s' "$o13" | grep -qF '1 held past 48 h left for the next tick' \
+  && ! printf '%s' "$o13" | grep -qF 'deleted held '"$R11"'/.held/pre/SLOWRM' \
+  && echo "ok   a held entry whose delete hangs is cut at the step floor and left for the next tick (${e13}s)" || { echo "FAIL purge rm bound: ${e13}s; $(printf '%s' "$o13" | tail -1 | cut -c1-200)"; fail=1; }
+o13b="$(tick11 env LSOF_BIN="$T/fast-lsof")"
+[ ! -e "$R11/.held/pre/SLOWRM.1000" ] && printf '%s' "$o13b" | grep -qF "deleted held $R11/.held/pre/SLOWRM.1000" && echo "ok   the next tick deletes it" || { echo "FAIL slow purge never finished: $(printf '%s' "$o13b" | tail -1 | cut -c1-200)"; fail=1; }
 kill "$holder" 2>/dev/null; wait 2>/dev/null
 rm -f "$F"; rm -rf -- "${T:?}"
 exit $fail
