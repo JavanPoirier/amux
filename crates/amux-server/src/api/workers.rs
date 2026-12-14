@@ -1833,6 +1833,19 @@ async fn change_pause(
                 if let Err(rollback) = fleet::set_legacy_paused(&name, true) {
                     tracing::error!(session = name, %rollback, "worker_lifecycle_rollback_failed");
                 }
+                // A start that timed out may still come up a moment later (its
+                // receipt outran the deadline on a loaded host). Left running, it
+                // works behind CC_PAUSED=1 and every peer send it makes is refused
+                // as paused (backend, 2026-12-02, 38 minutes). Stop it, so a
+                // failed resume leaves a paused lane with no process.
+                if legacy {
+                    match fleet::stop_for_pause(&state, &name).await {
+                        Ok(()) => tracing::info!(session = name, measured = true, n_considered = 1,
+                            verdict = "resume_rollback_stopped", "a failed resume's half-started session was stopped; the lane stays paused"),
+                        Err(stop) => tracing::error!(session = name, %stop, measured = true, n_considered = 1,
+                            verdict = "resume_rollback_stop_failed", "a failed resume's session could not be stopped; it may run while the lane reads paused"),
+                    }
+                }
             }
             tracing::warn!(session = name, %e, paused, verdict = "worker_lifecycle_failed", "worker lifecycle transition failed; completion was not acknowledged");
             err(
@@ -2154,6 +2167,7 @@ pub async fn instructions_worker(
     State(state): State<AppState>,
     Path(key): Path<String>,
     method: axum::http::Method,
+    headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> Response {
     let name = match resolve_key(&state, key).await {
@@ -2167,6 +2181,9 @@ pub async fn instructions_worker(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
     };
+    if let Some(r) = crate::api::session_verbs::context_write_refused(&headers, "worker", &name, "instructions") {
+        return r;
+    }
     crate::api::session_verbs::instructions_post_verb(&state, &name, &body).await
 }
 
@@ -2178,6 +2195,7 @@ pub async fn memory_worker(
     State(state): State<AppState>,
     Path(key): Path<String>,
     method: axum::http::Method,
+    headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> Response {
     let name = match resolve_key(&state, key).await {
@@ -2191,6 +2209,9 @@ pub async fn memory_worker(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
     };
+    if let Some(r) = crate::api::session_verbs::context_write_refused(&headers, "worker", &name, "memory (worker scope)") {
+        return r;
+    }
     crate::api::session_verbs::memory_post_verb(&name, &body)
 }
 
@@ -2331,7 +2352,7 @@ pub async fn config_worker(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
     };
-    if let Some(refusal) = crate::api::session_verbs::membership_patch_refusal(&headers, body.get("tags").is_some()) { return refusal; }
+    if let Some(refusal) = crate::api::session_verbs::membership_patch_refusal(&headers, body.get("tags").is_some() || body.get("tag_expires").is_some()) { return refusal; }
     let body = crate::api::session_verbs::with_desc_writer(&body, &headers);
     crate::api::session_verbs::config_patch(&state, &name, &body).await
 }

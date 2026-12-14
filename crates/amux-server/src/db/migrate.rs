@@ -1004,6 +1004,66 @@ const MIGRATIONS: &[Migration] = &[
         name: "0188_crm_sequence_mailboxes",
         sql: include_str!("../../migrations/0188_crm_sequence_mailboxes.sql"),
     },
+    Migration {
+        version: 189,
+        name: "0189_clipboard_history",
+        sql: include_str!("../../migrations/0189_clipboard_history.sql"),
+    },
+    Migration {
+        version: 190,
+        name: "0190_crm_instantly_parity",
+        sql: include_str!("../../migrations/0190_crm_instantly_parity.sql"),
+    },
+    Migration {
+        version: 191,
+        name: "0191_crm_touch_send_via",
+        sql: include_str!("../../migrations/0191_crm_touch_send_via.sql"),
+    },
+    Migration {
+        version: 192,
+        name: "0192_social_slots",
+        sql: include_str!("../../migrations/0192_social_slots.sql"),
+    },
+    Migration {
+        version: 193,
+        name: "0193_ledger_checkpoint_ml_dsa",
+        sql: include_str!("../../migrations/0193_ledger_checkpoint_ml_dsa.sql"),
+    },
+    Migration {
+        version: 194,
+        name: "0194_outbound_server_send",
+        sql: include_str!("../../migrations/0194_outbound_server_send.sql"),
+    },
+    Migration {
+        version: 195,
+        name: "0195_social_account_metrics",
+        sql: include_str!("../../migrations/0195_social_account_metrics.sql"),
+    },
+    Migration {
+        version: 196,
+        name: "0196_cmd_history_intake_called_index",
+        sql: include_str!("../../migrations/0196_cmd_history_intake_called_index.sql"),
+    },
+    Migration {
+        version: 197,
+        name: "0197_dictation_events",
+        sql: include_str!("../../migrations/0197_dictation_events.sql"),
+    },
+    Migration {
+        version: 198,
+        name: "0198_crm_sequence_approval",
+        sql: include_str!("../../migrations/0198_crm_sequence_approval.sql"),
+    },
+    Migration {
+        version: 199,
+        name: "0199_pinned_notes_session",
+        sql: include_str!("../../migrations/0199_pinned_notes_session.sql"),
+    },
+    Migration {
+        version: 200,
+        name: "0200_dictation_history_clip",
+        sql: include_str!("../../migrations/0200_dictation_history_clip.sql"),
+    },
 ];
 
 /// The migration that drops `interaction_log`. Before it runs,

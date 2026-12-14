@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
+import { mdxView } from './mdx-view';
 declare const _xlsxEd: any;
 
 test.beforeEach(async ({page}) => {
@@ -76,7 +77,7 @@ test('real Markdown preview, raw and edit reach the end in dashboard and embedde
         await finalLine(page,'#file-body',false);
         // A markdown file is the editor (md-editor.spec.ts): its source pane is
         // what Raw and Edit were.
-        await page.locator('#mdx-mode [data-m="edit"]').click();
+        await mdxView(page, 'edit');
         await expect(page.locator('#file-edit-ta')).toHaveValue(longText);
         await fits(page,'#file-edit-ta');
         await page.locator('#file-edit-ta').press('ControlOrMeta+End');
@@ -85,7 +86,7 @@ test('real Markdown preview, raw and edit reach the end in dashboard and embedde
         if(browserName==='webkit'&&info.project.use.isMobile) await page.locator('#file-edit-ta').evaluate(el=>{el.scrollTop=el.scrollHeight;});
         const atEnd = await page.locator('#file-edit-ta').evaluate((el:HTMLTextAreaElement) => ({at:el.selectionEnd,length:el.value.length,remaining:el.scrollHeight-el.clientHeight-el.scrollTop}));
         expect(atEnd.at).toBe(atEnd.length); expect(atEnd.remaining).toBeLessThanOrEqual(2);
-        await page.locator('#mdx-mode [data-m="preview"]').click(); await finalLine(page);
+        await mdxView(page, 'preview'); await finalLine(page);
         if (size.height===350) await page.screenshot({path:info.outputPath(route==='/'?'markdown-dashboard.png':'markdown-embedded.png')});
         await page.locator('#file-overlay button[onclick="dismissFilePreview()"]').click();
       }
@@ -405,7 +406,8 @@ test('desktop opens a PDF in the native viewer from the raw stream by default', 
     await page.evaluate(p => (window as any).openFilePreview(p), join(dir, 'native.pdf'));
     const frame = page.locator('#file-body iframe.pdf-native');
     await expect(frame).toHaveCount(1, {timeout: 30000});
-    expect(await frame.getAttribute('src')).toContain('/api/file/raw?path=');
+    // The path-style route: the only one a sign-in door's preview cookie reaches.
+    expect(await frame.getAttribute('src')).toContain('/api/file/raw-path/');
     await expect(page.locator('#file-body .pdf-page')).toHaveCount(0);
   } finally { await cleanup('remove temp folder', () => rm(dir, {recursive: true, force: true})); }
 });

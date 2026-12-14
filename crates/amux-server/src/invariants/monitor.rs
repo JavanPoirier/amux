@@ -850,7 +850,7 @@ pub async fn evaluate_all(state: &AppState) -> Vec<InvariantResult> {
     out.extend(repeat_offer_check(state));
     out.extend(archived_terminal_check(state));
     out.extend(card_type_vocabulary_check(state));
-    out.extend(board_list_read_check(state));
+    out.extend(board_list_read_check_paced(state));
     out.extend(task_graph_check(state));
 
     tm.mark(&out, "6d. are auto-filed cards DISPATCHABLE?");
@@ -911,6 +911,15 @@ pub async fn evaluate_all(state: &AppState) -> Vec<InvariantResult> {
     // waiting for a human to read /Library/Logs/DiagnosticReports.
     out.extend(host_memory_check());
     out.extend(kernel_panic_check());
+    // AF-1683 (#505): a single non-worker process (fseventsd, 74 GB) held the
+    // swap for four days with no instrument naming it. The host guard keeps
+    // footprint streaks; this publishes the ones past the window.
+    out.extend(checks::host_no_process_hoards_memory(
+        crate::runtime_jobs::host_guard::current().as_ref().and_then(|p| p.memory.as_ref()),
+    ));
+
+    // AF-1826: a launchd job running a script from a checkout behind main.
+    out.extend(checks::host_launchd_jobs_run_main(launchd_programs().as_deref()));
 
     tm.mark(&out, "10. host memory + kernel-panic tripwire");
     // -- 9. fire-alarm reachability: can the owner-alert channel reach a human?
@@ -1810,6 +1819,11 @@ pub(crate) fn enabled_schedule_clocks(
     for (id, title, expr, sched_type, last_run, created, next_run, not_before, touched) in raw {
         if sched_type == "once" {
             scope.one_shot += 1;
+            continue;
+        }
+        // Fires only on events (schedule_trigger.rs): no clock to be late on.
+        if sched_type == "event" && expr.trim().is_empty() {
+            scope.event_only += 1;
             continue;
         }
         let not_before = not_before
@@ -3107,6 +3121,64 @@ fn host_memory_check() -> Vec<InvariantResult> {
 /// AMUX-3397. Filename + mtime only — most artifacts in this directory are
 /// root-owned and unreadable to the server user, but the LISTING is enough
 /// for the tripwire, and the fail text routes a human to the file.
+/// What each `com.amux.*` launchd job runs, compared with origin/main (AF-1826).
+/// None when the host has no LaunchAgents directory.
+fn launchd_programs() -> Option<Vec<checks::LaunchdProgram>> {
+    let home = std::env::var_os("HOME")?;
+    let dir = std::path::Path::new(&home).join("Library/LaunchAgents");
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let git = |dir: &std::path::Path, args: &[&str]| -> Option<Vec<u8>> {
+        let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+        o.status.success().then_some(o.stdout)
+    };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !(name.starts_with("com.amux.") && name.ends_with(".plist")) {
+            continue;
+        }
+        let job = name.trim_end_matches(".plist").to_string();
+        let Some(json) = std::process::Command::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-"]).arg(e.path()).output().ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        else {
+            out.push(checks::LaunchdProgram { job, path: String::new(), verdict: "unreadable".into(), behind_s: None });
+            continue;
+        };
+        let args: Vec<String> = json["ProgramArguments"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .or_else(|| json["Program"].as_str().map(|p| vec![p.to_string()])).unwrap_or_default();
+        for path in args.into_iter().filter(|a| a.starts_with('/') && std::path::Path::new(a).is_file()) {
+            let p = std::path::Path::new(&path);
+            let parent = p.parent().unwrap_or(p);
+            let Some(top) = git(parent, &["rev-parse", "--show-toplevel"]).map(|o| String::from_utf8_lossy(&o).trim().to_string()) else {
+                out.push(checks::LaunchdProgram { job: job.clone(), path, verdict: "outside_repo".into(), behind_s: None });
+                continue;
+            };
+            let top = std::path::Path::new(&top);
+            let rel = p.strip_prefix(top).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+            let on_main = git(top, &["show", &format!("origin/main:{rel}")]);
+            let here = std::fs::read(p).ok();
+            let verdict;
+            let mut behind_s = None;
+            if on_main.is_none() || here.is_none() {
+                verdict = "unreadable";
+            } else if on_main == here {
+                verdict = "matches";
+            } else {
+                // How long the checkout has been behind: now minus the time of
+                // the oldest origin/main commit its HEAD lacks.
+                let oldest = git(top, &["log", "--reverse", "--format=%ct", "HEAD..origin/main"])
+                    .and_then(|o| String::from_utf8_lossy(&o).lines().next().and_then(|l| l.trim().parse::<i64>().ok()));
+                behind_s = oldest.map(|t| chrono::Utc::now().timestamp() - t);
+                verdict = if behind_s.is_some_and(|s| s > 3600) { "stale" } else { "catching_up" };
+            }
+            out.push(checks::LaunchdProgram { job: job.clone(), path, verdict: verdict.into(), behind_s });
+        }
+    }
+    Some(out)
+}
+
 fn kernel_panic_check() -> Vec<InvariantResult> {
     let window_s = std::env::var("AMUX_PANIC_FRESH_S")
         .ok()
@@ -3216,6 +3288,30 @@ fn task_graph_check(state: &AppState) -> Vec<InvariantResult> {
             json!({"measured":false,"n_considered":0,"why_unmeasured":error.to_string()}),
         )],
     }
+}
+
+/// The monitor's entry to [`board_list_read_check`]: a PASS is reused for
+/// [`BOARD_LIST_READ_PASS_TTL`], a fail or unknown re-runs every tick so a
+/// recovery shows at once. Profile 2026-12-07 (desktop): the full read of all
+/// 33,102 cards (55 columns, a tags join, a sort) every 30 s was the
+/// invariant monitor's largest cost and 14% of the server's active samples.
+/// A board that becomes unreadable is still caught within the TTL, and every
+/// GET /api/board fails loudly on its own in the meantime.
+const BOARD_LIST_READ_PASS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+static BOARD_LIST_READ_LAST_PASS: std::sync::Mutex<Option<(std::time::Instant, Vec<InvariantResult>)>> =
+    std::sync::Mutex::new(None);
+
+fn board_list_read_check_paced(state: &AppState) -> Vec<InvariantResult> {
+    if let Some((at, rs)) = BOARD_LIST_READ_LAST_PASS.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if at.elapsed() < BOARD_LIST_READ_PASS_TTL {
+            return rs.clone();
+        }
+    }
+    let rs = board_list_read_check(state);
+    let passed = rs.iter().all(|r| r.status == crate::invariants::Status::Pass);
+    *BOARD_LIST_READ_LAST_PASS.lock().unwrap_or_else(|p| p.into_inner()) =
+        passed.then(|| (std::time::Instant::now(), rs.clone()));
+    rs
 }
 
 fn board_list_read_check(state: &AppState) -> Vec<InvariantResult> {
@@ -3399,6 +3495,17 @@ fn frustration_ledger_check(state: &AppState) -> Vec<InvariantResult> {
                 .map(|it| it.flatten().collect())
         })
         .unwrap_or_default();
+    // Highest number this board has minted per prefix (AMUX-441).
+    let local_max: std::collections::BTreeMap<String, u64> = conn
+        .prepare(
+            "SELECT substr(id, 1, instr(id,'-')-1), MAX(CAST(substr(id, instr(id,'-')+1) AS INTEGER)) \
+             FROM issues WHERE instr(id,'-')>1 GROUP BY 1",
+        )
+        .and_then(|mut st| {
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map(|it| it.flatten().map(|(p, n)| (p, n.max(0) as u64)).collect())
+        })
+        .unwrap_or_default();
     let mut rows: Vec<checks::LedgerRow> = Vec::new();
     let mut cardless: Vec<(usize, String)> = Vec::new();
     for (line, title, file_status, session, cards) in entries {
@@ -3442,10 +3549,11 @@ fn frustration_ledger_check(state: &AppState) -> Vec<InvariantResult> {
         }
     }
     let mut out = checks::frustration_ledger_agrees_with_board(&rows, source);
-    out.extend(checks::frustration_cards_are_reachable(
+    out.extend(checks::frustration_cards_are_reachable_bounded(
         &rows,
         &cardless,
         &local_prefixes,
+        &local_max,
         source,
     ));
     // AF-430.

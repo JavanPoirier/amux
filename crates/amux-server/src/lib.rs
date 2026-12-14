@@ -126,6 +126,7 @@ pub mod push;
 pub mod reconciliation;
 pub mod runtime_jobs;
 pub mod search_firehose;
+pub(crate) mod macos_privacy;
 pub mod tls;
 
 use std::sync::Arc;
@@ -334,9 +335,11 @@ async fn async_main() {
     // The startup stagger counts from here (runtime_jobs::BOOT_STAGGER).
     runtime_jobs::mark_boot();
     // rustls refuses to guess when both ring and aws-lc-rs are in the
-    // dependency graph (reqwest pulls one, axum-server the other). Pin ring
-    // explicitly or the first TLS handshake panics the accept loop.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // dependency graph (reqwest pulls one, axum-server the other), so the
+    // provider is pinned or the first TLS handshake panics the accept loop.
+    // It is aws-lc-rs, for hybrid post-quantum key exchange (tls.rs
+    // crypto_provider); reqwest uses this default for every outbound call.
+    let _ = tls::crypto_provider().install_default();
 
     // Config first: the log-file path below needs amux_home.
     let cfg = config::ServerConfig::from_process_env();
@@ -758,6 +761,10 @@ async fn async_main() {
     // AMUX-5240: one daily owner digest of pending outbound-email approvals.
     drop(runtime_jobs::email_approval_digest::spawn(state.clone()));
     drop(runtime_jobs::email_scheduled_send::spawn(state.clone()));
+    drop(runtime_jobs::outbound_sender::spawn(state.clone()));
+    // Expiring group membership (owner, 2026-12-08).
+    drop(runtime_jobs::group_expiry::spawn(state.clone()));
+    api::event_subs::warm_catalog(&state);
     // Z15: daily digest of needsyou cards, dry run until the owner opts in.
     drop(runtime_jobs::decision_digest::spawn(state.clone()));
     drop(runtime_jobs::directive::spawn(state.clone()));
@@ -781,6 +788,7 @@ async fn async_main() {
     drop(crate::api::tiering::spawn(state.clone()));
     crate::api::file_visits::spawn_seed(state.store.clone());
     drop(runtime_jobs::host_metrics::spawn(state.clone()));
+    drop(runtime_jobs::clipboard::spawn(state.clone()));
     drop(runtime_jobs::trace_archive::spawn(state.clone()));
     drop(runtime_jobs::ledger_checkpoint::spawn(state.clone()));
     // Encryption at rest (governance PR 18): seal any plain connector grant
@@ -807,6 +815,7 @@ async fn async_main() {
     drop(bridge::adapters::spawn_discord(state.clone()));
     // The owner's WhatsApp self chat, read from the WhatsApp app on this Mac.
     drop(bridge::whatsapp_app::spawn(state.clone()));
+    bridge::whatsapp_native::spawn();
     // The owner's own iMessage thread and email to themselves (bridge/self_chat.rs).
     drop(bridge::imessage::spawn(state.clone()));
     drop(bridge::email::spawn(state.clone()));

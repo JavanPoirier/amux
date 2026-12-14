@@ -19,11 +19,31 @@
 //!    inbox's ramped cap for today. A first email's `Subject:` line is its
 //!    subject; a follow-up without one goes in the same Gmail thread as "Re:".
 //!    Each carries `List-Unsubscribe: <mailto:inbox?subject=unsubscribe>`.
+//!    An approved email waits for its due day (a step approved ahead of time,
+//!    with the person's whole copy, goes out when it is due).
+//!    A touch in a campaign follows the campaign (crm_campaigns.rs): paused or
+//!    done holds it even after approval, its `schedule` replaces the send
+//!    window, and its `daily_limit` caps its sends a day across its inboxes.
 //!    The person is re-checked first (unsubscribed, bounced, do_not_contact),
 //!    and the touch is then recorded done exactly as a worker's `/done` would
 //!    (crm.touch.done, the next step planned). A failed send is retried on
 //!    later passes and marked failed after 3 attempts.
-//! 3. Warm-up (AMUX_CRM_WARMUP=0 stops it). Each connected inbox in the pool
+//! 3. Messages (owner, 2026-12-02: "outbound slack, whatsapp text message
+//!    imessage everything"). An approved touch on iMessage, SMS, WhatsApp,
+//!    Slack, Telegram or Discord (`send_via`, set at approval) is sent by the
+//!    server as approved: iMessage and SMS through Messages on this Mac, to the
+//!    person's phone (or, for iMessage, their email); WhatsApp through the
+//!    Business API when WHATSAPP_TOKEN is set, else the owner's WhatsApp app;
+//!    Slack, Telegram and Discord through the chat bridge's bot, to the handle
+//!    on the person's channel of that kind. The same holds as email: its due
+//!    day, its campaign's pause, schedule and limit, the send window, the
+//!    person re-checked. At most one per channel per pass, and
+//!    AMUX_CRM_MESSAGE_DAILY_CAP (30) per channel a day. A Mac that is locked
+//!    or in use waits (WhatsApp app); a send that may have gone out is never
+//!    retried; a platform with no credentials holds, saying which; other
+//!    failures retry, failed after 3. Verdicts crm_message_sent,
+//!    crm_message_held, crm_message_send_failed, crm_message_gave_up.
+//! 4. Warm-up (AMUX_CRM_WARMUP=0 stops it). Each connected inbox in the pool
 //!    (not paused) mails another inbox of the pool on a different domain:
 //!    AMUX_CRM_WARMUP_START (2) a day, one more a day since its warm-up began,
 //!    up to AMUX_CRM_WARMUP_MAX (10), in the send window, 20 minutes apart.
@@ -109,19 +129,58 @@ pub(crate) struct Outgoing {
 pub(crate) fn due(conn: &rusqlite::Connection, now: i64, window_open: bool) -> (Vec<Outgoing>, Vec<(String, String)>) {
     let mut sends = Vec::new();
     let mut held = Vec::new();
+    // An approved step waits for its day: a later step approved ahead of time
+    // (the owner approved the person's whole copy) goes out when it is due.
+    let today = chrono::DateTime::from_timestamp(now, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
     let rows: Vec<(String, String, String, i64)> = conn
         .prepare(
             "SELECT t.id, t.mailbox, t.contact_id, COALESCE(t.approved_at,0) FROM crm_touches t WHERE t.status='approved' AND t.channel='email' \
-             AND t.mailbox<>'' AND t.deleted IS NULL ORDER BY t.approved_at, t.id",
+             AND t.mailbox<>'' AND t.deleted IS NULL AND (t.due_date='' OR t.due_date<=?1) ORDER BY t.approved_at, t.id",
         )
-        .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
+        .and_then(|mut st| st.query_map([&today], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
         .unwrap_or_default();
     let mut seen = std::collections::BTreeSet::new();
+    // Sends picked this pass per campaign, for its daily limit.
+    let mut picked: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    let day = crate::api::crm_mailboxes::start_of_today();
     for (id, mailbox, contact, _) in rows {
-        if !seen.insert(mailbox.clone()) {
+        if seen.contains(&mailbox) {
             continue;
         }
-        if !window_open {
+        // A paused sequence holds what it already approved (the owner's kill
+        // switch), without taking its inbox's turn.
+        if let Some(why) = crate::api::crm_seq_approval::paused_hold(conn, &id) {
+            held.push((mailbox.clone(), format!("{id}: {why}")));
+            continue;
+        }
+        // The campaign's own rules come first, and a touch they hold does not
+        // take its inbox's turn: another campaign's email may go instead.
+        let rules = crate::api::crm_campaigns::send_rules(conn, &id);
+        let open = match &rules {
+            Some((_, _, Some(sched), _)) => crate::api::crm_campaigns::schedule_open(sched, now),
+            _ => window_open,
+        };
+        if let Some((cid, status, sched, limit)) = &rules {
+            if status == "paused" || status == "done" {
+                held.push((mailbox.clone(), format!("{id}: campaign {cid} is {status}")));
+                continue;
+            }
+            if sched.is_some() && !open {
+                held.push((mailbox.clone(), format!("{id}: outside campaign {cid}'s schedule")));
+                continue;
+            }
+            if *limit > 0 {
+                let sent = crate::api::crm_campaigns::sent_since(conn, cid, day) + picked.get(cid).copied().unwrap_or(0);
+                if sent >= *limit {
+                    held.push((mailbox.clone(), format!("{id}: campaign {cid} sent {sent} of its {limit} today")));
+                    continue;
+                }
+            }
+        }
+        seen.insert(mailbox.clone());
+        if !open {
             held.push((mailbox, "outside the send window".into()));
             continue;
         }
@@ -151,7 +210,6 @@ pub(crate) fn due(conn: &rusqlite::Connection, now: i64, window_open: bool) -> (
             continue;
         }
         let cap_today = crate::api::crm_mailboxes::cap_today(&status, cap, &started, days);
-        let day = crate::api::crm_mailboxes::start_of_today();
         let (sent_today, last): (i64, i64) = conn
             .query_row(
                 "SELECT COUNT(*) FILTER (WHERE done_at>=?2), COALESCE(MAX(done_at),0) FROM crm_touches WHERE mailbox=?1 AND status='done' AND channel='email' AND deleted IS NULL",
@@ -179,6 +237,9 @@ pub(crate) fn due(conn: &rusqlite::Connection, now: i64, window_open: bool) -> (
                 continue;
             }
         };
+        if let Some((cid, ..)) = &rules {
+            *picked.entry(cid.clone()).or_insert(0) += 1;
+        }
         sends.push(Outgoing { touch: id, mailbox, to: to.trim().to_string(), subject, body, thread });
     }
     (sends, held)
@@ -229,7 +290,9 @@ async fn send_cold(state: &AppState, gmail: &crate::integrations::email::GmailCl
         let t = s.touch.clone();
         let refusal = read(state, move |c| {
             let contact: String = c.query_row("SELECT contact_id FROM crm_touches WHERE id=?1", [&t], |r| r.get(0)).unwrap_or_default();
-            crate::api::crm_outbound::guard(c, &contact, "email", "email", "", true).map(|g| g.1)
+            crate::api::crm_outbound::guard(c, &contact, "email", "email", "", true)
+                .or_else(|| crate::api::crm_outbound::repeat_first_touch(c, &t))
+                .map(|g| g.1)
         })
         .await
         .flatten();
@@ -241,8 +304,26 @@ async fn send_cold(state: &AppState, gmail: &crate::integrations::email::GmailCl
             finish(state, &s, true, "not sent: the person has no email address", "", "").await;
             continue;
         }
-        let headers = vec![("List-Unsubscribe".to_string(), format!("<mailto:{}?subject=unsubscribe>", s.mailbox))];
-        match gmail.compose_send_with_headers(&s.mailbox, &s.to, &s.subject, &s.body, "", "", "", &s.thread, true, &[], &headers).await {
+        let headers = crate::api::crm_email::unsubscribe_headers(&s.touch, &s.mailbox);
+        let body = crate::api::crm_email::with_unsubscribe_footer(&s.body);
+        // A follow-up threads for the RECIPIENT through In-Reply-To and
+        // References (mxp-brand-a-day, 12-08: SEQ-32's follow-up landed in its
+        // own thread at ethan@mixpeek.com; the threadId threads only the
+        // sending inbox). Unreadable, it still goes, unthreaded, and says so.
+        let (in_reply_to, references) = if s.thread.is_empty() {
+            (String::new(), String::new())
+        } else {
+            match gmail.thread_message_ids(&s.mailbox, &s.thread).await {
+                Ok(ids) if !ids.is_empty() => (ids.last().cloned().unwrap_or_default(), ids.join(" ")),
+                other => {
+                    tracing::warn!(target: "amux::crm", touch = %s.touch, mailbox = %s.mailbox, thread = %s.thread, measured = false, n_considered = 1,
+                        why_unmeasured = %other.err().unwrap_or_else(|| "the thread has no Message-ID headers".into()),
+                        verdict = "crm_sender_thread_headers_unread", "a follow-up goes without In-Reply-To: the recipient may see a new thread");
+                    (String::new(), String::new())
+                }
+            }
+        };
+        match gmail.compose_send_with_headers(&s.mailbox, &s.to, &s.subject, &body, "", &in_reply_to, &references, &s.thread, true, &[], &headers).await {
             Ok(r) => {
                 let gid = r["id"].as_str().unwrap_or("").to_string();
                 let tid = r["thread_id"].as_str().unwrap_or("").to_string();
@@ -306,6 +387,220 @@ async fn finish(state: &AppState, s: &Outgoing, failed: bool, result: &str, url:
     if let Some(mut t) = taken {
         t["done_by"] = json!(SENDER_SESSION);
         crate::api::crm_agent::emit(state, "crm.touch.done", t).await;
+    }
+}
+
+// ---- messages ------------------------------------------------------------------------------
+
+/// One approved message the sender will send this pass.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Message {
+    pub touch: String,
+    pub channel: String,
+    pub to: String,
+    pub body: String,
+}
+
+/// Where a message on `channel` goes for this person: their phone (and, for
+/// iMessage, else their email), or the handle on their channel of that kind
+/// (their company's when they have none).
+pub(crate) fn message_address(conn: &rusqlite::Connection, contact: &str, channel: &str) -> Option<String> {
+    let (phone, email): (String, String) = conn
+        .query_row("SELECT phone, email FROM crm_contacts WHERE id=?1", [contact], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap_or_default();
+    let (phone, email) = (phone.trim().to_string(), email.trim().to_string());
+    let chan = || -> Option<String> {
+        conn.query_row(
+            "SELECT CASE WHEN handle<>'' THEN handle ELSE url END FROM crm_channels WHERE deleted IS NULL AND kind=?2 AND (handle<>'' OR url<>'') \
+             AND ((owner_kind='contact' AND owner_id=?1) OR (owner_kind='account' AND owner_id=(SELECT account_id FROM crm_contacts WHERE id=?1))) \
+             ORDER BY owner_kind='account' LIMIT 1",
+            [contact, channel],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+    };
+    match channel {
+        "imessage" => Some(phone).filter(|p| !p.is_empty()).or_else(chan).or(Some(email).filter(|e| !e.is_empty())),
+        "sms" | "whatsapp" => Some(phone).filter(|p| !p.is_empty()).or_else(chan),
+        _ => chan(),
+    }
+}
+
+/// Why a touch's campaign holds it now, if it does: paused or done, outside
+/// its own schedule (or the send window when it has none), or at its daily
+/// limit counting `picked` sends already chosen this pass.
+fn campaign_hold(conn: &rusqlite::Connection, id: &str, now: i64, window_open: bool, picked: &std::collections::BTreeMap<String, i64>) -> (Option<String>, Option<String>) {
+    let rules = crate::api::crm_campaigns::send_rules(conn, id);
+    let open = match &rules {
+        Some((_, _, Some(sched), _)) => crate::api::crm_campaigns::schedule_open(sched, now),
+        _ => window_open,
+    };
+    let Some((cid, status, _, limit)) = rules else {
+        return (None, (!open).then(|| "outside the send window".to_string()));
+    };
+    if status == "paused" || status == "done" {
+        return (Some(cid.clone()), Some(format!("campaign {cid} is {status}")));
+    }
+    if !open {
+        return (Some(cid.clone()), Some(format!("outside campaign {cid}'s schedule")));
+    }
+    if limit > 0 {
+        let sent = crate::api::crm_campaigns::sent_since(conn, &cid, crate::api::crm_mailboxes::start_of_today()) + picked.get(&cid).copied().unwrap_or(0);
+        if sent >= limit {
+            return (Some(cid.clone()), Some(format!("campaign {cid} sent {sent} of its {limit} today")));
+        }
+    }
+    (Some(cid), None)
+}
+
+/// The messages due now, at most one per channel, and for each held touch why.
+/// Pure over the database so the rules are tested without sending.
+pub(crate) fn due_messages(conn: &rusqlite::Connection, now: i64, window_open: bool) -> (Vec<Message>, Vec<(String, String)>) {
+    let today = chrono::DateTime::from_timestamp(now, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let rows: Vec<(String, String, String, String)> = conn
+        .prepare(
+            "SELECT id, send_via, contact_id, body FROM crm_touches WHERE status='approved' AND send_via<>'' AND deleted IS NULL \
+             AND (due_date='' OR due_date<=?1) ORDER BY approved_at, id",
+        )
+        .and_then(|mut st| st.query_map([&today], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
+        .unwrap_or_default();
+    let cap = env_n("AMUX_CRM_MESSAGE_DAILY_CAP", 30);
+    let day = crate::api::crm_mailboxes::start_of_today();
+    let (mut out, mut held) = (Vec::new(), Vec::new());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut picked: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for (id, channel, contact, body) in rows {
+        if seen.contains(&channel) {
+            continue;
+        }
+        // A paused sequence holds what it already approved (the owner's kill switch).
+        if let Some(why) = crate::api::crm_seq_approval::paused_hold(conn, &id) {
+            held.push((id, why));
+            continue;
+        }
+        let (cid, hold) = campaign_hold(conn, &id, now, window_open, &picked);
+        if let Some(why) = hold {
+            held.push((id, why));
+            continue;
+        }
+        let sent_today: i64 = conn
+            .query_row("SELECT COUNT(*) FROM crm_touches WHERE send_via=?1 AND status='done' AND done_at>=?2 AND deleted IS NULL", rusqlite::params![&channel, day], |r| r.get(0))
+            .unwrap_or(0);
+        if sent_today >= cap {
+            held.push((id, format!("{channel}: {sent_today} of {cap} sent today")));
+            seen.insert(channel);
+            continue;
+        }
+        let Some(to) = message_address(conn, &contact, &channel) else {
+            held.push((id, format!("no {channel} address for this person")));
+            continue;
+        };
+        seen.insert(channel.clone());
+        if let Some(c) = cid {
+            *picked.entry(c).or_insert(0) += 1;
+        }
+        out.push(Message { touch: id, channel, to, body });
+    }
+    (out, held)
+}
+
+/// Send one message by its channel's path.
+async fn deliver(m: &Message) -> Result<String, String> {
+    match m.channel.as_str() {
+        "imessage" => crate::bridge::imessage::send_to_person(&m.to, &m.body, false).await,
+        "sms" => crate::bridge::imessage::send_to_person(&m.to, &m.body, true).await,
+        "whatsapp" => {
+            let digits: String = m.to.chars().filter(char::is_ascii_digit).collect();
+            if crate::bridge::adapters::configured().iter().any(|(p, ok, _)| *p == "whatsapp" && *ok) {
+                crate::bridge::adapters::send("whatsapp", &digits, false, &m.body).await
+            } else {
+                crate::bridge::whatsapp_app::send_to(&digits, &m.body).await
+            }
+        }
+        other => crate::bridge::adapters::send(other, &m.to, false, &m.body).await,
+    }
+}
+
+/// How a failed send is handled: wait (nothing went out; try on a later pass,
+/// no attempt counted), hold (the platform is not set up; say so), final (it
+/// may have gone out; never again), or retry.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Failure {
+    Wait,
+    Hold,
+    Final,
+    Retry,
+}
+
+pub(crate) fn failure_of(e: &str) -> Failure {
+    if e.starts_with("wait:") {
+        Failure::Wait
+    } else if e.starts_with("final:") {
+        Failure::Final
+    } else if e.contains("is not set (Connectors)") || e.starts_with("no adapter for") {
+        Failure::Hold
+    } else {
+        Failure::Retry
+    }
+}
+
+async fn send_messages(state: &AppState) {
+    let now = crate::api::crm_accounts::now_secs();
+    let open = in_window(chrono::Local::now());
+    let (due, held) = read(state, move |c| due_messages(c, now, open)).await.unwrap_or_default();
+    for (t, why) in &held {
+        tracing::debug!(target: "amux::crm", touch = %t, why = %why, verdict = "crm_message_held", "an approved message waits");
+    }
+    for m in due {
+        let as_out = Outgoing { touch: m.touch.clone(), mailbox: String::new(), to: m.to.clone(), subject: String::new(), body: m.body.clone(), thread: String::new() };
+        let (t, ch) = (m.touch.clone(), m.channel.clone());
+        let refusal = read(state, move |c| {
+            let contact: String = c.query_row("SELECT contact_id FROM crm_touches WHERE id=?1", [&t], |r| r.get(0)).unwrap_or_default();
+            crate::api::crm_outbound::guard(c, &contact, &ch, "dm", "", true).map(|g| g.1)
+        })
+        .await
+        .flatten();
+        if let Some(why) = refusal {
+            finish(state, &as_out, true, &format!("not sent: {why}"), "", "").await;
+            continue;
+        }
+        match deliver(&m).await {
+            Ok(r) => {
+                tracing::info!(target: "amux::crm", touch = %m.touch, channel = %m.channel, measured = true, n_considered = 1, verdict = "crm_message_sent",
+                    "an approved message was sent");
+                finish(state, &as_out, false, &format!("sent by {}", m.channel), &r, "").await;
+            }
+            Err(e) => match failure_of(&e) {
+                Failure::Wait => tracing::info!(target: "amux::crm", touch = %m.touch, channel = %m.channel, why = %e, measured = true, n_considered = 1,
+                    verdict = "crm_message_held", "an approved message waits for this Mac"),
+                Failure::Hold => tracing::warn!(target: "amux::crm", touch = %m.touch, channel = %m.channel, why = %e, measured = true, n_considered = 1,
+                    verdict = "crm_message_held", "an approved message waits for its platform to be connected"),
+                Failure::Final => {
+                    tracing::warn!(target: "amux::crm", touch = %m.touch, channel = %m.channel, error = %e, measured = true, n_considered = 1,
+                        verdict = "crm_message_gave_up", "a send that may have gone out is not tried again");
+                    finish(state, &as_out, true, &format!("may have been sent; not tried again: {e}"), "", "").await;
+                }
+                Failure::Retry => {
+                    let id = m.touch.clone();
+                    let r = state.store.write_async(move |c| {
+                        c.execute("UPDATE crm_touches SET send_attempts=send_attempts+1 WHERE id=?1", [&id])?;
+                        Ok(WriteOutcome { applied: true, events: vec![] })
+                    }).await;
+                    logged("send_attempts", r);
+                    let n = read(state, { let id = m.touch.clone(); move |c| c.query_row("SELECT send_attempts FROM crm_touches WHERE id=?1", [&id], |r| r.get::<_, i64>(0)).unwrap_or(0) }).await.unwrap_or(0);
+                    tracing::warn!(target: "amux::crm", touch = %m.touch, channel = %m.channel, error = %e, attempts = n, measured = true, n_considered = 1,
+                        verdict = "crm_message_send_failed", "an approved message did not send; it is retried");
+                    if n >= 3 {
+                        tracing::warn!(target: "amux::crm", touch = %m.touch, verdict = "crm_message_gave_up", "three sends failed; the touch is marked failed");
+                        finish(state, &as_out, true, &format!("send failed 3 times: {e}"), "", "").await;
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -465,6 +760,8 @@ pub fn spawn(state: AppState) -> super::PeriodicTask {
                 return;
             }
             LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+            // Messages need no sending pool.
+            send_messages(&state).await;
             let any: bool = read(&state, |c| c.query_row("SELECT 1 FROM crm_mailboxes LIMIT 1", [], |_| Ok(true)).unwrap_or(false)).await.unwrap_or(false);
             if !any {
                 return;
@@ -526,6 +823,102 @@ mod tests {
         let s = due(&c, now + 2 * 3600, true).0;
         let f = s.iter().find(|x| x.touch == "T5").expect("the follow-up is due before T2 (approved earlier)");
         assert_eq!((f.thread.as_str(), f.subject.as_str()), ("th1", "Re: Your catalog"));
+    }
+
+    // Owner, 2026-12-02 ("fully replace instantly"): a campaign's pause stops
+    // its email at once, its schedule and daily limit hold like Instantly's,
+    // and a step approved ahead of time waits for its day.
+    #[test]
+    fn a_campaign_pause_schedule_and_limit_hold_its_email_and_a_step_waits_for_its_day() {
+        let c = db();
+        add_mailbox(&c, "a@usemixpeek.com", "active", "", true);
+        add_mailbox(&c, "b@runmixpeek.com", "active", "", true);
+        let now = crate::api::crm_accounts::now_secs();
+        c.execute("INSERT INTO crm_campaigns (id,name,status,created,updated,schedule,daily_limit) VALUES ('CMP-1','one','active',1,1,'',1)", []).unwrap();
+        c.execute("INSERT INTO crm_sequences (id,name,steps,created,updated,campaign_id) VALUES ('SEQ-1','s','[]',1,1,'CMP-1')", []).unwrap();
+        for (t, who, mb) in [("T1", "ada", "a@usemixpeek.com"), ("T2", "bo", "b@runmixpeek.com")] {
+            add_touch(&c, t, who, mb, "Subject: hi\n\nHi", 1);
+            c.execute("UPDATE crm_touches SET sequence='SEQ-1' WHERE id=?1", [t]).unwrap();
+        }
+        // Not in a campaign, due later: held for its day.
+        add_touch(&c, "T3", "cy", "a@usemixpeek.com", "Subject: hi\n\nHi", 2);
+        c.execute("UPDATE crm_touches SET due_date='2999-01-01' WHERE id='T3'", []).unwrap();
+
+        // The daily limit of 1 lets one of the two inboxes send this pass.
+        let (s, held) = due(&c, now, true);
+        assert_eq!(s.iter().map(|x| x.touch.as_str()).collect::<Vec<_>>(), vec!["T1"], "{held:?}");
+        assert!(held.iter().any(|h| h.1.contains("sent 1 of its 1 today")), "{held:?}");
+        c.execute("UPDATE crm_touches SET status='done', done_at=?1 WHERE id='T1'", [now]).unwrap();
+        let (s, held) = due(&c, now + 3600, true);
+        assert!(s.is_empty() && held.iter().any(|h| h.1.contains("T2: campaign CMP-1 sent 1 of its 1 today")), "{s:?} {held:?}");
+
+        // Paused: held even though approved.
+        c.execute("UPDATE crm_campaigns SET status='paused', daily_limit=0", []).unwrap();
+        let (s, held) = due(&c, now + 3600, true);
+        assert!(s.is_empty() && held.iter().any(|h| h.1.contains("campaign CMP-1 is paused")), "{held:?}");
+
+        // Active, with a schedule that is closed now (no day of the week): held;
+        // one that is open all week: sent, whatever the server's own window says.
+        c.execute("UPDATE crm_campaigns SET status='active', schedule='{\"hours\":\"0-24\",\"days\":\"0-6\",\"tz\":\"Pacific/Kiritimati\"}'", []).unwrap();
+        let (s, _) = due(&c, now + 3600, false);
+        assert_eq!(s.iter().map(|x| x.touch.as_str()).collect::<Vec<_>>(), vec!["T2"], "the campaign's own schedule replaces the server window");
+        let closed = crate::api::crm_campaigns::Schedule { start: 9, end: 10, days: vec![], tz: "UTC".into() };
+        assert!(!crate::api::crm_campaigns::schedule_open(&closed, now));
+        let mon = chrono::DateTime::parse_from_rfc3339("2026-11-30T14:30:00Z").unwrap().timestamp();
+        let detroit = crate::api::crm_campaigns::parse_schedule(&json!({"hours": "9-16", "days": "1-5", "tz": "America/Detroit"})).unwrap().unwrap();
+        assert!(crate::api::crm_campaigns::schedule_open(&detroit, mon), "09:30 Monday in Detroit");
+        assert!(!crate::api::crm_campaigns::schedule_open(&detroit, mon - 3600), "08:30 Monday in Detroit");
+        assert!(crate::api::crm_campaigns::parse_schedule(&json!({"tz": "Mars/Olympus"})).is_err());
+        assert!(crate::api::crm_campaigns::parse_schedule(&json!({"hours": "16-9"})).is_err());
+
+        // T3 waits for its day, then goes.
+        let (s, _) = due(&c, now + 7200, true);
+        assert!(!s.iter().any(|x| x.touch == "T3"), "not before its due day");
+        c.execute("UPDATE crm_touches SET due_date='2000-01-01' WHERE id='T3'", []).unwrap();
+        c.execute("UPDATE crm_touches SET status='done', done_at=?1 WHERE id='T2'", [now - 86_400 * 3]).unwrap();
+        let (s, held) = due(&c, now + 7200 + gap_secs("T3"), true);
+        assert!(s.iter().any(|x| x.touch == "T3"), "{s:?} {held:?}");
+    }
+
+    // Owner, 2026-12-02: "crm outbound amux needs to support outbound slack,
+    // whatsapp text message imessage everything".
+    #[test]
+    fn approved_messages_go_to_the_right_address_one_per_channel_and_hold_with_why() {
+        let c = db();
+        let now = crate::api::crm_accounts::now_secs();
+        for (id, phone, email) in [("ada", "+1 (415) 555-0101", "ada@acme.io"), ("bo", "", "bo@beta.io"), ("cy", "", "")] {
+            c.execute("INSERT INTO crm_contacts (id,name,email,phone,created,updated) VALUES (?1,?1,?2,?3,1,1)", rusqlite::params![id, email, phone]).unwrap();
+        }
+        c.execute("INSERT INTO crm_channels (id,owner_kind,owner_id,kind,handle,created,updated) VALUES ('CH-1','contact','bo','slack','U024BE7LH',1,1)", []).unwrap();
+        let msg = |id: &str, who: &str, ch: &str, at: i64| {
+            c.execute("INSERT INTO crm_touches (id,contact_id,channel,action,body,status,approved_at,send_via,created,updated) VALUES (?1,?2,?3,'dm',?4,'approved',?5,?3,1,1)",
+                rusqlite::params![id, who, ch, format!("hi {who}"), at]).unwrap();
+        };
+        msg("M1", "ada", "imessage", 1);
+        msg("M2", "bo", "imessage", 2);   // second iMessage this pass: next pass
+        msg("M3", "ada", "whatsapp", 3);
+        msg("M4", "bo", "slack", 4);
+        msg("M5", "cy", "sms", 5);        // no phone
+        msg("M6", "ada", "sms", 6);
+        let (due, held) = due_messages(&c, now, true);
+        let got: Vec<(&str, &str, &str)> = due.iter().map(|m| (m.touch.as_str(), m.channel.as_str(), m.to.as_str())).collect();
+        assert_eq!(got, vec![("M1", "imessage", "+1 (415) 555-0101"), ("M3", "whatsapp", "+1 (415) 555-0101"), ("M4", "slack", "U024BE7LH"), ("M6", "sms", "+1 (415) 555-0101")], "{held:?}");
+        assert!(held.iter().any(|(t, w)| t == "M5" && w.contains("no sms address")), "{held:?}");
+        assert!(due_messages(&c, now, false).0.is_empty(), "nothing outside the send window");
+        // iMessage falls back to the Apple ID email.
+        assert_eq!(message_address(&c, "bo", "imessage").as_deref(), Some("bo@beta.io"));
+        // A paused campaign holds its messages too.
+        c.execute("INSERT INTO crm_campaigns (id,name,status,created,updated) VALUES ('CMP-1','c','paused',1,1)", []).unwrap();
+        c.execute("INSERT INTO crm_sequences (id,name,steps,created,updated,campaign_id) VALUES ('SEQ-1','s','[]',1,1,'CMP-1')", []).unwrap();
+        c.execute("UPDATE crm_touches SET sequence='SEQ-1' WHERE id='M1'", []).unwrap();
+        let (due, held) = due_messages(&c, now, true);
+        assert_eq!(due.iter().find(|m| m.channel == "imessage").map(|m| m.touch.as_str()), Some("M2"), "the paused one waits and the next goes");
+        assert!(held.iter().any(|(t, w)| t == "M1" && w.contains("is paused")), "{held:?}");
+        // How failures are read.
+        assert_eq!(failure_of("wait: this Mac is locked"), Failure::Wait);
+        assert_eq!(failure_of("final: Return pressed, not confirmed"), Failure::Final);
+        assert_eq!(failure_of("SLACK_BOT_TOKEN is not set (Connectors)"), Failure::Hold);
+        assert_eq!(failure_of("Messages refused the SMS: no buddy"), Failure::Retry);
     }
 
     /// `back` seconds before `now`, but never before local midnight: the code

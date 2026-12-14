@@ -56,6 +56,8 @@ pub fn route_of(kind: &str, channel: &str) -> (&'static str, &'static str, &'sta
         ("chat", "telegram") => ("api", "telegram", "Telegram bot"),
         ("chat", "discord") => ("api", "discord", "Discord bot"),
         ("chat", "whatsapp") => ("api", "whatsapp", "WhatsApp Cloud API"),
+        ("outbound", "whatsapp") => ("api", "whatsapp-native", "WhatsApp from your own account (amux's linked device, works while the Mac is locked)"),
+        ("outbound", "imessage") | ("outbound", "sms") => ("mac_app", "", "Messages on this Mac"),
         ("chat", "email") => ("api", "google-gmail", "Gmail"),
         ("chat", _) => ("mac_app", "", "the app on this Mac"),
         ("crm", "email") => ("api", "google-gmail", "Gmail, from the campaign's mailbox pool"),
@@ -146,7 +148,8 @@ fn add(t: &mut Totals, state: &'static str, n: u64) {
 fn browser_state(st: &str) -> &'static str {
     match st {
         "held" => "needs",
-        "approved" => "approved",
+        "scheduled" => "scheduled",
+        "approved" | "sending" => "approved",
         "sent" | "posted" | "done" => "sent",
         "rejected" | "cancelled" => "declined",
         _ => "failed",
@@ -175,26 +178,29 @@ fn chat_state(st: &str) -> &'static str {
 }
 
 /// The table sources' totals, grouped in SQL.
-fn table_totals(conn: &Connection, t: &mut Totals) {
+/// `w` is the worker the view is for ('' for every worker), the same
+/// predicate each source's list applies, so a worker's counts are its own.
+fn table_totals(conn: &Connection, w: &str, t: &mut Totals) {
     let mut group = |sql: &str, map: &dyn Fn(&str, i64) -> &'static str| {
         let Ok(mut st) = conn.prepare(sql) else { return };
         let now = now() as i64;
-        let Ok(rows) = st.query_map([now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))) else { return };
+        let Ok(rows) = st.query_map(rusqlite::params![now, w], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))) else { return };
         for (state, flag, n) in rows.flatten() {
             add(t, map(&state, flag), n as u64);
         }
     };
-    group("SELECT state, 0, COUNT(*) FROM outbound_requests WHERE ?1 IS NOT NULL GROUP BY state", &|s, _| browser_state(s));
-    group("SELECT status, scheduled_at > ?1, COUNT(*) FROM social_queue GROUP BY 1, 2", &|s, f| social_state(s, f != 0));
-    group("SELECT state, 0, COUNT(*) FROM bridge_outbound WHERE ?1 IS NOT NULL GROUP BY state", &|s, _| chat_state(s));
+    group("SELECT state, 0, COUNT(*) FROM outbound_requests WHERE ?1 IS NOT NULL AND (?2 = '' OR worker = ?2) GROUP BY state", &|s, _| browser_state(s));
+    group("SELECT status, scheduled_at > ?1, COUNT(*) FROM social_queue WHERE ?2 = '' OR session = ?2 GROUP BY 1, 2", &|s, f| social_state(s, f != 0));
+    group("SELECT o.state, 0, COUNT(*) FROM bridge_outbound o LEFT JOIN conversation_posts p ON p.id = o.post_id
+           WHERE ?1 IS NOT NULL AND (?2 = '' OR COALESCE(p.author_key, '') IN (?2, 'worker:' || ?2)) GROUP BY o.state", &|s, _| chat_state(s));
 }
 
 // ── Email ──────────────────────────────────────────────────────────────────
 
-fn email_items(home: &Path, links: &HashMap<String, Value>, out: &mut Vec<Value>, totals: &mut Totals) {
+fn email_items(home: &Path, w: &str, links: &HashMap<String, Value>, out: &mut Vec<Value>, totals: &mut Totals) {
     for doc in crate::api::email_approval::list_pending(home) {
         let id = s(&doc, "id");
-        if id.is_empty() {
+        if id.is_empty() || (!w.is_empty() && s(&doc, "session") != w) {
             continue;
         }
         let state = if crate::api::email_approval::is_scheduled(&doc) { "scheduled" } else { "needs" };
@@ -203,7 +209,9 @@ fn email_items(home: &Path, links: &HashMap<String, Value>, out: &mut Vec<Value>
     }
     // Decided drafts: renamed in place to .approved / .rejected / .expired.
     let dir = crate::api::email_approval::approvals_dir(home);
-    let mut done: Vec<(f64, std::path::PathBuf, &str)> = Vec::new();
+    // One worker's decided drafts are told apart only by reading each one,
+    // so that read happens only for a worker's view.
+    let mut done: Vec<(f64, std::path::PathBuf, &str, Option<Value>)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -216,13 +224,21 @@ fn email_items(home: &Path, links: &HashMap<String, Value>, out: &mut Vec<Value>
             };
             let at = e.metadata().and_then(|m| m.modified()).ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            let doc = if w.is_empty() {
+                None
+            } else {
+                match std::fs::read_to_string(e.path()).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()) {
+                    Some(d) if s(&d, "session") == w => Some(d),
+                    _ => continue,
+                }
+            };
             add(totals, state, 1);
-            done.push((at, e.path(), state));
+            done.push((at, e.path(), state, doc));
         }
     }
     done.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (at, path, state) in done.into_iter().take(HISTORY) {
-        let Some(doc) = std::fs::read_to_string(&path).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()) else { continue };
+    for (at, path, state, doc) in done.into_iter().take(HISTORY) {
+        let Some(doc) = doc.or_else(|| std::fs::read_to_string(&path).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok())) else { continue };
         let id = s(&doc, "id");
         if !id.is_empty() {
             out.push(email_item(&doc, &id, state, Some(at), links, false));
@@ -287,6 +303,19 @@ fn email_item(doc: &Value, id: &str, state: &str, decided: Option<f64>, links: &
     if let Some(at) = decided {
         m.insert(if state == "sent" { "sent_at" } else { "decided_at" }.into(), json!(at));
     }
+    // The CRM touch this email carries out, when its worker named one (a
+    // decided draft keeps its payload; a pending one's is not listed).
+    let touch = s(p, "crm_touch_id");
+    if !touch.trim().is_empty() {
+        m.insert("crm_touch".into(), json!(touch.trim()));
+    }
+    // Withdrawn by the lane that parked it (POST /api/email/approvals/{id}/withdraw):
+    // still the `declined` bucket (nothing went out), labelled for what it was.
+    if doc["withdrawn"].as_bool() == Some(true) {
+        m.insert("withdrawn".into(), json!(true));
+        m.insert("withdrawn_by".into(), json!(s(doc, "withdrawn_by")));
+        m.insert("outcome".into(), json!("withdrawn"));
+    }
     // An email is decidable from its own endpoint whether or not a card links it.
     m.insert("decidable".into(), json!(state == "needs"));
     m.insert("editable".into(), json!(pending));
@@ -295,23 +324,23 @@ fn email_item(doc: &Value, id: &str, state: &str, decided: Option<f64>, links: &
 
 // ── Browser-typed (outbound_requests) ─────────────────────────────────────
 
-fn browser_items(conn: &Connection, links: &HashMap<String, Value>, out: &mut Vec<Value>) {
+fn browser_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out: &mut Vec<Value>) {
     let Ok(mut st) = conn.prepare(
         "SELECT id, worker, channel, action, account, recipient, target_url, host, body, state, created_at, decided_at,
-                done_at, result_url, result_note, window_until, decision_note
-         FROM outbound_requests ORDER BY (state='held') DESC, id DESC LIMIT ?1",
+                done_at, result_url, result_note, window_until, decision_note, send_at, draft_body
+         FROM outbound_requests WHERE ?2 = '' OR worker = ?2 ORDER BY (state='held') DESC, id DESC LIMIT ?1",
     ) else {
         return;
     };
-    let rows = st.query_map([HISTORY as i64 + 200], |r| {
+    let rows = st.query_map(rusqlite::params![HISTORY as i64 + 200, w], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
             r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?,
             r.get::<_, String>(8)?, r.get::<_, String>(9)?, r.get::<_, i64>(10)?, r.get::<_, Option<i64>>(11)?,
             r.get::<_, Option<i64>>(12)?, r.get::<_, String>(13)?, r.get::<_, String>(14)?, r.get::<_, Option<i64>>(15)?,
-            r.get::<_, String>(16)?))
+            r.get::<_, String>(16)?, r.get::<_, Option<i64>>(17)?, r.get::<_, String>(18)?))
     });
     let Ok(rows) = rows else { return };
-    for (id, worker, channel, action, account, to, target, host, body, st_, created, decided, done, url, note, window, dnote) in rows.flatten() {
+    for (id, worker, channel, action, account, to, target, host, body, st_, created, decided, done, url, note, window, dnote, send_at, draft) in rows.flatten() {
         let label = crate::api::outbound::id_label(id);
         let state = browser_state(&st_);
         let mut m = item("outbound", &label, &channel, state, &worker, created as f64, &body, links);
@@ -336,6 +365,25 @@ fn browser_items(conn: &Connection, links: &HashMap<String, Value>, out: &mut Ve
         if !dnote.is_empty() && m.get("decision_reason").is_none_or(Value::is_null) {
             m.insert("decision_reason".into(), json!(dnote));
         }
+        // A message the server sends itself takes the email primitives: the
+        // owner may edit and schedule it before approving, and cancel it
+        // while it is scheduled.
+        let direct = crate::api::outbound::server_sends(&channel);
+        m.insert("server_sends".into(), json!(direct));
+        // Every held message takes the owner's words (AF-1661); one the worker
+        // posts itself is told the edited text with its approval.
+        m.insert("editable".into(), json!(state == "needs"));
+        m.insert("schedulable".into(), json!(direct && state == "needs"));
+        m.insert("cancellable".into(), json!(direct && (st_ == "scheduled" || (st_ == "approved" && direct))));
+        if let Some(t) = send_at {
+            m.insert("scheduled_at".into(), json!(t));
+        }
+        if !draft.is_empty() {
+            m.insert("draft_text".into(), json!(draft));
+        }
+        if state == "failed" && !note.is_empty() {
+            m.insert("error".into(), json!(note));
+        }
         out.push(Value::Object(m));
     }
 }
@@ -355,7 +403,7 @@ fn crm_state(status: &str) -> Option<&'static str> {
     }
 }
 
-/// Why a drafted touch cannot be approved yet (the CRM tab's "Needs attention"):
+/// Why a drafted touch cannot be approved yet (shown as "blocked" in Outbound):
 /// the person opted out, bounced or is do-not-contact, or the text breaks the
 /// voice with no override. Empty when it can.
 fn crm_blocked(unsub: bool, bounced: bool, status: &str, voice: &str) -> String {
@@ -376,12 +424,17 @@ fn crm_blocked(unsub: bool, bounced: bool, status: &str, voice: &str) -> String 
     String::new()
 }
 
-fn crm_items(conn: &Connection, links: &HashMap<String, Value>, out: &mut Vec<Value>, totals: &mut Totals) {
-    if let Ok(mut st) = conn.prepare("SELECT status, action, COUNT(*) FROM crm_touches WHERE deleted IS NULL GROUP BY status, action") {
-        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) {
+/// `crm` is this source's own count per state over its whole record: the
+/// Outbound tab filtered to CRM touches (the CRM tab's Outbound entry) shows
+/// these, and the CRM tab's badge (crm summary `outbound_needs`) counts the
+/// same drafted outward touches.
+fn crm_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out: &mut Vec<Value>, totals: &mut Totals, crm: &mut Totals) {
+    if let Ok(mut st) = conn.prepare("SELECT status, action, COUNT(*) FROM crm_touches WHERE deleted IS NULL AND (?1 = '' OR assignee = ?1) GROUP BY status, action") {
+        if let Ok(rows) = st.query_map([w], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) {
             for (status, action, n) in rows.flatten() {
                 if let Some(state) = crm_state(&status).filter(|_| crate::api::crm_outbound::outward(&action)) {
                     add(totals, state, n as u64);
+                    add(crm, state, n as u64);
                 }
             }
         }
@@ -390,24 +443,26 @@ fn crm_items(conn: &Connection, links: &HashMap<String, Value>, out: &mut Vec<Va
         "SELECT t.id, t.assignee, t.channel, t.action, t.body, t.status, t.created, t.approved_at, t.done_at, t.result,
                 t.result_url, t.target_url, t.sequence, t.step, COALESCE(t.voice_check,''), COALESCE(c.name,''),
                 COALESCE(c.email,''), COALESCE(c.linkedin,''), c.unsubscribed_at IS NOT NULL, c.bounced_at IS NOT NULL,
-                COALESCE(c.status,''), COALESCE(a.name,'')
+                COALESCE(c.status,''), COALESCE(a.name,''), COALESCE(t.mailbox,''), COALESCE(t.contact_id,'')
          FROM crm_touches t LEFT JOIN crm_contacts c ON c.id=t.contact_id LEFT JOIN crm_accounts a ON a.id=t.account_id
-         WHERE t.deleted IS NULL AND t.status <> 'planned'
-         ORDER BY (t.status='drafted') DESC, t.updated DESC LIMIT ?1",
+         WHERE t.deleted IS NULL AND t.status <> 'planned' AND (?2 = '' OR t.assignee = ?2)
+         ORDER BY (t.status='drafted') DESC, CASE WHEN t.status='drafted' THEN t.rowid END ASC, t.updated DESC LIMIT ?1",
     ) else {
         return;
     };
-    let rows = st.query_map([HISTORY as i64 + 2000], |r| {
+    let rows = st.query_map(rusqlite::params![HISTORY as i64 + 2000, w], |r| {
         Ok((
             (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?),
             (r.get::<_, i64>(6)?, r.get::<_, Option<i64>>(7)?, r.get::<_, Option<i64>>(8)?, r.get::<_, String>(9)?, r.get::<_, String>(10)?, r.get::<_, String>(11)?),
             (r.get::<_, String>(12)?, r.get::<_, i64>(13)?, r.get::<_, String>(14)?, r.get::<_, String>(15)?, r.get::<_, String>(16)?, r.get::<_, String>(17)?),
-            (r.get::<_, bool>(18)?, r.get::<_, bool>(19)?, r.get::<_, String>(20)?, r.get::<_, String>(21)?),
+            (r.get::<_, bool>(18)?, r.get::<_, bool>(19)?, r.get::<_, String>(20)?, r.get::<_, String>(21)?, r.get::<_, String>(22)?, r.get::<_, String>(23)?),
         ))
     });
+    // Waiting drafts in the order they were written, so ties in `created`
+    // (one second) keep that order through the feed's stable sort below.
     let Ok(rows) = rows else { return };
     let mut decided = 0usize;
-    for ((id, worker, channel, action, body, status), (created, approved, done, result, url, target), (seq, step, voice, name, email, linkedin), (unsub, bounced, cstatus, account)) in rows.flatten() {
+    for ((id, worker, channel, action, body, status), (created, approved, done, result, url, target), (seq, step, voice, name, email, linkedin), (unsub, bounced, cstatus, account, mailbox, contact_id)) in rows.flatten() {
         if !crate::api::crm_outbound::outward(&action) {
             continue;
         }
@@ -429,7 +484,42 @@ fn crm_items(conn: &Connection, links: &HashMap<String, Value>, out: &mut Vec<Va
         m.insert("to_name".into(), json!(who));
         m.insert("target".into(), json!(if target.is_empty() && channel == "linkedin" { linkedin.clone() } else { target.clone() }));
         m.insert("subject".into(), json!(subject));
+        // WHICH INBOX IT GOES FROM (Ethan, 2026-12-08: "these need to say the
+        // email that is sending it"). A pooled cold email's inbox is assigned
+        // when the touch is drafted or approved (crm_mailboxes::pick) and was
+        // never read here, so 52 of 55 waiting emails had one and the
+        // approval list showed none. Not assigned yet: the pool it picks from.
+        if channel == "email" {
+            let from = if !mailbox.is_empty() {
+                mailbox.clone()
+            } else {
+                let pool = if seq.is_empty() { Vec::new() } else { crate::api::crm_mailboxes::sequence_pool(conn, &seq) };
+                match pool.len() {
+                    0 => String::new(),
+                    1 => pool[0].clone(),
+                    _ => format!("one of {} (picked when it sends)", pool.join(", ")),
+                }
+            };
+            if !from.is_empty() {
+                if !mailbox.is_empty() {
+                    m.insert("connector_label".into(), json!(format!("Gmail, from {mailbox}")));
+                }
+                m.insert("account".into(), json!(from));
+            }
+        }
         m.insert("reason".into(), json!(if seq.is_empty() { "a one-off CRM touch".to_string() } else { format!("step {step} of sequence {seq}") }));
+        // The person and the sequence step, so the Outbound tab can open the
+        // person in the CRM and say where the touch sits.
+        m.insert("contact_id".into(), json!(contact_id));
+        m.insert("sequence".into(), json!(seq));
+        m.insert("step".into(), json!(step));
+        // The steps an approval of this one approves with it, the same card
+        // the CRM shows (AF-1672: the Outbound tab showed only "step 1 of").
+        if state == "needs" {
+            if let Some(later) = crate::api::crm_agent::later_copy(conn, &seq, &contact_id, step) {
+                m.insert("later_copy".into(), later);
+            }
+        }
         if let Some(a) = approved {
             m.insert("decided_at".into(), json!(a));
         }
@@ -440,10 +530,28 @@ fn crm_items(conn: &Connection, links: &HashMap<String, Value>, out: &mut Vec<Va
         if !result.is_empty() {
             m.insert("result_note".into(), json!(result));
         }
-        let blocked = if state == "needs" { crm_blocked(unsub, bounced, &cstatus, &voice) } else { String::new() };
+        let mut blocked = if state == "needs" { crm_blocked(unsub, bounced, &cstatus, &voice) } else { String::new() };
+        // SAY IT BEFORE THE CLICK (Ethan, 12-09 screenshot of TCH-1066): an
+        // email the CRM would refuse at approval for having no Subject line
+        // showed an Approve button, and the reason only after it was pressed.
+        // Same test as the approve path (crm_mailboxes::subject_refusal).
+        if blocked.is_empty() && state == "needs" && channel == "email" {
+            if let Some(why) = crate::api::crm_mailboxes::subject_refusal(conn, &id) {
+                tracing::info!(target: "amux::outbound", touch = %id, measured = true, n_considered = 1,
+                    verdict = "outbound_feed_subject_missing_shown", "an email the CRM would refuse for no Subject is flagged before approval");
+                blocked = format!("no Subject line: {why}");
+            }
+        }
         m.insert("decidable".into(), json!(state == "needs" && blocked.is_empty()));
+        // A drafted touch with words is edited through the CRM's own PATCH,
+        // which checks the voice and keeps the owner's edit as an example.
+        m.insert("editable".into(), json!(state == "needs" && !text.trim().is_empty()));
         if !blocked.is_empty() {
-            m.insert("decision_reason".into(), json!(format!("Cannot be approved yet: {blocked}. Fix it in the CRM tab.")));
+            // The owner is already looking at it (here or in the CRM tab, one
+            // list): say what can move it, not where to go.
+            m.insert("blocked".into(), json!(blocked));
+            m.insert("decision_reason".into(), json!(format!(
+                "Cannot be approved yet: {blocked}. Edit it, ask its worker to redraft it, or discard it so the worker moves on.")));
         }
         out.push(Value::Object(m));
     }
@@ -451,14 +559,14 @@ fn crm_items(conn: &Connection, links: &HashMap<String, Value>, out: &mut Vec<Va
 
 // ── Social posts ──────────────────────────────────────────────────────────
 
-fn social_items(conn: &Connection, links: &HashMap<String, Value>, out: &mut Vec<Value>) {
+fn social_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out: &mut Vec<Value>) {
     let Ok(mut st) = conn.prepare(
         "SELECT id, platform, account, draft, scheduled_at, status, error, url, session, created_at, updated_at
-         FROM social_queue ORDER BY (status='held') DESC, id DESC LIMIT ?1",
+         FROM social_queue WHERE ?2 = '' OR session = ?2 ORDER BY (status='held') DESC, id DESC LIMIT ?1",
     ) else {
         return;
     };
-    let rows = st.query_map([HISTORY as i64 + 200], |r| {
+    let rows = st.query_map(rusqlite::params![HISTORY as i64 + 200, w], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
             r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, String>(7)?,
             r.get::<_, String>(8)?, r.get::<_, i64>(9)?, r.get::<_, i64>(10)?))
@@ -493,16 +601,17 @@ fn social_items(conn: &Connection, links: &HashMap<String, Value>, out: &mut Vec
 
 // ── Chat bridge replies ───────────────────────────────────────────────────
 
-fn chat_items(conn: &Connection, links: &HashMap<String, Value>, out: &mut Vec<Value>) {
+fn chat_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out: &mut Vec<Value>) {
     let Ok(mut st) = conn.prepare(
         "SELECT o.id, o.platform, o.conversation, o.state, o.error, o.created_at, o.sent_at,
                 COALESCE(p.body, ''), COALESCE(p.author_key, ''), COALESCE(p.conv, '')
          FROM bridge_outbound o LEFT JOIN conversation_posts p ON p.id = o.post_id
+         WHERE ?2 = '' OR COALESCE(p.author_key, '') IN (?2, 'worker:' || ?2)
          ORDER BY (o.state='held') DESC, o.created_at DESC LIMIT ?1",
     ) else {
         return;
     };
-    let rows = st.query_map([HISTORY as i64 + 200], |r| {
+    let rows = st.query_map(rusqlite::params![HISTORY as i64 + 200, w], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
             r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?, r.get::<_, Option<i64>>(6)?,
             r.get::<_, String>(7)?, r.get::<_, String>(8)?, r.get::<_, String>(9)?))
@@ -575,7 +684,33 @@ pub fn crm_for(conn: &Connection, channel: &str, to: &str, target: &str) -> Valu
                 "SELECT {COLS} FROM crm_contacts WHERE deleted IS NULL AND {c} <> '' AND (lower({c}) = ?1 OR instr(?1, lower({c})) > 0 OR instr(lower({c}), ?1) > 0) LIMIT 1"), &key)).flatten()
         })
     };
-    let Some(mut c) = found else { return Value::Null };
+    let Some(c) = found else { return Value::Null };
+    enrich(conn, c)
+}
+
+/// The CRM contact a touch belongs to, by its id (AF-1672): a CRM touch is
+/// never matched by its recipient text. TCH-952 (a LinkedIn connect for the
+/// owner) showed a templates e2e contact, because the LinkedIn match is a
+/// loose `instr` with LIMIT 1.
+pub fn crm_for_id(conn: &Connection, contact_id: &str) -> Value {
+    let c = conn.query_row(
+        "SELECT id, name, role, company, email, status, account_id, linkedin, twitter FROM crm_contacts WHERE id = ?1 AND deleted IS NULL",
+        [contact_id],
+        |r| Ok(json!({
+            "id": r.get::<_, String>(0)?, "name": r.get::<_, Option<String>>(1)?, "role": r.get::<_, Option<String>>(2)?,
+            "company": r.get::<_, Option<String>>(3)?, "email": r.get::<_, Option<String>>(4)?,
+            "status": r.get::<_, Option<String>>(5)?, "account_id": r.get::<_, Option<String>>(6)?,
+            "linkedin": r.get::<_, Option<String>>(7)?, "twitter": r.get::<_, Option<String>>(8)?,
+        })),
+    ).optional().ok().flatten();
+    match c {
+        Some(c) => enrich(conn, c),
+        None => Value::Null,
+    }
+}
+
+/// A contact's company and last interaction, for the Outbound side panel.
+fn enrich(conn: &Connection, mut c: Value) -> Value {
     if let Some(aid) = c["account_id"].as_str().filter(|a| !a.is_empty()).map(str::to_string) {
         let acct = conn.query_row(
             "SELECT id, name, domain, status, industry FROM crm_accounts WHERE id = ?1 AND deleted IS NULL",
@@ -601,23 +736,126 @@ pub struct FeedQuery {
     /// One of [`STATES`], or `all` (the default).
     #[serde(default)]
     pub state: Option<String>,
+    /// One worker's items only (a worker's own Outbound tab). Each item's
+    /// `worker`: the requesting session for email, browser and social, the
+    /// author for a chat reply, the assignee for a CRM touch. Every count in
+    /// the reply (per state, per channel, per kind) is over that worker's
+    /// items, so the tab's chips describe what it lists.
+    #[serde(default)]
+    pub worker: Option<String>,
 }
 
 /// Every item from every source, newest first, with the count per state.
+/// One send, one row (owner, 2026-12-09: outbound, CRM and sequences
+/// cohesive). A worker that carries out a CRM touch through the email API
+/// leaves two records of the same email: the touch, done, and the released
+/// approval, sent. Both were listed and both counted, so the feed showed the
+/// email twice and only one row named the sequence. A sent approval whose
+/// touch is listed as sent folds into the touch row, which gains the approval
+/// id and, when it had none, the inbox. Returns how many were folded; the
+/// caller takes them out of the sent count. A waiting or declined approval is
+/// a different decision from its touch and stays its own row.
+fn fold_sent_touch_emails(items: &mut Vec<Value>) -> usize {
+    let touches: HashMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it["kind"] == "crm" && it["state"] == "sent")
+        .filter_map(|(i, it)| it["id"].as_str().map(|id| (id.to_string(), i)))
+        .collect();
+    let mut drop = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        if it["kind"] != "email" || it["state"] != "sent" {
+            continue;
+        }
+        if let Some(&t) = it["crm_touch"].as_str().and_then(|id| touches.get(id)) {
+            drop.push((i, t));
+        }
+    }
+    for &(i, t) in &drop {
+        let (apr, account) = (items[i]["id"].clone(), items[i]["account"].clone());
+        let touch = &mut items[t];
+        touch["email_approval"] = apr;
+        if touch["account"].as_str().is_none_or(str::is_empty) {
+            touch["account"] = account;
+        }
+    }
+    let gone: std::collections::HashSet<usize> = drop.iter().map(|(i, _)| *i).collect();
+    let mut i = 0;
+    items.retain(|_| {
+        let keep = !gone.contains(&i);
+        i += 1;
+        keep
+    });
+    if !gone.is_empty() {
+        tracing::debug!(target: "amux::outbound", folded = gone.len(), measured = true, n_considered = gone.len(),
+            verdict = "outbound_feed_touch_email_folded", "a sent approval that carried out a CRM touch is shown once, on the touch");
+    }
+    gone.len()
+}
+
+/// For one worker's view, how many listed items each rule admitted, and how
+/// many rows carry a label that rule does not explain (AF-1781). Every source
+/// but sequences admits by the item's own worker (requester, author,
+/// assignee), so its row must read that worker; a sequence is admitted as its
+/// owner (`worker` is the view's) or as the writer of one of its drafts (the
+/// view's worker is in `touches_by`). A sequence row with no `matched_by` in a
+/// worker's view means the fold admitted it with no rule, which is the
+/// original bug, and counts as a mismatch. Null for the fleet view.
+fn matched_by(w: &str, items: &[Value]) -> (Value, Value) {
+    if w.is_empty() {
+        return (Value::Null, Value::Null);
+    }
+    let mut by: Map<String, Value> = ["worker", "sequence_owner", "sequence_touches"].iter().map(|k| (k.to_string(), json!(0))).collect();
+    let mut bad = Vec::new();
+    for it in items {
+        let seq = it["is_sequence"] == true;
+        let rule = it["matched_by"].as_str().unwrap_or(if seq { "none" } else { "worker" });
+        let ok = match rule {
+            "worker" | "sequence_owner" => it["worker"] == w,
+            "sequence_touches" => it["touches_by"].as_array().is_some_and(|a| a.iter().any(|t| t == w)),
+            _ => false,
+        };
+        let n = by.entry(rule.to_string()).or_insert(json!(0));
+        *n = json!(n.as_u64().unwrap_or(0) + 1);
+        if !ok {
+            bad.push(it["ref"].as_str().unwrap_or("").to_string());
+        }
+    }
+    if !bad.is_empty() {
+        tracing::warn!(target: "amux::outbound", worker = w, n = bad.len(), refs = %bad.join(","), measured = true, n_considered = items.len(),
+            verdict = "outbound_feed_label_disagrees_with_rule", "a worker's Outbound feed listed a row whose worker label its matching rule does not explain");
+    }
+    (Value::Object(by), json!(bad.len()))
+}
+
 pub fn build(conn: &Connection, home: &Path, q: &FeedQuery) -> Value {
     let links = links_in(conn);
+    let w = q.worker.as_deref().map(str::trim).unwrap_or("");
     let mut items = Vec::new();
     let mut totals = Totals::new();
-    email_items(home, &links, &mut items, &mut totals);
-    table_totals(conn, &mut totals);
-    browser_items(conn, &links, &mut items);
-    crm_items(conn, &links, &mut items, &mut totals);
-    social_items(conn, &links, &mut items);
-    chat_items(conn, &links, &mut items);
+    email_items(home, w, &links, &mut items, &mut totals);
+    table_totals(conn, w, &mut totals);
+    browser_items(conn, w, &links, &mut items);
+    let mut crm_totals = Totals::new();
+    crm_items(conn, w, &links, &mut items, &mut totals, &mut crm_totals);
+    // A sequence's drafts wait as ONE item for its approval, and the ones its
+    // approval covers read scheduled (api/crm_seq_approval.rs).
+    crate::api::crm_seq_approval::fold_feed(conn, w, &mut items, &mut totals, &mut crm_totals);
+    social_items(conn, w, &links, &mut items);
+    chat_items(conn, w, &links, &mut items);
+    let folded = fold_sent_touch_emails(&mut items);
+    // Over the same items as `listed`.
+    let (matched_by, label_mismatch) = matched_by(w, &items);
+    if folded > 0 {
+        let n = totals.entry("sent").or_insert(0);
+        *n = n.saturating_sub(folded as u64);
+    }
     // Counts are over each source's whole record; the list keeps the
     // waiting items and the latest HISTORY decided ones per source.
     let counts: Map<String, Value> = STATES.iter().map(|s| (s.to_string(), json!(totals.get(s).copied().unwrap_or(0)))).collect();
     let n_considered: u64 = totals.values().sum();
+    // Per-kind counts over the whole record, for a view filtered to one kind.
+    let crm_counts: Map<String, Value> = STATES.iter().map(|s| (s.to_string(), json!(crm_totals.get(s).copied().unwrap_or(0)))).collect();
     let listed = items.len();
     let mut channels: Map<String, Value> = Map::new();
     for it in &items {
@@ -639,12 +877,18 @@ pub fn build(conn: &Connection, home: &Path, q: &FeedQuery) -> Value {
         bn.cmp(&an).then_with(|| if an && bn { key(a).total_cmp(&key(b)) } else { key(b).total_cmp(&key(a)) })
     });
     for it in items.iter_mut() {
-        let crm = crm_for(conn, it["channel"].as_str().unwrap_or(""), it["to"].as_str().unwrap_or(""), it["target"].as_str().unwrap_or(""));
+        let crm = match (it["kind"].as_str(), it["contact_id"].as_str().filter(|c| !c.is_empty())) {
+            (Some("crm"), Some(cid)) => crm_for_id(conn, cid),
+            _ => crm_for(conn, it["channel"].as_str().unwrap_or(""), it["to"].as_str().unwrap_or(""), it["target"].as_str().unwrap_or("")),
+        };
         it["crm"] = crm;
     }
     json!({
         "items": items, "counts": counts, "channels": channels, "states": STATES,
-        "measured": true, "n_considered": n_considered, "listed": listed,
+        "kinds": {"crm": {"counts": crm_counts, "n_considered": crm_totals.values().sum::<u64>()}},
+        "measured": true, "n_considered": n_considered, "listed": listed, "folded": folded,
+        "worker": if w.is_empty() { Value::Null } else { json!(w) },
+        "matched_by": matched_by, "label_mismatch": label_mismatch,
         "sources": ["email", "chat", "social", "outbound", "crm"],
         "history_per_source": HISTORY,
     })
@@ -713,6 +957,29 @@ mod tests {
 
     // Owner, 2026-11-30: "I dont see any in the approval flow" while drafted
     // LinkedIn connects sat in the CRM. Drafted outward touches are waiting
+    /// AF-1672: TCH-952, a LinkedIn connect for the owner, showed another
+    /// contact as its recipient (a loose LinkedIn match picked an e2e contact)
+    /// and no later steps. A CRM row's person comes from its contact_id, and
+    /// it carries the later steps its approval approves.
+    #[test]
+    fn a_crm_touch_names_its_own_contact_and_the_later_steps_its_approval_approves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrate::apply_all(&mut c).unwrap();
+        c.execute_batch(
+            "INSERT INTO crm_contacts (id, name, email, linkedin, created, updated) VALUES ('p-tpl', 'World', 'ethan+templates@mixpeek.com', 'linkedin.com/in/ethan', 1, 1);
+             INSERT INTO crm_contacts (id, name, email, linkedin, created, updated) VALUES ('p-me', 'Ethan', 'ethan@mixpeek.com', 'linkedin.com/in/ethan-steininger', 2, 2);
+             INSERT INTO crm_enrollments (sequence_id, contact_id, enrolled_by, created, updated, copy) VALUES ('SEQ-32', 'p-me', 'owner', 3, 3, '{\"1\":\"Hi\",\"2\":\"Following up\",\"3\":\"Last one\"}');
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated)
+               VALUES ('TCH-952', 'p-me', 'linkedin', 'connect', 'Hi', 'gtm-engine', 'drafted', 'SEQ-32', 1, 4, 4);",
+        )
+        .unwrap();
+        let v = build(&c, tmp.path(), &FeedQuery::default());
+        let it = v["items"].as_array().unwrap().iter().find(|i| i["id"] == "TCH-952").cloned().expect("the touch is listed");
+        assert_eq!(it["crm"]["id"], "p-me", "its own contact, not a LinkedIn look-alike: {it}");
+        assert_eq!(it["later_copy"].as_array().map(|a| a.len()), Some(2), "steps 2 and 3 go with it: {it}");
+    }
+
     // items here; an auto action (like) is not outward; a blocked one says why.
     #[test]
     fn drafted_crm_touches_wait_here_and_a_blocked_one_says_why() {
@@ -741,16 +1008,180 @@ mod tests {
             (Some("needs"), Some(true), Some("Abbey Thomas"), Some("crm:TCH-110")));
         assert_eq!(connect["target"], "linkedin.com/in/abbey", "the profile it goes to");
         assert_eq!(connect["reason"], "step 1 of sequence SEQ-9");
+        assert_eq!(connect["editable"], true, "the owner can change a drafted touch's words (AF-1661)");
+        assert_eq!((connect["contact_id"].as_str(), connect["sequence"].as_str(), connect["step"].as_i64()), (Some("p1"), Some("SEQ-9"), Some(1)),
+            "the person and the step, so Outbound can open the person");
         assert!(by("TCH-111").is_none(), "a like is not outward");
         assert!(by("TCH-113").is_none(), "a planned touch has no text to approve");
         let blocked = by("TCH-112").unwrap();
         assert_eq!(blocked["decidable"], false);
-        assert!(blocked["decision_reason"].as_str().unwrap().contains("unsubscribed"), "{blocked}");
+        let why = blocked["decision_reason"].as_str().unwrap();
+        assert!(why.contains("unsubscribed") && why.contains("redraft") && !why.contains("CRM tab"), "says what moves it: {blocked}");
+        assert_eq!(blocked["blocked"], "they unsubscribed");
         let sent = by("TCH-90").unwrap();
+        assert_eq!(sent["editable"], false, "a sent touch is not edited");
         assert_eq!((sent["state"].as_str(), sent["subject"].as_str(), sent["text"].as_str(), sent["to"].as_str()),
             (Some("sent"), Some("hi Abbey"), Some("Hello there"), Some("abbey@acme.io")));
         assert_eq!(v["counts"]["needs"], 2, "the connect and the blocked dm: {}", v["counts"]);
         assert_eq!(v["channels"]["linkedin"]["needs"], 2);
+        // The CRM kind's own counts: what the CRM tab's Outbound entry shows.
+        assert_eq!((v["kinds"]["crm"]["counts"]["needs"].as_u64(), v["kinds"]["crm"]["counts"]["sent"].as_u64(), v["kinds"]["crm"]["n_considered"].as_u64()),
+            (Some(2), Some(1), Some(3)), "{}", v["kinds"]);
+    }
+
+    // Ethan, 2026-12-08, on the approval list: "these need to say the email
+    // that is sending it". A pooled email's inbox is on the touch; one not
+    // assigned yet names the pool it is picked from; a LinkedIn step has none.
+    #[test]
+    fn a_waiting_crm_email_names_the_inbox_it_goes_from() {
+        let c = conn();
+        let tmp = tempfile::tempdir().unwrap();
+        // Held by the owner (seq_hold), so each touch is asked on its own
+        // rather than as its sequence's one approval (crm_seq_approval.rs).
+        c.execute_batch(
+            "INSERT INTO crm_contacts (id, name, email, linkedin, created, updated) VALUES ('p1', 'Tiffani I', 'ti@elf.com', 'linkedin.com/in/ti', 1, 1);
+             INSERT INTO crm_sequences (id, name, created, updated, mailboxes) VALUES ('SEQ-50', 'brand', 1, 1, '[\"a@mxp.co\",\"b@mxp.co\"]');
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, mailbox, created, updated, seq_hold)
+               VALUES ('TCH-120', 'p1', 'email', 'email', 'Subject: 27 videos\nHi', 'brand', 'drafted', 'SEQ-50', 1, 'ethan@usemixpeek.com', 100, 100, 1);
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated, seq_hold)
+               VALUES ('TCH-121', 'p1', 'email', 'email', 'Subject: 27 videos\nHi', 'brand', 'drafted', 'SEQ-50', 1, 101, 101, 1);
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated, seq_hold)
+               VALUES ('TCH-122', 'p1', 'linkedin', 'connect', 'Hi', 'brand', 'drafted', 'SEQ-50', 2, 102, 102, 1);",
+        )
+        .unwrap();
+        let v = build(&c, tmp.path(), &FeedQuery::default());
+        let items = v["items"].as_array().unwrap();
+        let by = |id: &str| items.iter().find(|i| i["kind"] == "crm" && i["id"] == id).cloned().unwrap();
+        let assigned = by("TCH-120");
+        assert_eq!(assigned["account"], "ethan@usemixpeek.com", "{assigned}");
+        assert_eq!(assigned["connector_label"], "Gmail, from ethan@usemixpeek.com");
+        assert_eq!(by("TCH-121")["account"], "one of a@mxp.co, b@mxp.co (picked when it sends)");
+        assert_eq!(by("TCH-122")["account"], "", "a LinkedIn step sends from no inbox");
+        assert_eq!(by("TCH-121")["decidable"], true, "an email with a Subject is approvable");
+    }
+
+    // Ethan, 12-09 (TCH-1066): an email the approve path refuses for having no
+    // Subject line showed an Approve button and said why only after the click.
+    #[test]
+    fn an_email_with_no_subject_and_no_thread_says_so_before_approval() {
+        let c = conn();
+        let tmp = tempfile::tempdir().unwrap();
+        c.execute_batch(
+            "INSERT INTO crm_contacts (id, name, email, created, updated) VALUES ('p1', 'Ada', 'ada@acme.io', 1, 1);
+             INSERT INTO crm_sequences (id, name, created, updated, mailboxes) VALUES ('SEQ-60', 'auctions', 1, 1, '[\"a@mxp.co\"]');
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated, seq_hold)
+               VALUES ('TCH-130', 'p1', 'email', 'email', 'Hi Ada,\n\nthe matches are on one page', 'amux', 'drafted', 'SEQ-60', 3, 100, 100, 1);",
+        )
+        .unwrap();
+        let v = build(&c, tmp.path(), &FeedQuery::default());
+        let t = v["items"].as_array().unwrap().iter().find(|i| i["id"] == "TCH-130").cloned().unwrap();
+        assert_eq!(t["decidable"], false, "{t}");
+        assert!(t["blocked"].as_str().unwrap().starts_with("no Subject line"), "{t}");
+        assert!(t["decision_reason"].as_str().unwrap().contains("Subject"), "{t}");
+    }
+
+    // Owner, 2026-12-09: the queue lists a sequence awaiting approval as one
+    // item with its summary, not its touches.
+    #[test]
+    fn a_sequences_drafts_wait_as_one_item() {
+        let c = conn();
+        let tmp = tempfile::tempdir().unwrap();
+        c.execute_batch(
+            "INSERT INTO crm_contacts (id, name, linkedin, created, updated) VALUES ('p1', 'Ada', 'linkedin.com/in/ada', 1, 1), ('p2', 'Bo', 'linkedin.com/in/bo', 1, 1);
+             INSERT INTO crm_sequences (id, name, steps, assignee, created, updated) VALUES ('SEQ-70', 'connects', '[{\"day\":0,\"channel\":\"linkedin\",\"action\":\"connect\"}]', 'gtm', 1, 1);
+             INSERT INTO crm_enrollments (sequence_id, contact_id, step, created, updated) VALUES ('SEQ-70', 'p1', 1, 1, 1), ('SEQ-70', 'p2', 1, 1, 1);
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated)
+               VALUES ('TCH-140', 'p1', 'linkedin', 'connect', 'Hi Ada', 'gtm', 'drafted', 'SEQ-70', 1, 100, 100),
+                      ('TCH-141', 'p2', 'linkedin', 'connect', 'Hi Bo', 'gtm', 'drafted', 'SEQ-70', 1, 101, 101);",
+        )
+        .unwrap();
+        let v = build(&c, tmp.path(), &FeedQuery::default());
+        let items = v["items"].as_array().unwrap();
+        assert!(items.iter().all(|i| i["id"] != "TCH-140" && i["id"] != "TCH-141"), "{items:?}");
+        let s = items.iter().find(|i| i["ref"] == "crm:SEQ-70").expect("the sequence is one item");
+        assert_eq!((s["state"].as_str(), s["is_sequence"].as_bool()), (Some("needs"), Some(true)));
+        assert_eq!(s["sequence_approval"]["by_channel"]["linkedin"], 2, "{s}");
+        assert_eq!(v["counts"]["needs"], 1);
+        assert_eq!(v["kinds"]["crm"]["counts"]["needs"], 1);
+    }
+
+    // AF-1781 (owner, MSG-138591): gtm-campaigns' Outbound tab listed every
+    // waiting sequence in the fleet, labelled amux, amux-gtm and gtm-engine.
+    // A worker's view lists what it made or drafted for, each row labelled by
+    // the rule that admitted it; the fleet view still lists everything.
+    #[test]
+    fn a_workers_feed_lists_only_its_own_items_and_the_sequences_it_owns_or_drafted_for() {
+        let c = conn();
+        let tmp = tempfile::tempdir().unwrap();
+        c.execute_batch(
+            "INSERT INTO outbound_requests (worker, channel, action, recipient, host, body, state, created_at)
+               VALUES ('alpha', 'x', 'dm', '@rio', 'x.com', 'alpha dm', 'held', 100), ('beta', 'x', 'dm', '@fei', 'x.com', 'beta dm', 'held', 101);
+             INSERT INTO crm_contacts (id, name, linkedin, created, updated) VALUES
+               ('p1', 'Ada', 'linkedin.com/in/ada', 1, 1), ('p2', 'Bo', 'linkedin.com/in/bo', 1, 1), ('p3', 'Cy', 'linkedin.com/in/cy', 1, 1), ('p4', 'Di', 'linkedin.com/in/di', 1, 1);
+             INSERT INTO crm_sequences (id, name, steps, assignee, created, updated) VALUES
+               ('SEQ-80', 'beta own', '[{\"day\":0,\"channel\":\"linkedin\",\"action\":\"connect\"}]', 'beta', 1, 1),
+               ('SEQ-81', 'beta built, alpha drafts', '[{\"day\":0,\"channel\":\"linkedin\",\"action\":\"connect\"}]', 'beta', 1, 1),
+               ('SEQ-82', 'gamma own', '[{\"day\":0,\"channel\":\"linkedin\",\"action\":\"connect\"}]', 'gamma', 1, 1);
+             INSERT INTO crm_enrollments (sequence_id, contact_id, step, created, updated) VALUES
+               ('SEQ-80', 'p1', 1, 1, 1), ('SEQ-81', 'p2', 1, 1, 1), ('SEQ-82', 'p3', 1, 1, 1);
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated) VALUES
+               ('TCH-180', 'p1', 'linkedin', 'connect', 'Hi Ada', 'beta', 'drafted', 'SEQ-80', 1, 100, 100),
+               ('TCH-181', 'p2', 'linkedin', 'connect', 'Hi Bo', 'alpha', 'drafted', 'SEQ-81', 1, 101, 101),
+               ('TCH-182', 'p3', 'linkedin', 'connect', 'Hi Cy', 'gamma', 'drafted', 'SEQ-82', 1, 102, 102);
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, created, updated) VALUES
+               ('TCH-183', 'p4', 'linkedin', 'dm', 'Hi Di', 'alpha', 'drafted', 103, 103);",
+        )
+        .unwrap();
+        let view = |w: &str| build(&c, tmp.path(), &FeedQuery { worker: Some(w.into()), ..Default::default() });
+        let refs = |v: &Value| -> Vec<String> {
+            let mut r: Vec<String> = v["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "crm").map(|i| i["ref"].as_str().unwrap().to_string()).collect();
+            r.sort();
+            r
+        };
+
+        let a = view("alpha");
+        assert_eq!(refs(&a), ["crm:SEQ-81", "crm:TCH-183"], "alpha: its own touch and the sequence it drafted for, nothing of gamma's or beta's own: {a}");
+        let items = a["items"].as_array().unwrap();
+        assert!(items.iter().filter(|i| i["kind"] == "outbound").all(|i| i["worker"] == "alpha"), "{a}");
+        let shared = items.iter().find(|i| i["ref"] == "crm:SEQ-81").unwrap();
+        assert_eq!((shared["worker"].as_str(), shared["worker_label"].as_str(), shared["matched_by"].as_str()),
+            (Some("beta"), Some("beta, touches by alpha"), Some("sequence_touches")), "{shared}");
+        assert_eq!(a["matched_by"], json!({"worker": 2, "sequence_owner": 0, "sequence_touches": 1}));
+        assert_eq!(a["label_mismatch"], 0);
+        assert_eq!(a["counts"]["needs"], 3, "alpha's dm, its ad-hoc touch, one sequence");
+        assert_eq!(a["kinds"]["crm"]["counts"]["needs"], 2);
+
+        let b = view("beta");
+        assert_eq!(refs(&b), ["crm:SEQ-80", "crm:SEQ-81"], "beta owns both, gamma's stays off: {b}");
+        assert!(b["items"].as_array().unwrap().iter().all(|i| i["worker"] == "beta"), "every row reads beta: {b}");
+        assert_eq!(b["matched_by"], json!({"worker": 1, "sequence_owner": 2, "sequence_touches": 0}));
+        assert_eq!(b["label_mismatch"], 0);
+
+        let g = view("gamma");
+        assert_eq!(refs(&g), ["crm:SEQ-82"]);
+        assert_eq!(g["items"][0]["worker"], "gamma");
+        assert!(g["items"][0].get("worker_label").is_none(), "one worker's own sequence needs no second name");
+
+        // The fleet view is as it was: every sequence, no per-rule fields.
+        let all = build(&c, tmp.path(), &FeedQuery::default());
+        assert_eq!(refs(&all), ["crm:SEQ-80", "crm:SEQ-81", "crm:SEQ-82", "crm:TCH-183"]);
+        assert!(all["items"].as_array().unwrap().iter().all(|i| i.get("matched_by").is_none() && i.get("worker_label").is_none()));
+        assert_eq!((all["matched_by"].clone(), all["label_mismatch"].clone()), (Value::Null, Value::Null));
+    }
+
+    // The log signal: a row whose label its rule does not explain is counted.
+    #[test]
+    fn a_row_its_rule_does_not_explain_is_counted_as_a_label_mismatch() {
+        let items = vec![
+            json!({"ref": "outbound:1", "kind": "outbound", "worker": "alpha"}),
+            json!({"ref": "outbound:2", "kind": "outbound", "worker": "beta"}),
+            json!({"ref": "crm:SEQ-1", "kind": "crm", "is_sequence": true, "worker": "beta"}),
+            json!({"ref": "crm:SEQ-2", "kind": "crm", "is_sequence": true, "worker": "beta", "matched_by": "sequence_touches", "touches_by": ["alpha"]}),
+        ];
+        let (by, bad) = matched_by("alpha", &items);
+        assert_eq!(by, json!({"worker": 2, "sequence_owner": 0, "sequence_touches": 1, "none": 1}));
+        assert_eq!(bad, 2, "beta's dm and the sequence admitted with no rule");
+        assert_eq!(matched_by("", &items), (Value::Null, Value::Null));
     }
 
     #[test]
@@ -784,8 +1215,10 @@ mod tests {
         assert_eq!(first["decidable"], true);
         assert_eq!(first["card"], "AMUX-9");
         assert_eq!(first["via"], "browser");
+        assert_eq!((first["editable"].as_bool(), first["schedulable"].as_bool()), (Some(true), Some(false)),
+            "a browser-typed message takes the owner's words but not a time (AF-1661)");
         assert_eq!(first["crm"]["name"], "Rio Longacre", "an X handle matches the CRM contact");
-        let only = build(&c, tmp.path(), &FeedQuery { state: Some("sent".into()) });
+        let only = build(&c, tmp.path(), &FeedQuery { state: Some("sent".into()), ..Default::default() });
         assert_eq!(only["items"].as_array().unwrap().len(), 1);
         assert_eq!(only["items"][0]["result_url"], "https://linkedin.com/p/1");
         assert_eq!(only["counts"]["needs"], 1, "counts cover every state whatever the filter");
@@ -801,10 +1234,117 @@ mod tests {
                 rusqlite::params![format!("m{i}"), i as i64],
             ).unwrap();
         }
-        let v = build(&c, tmp.path(), &FeedQuery { state: Some("sent".into()) });
+        let v = build(&c, tmp.path(), &FeedQuery { state: Some("sent".into()), ..Default::default() });
         assert_eq!(v["counts"]["sent"], (HISTORY + 250) as u64, "the count is every sent message");
         assert!(v["items"].as_array().unwrap().len() < HISTORY + 250, "the list is capped");
         assert_eq!(v["n_considered"], (HISTORY + 250) as u64);
+    }
+
+    /// A held email its lane withdrew shows as withdrawn (in the declined
+    /// bucket, since nothing went out), naming the lane.
+    #[test]
+    fn a_withdrawn_email_shows_as_withdrawn() {
+        let c = conn();
+        let tmp = tempfile::tempdir().unwrap();
+        let id = crate::api::email_approval::create_approval(tmp.path(), "gtm-campaigns", "send",
+            json!({"to": "a@ext.com", "body": "b"}), json!({"to": "a@ext.com", "subject": "s"})).unwrap();
+        assert!(matches!(crate::api::email_approval::withdraw(tmp.path(), &id, "gtm-campaigns"),
+            crate::api::email_approval::Withdraw::Done(_)));
+        let v = build(&c, tmp.path(), &FeedQuery::default());
+        let it = v["items"].as_array().unwrap().iter().find(|i| i["id"] == json!(id)).cloned().unwrap();
+        assert_eq!((it["state"].as_str(), it["withdrawn"].as_bool(), it["withdrawn_by"].as_str(), it["outcome"].as_str()),
+            (Some("declined"), Some(true), Some("gtm-campaigns"), Some("withdrawn")), "{it}");
+    }
+
+    #[test]
+    fn an_email_that_carried_out_a_touch_is_one_row_on_the_touch() {
+        let c = conn();
+        let tmp = tempfile::tempdir().unwrap();
+        c.execute_batch(
+            "INSERT INTO crm_contacts (id, name, email, created, updated) VALUES ('c1', 'James', 'james@hatz.ai', 1, 1);
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated, approved_at, done_at)
+               VALUES ('TCH-1', 'c1', 'email', 'email', 'hi', 'gtm', 'done', 'SEQ-1', 1, 10, 20, 15, 20);
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated)
+               VALUES ('TCH-2', 'c1', 'email', 'email', 'Subject: next\nhi again', 'gtm', 'drafted', 'SEQ-1', 2, 30, 30);",
+        ).unwrap();
+        let dir = crate::api::email_approval::approvals_dir(tmp.path());
+        let doc = |id: &str, touch: &str| json!({"id": id, "session": "gtm", "endpoint": "send", "created": 12.0,
+            "preview": {"to": "james@hatz.ai", "from": "ethan@mixpeek.com", "subject": "the piece"},
+            "payload": {"body": "hi", "from": "ethan@mixpeek.com", "crm_touch_id": touch}});
+        std::fs::write(dir.join("apr_00000000000000a1.approved.json"), doc("apr_00000000000000a1", "TCH-1").to_string()).unwrap();
+        // A held email for the next step is its own decision and stays a row.
+        std::fs::write(dir.join("apr_00000000000000a2.json"), doc("apr_00000000000000a2", "TCH-2").to_string()).unwrap();
+        let v = build(&c, tmp.path(), &FeedQuery::default());
+        let items = v["items"].as_array().unwrap();
+        assert!(items.iter().all(|i| i["id"] != "apr_00000000000000a1"), "the sent approval is not a second row: {items:?}");
+        let t = items.iter().find(|i| i["id"] == "TCH-1").unwrap();
+        assert_eq!((t["state"].as_str(), t["email_approval"].as_str(), t["account"].as_str()),
+            (Some("sent"), Some("apr_00000000000000a1"), Some("ethan@mixpeek.com")), "{t}");
+        assert_eq!(v["counts"]["sent"], 1, "one send counts once");
+        assert_eq!(v["folded"], 1);
+        assert!(items.iter().any(|i| i["id"] == "apr_00000000000000a2" && i["state"] == "needs"), "the held one stays its own decision");
+    }
+
+    // Owner, 2026-12-09: "in the worker page, include a tab for outbound where
+    // it only shows the outbound stuff relevant to that particular worker".
+    // Every source is narrowed to the worker, and every count is over what is
+    // left, so the worker tab's chips match its list.
+    #[test]
+    fn a_worker_view_lists_and_counts_only_that_workers_items() {
+        let c = conn();
+        let tmp = tempfile::tempdir().unwrap();
+        c.execute_batch(
+            "INSERT INTO crm_contacts (id, name, email, created, updated) VALUES ('p1', 'Ada', 'ada@acme.io', 1, 1);
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, created, updated)
+               VALUES ('TCH-1', 'p1', 'linkedin', 'dm', 'Hi Ada', 'alpha', 'drafted', 10, 10);
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, created, updated)
+               VALUES ('TCH-2', 'p1', 'linkedin', 'dm', 'Hello', 'beta', 'drafted', 11, 11);
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, created, updated, approved_at, done_at)
+               VALUES ('TCH-3', 'p1', 'email', 'email', 'Subject: s\nbody', 'beta', 'done', 5, 6, 5, 6);
+             INSERT INTO outbound_requests (worker, channel, action, recipient, host, body, state, created_at)
+               VALUES ('alpha', 'x', 'dm', '@rio', 'x.com', 'from alpha', 'held', 100);
+             INSERT INTO outbound_requests (worker, channel, action, recipient, host, body, state, created_at)
+               VALUES ('beta', 'x', 'dm', '@rio', 'x.com', 'from beta', 'sent', 90);
+             INSERT INTO social_queue (group_id, platform, account, draft, scheduled_at, next_attempt_at, status, session, created_at, updated_at)
+               VALUES ('g', 'devto', 'mixpeek', '{\"caption\":\"post\"}', 9999999999, 9999999999, 'queued', 'beta', 10, 10);",
+        )
+        .unwrap();
+        let dir = crate::api::email_approval::approvals_dir(tmp.path());
+        let doc = |id: &str, who: &str| json!({"id": id, "session": who, "endpoint": "send", "created": now(),
+            "preview": {"to": "a@b.co", "from": "ethan@mixpeek.com", "subject": "s"}, "payload": {"body": "hi"}});
+        std::fs::write(dir.join("apr_00000000000000c1.json"), doc("apr_00000000000000c1", "alpha").to_string()).unwrap();
+        std::fs::write(dir.join("apr_00000000000000c2.json"), doc("apr_00000000000000c2", "beta").to_string()).unwrap();
+        std::fs::write(dir.join("apr_00000000000000c3.rejected.json"), doc("apr_00000000000000c3", "alpha").to_string()).unwrap();
+
+        let everyone = build(&c, tmp.path(), &FeedQuery::default());
+        assert_eq!(everyone["counts"]["needs"], 5, "{}", everyone["counts"]);
+        assert_eq!(everyone["worker"], Value::Null);
+
+        let a = build(&c, tmp.path(), &FeedQuery { worker: Some("alpha".into()), ..Default::default() });
+        let items = a["items"].as_array().unwrap();
+        assert!(!items.is_empty() && items.iter().all(|i| i["worker"] == "alpha"), "only alpha's: {items:?}");
+        let refs: Vec<&str> = items.iter().filter_map(|i| i["ref"].as_str()).collect();
+        for want in ["crm:TCH-1", "email:apr_00000000000000c1", "email:apr_00000000000000c3"] {
+            assert!(refs.contains(&want), "{want} is alpha's: {refs:?}");
+        }
+        assert!(refs.iter().any(|r| r.starts_with("outbound:")), "alpha's browser dm: {refs:?}");
+        // Counts per state, per channel and per kind are over alpha's items.
+        assert_eq!((a["counts"]["needs"].as_u64(), a["counts"]["declined"].as_u64(), a["counts"]["sent"].as_u64(), a["counts"]["scheduled"].as_u64()),
+            (Some(3), Some(1), Some(0), Some(0)), "{}", a["counts"]);
+        assert_eq!(a["n_considered"], 4);
+        assert_eq!(a["kinds"]["crm"]["counts"]["needs"], 1);
+        assert_eq!(a["channels"]["linkedin"]["needs"], 1);
+        assert!(a["channels"].get("devto").is_none(), "beta's channel is not on alpha's chips: {}", a["channels"]);
+        assert_eq!(a["worker"], "alpha");
+
+        let b = build(&c, tmp.path(), &FeedQuery { worker: Some("beta".into()), ..Default::default() });
+        assert!(b["items"].as_array().unwrap().iter().all(|i| i["worker"] == "beta"));
+        assert_eq!((b["counts"]["needs"].as_u64(), b["counts"]["sent"].as_u64(), b["counts"]["scheduled"].as_u64()),
+            (Some(2), Some(2), Some(1)), "{}", b["counts"]);
+
+        let nobody = build(&c, tmp.path(), &FeedQuery { worker: Some("gamma".into()), ..Default::default() });
+        assert_eq!((nobody["items"].as_array().map(Vec::len), nobody["n_considered"].as_u64(), nobody["measured"].as_bool()),
+            (Some(0), Some(0), Some(true)), "an empty worker view is still a measured one");
     }
 
     #[test]

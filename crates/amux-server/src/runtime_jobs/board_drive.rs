@@ -1782,7 +1782,7 @@ fn dispatchable_where() -> String {
          AND NOT EXISTS (SELECT 1 FROM issue_tags t WHERE t.issue_id=i.id \
                          AND lower(t.tag) LIKE 'needs:you%') \
          AND i.updated >= ?2 \
-         AND NOT EXISTS ({delivered}) \
+         AND i.id NOT IN ({delivered}) \
          AND i.id NOT IN ({claimed})",
         delivered = DELIVERED_MESSAGE_CARD_SQL,
         claimed = claimed_since_sql(3)
@@ -1798,12 +1798,24 @@ fn dispatchable_where() -> String {
 ///
 /// No force-adherence lookup is needed: under force-adherence the message is
 /// recorded `delivery='board'` and withheld, so this never matches and the
-/// card stays the delivery. Correlated on `i`, the dispatchable alias.
-const DELIVERED_MESSAGE_CARD_SQL: &str = "SELECT 1 FROM cmd_history h \
-     WHERE h.session=i.session AND h.card_id IS NOT NULL \
+/// card stays the delivery.
+///
+/// ONE SET PER QUERY, NOT ONE SCAN PER CARD (profile 2026-12-07, desktop). The
+/// correlated `NOT EXISTS` form re-read every cmd_history row of the lane
+/// (2,517 for mvs-infra, 49 of them carrying a card) and parsed their JSON
+/// once per todo card: 0.6 s warm and up to 3.5 s cold per count, and
+/// `eligible_todo_count` was the server's third-busiest active frame. This
+/// selects the lane's delivered card ids once (`?1` is the lane, as in
+/// `dispatchable_where`); same answers on the live board, 0.17-0.39 s. NULLs
+/// are excluded because one NULL in a `NOT IN` set hides every card.
+const DELIVERED_MESSAGE_CARD_SQL: &str = "SELECT h.card_id FROM cmd_history h \
+     WHERE h.session=?1 AND h.card_id IS NOT NULL \
        AND h.delivery IN ('direct','queued') AND h.delivered_at IS NOT NULL \
-       AND (h.card_id=i.id OR EXISTS (SELECT 1 FROM json_each(\
-            COALESCE(json_extract(h.intake_result,'$.task_ids'),'[]')) j WHERE j.value=i.id))";
+     UNION ALL SELECT j.value FROM cmd_history h, \
+       json_each(COALESCE(json_extract(h.intake_result,'$.task_ids'),'[]')) j \
+     WHERE h.session=?1 AND h.card_id IS NOT NULL \
+       AND h.delivery IN ('direct','queued') AND h.delivered_at IS NOT NULL \
+       AND j.value IS NOT NULL";
 
 /// py:14403 — the count over EXACTLY the rows pickup selects from, via
 /// [`DISPATCHABLE_WHERE`]. Per-card refusals (junk shells, structured deps) still
@@ -2487,6 +2499,24 @@ fn drainable_backlog_rows(
             TriggerPark::None => {}
         }
         eligible.push(row);
+    }
+    // AF-1653: the drain hands out cards in the order the todo pickup would,
+    // so a severity tag, a pin or a card others wait on outranks age here too.
+    // It took them oldest-first: mixpeek-frustrations closed 13 S1 and 144 S3
+    // cards in the week to 12-07 with 63 S1/S2 cards waiting in its backlog.
+    if pickup_scoring_enabled() {
+        let mut scored: Vec<(i64, bs::IssueRow)> = eligible
+            .into_iter()
+            .map(|r| (pickup_score(&r, now, count_dependents(conn, &r.id), 0), r))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.created.cmp(&b.1.created)).then(a.1.id.cmp(&b.1.id)));
+        if let Some((top, first)) = scored.first() {
+            if row_severity(first) > 0 {
+                tracing::info!(target: "amux::board_drive", card = %first.id, session, score = top, measured = true,
+                    n_considered = scored.len(), verdict = "backlog_drain_severity_first", "the backlog drain offers a severity-tagged card first");
+            }
+        }
+        return Ok(scored.into_iter().map(|(_, r)| r).collect());
     }
     Ok(eligible)
 }
@@ -3273,7 +3303,22 @@ fn epic_completion_candidates_at(
                     .map(|rows| rows.flatten().collect::<Vec<_>>())
                 })
                 .unwrap_or_default();
-            let root = bs::get_issue(conn, &epic).ok().flatten()?;
+            let mut root = bs::get_issue(conn, &epic).ok().flatten()?;
+            // An archived required outcome is retired the same way an archived
+            // `epic` child is (the query above already skips those): it can
+            // never finish, so it does not hold the root open (AF-1686).
+            let retired: Vec<String> = root
+                .depends_on
+                .iter()
+                .filter(|id| bs::get_issue(conn, id).ok().flatten().is_some_and(|c| c.archived != 0))
+                .cloned()
+                .collect();
+            if !retired.is_empty() {
+                tracing::debug!(epic = %root.id, retired = %retired.join(","), measured = true,
+                    n_considered = root.depends_on.len(), verdict = "archived_outcome_released",
+                    "epic completion skips archived required outcomes");
+                root.depends_on.retain(|id| !retired.contains(id));
+            }
             for id in &root.depends_on {
                 if !children.iter().any(|(child,_)|child==id) {
                     let status=bs::get_issue(conn,id).ok().flatten().map(|c|c.status).unwrap_or_else(||"missing".into());
@@ -3456,6 +3501,26 @@ mod epic_completion_unit_tests {
         conn.execute("UPDATE issues SET status='todo' WHERE id='C'", [])
             .unwrap();
         assert_eq!(epic_completion_candidates_at(&conn, home.path()).len(), 1);
+    }
+
+    /// AF-1686: a required outcome archived as obsolete does not hold the
+    /// root open, the way an archived `epic` child already does not.
+    #[test]
+    fn an_archived_required_outcome_does_not_hold_epic_completion() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = crate::db::migrate::test_memdb();
+        conn.execute_batch(
+            "INSERT INTO issues(id,title,status,type,epic,depends_on,created,updated,owner_type) VALUES
+            ('E','brief','doing','epic',NULL,'[\"A\",\"X\"]',1,1,'agent'),
+            ('A','named task','verified','code','E','[]',1,1,'agent'),
+            ('X','invented task','backlog','code',NULL,'[]',1,1,'agent');",
+        )
+        .unwrap();
+        assert!(epic_completion_candidates_at(&conn, home.path()).is_empty());
+        conn.execute("UPDATE issues SET archived=1 WHERE id='X'", []).unwrap();
+        let candidates = epic_completion_candidates_at(&conn, home.path());
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].1, vec![("A".to_string(), "verified".to_string())]);
     }
 
     #[test]
@@ -4252,12 +4317,38 @@ fn tag_severity(tags: &[String]) -> i64 {
     let mut boost = 0;
     for t in tags {
         match t.to_ascii_lowercase().as_str() {
-            "p0" | "sev0" | "sev1" | "critical" | "urgent" => boost = boost.max(5_000),
-            "p1" | "sev2" | "high" => boost = boost.max(1_000),
+            // `s1` and `sev:s1` are the forms the frustration lanes write
+            // (FRUSTRATION blocks carry "severity: S1"), AF-1653.
+            "p0" | "sev0" | "sev1" | "s1" | "sev:s1" | "critical" | "urgent" => boost = boost.max(5_000),
+            "p1" | "sev2" | "s2" | "sev:s2" | "high" => boost = boost.max(1_000),
             _ => {}
         }
     }
     boost
+}
+
+/// A card's severity boost: its tags, or a `severity: S1`/`S2` field line in
+/// the top of its description. The frustration lanes write severity there, not
+/// as a tag: on 12-08 mixpeek-frustrations had 46 backlog cards reading
+/// "severity: S2" and none tagged, so the AF-1653 drain order did not reach
+/// them.
+fn row_severity(row: &bs::IssueRow) -> i64 {
+    tag_severity(&row.tags).max(desc_severity(&row.desc))
+}
+
+fn desc_severity(desc: &str) -> i64 {
+    let head: String = desc.chars().take(800).collect();
+    for line in head.lines() {
+        let l = line.trim().trim_start_matches(['-', '*', ' ']).to_ascii_lowercase();
+        if let Some(v) = l.strip_prefix("severity:") {
+            return match v.split_whitespace().next().unwrap_or("") {
+                "s1" | "s0" | "p0" | "critical" => 5_000,
+                "s2" | "p1" | "high" => 1_000,
+                _ => 0,
+            };
+        }
+    }
+    0
 }
 
 /// How many non-terminal cards depend on this one: this card is on their
@@ -4290,7 +4381,7 @@ fn count_dependents(conn: &Connection, id: &str) -> i64 {
 fn pickup_score(row: &bs::IssueRow, now: f64, dependents: i64, drag: i64) -> i64 {
     let age_hours = (((now as i64) - row.created).max(0)) / 3600;
     let pin = if row.pinned != 0 { 10_000 } else { 0 };
-    pin + age_hours + type_weight(&row.item_type) + tag_severity(&row.tags) + dependents * 5 + drag
+    pin + age_hours + type_weight(&row.item_type) + row_severity(row) + dependents * 5 + drag
 }
 
 /// A lane's dispatchable cards, best first: the one order dispatch and the goal
@@ -4364,7 +4455,7 @@ fn ranked_candidates(conn: &Connection, session: &str, now: f64, fresh_cut: i64,
 /// card `select_pickup` would claim when it would claim one, refusal guards
 /// and all; for a lane at its WIP cap, only an owner-ranked card.
 pub fn top_card(conn: &Connection, session: &str, now: f64) -> Option<(String, String, bool)> {
-    let ranked_row = |id: &str| bs::get_issue(conn, id).ok().flatten().map(|r| (r.pinned != 0 || tag_severity(&r.tags) > 0, r));
+    let ranked_row = |id: &str| bs::get_issue(conn, id).ok().flatten().map(|r| (r.pinned != 0 || row_severity(&r) > 0, r));
     if let Pickup::Claim { card, .. } = select_pickup(conn, session, now) {
         let (ranked, row) = ranked_row(&card)?;
         return Some((card, row.title, ranked));
@@ -16561,6 +16652,45 @@ mod tests {
     /// of `is_capture_shell` end to end, which the predicate-level cells in
     /// `board_store` cannot: they compare the two, and agreeing wrongly is a
     /// state they both pass.
+    /// AF-1653: the backlog drain offers cards in pickup order, so a newer
+    /// card tagged S1 comes before an older untagged one. It took them
+    /// oldest-first, and mixpeek-frustrations closed 13 S1 and 144 S3 cards
+    /// in a week with 63 S1/S2 cards waiting.
+    #[test]
+    fn the_backlog_drain_offers_a_severity_tagged_card_before_an_older_untagged_one() {
+        let conn = board_db();
+        add_card(&conn, "OLD-S3", "lane", "backlog", "an old S3 defect", "severity: S3");
+        add_card(&conn, "NEW-S1", "lane", "backlog", "a new S1 defect", "severity: S1");
+        conn.execute("UPDATE issues SET created = created - 7200 WHERE id='OLD-S3'", []).expect("age");
+        tag(&conn, "NEW-S1", "s1", now_f64());
+        let dealt: Vec<String> = drainable_backlog_rows(&conn, "lane", now_f64())
+            .expect("drainable")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(dealt, vec!["NEW-S1", "OLD-S3"], "severity before age");
+        assert_eq!(tag_severity(&["sev:S2".to_string()]), 1_000, "the sev:S2 form counts");
+    }
+
+    /// The frustration lanes write severity as a description field and tag
+    /// nothing (12-08: 46 mixpeek-frustrations backlog cards read
+    /// "severity: S2", none tagged). The field alone must order the drain.
+    #[test]
+    fn the_backlog_drain_reads_severity_from_the_description_field() {
+        let conn = board_db();
+        add_card(&conn, "OLD-S3", "lane", "backlog", "an old S3 defect", "FRUSTRATION\nseverity: S3\nsymptom: x");
+        add_card(&conn, "NEW-S2", "lane", "backlog", "a new S2 defect", "FRUSTRATION\nseverity: S2\nsymptom: y");
+        conn.execute("UPDATE issues SET created = created - 7200 WHERE id='OLD-S3'", []).expect("age");
+        let dealt: Vec<String> = drainable_backlog_rows(&conn, "lane", now_f64())
+            .expect("drainable")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(dealt, vec!["NEW-S2", "OLD-S3"], "an untagged S2 by its description field, before an older S3");
+        assert_eq!(desc_severity("- severity: S1 (prod down)"), 5_000);
+        assert_eq!(desc_severity("the severity: S1 rule is discussed here"), 0, "only a field line counts");
+    }
+
     #[test]
     fn a_captured_delegation_is_dispatchable_and_captured_chatter_is_not() {
         let conn = board_db();

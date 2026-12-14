@@ -31,7 +31,7 @@ Statuses:
 | **Targeting** | | | | |
 | 1 | Each company and person carries an ICP grade and why | `icp_grade` (A to D) and `icp_reasons` on `crm_accounts` and `crm_contacts`; ICP filters in the CRM tab | Pass | `e2e/crm-tab.spec.ts` grades a person and reads it back |
 | 2 | Companies are one record each, by domain | `crm_accounts.domain` is the dedupe key; people link by `account_id`; a company with no domain gets its people's work-mail domain | Pass | `crm_outbound` unit test `..._companies_get_their_domain` |
-| 3 | People of three kinds: already signed up, already talked to, LinkedIn connections | `crm.signup` makes a person, company and deal from a Cloud order; logged interactions; imports carry `source` | Built | `crm_signups` unit tests; the LinkedIn connection import is a one-time worker job, not a sync |
+| 3 | People of three kinds: already signed up, already talked to, LinkedIn connections | `crm.signup` makes a person, company and deal from a Cloud order; logged interactions; imports carry `source` | Built | `crm_signups` unit tests; the LinkedIn connection import is a one-time worker job, not a sync; RB2B visitors (2026-12-02): `POST /api/crm/intake/rb2b` takes the ops ledger's rows, one person per email or LinkedIn URL, tagged `rb2b`/`icp`, ICP first, carries the drafts (email, connect note, DM) and the Instantly sender, and starts an already-emailed person at the LinkedIn step; `crm_rb2b` test |
 | 4 | Lookalike companies | `crm_lookalikes`, "Add lookalike", and "Ask a worker" to find more | Pass | `e2e/crm-tab.spec.ts` adds a lookalike and reads it from both sides |
 | 5 | New people found from signals land in the CRM with where they came from | `POST /api/crm/contacts` with `source` (`worker:<name>`, `lookalike:<seed>`) | Built | Nothing yet checks that a signal-found person's `source` names the signal |
 | 6 | Enrichment from Hunter.io or Apollo (emails, titles, company data) | none | Missing | No connector and no `enrich` verb. Needs a connector per provider (keys in `server.env`, paid: the owner's call) and a field recording which provider supplied each value |
@@ -41,12 +41,12 @@ Statuses:
 | 9 | Email step | channel `email`, action `email`; the worker sends through `/api/email/send` or `/reply` with `crm_touch_id`. When the email leaves (at once, or released from the approval hold), the touch is done (`done_at`), an outbound interaction is logged so the funnel counts the person contacted, its next step is planned and `crm.touch.done` fires; the owner's release approves a touch still drafted. A rejected or discarded send marks nothing; an unknown or already done touch is refused before anything is held (2026-12-01) | Pass (draft, approve and the send's bookkeeping), Built (a real send) | The e2e approves; `email` test `a_crm_touch_sent_by_email_is_done_only_when_the_email_leaves` covers held, rejected, released and refused against a mock Gmail. No real send has gone out yet |
 | 10 | LinkedIn connect and DM | channel `linkedin`, actions `connect`, `dm`; the worker acts in the signed-in browser; browser sends are held in the Outbound tab | Pass (draft and approve) | `e2e/crm-tab.spec.ts` approves a LinkedIn DM; `e2e/outbound-tab.spec.ts` covers the held browser send |
 | 11 | X follow, like and DM | channel `x`, actions `follow`, `like`, `dm` | Built | Same path as LinkedIn; no X-specific e2e |
-| 12 | Public comments on their LinkedIn and X posts | action `comment` with `target_url` (the post); `{signal}` names their latest post | Partial | Nothing picks the post to comment on: the worker must find it and set `target_url` |
+| 12 | Public comments on their LinkedIn and X posts | action `comment` with `target_url` (the post); `{signal}` names their latest post. A sequence's comment step, and a comment touch made with no `target_url`, takes the newest item crm-watch or a worker's `/observed` recorded on that person's channel of the step's kind (the latest dated one, else the first listed); with none recorded it is refused (`crm_touch_no_comment_target`, with the reason), so no comment is made with no target, and a later comment step stops the sequence for that person saying why | Built | `crm_outbound` test `a_comment_step_takes_the_newest_recorded_post_and_is_refused_with_none`; `crm_feeds` test `the_newest_item_is_the_latest_dated_one_with_a_link_else_the_first` |
 | 13 | Offline: a letter, a handwritten note, a gift, a gift card | channel `post` with actions `letter`, `note`, `gift`; recorded done from the tab | Partial | Recording works (`e2e/crm-tab.spec.ts` records a letter done). No fulfillment service (for example Lob, Handwrytten, Sendoso, Tremendous) that prints, mails or buys. Spending goes through `amux order` and the owner's card rules |
 | 14 | Events and in-person touches | channels `event`, `in_person`; actions `invite`, `meet`, `visit` | Built | |
-| 15 | Stops: a reply, a booked meeting, an unsubscribe, a bounce, do-not-contact; no double-booking a channel; a cooldown between touches | stop on reply; a logged `meeting` or `booking` (gtm-engine logs each /demo booking that way) ends the person's sequences and emits `crm.contact.booked`; a reply asking to stop marks them unsubscribed; the guard refuses outward touches; `AMUX_CRM_TOUCH_COOLDOWN_DAYS` | Pass | `crm_outbound` unit tests, including `a_booked_meeting_stops_the_persons_sequences_and_is_an_event`; `e2e/crm-tab.spec.ts` blocks a draft after its person opts out. What a booking should also do to the deal is row 35 |
+| 15 | Stops: a reply, a booked meeting, an unsubscribe, a bounce, do-not-contact; no double-booking a channel; a cooldown between touches | stop on reply; a logged `meeting` or `booking` (gtm-engine logs each /demo booking that way) ends the person's sequences and emits `crm.contact.booked`; a reply asking to stop marks them unsubscribed; the guard refuses outward touches; `AMUX_CRM_TOUCH_COOLDOWN_DAYS` | Pass | `crm_outbound` unit tests, including `a_booked_meeting_stops_the_persons_sequences_and_is_an_event`; `e2e/crm-tab.spec.ts` blocks a draft after its person opts out. What a booking should also do to the deal is row 35; a person who finished a sequence (exhausted), replied, bounced or unsubscribed is never enrolled again, a later RB2B visit included (`crm_enroll_refused_*`, 2026-12-02; `crm_rb2b` test) |
 | 16 | The step that is due wakes its worker | `crm.touch.due`, once per touch | Pass | `crm_outbound` unit tests |
-| 17 | The owner approves every outward touch | `POST /touches/{id}/approve` is owner-only; the CRM's Outbound review | Pass | `e2e/crm-tab.spec.ts` outbound review test |
+| 17 | The owner approves every outward touch | `POST /touches/{id}/approve` is owner-only; the CRM's Outbound review | Pass | `e2e/crm-tab.spec.ts` outbound review test; `crm_approvals` tests: drafted outward touches file ONE Needs-you approval card per worker and campaign (or sequence), whose Approve approves every draft through the approve route and whose Reject declines them with the note; a batch decided in the CRM tab closes its card (2026-12-01) |
 | **What each touch says** | | | | |
 | 18 | Every touch is written from the current notes, opportunity and assets | Templates fill `{first_name}`, `{name}`, `{company}`, `{role}`, `{signal}`, and from the person's open deal `{deal}`, `{next_step}` and `{asset_url}`, read when the step is planned; the brief carries each deal's notes, MRR, app link and lost reason | Pass | `a_deal_runs_from_reply_to_won_...` fills `{asset_url}` and `{deal}` from the live deal. A draft already written keeps its text: a worker redrafts it when the deal changes |
 | 19 | A static app per opportunity (no backend, loads instantly) that shows their use case | `crm_deals.asset_url` (the static app made with `amux publish`), shown as "Open the app" on the deal and given to every draft as `{asset_url}` | Built | A password for the app goes in the deal's notes; nothing yet checks the link answers before a send beyond the voice check's link check (row 21) |
@@ -56,15 +56,15 @@ Statuses:
 | **Signals** | | | | |
 | 23 | Watch a careers page or website and act on what is new | `crm_channels` with `watch`; the `crm-watch` job fetches; `crm.channel.changed` | Pass | `crm_agent` unit test; `e2e/crm-tab.spec.ts` watched careers page reaches the timeline |
 | 24 | Watch their LinkedIn, X and Instagram posts | channels with `how=browser`: a worker checks through the signed-in browser and reports `/observed` | Built | Needs a schedule per worker; no e2e |
-| 25 | PR and announcements | watch the company's news or press page as a `website` channel | Partial | No news or PR feed connector; a press page that renders in script may not fetch |
+| 25 | PR and announcements | a `feed` channel (an RSS 2.0 or Atom URL) and a `news` channel (a Google News query; the server watches `https://news.google.com/rss/search?q=<query>`), beside the `website` page watch. crm-watch fetches them on its normal cadence (at most 100 items a fetch); each item not seen before, by guid else link, emits `crm.channel.changed` and reaches the person's or company's timeline as a page change does. A URL that is not a feed records the reason on the channel | Built | `crm_agent` tests `rss_and_atom_feeds_yield_new_items_once_emit_the_event_and_reach_the_timeline` (a fake feed server) and `a_google_news_query_channel_builds_the_rss_search_url`; `crm_feeds` tests `rss_and_atom_items_read_with_their_link_guid_and_date`, `a_long_feed_is_cut_at_the_bound`, `a_google_news_query_builds_the_rss_search_url`. A press page that renders in script still may not fetch as a `website` |
 | 26 | A worker subscribes to a person or a company | `amux subscribe` over the `crm.*` events; the Activity view lists them | Pass | `e2e/crm-tab.spec.ts` checks the event in Activity |
 | 27 | Replies captured into the timeline | `crm.contact.replied` from mail and LinkedIn messages | Built | For connected Gmail accounts only |
 | **Sending, to replace Instantly** | | | | |
 | 28 | Send from several domains and mailboxes (trymixpeek.com, getmixpeek.com, ...) | a campaign names its mailboxes (any connected Google account, on any domain); an approved cold email in it is given one, and its worker sends `from` it | Pass | `crm_mailboxes.rs` tests |
-| 29 | Rotate across mailboxes with a daily cap per mailbox | `crm_mailboxes`: each inbox's `daily_cap` (default 15); an approval goes to the ready inbox with the fewest sends today, and none past its cap (`crm_mailbox_cap`, saying why); 2 live inboxes per domain (`crm_mailbox_domain_full`); a reserve share (default 20%) the pool's health reports | Pass | `crm_mailboxes.rs` tests |
+| 29 | Rotate across mailboxes with a daily cap per mailbox | `crm_mailboxes`: each inbox's `daily_cap` (default 15); an approval goes to the ready inbox with the fewest sends today, and none past its cap (`crm_mailbox_cap`, saying why); 2 live inboxes per domain (`crm_mailbox_domain_full`); a reserve share (default 20%) the pool's health reports | Pass | `crm_mailboxes.rs` tests; a person keeps one mailbox: the one that last wrote to them or their RB2B ledger sender, and a touch waits for it rather than switching inbox (`crm_mailbox_kept_for_person`, 2026-12-02; `crm_rb2b` test) |
 | 30 | Warm-up | the warm-up clock: a mailbox joins warming for `warmup_days` (default 14) and carries no cold email until it ends | Partial | The warm-up traffic itself (mail exchanged with other inboxes to build reputation) needs a warm-up network or service: the owner's decision |
 | 31 | Deliverability: bounce and reply rate per mailbox, spam placement | per mailbox: sends today and this week, bounce rate and reply rate (`GET /api/crm/mailboxes`), shown on the campaign | Partial | No inbox placement (spam folder) test |
-| 32 | An unsubscribe link in every cold email, honoured on the spot | a reply asking to stop marks them unsubscribed | Missing | No unsubscribe link or footer. Cold email needs one (CAN-SPAM, and Gmail's bulk sender rules) |
+| 32 | An unsubscribe link in every cold email, honoured on the spot | mailto unsubscribe (owner, 2026-12-02: no public link, the Mac has no public ingress); a reply asking to stop marks them unsubscribed | Built | Every CRM email (the pool sender `runtime_jobs/crm_sender.rs`, and `/api/email/send` and `/reply` with `crm_touch_id`, held or direct) carries `List-Unsubscribe: <mailto:SENDER?subject=unsubscribe>` and the footer "Reply unsubscribe to stop these emails" (`crm_email::with_unsubscribe_footer`, `unsubscribe_headers`, verdict crm_unsubscribe_footer_added); ordinary email gets neither. The reply is honoured at once: `crm_outbound::on_reply` marks the person unsubscribed and stops every sequence, and a subject-only "unsubscribe" mail counts. One-click (RFC 8058) is not offered, which is fine below 5,000 messages a day to Gmail. Tests: `crm_email::unsubscribe_tests::a_crm_email_gets_the_footer_once_and_the_mailto_header`, `crm_outbound::tests::a_subject_only_unsubscribe_mail_unsubscribes_and_suppresses` |
 | **The owner's view** | | | | |
 | 33 | One review queue with full context, on desktop and phone | the CRM's Outbound: message, brief, sequence step, checks; Approve, Edit, Decline, Redraft | Pass | `e2e/crm-tab.spec.ts`, `e2e/crm-layout.spec.ts` (every section at 375 to 1920 px, both themes) |
 | 34 | A record of everything that happened | the Activity view over `crm.*` events; each person's timeline | Pass | `e2e/crm-tab.spec.ts` |
@@ -106,7 +106,7 @@ Statuses:
 | 61 | Call every positive reply | an `interested` intent plans a `phone` `call` touch for today, for whoever worked them; it waits for the owner like any touch | Pass | `crm_close` test |
 | 62 | Outbound that runs on signals, judged by contacts per lead and split by signal (Databricks: "1 or 2 signals will carry most of the leads, and the average hides which ones") | an enrollment carries the `signal` that put the person on the list; `GET /api/crm/funnel?group=signal`; each group's `interested` (replies read as interested) and `contacts_per_lead` (contacted per interested reply; under 500 is good, 2,000 to 3,000 means the offer or segment needs work) | Pass | `crm_close` test; `e2e/crm-tab.spec.ts` "closing" reads the signal's card |
 
-**Count, over the 62 rows: 44 Pass, 10 Built, 6 Partial, 2 Missing.** Rows 1 to 34 can all pass while a deal never moves past `lead`, so the plan is finished only when rows 35 to 54 pass too. Closing, reply intent, the funnel, suppression and the free address check landed on 2026-11-27, and the demo-done verb (37) and the owner's demo hand-off card (53) on 2026-11-30. Waiting on the owner: enrichment and verification providers (6, 7, 51), offline fulfillment (13), and the sending domains (28).
+**Count, over the 62 rows: 44 Pass, 12 Built, 4 Partial, 2 Missing.** Rows 1 to 34 can all pass while a deal never moves past `lead`, so the plan is finished only when rows 35 to 54 pass too. Closing, reply intent, the funnel, suppression and the free address check landed on 2026-11-27, and the demo-done verb (37) and the owner's demo hand-off card (53) on 2026-11-30. Waiting on the owner: enrichment and verification providers (6, 7, 51), offline fulfillment (13), and the sending domains (28).
 
 ## 2. The test companies
 
@@ -439,9 +439,9 @@ Built on 2026-11-30: the rest of closing (rows 37, 53), the demo-done verb and t
 Still to build, with no key or decision needed (in this order):
 
 1. **The rest of sending (rows 30 to 32).** The pool, rotation, caps and per-mailbox rates landed on 2026-11-27. Left: warm-up traffic (a warm-up network, the owner's call), an inbox placement test, and the unsubscribe link (it needs a public address for amux: amux Cloud or a tunnel, the owner's call).
-2. **Comment targeting and press (rows 12, 25).**
-   - A comment step picks the person's latest post from their watched channel.
-   - A press feed is added beside the page watch.
+2. **Comment targeting and press (rows 12, 25): Built on 2026-12-03.**
+   - A comment step takes the newest post a check recorded on the person's channel, and is refused when none is recorded.
+   - `feed` (RSS or Atom) and `news` (a Google News query) channels are fetched beside the page watch.
 
 Waiting on the owner (a paid key, money, or a call only the owner makes):
 
@@ -449,3 +449,64 @@ Waiting on the owner (a paid key, money, or a call only the owner makes):
 - **Offline fulfillment (row 13):** which print-and-mail and gift services, and the card rules for them under `amux order`.
 - **The sending domains themselves (row 28):** buying trymixpeek.com and getmixpeek.com style domains and their Google Workspace seats.
 - **Confirmations:** the auto-run list (`like`, `follow`, `watch`), and that `proposal` and `won` are owner-only. (Revenue is the contract value, `won_amount_usd`: owner, 2026-11-27, "it's not a subscription".)
+
+## 18. Replacing Instantly: gtm-campaigns' use is the bar
+
+Owner, 2026-12-02: "fully replace instantly, get rid of it entirely ... look at how
+gtm-campaigns uses instantly as success criteria and build that into amux". The bar is
+what gtm-campaigns does with Instantly today (`gtm/engine/campaigns/tools/instantly_build.py`
+in mixpeek, and its pane): build a campaign paused with no inboxes, a weekday 09:00-16:00
+schedule in one time zone, three emails seven days apart with the follow-ups threaded
+under the first, stop on reply, a daily limit, and each lead loaded with the copy written
+for that person for every step (`subject1`, `email1`, `email2`, `email3`); a lead already in
+the workspace is skipped; activating the campaign is the owner's one approval. Instantly
+also holds the warmed inboxes, verifies addresses, and knows who it already wrote to.
+
+| Instantly, as gtm-campaigns uses it | amux | Status | Evidence |
+|---|---|---|---|
+| Campaign built paused, nothing sends until the owner says so | a campaign in `draft` or `paused` takes no approvals; every outward touch waits for the owner's approve | Pass | `crm_campaigns` test; `crm_agent` approve tests |
+| Pause stops sending at once | a paused or done campaign holds even an email already approved (`crm_sender_held`) | Pass | `crm_sender` test `a_campaign_pause_schedule_and_limit_hold_its_email_...` |
+| Schedule: hours, weekdays, time zone | `schedule {hours, days, tz}` on the campaign (IANA zones, daylight saving included); unset uses `AMUX_CRM_SEND_HOURS` | Pass | same test (09:30 Monday in Detroit opens, 08:30 does not) |
+| Daily limit per campaign | `daily_limit`, counted across the campaign's inboxes; each inbox's own cap still holds | Pass | same test |
+| Steps with delays; follow-ups thread under email 1 | sequence steps `{day}`; a step with no `Subject:` goes in the first email's Gmail thread as `Re:`; an approved step waits for its due day | Pass | `crm_sender` tests |
+| Per-lead copy for every step | enroll `people: [{email, first_name, last_name, company, copy: [step 1, step 2, ...]}]`; a step with copy uses it in place of its template | Pass | `crm_outbound` test `people_load_by_email_with_their_own_copy_...` |
+| Activation approves the whole sequence | approving the first touch planned from a person's copy approves their later steps as written (`crm_copy_approved`); each later step is planned approved on its day, through the same checks (`crm_touch_preapproved`); the review shows every later email before the click | Pass | same test |
+| Lead upload creates the person; skip if already in the workspace | a person is matched by email or LinkedIn, else made; anyone who replied, bounced, unsubscribed or finished a sequence is never enrolled again | Pass | same test; `crm_rb2b` test |
+| Stop on reply | a reply skips every open touch of the person's sequences, approved ones included, and opens a deal | Pass | `crm_outbound` tests |
+| Inbox rotation and per-inbox daily limit | the sending pool (`crm_mailboxes`): ready inbox with the fewest sends, caps that ramp after warm-up, two per domain, a person keeps the inbox that wrote to them | Pass | `crm_mailboxes` tests |
+| Warm-up | the pool's inboxes mail each other, rescue from spam, reply in thread; placement per inbox (`placement_7d`) | Built | `crm_sender` warm-up; runs once the inboxes are connected |
+| Unsubscribe | `List-Unsubscribe` on every cold email; a reply asking to stop unsubscribes them | Built | `crm_sender` |
+| Email verification | the free check plus a mailbox probe: the recipient's mail server is asked for the mailbox over SMTP (`RCPT TO`, no message), a made-up address marks a catch-all domain; a refused mailbox holds the send | Pass (rules), Built (live probe) | `crm_close` tests (`smtp_probe` is stubbed in tests) |
+| Analytics: sent, replies, bounces per campaign and inbox | the campaign's funnel, `sent_today`, and per inbox sends, bounce rate, reply rate | Pass | `crm_close` and `crm_campaigns` tests |
+| What Instantly already sent | `POST /api/crm/import/instantly {campaigns, leads}` (Instantly's own API shapes): one done campaign and sequence per Instantly campaign, each lead's send as a done touch from its inbox, replies on the timeline, bounces and unsubscribes on the person, and an enrollment that keeps them out of new sequences | Pass | `crm_instantly` test |
+| The warmed inboxes themselves | the nine alternate inboxes are in the pool; each needs one Google sign-in to amux (the **Connect** button on the campaign's mailbox row). Each is its own Google Workspace with 2-Step Verification, so the sign-in is the owner's | Waiting on the owner | `GET /api/gmail/accounts` lists them once connected |
+| Open and click tracking | not built, on purpose: cold email lands better without a tracking pixel or rewritten links, and no gtm-campaigns decision reads opens | Not built | |
+
+Cutover, in order: import Instantly's history; connect the nine inboxes; load the next
+campaign through `people` with copy; once the first amux campaign sends, cancel Instantly.
+No Instantly campaign was active on 2026-12-02 (11 completed, 4 paused, 3 drafts), so
+nothing in flight is cut off.
+
+## 19. Chat channels: iMessage, text, WhatsApp, Slack, Telegram
+
+Owner, 2026-12-02: "crm outbound amux needs to support outbound slack, whatsapp text
+message imessage everything". A sequence step or a touch can be an iMessage, a text
+(SMS), a WhatsApp message, a Slack DM, a Telegram or a Discord message. The worker
+drafts it and the owner approves it like any touch; then the CRM sends it itself
+(`send_via`, set at approval), so the worker does nothing more.
+
+| Channel | Sent through | Address | Status |
+|---|---|---|---|
+| iMessage | Messages on this Mac | their phone, else their iMessage channel, else their email | Built |
+| Text (SMS) | Messages' SMS service, through the iPhone this Mac relays for | their phone | Built |
+| WhatsApp | the WhatsApp Business API when WHATSAPP_TOKEN is set, else the owner's WhatsApp app (waits while the Mac is locked or in use) | their phone | Built |
+| Slack | the chat bridge's bot (SLACK_BOT_TOKEN) | the handle on their `slack` channel | Waiting on the owner: the Slack bot token |
+| Telegram, Discord | the chat bridge's bot | the handle on their channel of that kind | Waiting on the owner: the bot tokens |
+
+The same holds as email apply: the due day, the campaign's pause, schedule and daily
+limit, the send window, and the person re-checked (unsubscribed, bounced, do not contact)
+before each send. At most one message per channel per pass, and
+`AMUX_CRM_MESSAGE_DAILY_CAP` (30) per channel a day. A platform with no credentials holds
+its messages and logs which key is missing (`crm_message_held`); nothing is dropped.
+Tests: `crm_sender` `approved_messages_go_to_the_right_address_...`, `crm_agent`
+`an_approved_chat_message_is_the_crms_to_send_...`.

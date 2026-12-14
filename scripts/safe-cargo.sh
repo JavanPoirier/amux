@@ -92,7 +92,7 @@ if [ "$_split" != 0 ]; then
   done
   case "${1:-}" in test) _sub=test ;; nextest) [ "${2:-}" = run ] && _sub=nextest ;; esac
   if [ "$_split" = auto ]; then
-    _hm="${AMUX_CARGO_HOST_MB:-$(( $(sysctl -n hw.memsize 2>/dev/null || awk '/^MemTotal:/ {print $2*1024}' /proc/meminfo 2>/dev/null || echo 0) / 1048576 ))}"
+    _hm="${AMUX_CARGO_HOST_MB:-$(( $( { /usr/sbin/sysctl -n hw.memsize || sysctl -n hw.memsize; } 2>/dev/null || awk '/^MemTotal:/ {print $2*1024}' /proc/meminfo 2>/dev/null || echo 0) / 1048576 ))}"
     case "$_hm" in ''|*[!0-9]*) _hm=0 ;; esac
     [ "$_hm" -gt 0 ] && [ "$_hm" -lt 136192 ] || _sub=""
   fi
@@ -156,7 +156,12 @@ if [ -z "$_host_mb" ]; then
   if [ -r /proc/meminfo ]; then
     _host_mb=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || true)
   else
-    _host_mb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1048576 ))
+    # Absolute path: the builder's PATH omits /usr/sbin, so a bare `sysctl`
+    # read nothing and every deploy build fell back to the fixed 12 GB cap
+    # (64 of 64 runs logged cargo_host_sized measured=false, 2026-12-04). The
+    # deploy build peaked at 12.0-13.2 GB and was killed each time, so nothing
+    # newer than 8991a0fce could activate while main was green.
+    _host_mb=$(( $( { /usr/sbin/sysctl -n hw.memsize || sysctl -n hw.memsize; } 2>/dev/null || echo 0) / 1048576 ))
   fi
 fi
 case "$_host_mb" in ''|*[!0-9]*) _host_mb=0 ;; esac
@@ -166,7 +171,13 @@ if [ "$_host_mb" -gt 0 ]; then
   # 12.9 GB and was killed (pre-commit, 2026-11-17), refusing three commits as
   # an unattributable "clippy failure". A sixth of the host, two builds at a
   # time, is a third of RAM at most.
-  _ceil=$(( _host_mb / 6 )); [ "$_ceil" -ge 12288 ] || _ceil=12288
+  #
+  # A QUARTER, not a sixth (12-05): an amux-server test build now peaks at
+  # 17-20 GB by this budget's count, so the sixth (16 GB on this Mac) stopped
+  # every amux-server land gate as rust_unmeasured (14 receipts since 11-24,
+  # "cargo_budget_stopped" reason=memory), and no amux-server change could be
+  # judged. Two builds at a time are now half of RAM at most.
+  _ceil=$(( _host_mb / 4 )); [ "$_ceil" -ge 12288 ] || _ceil=12288
   _host_cap=$(( _host_mb * 70 / 100 ))
   [ "$_host_cap" -le "$_ceil" ] || _host_cap=$_ceil
   export AMUX_CARGO_MAX_RSS_MB="${AMUX_CARGO_MAX_RSS_MB:-$_host_cap}"
@@ -227,8 +238,37 @@ done
 # silent no-op forever -- confirmed live in testing before this shipped, the
 # exact bug this comment is here to stop someone re-introducing.
 echo $$ > "$_throttle_slot.pid" 2>/dev/null || true
-_throttle_release() { rm -f "${_SC_SOURCE_SNAPSHOT:-}"; rmdir "$_throttle_slot" 2>/dev/null || true; rm -f "$_throttle_slot.pid" 2>/dev/null || true; }
+_throttle_release() { rm -f "${_SC_SOURCE_SNAPSHOT:-}"; rmdir "$_throttle_slot" 2>/dev/null || true; rm -f "$_throttle_slot.pid" 2>/dev/null || true; _tmux_release; }
+_tmux_release() { :; }
 trap '_throttle_release' EXIT
+
+# TESTS GET A PRIVATE TMUX SERVER, NEVER THE FLEET'S (cpu RCA 2026-12-03).
+# A test run inherits the pane's $TMUX and the default socket, so any test that
+# lists sessions through the real router reached the LIVE fleet server: land
+# gates running worker_types_e2e and trailing_slash_roots spawned 13 tmux
+# capture-pane shims at a time, each ~75% of a core, one per real worker, and
+# the server's own fleet build went from 20 s to 241 s while the 1-minute load
+# reached 141 on 28 cores. A test that wants a server of its own still sets
+# TMUX_TMPDIR itself and wins; AMUX_TEST_LIVE_TMUX=1 keeps the caller's.
+case "${1:-}" in
+  test|nextest)
+    if [ "${AMUX_TEST_LIVE_TMUX:-0}" != 1 ]; then
+      _SC_TMUX_DIR=$(mktemp -d "${TMPDIR:-/tmp}/safe-cargo-tmux.XXXXXX") || _SC_TMUX_DIR=""
+      if [ -n "$_SC_TMUX_DIR" ]; then
+        unset TMUX TMUX_PANE
+        export TMUX_TMPDIR="$_SC_TMUX_DIR"
+        # A test that started a server on this socket and never killed it would
+        # otherwise outlive the run as an orphan (25 found on 2026-12-01).
+        _tmux_release() {
+          [ -n "${_SC_TMUX_DIR:-}" ] || return 0
+          TMUX_TMPDIR="$_SC_TMUX_DIR" tmux kill-server >/dev/null 2>&1 || true
+          rm -rf -- "$_SC_TMUX_DIR"
+        }
+        echo "safe-cargo.sh: tests use a private tmux server in $_SC_TMUX_DIR, not the fleet's (verdict=cargo_test_tmux_isolated)" >&2
+      fi
+    fi
+    ;;
+esac
 
 _receipt=""
 if [ "${1:-}" = "test" ] && [ -z "${_TC_RECEIPT:-}" ]; then
@@ -307,6 +347,33 @@ if [ "$_want" -gt "$_have" ]; then
   CMD=(nice -n "$(( _want - _have ))" "${CMD[@]}")
   echo "safe-cargo.sh: cargo runs at nice $_want (was $_have; AMUX_CARGO_NICE=0 keeps the caller's) (verdict=cargo_niced)" >&2
 fi
+
+# TESTS RUN WITHOUT THE LANE'S AMUX SCOPE ENV, AS CI DOES (12-05). A lane's
+# scoped switches reach the tests through the process env: the amux lane runs
+# with its board off (AMUX_DISPATCH_BACKLOG_WHEN_IDLE=0, AMUX_BOARD_*=0,
+# AMUX_TASK_GUARD*), and 29 board and session tests failed in its land gates
+# (receipts 16045d64, 5dd30da7, 93e64388), passed in CI, and failed the same
+# way on origin/main here. Every AMUX_* is dropped for test and nextest except
+# this script's own (AMUX_CARGO_*, AMUX_TEST_*) and the target guard's
+# (AMUX_CLEANUP_SUPERSEDED_KEEP, AMUX_RS_DISK_CLEAR_ONLY).
+# AMUX_TEST_KEEP_ENV=1 keeps them all.
+case "${1:-}" in
+  test|nextest)
+    if [ "${AMUX_TEST_KEEP_ENV:-0}" != 1 ]; then
+      _sc_drop=()
+      while IFS= read -r _k; do
+        case "$_k" in
+          AMUX_CARGO_*|AMUX_TEST_*|AMUX_CLEANUP_SUPERSEDED_KEEP|AMUX_RS_DISK_CLEAR_ONLY) ;;
+          AMUX_*) _sc_drop+=(-u "$_k") ;;
+        esac
+      done < <(env | sed -n 's/^\(AMUX_[A-Za-z0-9_]*\)=.*/\1/p' | sort -u)
+      if [ "${#_sc_drop[@]}" -gt 0 ]; then
+        CMD=(env "${_sc_drop[@]}" "${CMD[@]}")
+        echo "safe-cargo.sh: tests run without $(( ${#_sc_drop[@]} / 2 )) AMUX_* variable(s) of the caller's scope, as CI does (AMUX_TEST_KEEP_ENV=1 keeps them) (verdict=cargo_test_env_scrubbed n=$(( ${#_sc_drop[@]} / 2 )))" >&2
+      fi
+    fi
+    ;;
+esac
 
 # No more `exec` here (see the throttle comment above) -- the EXIT trap that
 # releases this invocation's concurrency slot has to actually run, and `exec`

@@ -37,6 +37,14 @@ def row(email, five, week, resets="2026-10-20T00:00:00-04:00"):
 
 
 old = {"switched_at": 0}
+# 12-10: a 3-day-old 98% reading of the current account is not "spent": wait for a fresh one.
+import datetime as _dt
+_stale = dict(row("a", 22, 98.1), observed_at=(rot.now() - _dt.timedelta(days=3)).isoformat())
+t, why = rot.decide("a", [_stale, row("b", 0, 20)], old)
+expect((t, why) == (None, "current_reading_stale"), f"a stale spent reading holds, got {(t, why)}")
+_fresh = dict(row("a", 22, 98.1), observed_at=rot.now().isoformat())
+t, why = rot.decide("a", [_fresh, row("b", 0, 20)], old)
+expect(t == "b", f"a fresh spent reading still switches, got {(t, why)}")
 # Under the preempt line: stay.
 t, why = rot.decide("a", [row("a", 10, 70), row("b", 0, 20, "2026-10-25T00:00:00-04:00")], old)
 expect(t is None, f"70% weekly holds ({why})")
@@ -419,6 +427,14 @@ _old["heal_tried"] = {e: t - rot.HEAL_EVERY_S - 5 for e, t in _old["heal_tried"]
 rot.save(rot.STATE, _old)
 rot.heal_stale("me@x")
 expect(len(_trials) == 3, f"and is tried again after it, got {_trials}")
+# An account with no saved login does not hold the one slot (2026-12-02: every tick
+# since 04:58Z went to usemixpeek, which has none, and nothing else was healed).
+rot.save(rot.STATE, {})
+_trials.clear()
+rot.login_candidates = lambda e: [] if e == "full@x" else [("stored_login", {"claudeAiOauth": {"refreshToken": e}})]
+rot.heal_stale("me@x")
+expect(_trials == ["ended@x"], f"the dead account is passed over and the next stale one is healed, got {_trials}")
+expect("full@x" not in (rot.load(rot.STATE, {}).get("heal_tried") or {}), "a passed-over account is not marked tried")
 rot.trial_login, rot.login_candidates = _real_trial, _real_candidates
 rot.save(rot.ACCOUNTS, _saved_accounts)
 rot.save(rot.STATE, _saved_state)
@@ -479,6 +495,11 @@ _api = rot.parse_api_usage({"five_hour": None,
     "weekly_scoped_shares": [{"limit_index": 1, "used_percent_of_weekly": 50, "allowance_percent_of_weekly": 50}]})
 expect(_api == {"seven_day": {"used_percentage": 99.0, "resets_at": "2026-11-16T01:59:59+00:00"}, "fable_share": 50.0},
        f"the usage API answer parses to the weekly window and Fable's share, got {_api}")
+# utilization_precise wins over the rounded utilization (2026-12-02 14:07Z: 100.0 vs 99.1).
+_api = rot.parse_api_usage({"seven_day": {"utilization": 100.0, "utilization_precise": 99.1, "resets_at": "2026-12-02T14:59:00+00:00"},
+                            "five_hour": {"utilization": 3.0}})
+expect(_api["seven_day"]["used_percentage"] == 99.1 and _api["five_hour"]["used_percentage"] == 3.0,
+       f"utilization_precise is read when present, utilization otherwise, got {_api}")
 # The API reads the account itself, so it outranks a higher status-line number in the same window.
 _m, _why = rot.merge_window({"used_percentage": 99, "resets_at": "2026-11-13T07:00:00-05:00"}, 0.0,
                             "2026-11-13T07:00:00-05:00", "usage-api", at=_dt.datetime.fromisoformat("2026-11-11T10:00:00-05:00"))
@@ -582,6 +603,35 @@ if shutil.which("script"):
     expect(_p.returncode == 0 and "it's on" in _log,
            f"this host's script ran the command ({sys.platform}): rc {_p.returncode}, "
            f"stderr {_p.stderr.decode(errors='replace')[:200]!r}, log {_log[:200]!r}")
+
+# 12-02 mixpeek-dev: today's limit dialog, and a trial whose /usage screen is
+# covered by a startup modal (mixpeek-meta-worker; every VM worker stopped ~4 h).
+_opts = ("/rate-limit-options\n  You've hit your limit\n\n  ❯ 1. Adjust monthly spend limit: unavailable\n"
+         "    2. Wait for limit to reset · resets 3pm\n\n  Enter to confirm · Esc to cancel")
+expect(rot.resume_action(_opts) == "Escape", f"the /rate-limit-options dialog resumes with Escape, got {rot.resume_action(_opts)!r}")
+expect(rot.resume_action("❯ can you Wait for limit to reset first") is None,
+       "the words alone in a composer get no keys")
+import time
+_real_api, _real_probe = rot.api_usage_with, rot.probe
+_probed = []
+rot.probe = lambda config_dir=None: _probed.append(config_dir) or None   # the modal covers /usage
+rot.api_usage_with = lambda tok: ({"seven_day": {"used_percentage": 12.0, "resets_at": None}}, None)
+_fresh = {"accessToken": "t", "expiresAt": (time.time() + 3600) * 1000}
+_got = rot.trial_api_proof("vec@x", _fresh)
+expect(_got and _got["seven_day"]["used_percentage"] == 12.0 and _probed == [],
+       f"a stored login with a live token is proven by the usage API, no screen read: {_got} {_probed}")
+expect(rot.trial_api_proof("vec@x", {"accessToken": "t", "expiresAt": 1}) is None,
+       "an expired token falls back to the screen")
+rot.api_usage_with = lambda tok: (None, "http 401")
+expect(rot.trial_api_proof("vec@x", _fresh) is None, "a refused token falls back to the screen")
+rot.api_usage_with, rot.probe = _real_api, _real_probe
+import inspect as _insp
+_tl = _insp.getsource(rot.trial_login)
+expect(_tl.find("trial_api_proof(") >= 0 and _tl.find("trial_api_proof(") < _tl.find("probe(config_dir=folder)"),
+       "trial_login asks the API before the screen")
+_pt = _insp.getsource(rot.profile_tab)
+expect('sys.platform == "darwin"' in _pt and 'cdp("open", marker' in _pt,
+       "off macOS the tab opens through amux cdp, not open -na")
 
 print(f"test-claude-rotate: {PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

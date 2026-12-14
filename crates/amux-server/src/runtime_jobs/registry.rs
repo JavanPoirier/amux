@@ -93,6 +93,7 @@ pub mod ids {
     pub const INVARIANTS: &str = "invariants-monitor";
     pub const SCHEDULER: &str = "scheduler";
     pub const HOST_METRICS: &str = "host-metrics";
+    pub const CLIPBOARD: &str = "clipboard";
     pub const TRACE_ARCHIVE: &str = "trace-archive";
     pub const HOST_GUARD: &str = "host-guard";
     pub const GOAL_KEEPER: &str = "goal-keeper";
@@ -124,6 +125,7 @@ pub mod ids {
     pub const CDC_POLLER: &str = "cdc-poller";
     pub const PANE_SIZE: &str = "pane_size";
     pub const WORKTREE_HYGIENE: &str = "worktree-hygiene";
+    pub const GROUP_EXPIRY: &str = "group-expiry";
     pub const STORAGE: &str = "storage";
     pub const HEARTBEAT: &str = "heartbeat";
     pub const TAILNET_WATCH: &str = "tailnet-watch";
@@ -155,6 +157,7 @@ pub mod ids {
     pub const CAPTURE_RECONCILE: &str = "capture-reconcile";
     pub const EMAIL_APPROVAL_DIGEST: &str = "email-approval-digest";
     pub const EMAIL_SCHEDULED_SEND: &str = "email-scheduled-send";
+    pub const OUTBOUND_SENDER: &str = "outbound-sender";
     pub const DECISION_DIGEST: &str = "decision-digest";
     pub const DIRECTIVE: &str = "directive";
     pub const NEEDS_INPUT_AUTO: &str = "needs-input-auto";
@@ -193,6 +196,7 @@ pub const ALL_IDS: &[&str] = &[
     ids::CDC_POLLER,
     ids::PANE_SIZE,
     ids::WORKTREE_HYGIENE,
+    ids::GROUP_EXPIRY,
     ids::STORAGE,
     ids::HEARTBEAT,
     ids::TAILNET_WATCH,
@@ -210,6 +214,7 @@ pub const ALL_IDS: &[&str] = &[
     ids::DISK_WATCH,
     ids::LEDGER_CHECKPOINT,
     ids::HOST_METRICS,
+    ids::CLIPBOARD,
     ids::TRACE_ARCHIVE,
     ids::HOST_GUARD,
     ids::GOAL_KEEPER,
@@ -234,6 +239,7 @@ pub const ALL_IDS: &[&str] = &[
     ids::CAPTURE_RECONCILE,
     ids::EMAIL_APPROVAL_DIGEST,
     ids::EMAIL_SCHEDULED_SEND,
+    ids::OUTBOUND_SENDER,
     ids::DECISION_DIGEST,
     ids::DIRECTIVE,
     ids::NEEDS_INPUT_AUTO,
@@ -444,6 +450,14 @@ pub const CATALOG: &[Doc] = &[
         env: NO_ENV,
         pref: None,
         detail: Some("/api/debug/logs"),
+    },
+    Doc {
+        id: ids::GROUP_EXPIRY,
+        name: "Expiring group membership",
+        purpose: "Takes a worker out of a group when the membership the owner gave it expires (CC_TAG_EXPIRES), through the same groups edit the dashboard makes.",
+        env: NO_ENV,
+        pref: None,
+        detail: None,
     },
     Doc {
         id: ids::WORKTREE_HYGIENE,
@@ -848,6 +862,17 @@ pub const CATALOG: &[Doc] = &[
         detail: Some("/api/metrics/host/history"),
     },
     Doc {
+        id: ids::CLIPBOARD,
+        name: "Clipboard history",
+        purpose: "Keeps a history of what the owner copies on this Mac (MSG-122477): one osascript watcher reads the pasteboard's change count every 0.5 s, and each new text goes into clipboard_history, the same text again moving to the top. Items a password manager marks concealed or transient, non-text items and text over 200,000 characters are counted, never stored. The tick restarts the watcher if it exits.",
+        env: &[
+            EnvControl { var: "AMUX_CLIPBOARD", effect: "0 stops watching the clipboard", off: Some("0") },
+            EnvControl { var: "AMUX_CLIPBOARD_KEEP", effect: "unpinned items kept, newest first (default 1000)", off: None },
+        ],
+        pref: None,
+        detail: Some("/api/clipboard"),
+    },
+    Doc {
         id: ids::WORKER_RESOURCES,
         name: "Worker resource samples",
         purpose: "Samples each worker's RSS, CPU, process and thread counts into worker_resource_samples every 30s, so which worker was using the machine at a past moment is answerable, and logs a WARN when a worker's RSS passes AMUX_WORKER_MAX_RSS_MB.",
@@ -862,7 +887,7 @@ pub const CATALOG: &[Doc] = &[
     Doc {
         id: ids::GOAL_KEEPER,
         name: "Goal keeper",
-        purpose: "Continues a Claude worker whose owner-set /goal is not met (latest transcript goal_status met:false and the footer shows /goal active, or the goal was cleared by an error, or the worker's AMUX_GOAL_CHECK checker says not met) once it has been idle 2 minutes, because Claude Code's own goal loop does not survive a resume. At most one continue per 10 minutes; two continues with no tool call stop it for that goal until the goal changes or the owner writes. Reaches isolated workers as owner configuration (goal: guard). Each tick also runs the goal-loop guard's restore (AMUX-5277): a lane parked on a needsyou card gets `/goal <condition>` back once when the card leaves needsyou, and is never continued while parked.",
+        purpose: "Continues a Claude worker whose owner-set /goal is not met (latest transcript goal_status met:false and the footer shows /goal active, or the goal was cleared by an error, or the worker's AMUX_GOAL_CHECK checker says not met) once it has been idle 2 minutes, because Claude Code's own goal loop does not survive a resume. At most one continue per 10 minutes; two continues without progress stop it for that goal until the goal changes or someone writes to the worker (progress is an edit, commit, message or API write; for a goal with a checker, only the checker moving or a commit, land or push). Reaches isolated workers as owner configuration (goal: guard). Each tick also runs the goal-loop guard's restore (AMUX-5277): a lane parked on a needsyou card gets `/goal <condition>` back once when the card leaves needsyou, and is never continued while parked.",
         env: &[
             EnvControl { var: "AMUX_GOAL_KEEPER_SECS", effect: "0 disables the keeper", off: Some("0") },
             EnvControl { var: "AMUX_GOAL_CONTINUE", effect: "0 opts a worker, group or the fleet out (scoped)", off: None },
@@ -872,6 +897,8 @@ pub const CATALOG: &[Doc] = &[
             EnvControl { var: "AMUX_GOAL_CHECK_INTERVAL_S", effect: "seconds between checker runs, default 600, rounded up to whole minutes; becomes the schedule's every Nm (scoped)", off: None },
             EnvControl { var: "AMUX_GOAL_STALL_H", effect: "hours without checker movement before one owner alert, default 6 (scoped)", off: Some("0") },
             EnvControl { var: "AMUX_GOAL_LOOP_GUARD", effect: "0 turns off goal-loop detection, park and restore (scoped)", off: None },
+            EnvControl { var: "AMUX_GOAL_LOOP_BACKOFF", effect: "0 turns off the goal-loop backoff: a lane whose /goal evaluator runs more than AMUX_GOAL_LOOP_MAX_EVALS (20) times in AMUX_GOAL_LOOP_WINDOW_S (600) with its checker flat and no commit is paused, then resumed after a doubling wait (10 min to 4 h) (scoped). Work resets it: an edit or write, or a shell command that commits, lands, pushes, sends a message or writes to an API", off: None },
+            EnvControl { var: "AMUX_GOAL_LOOP_NOTIFY", effect: "sessions (comma separated) told in one line, with the lane itself, when the goal-loop backoff pauses a lane (scoped)", off: None },
         ],
         pref: None,
         detail: None,
@@ -899,8 +926,8 @@ pub const CATALOG: &[Doc] = &[
     Doc {
         id: ids::EMAIL_EVENTS,
         name: "Email events",
-        purpose: "Every 60 s, reads the last day of each connected Gmail inbox and writes each message that arrived since watching began as an email.received event (account, from, to, subject, snippet, thread_id, message_id), so an event subscription can wake a worker when a particular email lands. The first read of an account only records when watching began. Keyed per message, so a re-read never fires twice.",
-        env: &[EnvControl { var: "AMUX_EMAIL_EVENTS_SECS", effect: "seconds between inbox reads, default 60; 0 stops email events", off: Some("0") }],
+        purpose: "Every 15 s, lists the newest mail of the last day in each connected Gmail inbox (one list call) and reads only the messages it has not seen, writing each that arrived since watching began as an email.received event (account, from, to, subject, snippet, thread_id, message_id), so an event subscription can wake a worker when a particular email lands; when it wrote any, the CRM's capture runs at once, so a contact's reply reaches the CRM and stops their sequence in the same tick. The first read of an account only records when watching began. Keyed per message, so a re-read never fires twice.",
+        env: &[EnvControl { var: "AMUX_EMAIL_EVENTS_SECS", effect: "seconds between inbox reads, default 15; 0 stops email events", off: Some("0") }],
         pref: None,
         detail: Some("/api/subscriptions/catalog"),
     },
@@ -1273,6 +1300,14 @@ pub const CATALOG: &[Doc] = &[
         ],
         pref: None,
         detail: Some("/api/email/approvals"),
+    },
+    Doc {
+        id: ids::OUTBOUND_SENDER,
+        name: "Outbound WhatsApp, iMessage and SMS sender",
+        purpose: "Every 15 seconds (and at once on an approval), sends each WhatsApp, iMessage or SMS message the owner approved in Outbound, at the time they scheduled, from the owner's own account; WhatsApp goes through the linked device, so a locked Mac does not stop it. A channel that cannot take it is retried each minute for a day; a send cut off by a restart is marked failed, never resent.",
+        env: &[EnvControl { var: "AMUX_OUTBOUND_SENDER_SECS", effect: "seconds between passes, default 15; 0 stops the sender", off: Some("0") }],
+        pref: None,
+        detail: Some("/api/outbound/feed"),
     },
     Doc {
         id: ids::NEEDS_INPUT_AUTO,

@@ -2061,6 +2061,25 @@ impl ShellRunLog {
 /// cannot stop the same user pressing Run Now in another tab, which produced
 /// four concurrent SCHED-173 signup ticks on 2026-09-03. A recent running row
 /// is the cross-tab/process lock and the visible progress record at once.
+/// A one-off run by hand is done, as a scheduled fire makes it (enabled=0 and
+/// a one-shot reason). mixpeek-meta-worker, 12-12: SCHED-4241 (the owner's
+/// 8:30 report) was run by hand at 13:32:47Z because it had not fired, stayed
+/// due, and fired again on its own at 13:35:32Z, so the report posted twice.
+/// True when it consumed the row; a recurring or already-done row is untouched.
+pub fn consume_once_on_manual_run(conn: &Connection, schedule_id: &str, now: i64) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE schedules SET enabled=0, updated=?1, disabled_reason=?3 \
+         WHERE id=?2 AND sched_type='once' AND COALESCE(enabled,1)=1",
+        rusqlite::params![now, schedule_id,
+            format!("one-shot: run by hand at {}", fmt_minute(Local::now()))],
+    )?;
+    if n > 0 {
+        tracing::info!(schedule = schedule_id, measured = true, n_considered = 1,
+            verdict = "once_consumed_by_manual_run", "a one-off run by hand is done; it will not fire again at its time");
+    }
+    Ok(n > 0)
+}
+
 pub fn claim_manual_shell_run(
     conn: &Connection,
     schedule_id: &str,
@@ -2112,6 +2131,7 @@ pub fn claim_manual_shell_run(
          WHERE id=?2",
         rusqlite::params![now, schedule_id],
     )?;
+    consume_once_on_manual_run(conn, schedule_id, now)?;
     Ok(ShellRunClaim::Started {
         run_id,
         ran_at: now,
@@ -2318,13 +2338,31 @@ pub fn reconcile_shell_runs_at_startup(conn: &Connection) -> rusqlite::Result<Sh
             }
         }
     }
-    let keep: Vec<i64> = out.adopted.iter().map(|a| a.run_id).collect();
-    let swept = super::shell_detached::sweep_leftovers(&crate::config::amux_home().join("shell-runs"), &keep);
-    tracing::info!(adopted = out.adopted.len(), lost = out.lost.len(), watched = out.watched.len(), swept,
+    tracing::info!(adopted = out.adopted.len(), lost = out.lost.len(), watched = out.watched.len(),
         measured = true, n_considered = out.adopted.len() + out.lost.len() + out.watched.len(),
         verdict = "shell_runs_reconciled_at_startup",
         "startup: shell runs in flight at the restart were adopted, or recorded lost when their process was gone");
     Ok(out)
+}
+
+/// Remove the leftovers of shell runs nobody waits on, AFTER the startup
+/// reconcile's write has committed (disk and server RCA, 12-05). It used to run
+/// inside that write: a read of every run file under ~/.amux/shell-runs (802
+/// schedule dirs, ~14,000 entries) on a loaded disk held the store's one writer
+/// for 101 s after a restart, and every request that writes waited behind it,
+/// which the dashboard read as "the server is unreachable". The caller runs it
+/// before the scheduler's first tick, so no new run's files exist yet.
+pub fn sweep_after_reconcile(keep: &[i64]) -> usize {
+    let t0 = std::time::Instant::now();
+    let root = crate::config::amux_home().join("shell-runs");
+    // What the sweep looked at, so a sweep that removed nothing still reads as
+    // run (land review F1): the schedule folders under the root.
+    let considered = std::fs::read_dir(&root).map(|d| d.count()).unwrap_or(0);
+    let swept = super::shell_detached::sweep_leftovers(&root, keep);
+    tracing::info!(swept, elapsed_ms = t0.elapsed().as_millis() as u64, measured = true, n_considered = considered,
+        verdict = "shell_runs_swept_at_startup",
+        "startup: leftover shell-run files swept, outside the store's write");
+    swept
 }
 
 /// Record an adopted shell run's real result on its row, once. Guarded on
@@ -2488,6 +2526,18 @@ impl LiveDeliverer {
                 }
             }
         });
+        // A run fired by an event gets it as AMUX_EVENT (the event view as
+        // JSON) and AMUX_EVENT_TYPE. A clock or manual fire sets neither.
+        let event_env: std::sync::Arc<Vec<(String, String)>> = std::sync::Arc::new(
+            crate::api::schedule_trigger::event_of(sched)
+                .map(|ev| {
+                    vec![
+                        ("AMUX_EVENT".to_string(), ev.to_string()),
+                        ("AMUX_EVENT_TYPE".to_string(), ev.get("type").and_then(Value::as_str).unwrap_or("").to_string()),
+                    ]
+                })
+                .unwrap_or_default(),
+        );
         let run_id = adopted.as_ref().and_then(|(_, m)| m.run_id).or_else(det::current_run_id);
         // One attempt: spawn it (or take over the adopted one) and watch it.
         let run_once = |cmd: String, attempt: u32, adopt: Option<(det::RunFiles, det::RunMeta)>| {
@@ -2495,6 +2545,7 @@ impl LiveDeliverer {
             let owner = owner.clone();
             let vault_vals = vault_vals.clone();
             let lane_env = lane_env.clone();
+            let event_env = event_env.clone();
             async move {
                 let _in_flight = ShellRunInFlight::enter(&sid);
                 let _watched = det::Watched::enter(run_id);
@@ -2518,6 +2569,9 @@ impl LiveDeliverer {
                             command.env(k, v);
                         }
                         for (k, v) in vault_vals.iter() {
+                            command.env(k, v);
+                        }
+                        for (k, v) in event_env.iter() {
                             command.env(k, v);
                         }
                         if owner.is_empty() {
@@ -2828,7 +2882,9 @@ pub fn delivered_text(command: &str, source: &str) -> String {
     if source.is_empty() || source == "cron" || source == "cron-rs" {
         return command.to_string();
     }
-    let why = if let Some(who) = source.strip_prefix("manual:") {
+    let why = if let Some(t) = source.strip_prefix("event:") {
+        format!("[amux] Fired by the event {t}, not the clock. The event is at the end of this message.")
+    } else if let Some(who) = source.strip_prefix("manual:") {
         format!(
             "[amux] Run-now, triggered by {} just now — NOT the scheduled fire. Treat this as an \
              active ask for a fresh look, not a duplicate to decline.",
@@ -2961,8 +3017,13 @@ impl Deliverer for LiveDeliverer {
             super::schedule_wake::brief_min_chars(),
         );
         let home = crate::api::session_verbs::home();
-        let (text, carried) =
-            super::receipts::attach(&home, &session, &delivered_text(&super::schedule_wake::with_when_output(&brief.text, sched), source));
+        // A fire by an event carries the event, after the prompt (schedule_trigger.rs).
+        let base = super::schedule_wake::with_when_output(&brief.text, sched);
+        let base = match crate::api::schedule_trigger::event_of(sched) {
+            Some(ev) => format!("{base}\n\n{}", crate::api::schedule_trigger::prompt_block(ev)),
+            None => base,
+        };
+        let (text, carried) = super::receipts::attach(&home, &session, &delivered_text(&base, source));
         let d = crate::api::session_verbs::deliver_automated(
             &self.state,
             &session,
@@ -3055,12 +3116,33 @@ pub async fn scheduler_tick(
     scheduler_tick_inner(store, firing, policy, shadow_seen, deliverer, None).await
 }
 
+/// Runs of each kind (shell, prompt) the scheduler starts at once.
+const DISPATCH_SLOTS: usize = 4;
+/// Slots beyond DISPATCH_SLOTS that only a one-off (`once`) schedule may take.
+/// A one-off names a time, and a recurring run comes back on its next
+/// occurrence. mixpeek-meta-worker, 12-12: SCHED-4212 (once 10:05Z) and
+/// SCHED-4241 (the owner's 8:30 report, once 13:30Z) waited behind four
+/// recurring shell runs and ran only when started by hand.
+const ONE_OFF_RESERVE: usize = 2;
+/// A due schedule still waiting this many minutes past its time logs
+/// schedule_overdue once, so a missed one-off is a WARN, not a silence.
+const OVERDUE_WARN_MIN: i64 = 5;
+
 /// Production dispatch is bounded independently for shell and provider jobs.
 /// One slow shell must not consume the provider slots or stop future ticks.
 #[derive(Default)]
 struct FireDispatch {
     tasks: tokio::task::JoinSet<anyhow::Result<bool>>,
     active: HashMap<tokio::task::Id, (String, bool)>,
+    /// Runs admitted as critical. They pass the cap, so they do not count
+    /// against it either: twelve critical runs held "all 4 shell slots" on
+    /// 12-12 while only four ordinary ones could ever start.
+    critical: std::collections::HashSet<tokio::task::Id>,
+    /// Runs admitted as one-offs. They fill the ONE_OFF_RESERVE first, so they
+    /// take an ordinary slot only when the reserve is full (land review F1:
+    /// counting them in the ordinary pool held a recurring run back while an
+    /// ordinary slot stood free).
+    one_off: std::collections::HashSet<tokio::task::Id>,
 }
 
 impl FireDispatch {
@@ -3070,6 +3152,8 @@ impl FireDispatch {
                 Ok((id, result)) => (id, result.map(|fired| if fired { "finished" } else { "raced" })),
                 Err(e) => (e.id(), Err(anyhow::anyhow!(e))),
             };
+            self.critical.remove(&id);
+            self.one_off.remove(&id);
             let schedule = self.active.remove(&id).map(|(id, _)| id).unwrap_or_default();
             match verdict {
                 Ok(verdict) => tracing::info!(schedule, verdict, measured = true, n_considered = 1,
@@ -3080,9 +3164,35 @@ impl FireDispatch {
         }
     }
 
+    #[cfg(test)]
     fn admit(&self, id: &str, shell: bool) -> bool {
-        !self.active.values().any(|(active, _)| active == id)
-            && self.active.values().filter(|(_, kind)| *kind == shell).count() < 4
+        self.admit_why(id, shell, false, false).is_none()
+    }
+
+    /// None when `id` may start now; else why it waits. A `critical` shell
+    /// schedule passes the slot cap (it still never runs twice at once), and a
+    /// `one_off` may also take the ONE_OFF_RESERVE slots past it.
+    /// mixpeek-meta-worker, 12-10: SCHED-3727, `every 1m` shell, fired every
+    /// 3-5 minutes while four other shell runs held the slots, and the tick
+    /// only bumped a count, so nothing on the row or in the log named it.
+    fn admit_why(&self, id: &str, shell: bool, critical: bool, one_off: bool) -> Option<String> {
+        if self.active.values().any(|(active, _)| active == id) {
+            return Some("its previous run is still going".into());
+        }
+        let busy: Vec<&str> = self.active.iter()
+            .filter(|(task, (_, kind))| *kind == shell && !self.critical.contains(*task))
+            .map(|(_, (i, _))| i.as_str()).collect();
+        let one_offs = self.active.iter()
+            .filter(|(task, (_, kind))| *kind == shell && self.one_off.contains(*task) && !self.critical.contains(*task))
+            .count();
+        // Ordinary slots in use: recurring runs, plus one-offs past the reserve.
+        let ordinary = busy.len() - one_offs + one_offs.saturating_sub(ONE_OFF_RESERVE);
+        if shell && critical || ordinary < DISPATCH_SLOTS || (one_off && one_offs < ONE_OFF_RESERVE) {
+            return None;
+        }
+        let cap = DISPATCH_SLOTS + if one_off { ONE_OFF_RESERVE } else { 0 };
+        Some(format!("all {cap} {} slots{} are running: {}", if shell { "shell" } else { "prompt" },
+            if one_off { " (with the one-off reserve)" } else { "" }, busy.join(", ")))
     }
 }
 
@@ -3213,13 +3323,76 @@ async fn scheduler_tick_inner(
             }
         } else if !crate::runtime_jobs::host_guard::admit_automation("schedules") {
             report.deferred += 1;
+            // A DEFERRAL IS STAMPED ON THE SCHEDULE (mxp-presales, 12-07:
+            // SCHED-3156, a once shell step due 15:55Z, read enabled with no
+            // run and no refusal at 16:00Z; the tick logged "deferred=103" with
+            // no ids). Once per due time, the row says why it waits and how it
+            // gets out, so the API shows it; a later fire's record_run
+            // overwrites the stamp.
+            let key = format!("defer:{id}");
+            if shadow_seen.get(&key) != Some(&due_at) {
+                shadow_seen.insert(key, due_at.clone());
+                let why = format!(
+                    "deferred: the host is critical ({}); a held schedule fires after {floor} min, one per tick, oldest first; set critical=1 on a shell schedule that must run on time",
+                    crate::runtime_jobs::host_guard::critical_now().unwrap_or_else(|| "automation paused".into())
+                );
+                let (wid, wwhy) = (id.clone(), why.clone());
+                if let Err(e) = store
+                    .write_async(move |c| {
+                        c.execute(
+                            "UPDATE schedules SET last_delivery='deferred', last_refusal_reason=?1 WHERE id=?2",
+                            rusqlite::params![wwhy, wid],
+                        )?;
+                        Ok(WriteOutcome { applied: true, events: vec![] })
+                    })
+                    .await
+                {
+                    tracing::warn!(schedule = %id, error = %e, verdict = "schedule_host_deferred_unrecorded",
+                        "a deferral reason could not be written to the schedule row");
+                }
+                tracing::info!(schedule = %id, due = %due_at, why = %why, measured = true, n_considered = 1,
+                    verdict = "schedule_host_deferred", "a due schedule waits for host load; its row says why");
+            }
             continue;
         }
 
         if let Some((queue, live)) = dispatch.as_mut() {
             let shell = sched.str_field("kind") == "shell";
-            if !queue.admit(&id, shell) {
+            let critical = critical_gate(&sched) == Some("shell");
+            let one_off = sched.str_field("sched_type") == "once";
+            if let Some(why) = queue.admit_why(&id, shell, critical, one_off) {
+                // A wait past OVERDUE_WARN_MIN is its own WARN, once per due time.
+                let late = minutes_overdue(&due_at, now).unwrap_or(0);
+                let okey = format!("overdue:{id}");
+                if late >= OVERDUE_WARN_MIN && shadow_seen.get(&okey) != Some(&due_at) {
+                    shadow_seen.insert(okey, due_at.clone());
+                    tracing::warn!(schedule = %id, due = %due_at, late_min = late, one_off, why = %why, measured = true,
+                        n_considered = 1, verdict = "schedule_overdue",
+                        "a due schedule is still waiting for a slot past its time");
+                }
                 report.deferred += 1;
+                // Once per due time: the row and the log say why it waits.
+                let key = format!("slot:{id}");
+                if shadow_seen.get(&key) != Some(&due_at) {
+                    shadow_seen.insert(key, due_at.clone());
+                    let reason = format!("waiting for a dispatch slot: {why}; set critical=1 on a shell schedule that must run on time");
+                    let (wid, wwhy) = (id.clone(), reason.clone());
+                    if let Err(e) = store
+                        .write_async(move |c| {
+                            c.execute(
+                                "UPDATE schedules SET last_delivery='deferred', last_refusal_reason=?1 WHERE id=?2",
+                                rusqlite::params![wwhy, wid],
+                            )?;
+                            Ok(WriteOutcome { applied: true, events: vec![] })
+                        })
+                        .await
+                    {
+                        tracing::warn!(schedule = %id, error = %e, verdict = "schedule_slot_wait_unrecorded",
+                            "a slot wait could not be written to the schedule row");
+                    }
+                    tracing::warn!(schedule = %id, due = %due_at, why = %why, measured = true, n_considered = 1,
+                        verdict = "schedule_waiting_for_slot", "a due schedule waits for a dispatch slot; its row says why");
+                }
                 continue;
             }
             let owned_store = store.clone();
@@ -3228,6 +3401,11 @@ async fn scheduler_tick_inner(
             let task = queue.tasks.spawn(async move {
                 fire_recorded(&owned_store, owned_deliverer.as_ref(), &owned_id, now, policy).await
             });
+            if shell && critical {
+                queue.critical.insert(task.id());
+            } else if one_off {
+                queue.one_off.insert(task.id());
+            }
             queue.active.insert(task.id(), (id.clone(), shell));
             report.dispatched += 1;
             tracing::info!(schedule = %id, shell, verdict = "schedule_dispatched",
@@ -3932,6 +4110,15 @@ pub async fn run_scheduler(
         }
         Err(e) => tracing::error!(error = %e, "scheduler could not reconcile orphaned runs"),
         _ => {}
+    }
+    // The sweep runs here, after the write and before the first tick, off the
+    // async runtime: it reads every run file on disk.
+    {
+        let keep: Vec<i64> = adoptions.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|a| a.run_id).collect();
+        if let Err(e) = tokio::task::spawn_blocking(move || sweep_after_reconcile(&keep)).await {
+            tracing::warn!(error = %e, verdict = "shell_runs_sweep_failed",
+                "startup: the leftover shell-run sweep did not finish; the next restart sweeps again");
+        }
     }
     for a in std::mem::take(&mut *adoptions.lock().unwrap_or_else(|e| e.into_inner())) {
         tokio::spawn(complete_adopted_shell_run(store.clone(), deliverer.clone(), a));
@@ -4904,6 +5091,62 @@ mod tests {
         assert!(!get_schedule(&conn,"PANIC-CLAIM").unwrap().unwrap().enabled(), "uncertain one-off work is not replayed");
     }
 
+    // mixpeek-meta-worker, 12-10 (SCHED-3727): a full shell slot set used to
+    // skip a due schedule silently. Now the wait names the runs holding the
+    // slots, and a critical shell schedule passes the cap.
+    #[tokio::test]
+    async fn a_full_slot_set_says_who_holds_it_and_a_critical_shell_passes() {
+        let mut queue = FireDispatch::default();
+        for i in 0..DISPATCH_SLOTS {
+            let h = queue.tasks.spawn(async { tokio::time::sleep(std::time::Duration::from_secs(30)).await; Ok(true) });
+            queue.active.insert(h.id(), (format!("LONG-{i}"), true));
+        }
+        let why = queue.admit_why("EVERY-1M", true, false, false).expect("four running shells fill the slots");
+        assert!(why.contains("all 4 shell slots") && why.contains("LONG-0") && why.contains("LONG-3"), "{why}");
+        assert_eq!(queue.admit_why("EVERY-1M", true, true, false), None, "a critical shell schedule passes the cap");
+        assert_eq!(queue.admit_why("PROMPT-1", false, false, false), None, "prompt slots are counted apart");
+        assert!(queue.admit_why("LONG-1", true, true, false).is_some(), "never twice at once, critical or not");
+        queue.tasks.abort_all();
+    }
+
+    // mixpeek-meta-worker, 12-12: two one-offs (SCHED-4212, SCHED-4241, the
+    // owner's 8:30 report) waited behind four recurring shell runs, and the
+    // "4 slots" message listed twelve runs because critical ones counted too.
+    #[tokio::test]
+    async fn a_one_off_takes_the_reserve_and_critical_runs_do_not_fill_the_slots() {
+        let mut queue = FireDispatch::default();
+        let long = || async { tokio::time::sleep(std::time::Duration::from_secs(30)).await; Ok(true) };
+        for i in 0..2 {
+            let h = queue.tasks.spawn(long());
+            queue.critical.insert(h.id());
+            queue.active.insert(h.id(), (format!("CRIT-{i}"), true));
+        }
+        for i in 0..DISPATCH_SLOTS - 1 {
+            let h = queue.tasks.spawn(long());
+            queue.active.insert(h.id(), (format!("EVERY-{i}"), true));
+        }
+        assert_eq!(queue.admit_why("EVERY-9", true, false, false), None, "critical runs do not take an ordinary slot");
+        let h = queue.tasks.spawn(long());
+        queue.active.insert(h.id(), ("EVERY-3".into(), true));
+        let why = queue.admit_why("EVERY-9", true, false, false).expect("four ordinary runs fill the slots");
+        assert!(!why.contains("CRIT-"), "the wait names only what holds the slots: {why}");
+        assert_eq!(queue.admit_why("ONCE-1", true, false, true), None, "a one-off takes the reserve");
+        for i in 0..ONE_OFF_RESERVE {
+            let h = queue.tasks.spawn(long());
+            queue.one_off.insert(h.id());
+            queue.active.insert(h.id(), (format!("ONCE-{i}"), true));
+        }
+        let why = queue.admit_why("ONCE-9", true, false, true).expect("a full reserve and full slots wait too");
+        assert!(why.contains("one-off reserve"), "{why}");
+        // Land review F1: one-offs in the reserve leave the ordinary slots to
+        // recurring runs. Free one ordinary slot: a recurring run takes it.
+        let gone = queue.active.iter().find(|(_, (i, _))| i == "EVERY-3").map(|(t, _)| *t).unwrap();
+        queue.active.remove(&gone);
+        assert_eq!(queue.admit_why("EVERY-9", true, false, false), None,
+            "three ordinary runs and two one-offs in the reserve leave an ordinary slot");
+        queue.tasks.abort_all();
+    }
+
     #[tokio::test]
     async fn dispatched_shell_capacity_does_not_consume_provider_slots_or_duplicate_claims() {
         struct Held {
@@ -4920,8 +5163,10 @@ mod tests {
         }
         let (store, _dir) = store();
         store.write(|conn| {
+            // Recurring rows: a one-off may take the reserve past the cap
+            // (ONE_OFF_RESERVE), which is the last part of this test.
             for n in 0..6 {
-                let mut row = make_row(&format!("DISPATCH-{n}"), "alpha", None, "2020-01-01T00:00");
+                let mut row = make_row(&format!("DISPATCH-{n}"), "alpha", Some("*/5 * * * *"), "2020-01-01T00:00");
                 row.raw.insert("kind".into(), Value::from(if n < 5 { "shell" } else { "tmux" }));
                 insert_schedule(conn, &row)?;
             }
@@ -4945,12 +5190,16 @@ mod tests {
         let provider: i64 = conn.query_row("SELECT count(*) FROM schedule_runs WHERE schedule_id='DISPATCH-5'", [], |r| r.get(0)).unwrap();
         assert_eq!(provider, 1, "provider made progress while all shell slots were occupied");
         drop(conn);
-        held.release.notify_waiters();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !queue.tasks.is_empty() { queue.reap(); tokio::task::yield_now().await; }
-        }).await.unwrap();
+        // A one-off due now starts though the four ordinary slots are full
+        // (mixpeek-meta-worker 12-12: the owner's 8:30 report waited).
+        store.write(|conn| {
+            let mut row = make_row("DISPATCH-ONCE", "alpha", None, "2020-01-01T00:00");
+            row.raw.insert("kind".into(), Value::from("shell"));
+            insert_schedule(conn, &row)?;
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
         let third = scheduler_tick_inner(&store, true, MissedRunPolicy::Skip, &mut seen, held.as_ref(), Some((&mut queue, held.clone()))).await.unwrap();
-        assert_eq!(third.dispatched, 1, "the deferred shell recovers when capacity returns");
+        assert_eq!(third.dispatched, 1, "the one-off takes the reserve while the recurring fifth still waits");
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while held.calls.load(std::sync::atomic::Ordering::SeqCst) < 6 { tokio::task::yield_now().await; }
         }).await.unwrap();
@@ -4958,9 +5207,18 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while !queue.tasks.is_empty() { queue.reap(); tokio::task::yield_now().await; }
         }).await.unwrap();
+        let third = scheduler_tick_inner(&store, true, MissedRunPolicy::Skip, &mut seen, held.as_ref(), Some((&mut queue, held.clone()))).await.unwrap();
+        assert_eq!(third.dispatched, 1, "the deferred shell recovers when capacity returns");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while held.calls.load(std::sync::atomic::Ordering::SeqCst) < 7 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        held.release.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !queue.tasks.is_empty() { queue.reap(); tokio::task::yield_now().await; }
+        }).await.unwrap();
         let conn = store.read().unwrap();
         let completed: i64 = conn.query_row("SELECT count(*) FROM schedule_runs WHERE status='delivered'", [], |r| r.get(0)).unwrap();
-        assert_eq!(completed, 6);
+        assert_eq!(completed, 7, "six recurring runs and the one-off");
     }
 
     /// A deliverer that returns whatever verdict a test needs, and COUNTS its
@@ -5645,6 +5903,7 @@ mod tests {
             Ok(WriteOutcome { applied: true, events: vec![] })
         }).unwrap();
         let r = slot.lock().unwrap().take().unwrap();
+        sweep_after_reconcile(&r.adopted.iter().map(|a| a.run_id).collect::<Vec<_>>());
         r
     }
 
@@ -5781,6 +6040,37 @@ mod tests {
             assert_eq!(status, "interrupted", "{sid}: {note}");
         }
         assert!(!files.meta().exists(), "a lost run's leftovers are swept");
+    }
+
+    /// mixpeek-meta-worker, 12-12: SCHED-4241 run by hand stayed due and
+    /// fired again three minutes later, posting the owner's report twice.
+    #[tokio::test]
+    async fn a_one_off_run_by_hand_is_done_and_a_recurring_one_is_not() {
+        let (store, _dir) = store();
+        store
+            .write_async(|conn| {
+                let mut once = make_row("SCHED-ONCE", "lane", None, "2026-12-12T08:30");
+                once.raw.insert("kind".into(), Value::from("shell"));
+                once.raw.insert("sched_type".into(), Value::from("once"));
+                insert_schedule(conn, &once)?;
+                let mut every = make_row("SCHED-EVERY", "lane", Some("*/5 * * * *"), "2026-12-12T08:30");
+                every.raw.insert("kind".into(), Value::from("shell"));
+                insert_schedule(conn, &every)?;
+                claim_manual_shell_run(conn, "SCHED-ONCE", "manual")?;
+                claim_manual_shell_run(conn, "SCHED-EVERY", "manual")?;
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .await
+            .unwrap();
+        let read = |id: &'static str| {
+            let conn = store.read().unwrap();
+            conn.query_row("SELECT COALESCE(enabled,1), COALESCE(disabled_reason,'') FROM schedules WHERE id=?1", [id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap()
+        };
+        let (on, why) = read("SCHED-ONCE");
+        assert_eq!(on, 0, "a one-off run by hand does not fire again at its time");
+        assert!(why.starts_with("one-shot: run by hand"), "{why}");
+        assert_eq!(read("SCHED-EVERY").0, 1, "a recurring schedule run by hand keeps its schedule");
     }
 
     #[tokio::test]
@@ -6469,11 +6759,21 @@ mod tests {
             let next: String = conn.query_row("SELECT next_run FROM schedules WHERE id='SCHED-1'", [], |r| r.get(0)).unwrap();
             assert_eq!(runs, 0, "a deferral must not be recorded as a run");
             assert_eq!(next, due, "a deferral must leave the schedule due");
+            // AF-1660: the row says why it waits and how to get out.
+            let (ld, why): (Option<String>, Option<String>) = conn
+                .query_row("SELECT last_delivery, last_refusal_reason FROM schedules WHERE id='SCHED-1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(ld.as_deref(), Some("deferred"));
+            let why = why.unwrap_or_default();
+            assert!(why.starts_with("deferred: the host is critical") && why.contains("critical=1"), "{why}");
         }
         // Strained is not critical: it fires.
         crate::runtime_jobs::host_guard::set_level_for_test(Some(crate::runtime_jobs::host_guard::Level::Strained));
         let r = scheduler_tick(&store, true, MissedRunPolicy::Skip, &mut seen, &StubDeliverer::confirmed()).await.unwrap();
         assert_eq!((r.fired, r.deferred), (1, 0));
+        let ld: Option<String> = store.read().unwrap()
+            .query_row("SELECT last_delivery FROM schedules WHERE id='SCHED-1'", [], |r| r.get(0)).unwrap();
+        assert_ne!(ld.as_deref(), Some("deferred"), "the fire replaces the deferral stamp");
         crate::runtime_jobs::host_guard::set_level_for_test(None);
     }
 

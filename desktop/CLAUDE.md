@@ -37,10 +37,11 @@ script message handlers (`amuxPane`, `amuxWindowLabel`, `amuxNotify`, `amuxZoom`
   `test-copy-quiet-e2e.py` proves it. Tests that add a virtual display (`workspace-e2e`,
   `grid-workspace-e2e`, `perf-bench`, `tab-growth`, `memory-guard-e2e`) or record audio still
   reach the owner's screen or devices: ask first.
-- The menu bar item is the app icon with the needs-you count (`amux-statusmenu.swift`): who
-  needs you, Open amux, New Window/Tab, recording, Computer Use (watch a running sandbox),
+- The menu bar item is the app icon with the needs-you count and the next calendar event
+  (`amux-statusmenu.swift`, from `GET /api/cal-events/upcoming`, amux and Google merged): who
+  needs you, today's and tomorrow's events (a click joins or opens one), Open amux, New Window/Tab, recording, Computer Use (watch a running sandbox),
   Pins, Workspaces, the server, CPU and memory, Settings, Updates, Quit. A quiet test copy
-  keeps it off the menu bar; `amux://test/status-menu?needs=N|title=` drives it and
+  keeps it off the menu bar; `amux://test/status-menu?needs=N|calendar=N|title=` drives it and
   `status-menu-e2e.py` proves it.
 - Computer use on this Mac (`amux-computer.swift`): the app bundles trycua's cua-driver
   (pinned and checksummed in `build-desktop.sh`) and runs it embedded, with Amux's own
@@ -64,6 +65,10 @@ script message handlers (`amuxPane`, `amuxWindowLabel`, `amuxNotify`, `amuxZoom`
   window shows the app's own page (`verdict=settings_window_shown source=app reason=`).
   `mac-settings-e2e.py` proves it; `amux://test/settings-action` sends one action and
   `amux://test/js-pane?in=settings` runs script in the window.
+- Settings' zoom row (+, − and Reset) puts every tab of the amux window it belongs to (the one
+  Arrange acts on) at the level; other windows follow View > Zoom All Windows, and Reset reaches
+  them all (`zoomFromSettings`, `verdict=settings_zoom_window ... n_considered= reached=`).
+  `settings-zoom-window-e2e.py` proves it.
 - A tab that has not loaded (waiting behind others at launch, or unloaded to free memory) shows the
   name its page had last, from `TabNames` (`<config>-tab-names.json` beside the config, by the link
   the tab reopens), never plain "amux". `verdict=tab_name_from_cache` logs each use;

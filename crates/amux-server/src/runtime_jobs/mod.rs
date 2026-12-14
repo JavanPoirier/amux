@@ -45,6 +45,7 @@
 
 pub mod autofix;
 pub mod board_drain;
+pub mod pickup_admission;
 pub mod board_drive;
 pub mod board_hygiene;
 pub mod browser_login_sync;
@@ -83,9 +84,11 @@ pub mod desc_refresh;
 pub mod email_events;
 pub mod linkedin_events;
 pub mod crm_sender;
+pub mod outbound_sender;
 pub mod crm_watch;
 pub mod event_dispatch;
 pub mod host_guard;
+pub mod clipboard;
 pub mod host_metrics;
 mod log_retention;
 pub mod mac_health;
@@ -108,6 +111,7 @@ pub mod schedule_wake;
 /// Owner card for queued messages held behind a composer draft (called from
 /// the steering loop, not a periodic job of its own).
 pub mod draft_hold;
+pub mod group_expiry;
 pub mod schedule_check;
 pub mod schedule_lifecycle;
 pub mod episodes;
