@@ -1075,6 +1075,7 @@ extension AppDelegate {
         case "/pointer": Pointer.testOverride = (NSPoint(x: num("x"), y: num("y")), q.contains { $0.name == "down" && $0.value == "1" })
         case "/pointer-clear": Pointer.testOverride = nil
         case "/recorder": recorderTestHook(q)
+        case "/screenrec": screenRecTestHook(q)
         // 🌐 pressed (?down=1) or let go (?down=0), as the keyboard does it;
         // ?tap=N taps it N times at once (two hook calls are too far apart).
         // Pretend microphones come and go: ?add=Name, ?remove=Name, ?default=Name.
@@ -1090,6 +1091,7 @@ extension AppDelegate {
                 }
             }
             w.changed()
+        case "/dictbar": GlobalDictation.shared.test(q.first { $0.name == "op" }?.value ?? "", q)
         case "/globe":
             if let n = Int(q.first { $0.name == "tap" }?.value ?? "") {
                 for _ in 0..<n { globeChanged(down: true); globeChanged(down: false) }
@@ -1288,7 +1290,22 @@ extension AppDelegate {
             if let n = Int(q.first { $0.name == "needs" }?.value ?? "") {
                 let items = (0..<n).map { ["worker": "test-w\($0 + 1)", "key": "k\($0)", "question": "Approve step \($0 + 1)?"] }
                 lastNeedsCount = n; lastNeedsItems = items
+                // Hold the fake list against the real 30 s poll for a minute
+                // (the poll replaced it mid-test with the live 243).
+                testMenuPinnedUntil = Date().addingTimeInterval(60)
                 menuBar?.setNeeds(count: n, items: items)
+            }
+            // calendar=N: N amux events (no link), the first in 30 minutes, then
+            // every 3 hours; calendar=0 empties it.
+            if let n = Int(q.first { $0.name == "calendar" }?.value ?? "") {
+                let now = Int(Date().timeIntervalSince1970)
+                let evs: [[String: Any]] = (0..<n).map { i in
+                    let st = now + 1800 + i * 3 * 3600
+                    return ["title": "Test meeting \(i + 1)", "start_ts": st, "end_ts": st + 1800, "all_day": false,
+                            "now": false, "link": "", "source": "amux", "calendar": "amux", "location": ""]
+                }
+                testMenuPinnedUntil = Date().addingTimeInterval(60)
+                menuBar?.setCalendar(["events": evs])
             }
             if let t = q.first(where: { $0.name == "title" })?.value {
                 dlog("verdict=test_status_menu_chosen title=\(t) found=\(menuBar?.choose(t) == true ? 1 : 0)")
@@ -1359,20 +1376,43 @@ extension AppDelegate {
             case "all": toggleZoomAllWindows(nil)
             default: break
             }
+        // One tab's own zoom (?view=board&level=80), as its page's controls set
+        // it, without telling the app: tabs at different levels for a test.
+        case "/zoom-set":
+            let want = "#" + (q.first { $0.name == "view" }?.value ?? "")
+            let lv = Int(q.first { $0.name == "level" }?.value ?? "") ?? 100
+            for c in allPages where c.viewHash == want {
+                c.webView.evaluateJavaScript("typeof _applyZoom === 'function' ? (_zoomLevel = \(lv), _applyZoom(), 1) : 0")
+            }
         // Every page's zoom, in allPages order, to <state file>.zoom:
-        // {"all": on, "levels": [dashboard level, or pageZoom percent as a negative]}.
+        // {"all": on, "levels": [dashboard level, or pageZoom percent as a negative],
+        //  "windows": [the window each page is in, by its tab group's lowest window number],
+        //  "views": [each page's #view], "settings": the Settings window's level, 0 when closed}.
         case "/zoom-levels":
             guard let path = ProcessInfo.processInfo.environment["AMUX_DESKTOP_TEST_STATE"] else { break }
             let pages = allPages
-            var levels = [Int](repeating: 0, count: pages.count), left = pages.count
+            let windows = pages.map { c -> Int in
+                let w = c.paneHost?.window ?? c.webView.window ?? c.window
+                return (w?.tabbedWindows ?? w.map { [$0] } ?? []).map { $0.windowNumber }.min() ?? 0
+            }
+            let views = pages.map { $0.viewHash }
+            var settingsLevel = 0
+            var levels = [Int](repeating: 0, count: pages.count), left = pages.count + 1
+            func write() {
+                left -= 1
+                if left == 0, let data = try? JSONSerialization.data(withJSONObject: ["all": zoomAllWindows, "levels": levels, "windows": windows,
+                                                                                       "views": views, "settings": settingsLevel]) {
+                    try? data.write(to: URL(fileURLWithPath: path + ".zoom"), options: .atomic)
+                }
+            }
+            if let sw = settings?.webView, settings?.window?.isVisible == true {
+                sw.evaluateJavaScript("typeof _zoomLevel === 'number' ? _zoomLevel : 0") { r, _ in settingsLevel = (r as? NSNumber)?.intValue ?? 0; write() }
+            } else { write() }
             for (i, c) in pages.enumerated() {
-                c.webView.evaluateJavaScript("typeof _zoomLevel === 'number' ? _zoomLevel : 0") { [weak self] r, _ in
+                c.webView.evaluateJavaScript("typeof _zoomLevel === 'number' ? _zoomLevel : 0") { r, _ in
                     let n = (r as? NSNumber)?.intValue ?? 0
                     levels[i] = n > 0 ? n : -Int((c.webView.pageZoom * 100).rounded())
-                    left -= 1
-                    if left == 0, let data = try? JSONSerialization.data(withJSONObject: ["all": self?.zoomAllWindows ?? false, "levels": levels]) {
-                        try? data.write(to: URL(fileURLWithPath: path + ".zoom"), options: .atomic)
-                    }
+                    write()
                 }
             }
         // A click on the Split button of the focused pane (or the only page).

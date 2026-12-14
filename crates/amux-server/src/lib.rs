@@ -126,6 +126,7 @@ pub mod push;
 pub mod reconciliation;
 pub mod runtime_jobs;
 pub mod search_firehose;
+pub(crate) mod macos_privacy;
 pub mod tls;
 
 use std::sync::Arc;
@@ -761,6 +762,9 @@ async fn async_main() {
     drop(runtime_jobs::email_approval_digest::spawn(state.clone()));
     drop(runtime_jobs::email_scheduled_send::spawn(state.clone()));
     drop(runtime_jobs::outbound_sender::spawn(state.clone()));
+    // Expiring group membership (owner, 2026-12-08).
+    drop(runtime_jobs::group_expiry::spawn(state.clone()));
+    api::event_subs::warm_catalog(&state);
     // Z15: daily digest of needsyou cards, dry run until the owner opts in.
     drop(runtime_jobs::decision_digest::spawn(state.clone()));
     drop(runtime_jobs::directive::spawn(state.clone()));

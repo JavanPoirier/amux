@@ -4,6 +4,7 @@
 //! in the OpenAPI spec (RR checklist) and — for legacy-compat paths — in the
 //! alias registry (RR-0018a).
 
+pub mod account_switch;
 pub mod agent_limit_resume;
 pub mod alerts;
 pub mod aliases;
@@ -33,11 +34,15 @@ pub mod customer_isolation;
 pub mod at_rest;
 pub mod approval_cards;
 pub mod outbound;
+pub mod outbound_pace;
+pub mod dictation_events;
 pub mod outbound_feed;
 pub mod whatsapp;
 pub mod schedule_authority;
+pub mod schedule_trigger;
 pub mod connector_scope;
 pub mod email_scope;
+pub mod email_welcome;
 pub mod human_proof;
 pub mod loopback_trust;
 pub mod contract_fresh;
@@ -57,6 +62,7 @@ pub mod browser_routing;
 pub mod cdp_proxy;
 pub mod browser_scope;
 pub mod calendar;
+pub mod calendar_upcoming;
 pub mod chat_stream;
 pub mod chat_delegate;
 pub mod chat_context;
@@ -69,6 +75,7 @@ pub mod move_bundle;
 pub mod connection;
 pub mod gcal;
 pub mod connectors;
+pub mod pending_question;
 pub mod criteria;
 pub mod crm;
 pub mod crm_accounts;
@@ -76,6 +83,7 @@ pub mod crm_agent;
 pub mod crm_feeds;
 pub mod crm_approvals;
 pub mod crm_campaigns;
+pub mod crm_seq_approval;
 pub mod crm_mailboxes;
 pub mod crm_email;
 pub mod crm_close;
@@ -122,6 +130,7 @@ pub mod ledger;
 pub mod ledger_checkpoint;
 pub mod trace;
 pub mod instruction_provenance;
+pub mod mcp_lineage;
 pub mod agent_commit;
 pub mod cli_telemetry;
 pub mod invariants_api;
@@ -130,6 +139,7 @@ pub mod launch_context;
 pub mod layout_presets;
 pub mod social;
 pub mod social_browser;
+pub mod social_account;
 pub mod social_api;
 pub mod social_verbs;
 pub mod social_devto;
@@ -175,8 +185,10 @@ pub mod palette_history;
 pub mod pinned;
 pub mod planning;
 pub mod policy;
+pub mod boxes;
 pub mod prefs;
 pub mod py_proxy;
+pub mod recipient_history;
 pub mod reclaim;
 pub(crate) mod reclaim_owner;
 pub mod tiering;
@@ -213,6 +225,7 @@ pub mod standing_approvals;
 pub mod skin;
 pub mod speedtest;
 pub mod sql;
+pub mod live;
 pub mod sse;
 pub mod typing;
 pub mod rt;
@@ -220,6 +233,7 @@ pub mod conversations;
 /// The one writer of `steering_queue` rows (primitive integrity audit 2026-11-26).
 pub(crate) mod steering_store;
 pub mod converse;
+pub mod converse_tools;
 pub mod static_files;
 pub mod stats;
 pub mod velocity;
@@ -356,6 +370,7 @@ pub fn router_with_connector_transport(
                 .merge(reconciliation::routes()),
         )
         .nest("/api/policy", policy::routes())
+        .nest("/api/boxes", boxes::routes())
         .nest("/api/prefs", prefs::routes())
         .nest("/api/clipboard", clipboard::routes())
         .nest("/api/brex", brex::routes())
@@ -487,7 +502,7 @@ pub fn router_with_connector_transport(
         // CRM: a PORT of the python contract, not a new feature — the schema and
         // 308 live contacts survived the cutover with no routes to reach them
         // (AMUX-2929).
-        .nest("/api/crm", crm::routes().merge(crm_accounts::routes()).merge(crm_agent::routes()).merge(crm_outbound::routes()).merge(crm_voice::routes()).merge(crm_close::routes()).merge(crm_campaigns::routes()).merge(crm_mailboxes::routes()).merge(crm_rb2b::routes()).merge(crm_instantly::routes()))
+        .nest("/api/crm", crm::routes().merge(crm_accounts::routes()).merge(crm_agent::routes()).merge(crm_outbound::routes()).merge(crm_voice::routes()).merge(crm_close::routes()).merge(crm_campaigns::routes()).merge(crm_mailboxes::routes()).merge(crm_rb2b::routes()).merge(crm_instantly::routes()).merge(crm_seq_approval::routes()))
         .nest("/api/speedtest", speedtest::routes())
         .nest("/api/layout-presets", layout_presets::routes())
         // Social posting and results (AA-42): YouTube first, the rest report their gate.
@@ -787,6 +802,10 @@ pub fn router_with_connector_transport(
         // owner proof it stamps is visible, and carried out to the interaction
         // receipt on the response.
         .layer(axum::middleware::from_fn(ledger::stamp))
+        // Which MCP client drove this call (mcp_lineage.rs): accepts the MCP
+        // server's own `x-amux-via` hop header and strips any forged one, just
+        // inside auth and outside the ledger stamp, which records it.
+        .layer(axum::middleware::from_fn(mcp_lineage::layer))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_bearer,
@@ -1222,6 +1241,9 @@ async fn debug_sse(
         // opened >> live within one process is reconnect churn, which is the
         // shape a degrading backbone makes.
         "reconnect_churn_ratio": if live > 0 { opened as f64 / live as f64 } else { 0.0 },
+        // Live-view invalidate keys this process published (api/live.rs), per
+        // key; null when the counter could not be read.
+        "live_invalidates": crate::api::live::stats(),
         "stale_reconnects": stale,
         "stale_window_h": since_h,
         "recent_stale_beacons": sample,
@@ -1376,7 +1398,9 @@ async fn client_debug_post(
             payload = %body, "client UI stuck: a control or view did not settle (ui.controls_do_not_stick)");
         if let Ok(mut t) = UI_STUCK.lock() {
             let e = t.entry(verdict.to_string()).or_insert((0, 0, String::new(), String::new()));
-            e.0 += 1;
+            // A client sends a repeated verdict once a minute with how many
+            // identical ones it held back (`suppressed`, app.js _beaconGate).
+            e.0 += 1 + body.get("suppressed").and_then(|v| v.as_u64()).unwrap_or(0);
             e.1 = ts;
             e.2 = kind.clone();
             e.3 = client.chars().take(120).collect();
@@ -1677,6 +1701,9 @@ async fn global_memory_post(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    if let Some(r) = session_verbs::context_write_refused(&headers, "global", "", "memory (global scope)") {
+        return r;
+    }
     let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
     let path = global_memory_path();
     if let Some(parent) = path.parent() {

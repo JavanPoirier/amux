@@ -87,8 +87,11 @@ DYNAMIC_PORT_COMMANDS = ("amux-serv", "rapportd", "Spotify", "ControlCe", "ident
 # Each rebuild gets a new hash, so the key drops it: one line per test crate per
 # SEEN_TTL (three mvs_shard builds alerted on 11-27). A crate not seen that day
 # still alerts.
+# The profile directory is matched without requiring `target/` above it: a lane
+# with its own CARGO_TARGET_DIR (~/.amux/tmp/mvs-infra/tgt-v1ready/debug/deps/...)
+# alerted on every run of the shard's commit_tail_boot test (12-08).
 TEST_HASH = re.compile(r"-[0-9a-f]{16}$")
-TEST_BINARY = re.compile(r"/target/[^/ ]+/deps/[^/ ]+-[0-9a-f]{16}(\s|$)")
+TEST_BINARY = re.compile(r"/[^/ ]+/deps/[^/ ]+-[0-9a-f]{16}(\s|$)")
 FILE_SERVER = re.compile(
     r"(-m\s+(http\.server|SimpleHTTPServer)\b|\bhttp-server\b|\bnpx\s+serve\b|\bserve\s+-[ls]\b)"
 )
@@ -344,7 +347,10 @@ def evaluate(snap: dict, base: dict, reqs: dict) -> list[dict]:
             out.append({"key": f"egress:{cmd}", "kind": "NEW-EGRESS", "cmd": cmd,
                         "n": len(snap["egress"][cmd]), "to": sorted(snap["egress"][cmd])[:3]})
     for ip, n, fails, _ in reqs["clients"]:
-        if not is_loopback(ip) and ip not in reqs["peer_ips"]:
+        # An empty client_ip is a request with no socket: the server calling its own
+        # router in-process (the event dispatcher running a schedule, 12-09). It never
+        # crossed the network, so it is no client; its refusals still count below.
+        if ip and not is_loopback(ip) and ip not in reqs["peer_ips"]:
             out.append({"key": f"client:{ip}", "kind": "UNKNOWN-CLIENT", "ip": ip, "n": n, "fails": fails})
         if (fails or 0) >= AUTH_FAIL_BURST:
             # Keyed by hour so a continuing burst reports again, at most hourly.

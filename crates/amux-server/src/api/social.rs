@@ -19,6 +19,9 @@
 //!   posting times; `scheduled_at: "next"` queues into the next free one.
 //! - `GET  /api/social/analytics`: stored windows summed per account
 //!   (api/social_slots.rs).
+//! - `GET  /api/social/{platform}/analytics`: the platform's accounts (followers
+//!   and the rest, with their change over 24h, 72h and 7d) beside its posts'
+//!   windows (api/social_account.rs).
 //!
 //! `POST /api/social/posts` with `scheduled_at`, or with several `platforms`,
 //! queues instead of publishing now (api/social_publish.rs). Each platform is a
@@ -199,6 +202,7 @@ pub fn routes_with(ctx: SocialCtx) -> Router<AppState> {
         .route("/analytics", axum::routing::get(super::social_slots::analytics_route))
         .route("/tokens", axum::routing::get(tokens_list))
         .route("/tokens/refresh", axum::routing::post(tokens_refresh))
+        .route("/{platform}/analytics", axum::routing::get(super::social_account::route))
         .route("/{platform}/{verb}", axum::routing::post(super::social_verbs::verb_route))
         .layer(Extension(Arc::new(ctx)))
 }
@@ -338,6 +342,20 @@ struct PublishBody {
     /// Why a worker posts this; shown on the owner's approval card.
     #[serde(default)]
     reason: Option<String>,
+    /// Instagram trial reel: `true` (graduates when the owner says, MANUAL),
+    /// `"MANUAL"` or `"SS_PERFORMANCE"`. Applies to the Instagram draft only.
+    #[serde(default)]
+    trial: Option<Value>,
+}
+
+/// The trial strategy a request asked for: `true` is MANUAL, a string is
+/// passed upper-cased for the publisher to check, `false` or none is no trial.
+fn trial_strategy(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::Bool(true) => Some("MANUAL".into()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_ascii_uppercase()),
+        _ => None,
+    }
 }
 
 /// A YouTube title: the given one, else the caption's first line, cut to the
@@ -384,16 +402,17 @@ async fn publish(
             title: body.title.clone(),
             privacy: body.privacy.clone(),
             tags: body.tags.clone(),
+            trial: if p == "instagram" { trial_strategy(body.trial.as_ref()) } else { None },
         })
         .collect();
-    // A worker's public post waits in the queue for the owner's approval
-    // (social_publish::needs_owner), so it goes through enqueue even when it
-    // was asked for now.
+    // A worker's public post goes through the queue even when it was asked
+    // for now, so it shows in the social scheduler; it waits for the owner
+    // only while worker posts are held (social_publish::needs_owner).
     let next = body.scheduled_at.as_ref().and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case("next"));
     if body.slot && body.scheduled_at.is_some() && !next {
         return err(StatusCode::BAD_REQUEST, "slot: true picks the time; leave scheduled_at out (or set it to \"next\")");
     }
-    if next || body.slot || body.scheduled_at.is_some() || body.platforms.len() > 1 || social_publish::needs_owner(&ctx, &headers, &drafts) {
+    if next || body.slot || body.scheduled_at.is_some() || body.platforms.len() > 1 || social_publish::worker_public(&ctx, &headers, &drafts) {
         let when = if next || body.slot {
             social_publish::When::NextSlot(body.tz.clone())
         } else {

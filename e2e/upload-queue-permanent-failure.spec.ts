@@ -6,7 +6,7 @@
 //   - /api/upload/start refuses the folder before any chunk is sent, with a code;
 //   - the queued row is marked failed, automatic passes leave it alone, and the
 //     badge says "failed", not "sending";
-//   - the badge opens the queue, where the row has Retry (↻) and Remove (✕);
+//   - the badge opens the queue, where the row has Retry (refresh icon) and Remove (x icon);
 //   - Files ⋯ › Clear upload queue removes it;
 //   - a folder /api/ls calls unwritable has Upload disabled.
 // The folder is a 0555 temp folder, so this runs on any machine that is not root.
@@ -87,8 +87,9 @@ test('an unwritable folder is refused at start, never replayed, and Clear remove
     const retry = row.getByRole('button', { name: 'Retry note.txt' });
     await expect(retry).toBeVisible();
     await expect(row.getByRole('button', { name: /Remove note\.txt/ })).toBeVisible();
-    // Retry is the ↻ glyph, not a word, so the reason keeps the row's width (owner, 2026-12-05).
-    await expect(retry).toHaveText('\u21bb');
+    // Retry is the refresh icon, not a word, so the reason keeps the row's width (owner, 2026-12-05).
+    await expect(retry).toHaveText('');
+    await expect(retry.locator('svg[data-ic="refresh-cw"]')).toHaveCount(1);
     expect((await retry.boundingBox())!.width, 'Retry is an icon-sized target').toBeLessThanOrEqual(48);
     // ✕ sits over ↻ in one column, and the age ends the reason line rather
     // than taking a column of its own, so the text gets the width (owner, 2026-12-05).

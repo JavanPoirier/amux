@@ -42,7 +42,7 @@
 mod declared_oauth;
 #[path = "social_oauth.rs"]
 mod social_oauth;
-pub(crate) use social_oauth::{refresh_social_token, sweep_social_tokens};
+pub(crate) use social_oauth::{refresh_social_token, sweep_social_tokens, Refresh};
 
 use super::AppState;
 use crate::config::{amux_home, canonical_port, parse_env_file};
@@ -50,7 +50,7 @@ use crate::integrations::email::{
     DEFAULT_TOKEN_URI, HttpTransport, ReqwestTransport, base64url_nopad, connected_accounts_in,
     html_escape,
 };
-use crate::integrations::oauth_store;
+use crate::integrations::{google_grant, oauth_store};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -737,6 +737,25 @@ fn has_token(p: &Provider) -> bool {
 /// Non-empty value of an env key, server.env first (the write target), then the
 /// process env — the same precedence config.rs uses. Returns the VALUE, only for
 /// presence/masking; never emitted raw.
+/// Named accounts holding their own copy of an API-key connector's key, as
+/// `<KEY>_<ACCOUNT>` in server.env (how the browser grant stores a named
+/// account, social_oauth.rs). On 2026-12-10 the owner granted X @mixpeek and
+/// LinkedIn as account "mixpeek"; the grant stored X_ACCESS_TOKEN_MIXPEEK
+/// and the publishers read it, but the connector list, its test and the API
+/// pass-through read only X_ACCESS_TOKEN and called both "needs_credentials".
+/// Lower-case slugs; `_SECRET` and the like are a different key, not an account.
+pub(crate) fn named_accounts(file_env: &std::collections::BTreeMap<String, String>, key: &str) -> Vec<String> {
+    let prefix = format!("{key}_");
+    file_env
+        .iter()
+        .filter(|(k, v)| !v.trim().is_empty() && k.starts_with(&prefix))
+        .map(|(k, _)| k[prefix.len()..].to_string())
+        .filter(|slug| !slug.is_empty() && slug.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .filter(|slug| !matches!(slug.as_str(), "SECRET" | "ID" | "URL" | "KEY"))
+        .map(|slug| slug.to_ascii_lowercase())
+        .collect()
+}
+
 fn env_val(file_env: &std::collections::BTreeMap<String, String>, key: &str) -> Option<String> {
     file_env
         .get(key)
@@ -1165,7 +1184,11 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
                     })
                 })
                 .collect();
-            let all_creds_set = key_status.iter().all(|k| k["set"].as_bool().unwrap_or(false));
+            let named = match p.auth {
+                Auth::ApiKey { key_env } => named_accounts(&file_env, key_env),
+                _ => Vec::new(),
+            };
+            let all_creds_set = key_status.iter().all(|k| k["set"].as_bool().unwrap_or(false)) || !named.is_empty();
             // Where the credential came from, so the tab can say "reusing the
             // existing Google client" rather than looking un-configured (AMUX-3341).
             let in_server_env = keys.iter().all(|k| env_val(&file_env, k).is_some());
@@ -1927,6 +1950,8 @@ async fn begin_auth(
             let (url, verifier) = if p.category == "Google" {
                 // One grant covers the whole Google family: union scopes, so
                 // Ethan approves ONCE per account (see the broker doc above).
+                // select_account beside consent: the same second-account 400
+                // as the Gmail connect (AF-1691, gmail_auth.rs).
                 let scope = google_union_scopes(p);
                 granted_scope = scope.clone();
                 let verifier = token_urlsafe(64);
@@ -1935,7 +1960,7 @@ async fn begin_auth(
                     format!(
                         "https://accounts.google.com/o/oauth2/auth?response_type=code&client_id={}\
                          &redirect_uri={}&scope={}&state={state}&access_type=offline\
-                         &include_granted_scopes=true&prompt=consent&login_hint={}\
+                         &include_granted_scopes=true&prompt=consent%20select_account&login_hint={}\
                          &code_challenge={challenge}&code_challenge_method=S256",
                         urlencode(&client_id),
                         urlencode(&redirect_uri),
@@ -2077,8 +2102,30 @@ pub struct CallbackParams {
     error: Option<String>,
 }
 
-fn cb_page(status: StatusCode, body: String) -> Response {
-    (status, Html(format!("<html><body>{body}</body></html>"))).into_response()
+/// Every OAuth callback page (connectors, social, Gmail) ends with a way back
+/// (owner, 2026-12-09: "This should have a return to original screen button").
+/// The grant often finishes in the same tab or pane the dashboard was in (the
+/// Mac app and phones block the popup), which left a dead end that said only
+/// "You can close this tab". "Back to amux" returns to the dashboard tab that
+/// started the grant when this page was opened from it, and otherwise opens
+/// Connectors here, where the new grant now shows.
+pub(crate) const RETURN_PATH: &str = "/#view=connectors";
+
+pub(crate) fn cb_page(status: StatusCode, body: String) -> Response {
+    (status, Html(cb_html(&body))).into_response()
+}
+
+pub(crate) fn cb_html(body: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>amux</title><style>body{{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:560px;margin:48px auto;padding:0 20px;color-scheme:light dark}}\
+pre{{white-space:pre-wrap;word-break:break-word}}\
+.amux-back{{display:inline-flex;align-items:center;min-height:44px;padding:0 20px;margin-top:12px;border-radius:8px;background:#2f6feb;color:#fff;font-weight:600;text-decoration:none}}</style></head>\
+<body>{body}<p><a class=\"amux-back\" id=\"amux-back\" href=\"{RETURN_PATH}\">Back to amux</a></p>\
+<script>document.getElementById('amux-back').addEventListener('click',function(e){{\
+try{{var o=window.opener;if(o&&!o.closed&&o.location.origin===location.origin){{e.preventDefault();o.focus();window.close();}}}}catch(_){{}}}});</script>\
+</body></html>"
+    )
 }
 
 /// GET /api/connectors/{family}/callback — the OAuth broker's code→token
@@ -2407,6 +2454,11 @@ async fn complete_exchange(
             })
             .is_ok();
     }
+    if family == "google" {
+        // Consent time, scopes and the mint count: what a later invalid_grant
+        // is reasoned from (AF-1742). Unparks the account.
+        google_grant::minted(&ctx.home, &account, &body, now_ts());
+    }
     supersede_tests_after_grant(&ctx.home, &family, &account);
     // The accounts rollup caches for ROLLUP_TTL_S. Without this the Google
     // card read "Connections (0)" for five minutes after hello@amux.io's grant
@@ -2422,7 +2474,7 @@ async fn complete_exchange(
     cb_page(
         StatusCode::OK,
         format!(
-            "<h2>✓ {} connected</h2><p>The grant is stored once and shared by every worker{}. You can close this tab.</p>",
+            "<h2>✓ {} connected</h2><p>The grant is stored once and shared by every worker{}.</p>",
             html_escape(&account),
             if mirrored {
                 " (email API included)"
@@ -2726,8 +2778,34 @@ async fn test_connection_inner(
         _ => unreachable!(),
     };
     let Some(key) = env_val(&file_env, key_env) else {
-        return Json(json!({"ok":false,"status":"needs_credentials","measured":false}))
-            .into_response();
+        // A named account's own key (`<KEY>_<ACCOUNT>`): test each, refreshed
+        // first when the browser grant stored an expiry.
+        let named = named_accounts(&file_env, key_env);
+        if named.is_empty() || p.test_url.is_empty() {
+            return Json(json!({"ok":false,"status":"needs_credentials","measured":false}))
+                .into_response();
+        }
+        let mut checks = Vec::new();
+        for account in named {
+            let refresh = match refresh_social_token(&ctx.home, p.id, &account).await {
+                social_oauth::Refresh::Failed(why) => {
+                    tracing::warn!(target: "amux::connectors", verdict = "named_account_refresh_failed", platform = p.id, %account, %why);
+                    Some(why)
+                }
+                _ => None,
+            };
+            let env_now = parse_env_file(&ctx.home.join("server.env"));
+            let Some(k) = env_val(&env_now, &format!("{key_env}_{}", account.to_ascii_uppercase())) else { continue };
+            let mut check = provider_canary(&ctx, p.id, p.test_url, &k).await;
+            check["account"] = json!(account);
+            if let Some(why) = refresh {
+                check["refresh_error"] = json!(why);
+            }
+            checks.push(check);
+        }
+        let ok = !checks.is_empty() && checks.iter().all(|c| c["ok"] == true);
+        return Json(json!({"ok":ok,"status":if ok {"connected"} else {"error"},
+            "measured":!checks.is_empty() && checks.iter().all(|c|c["measured"]==true),"accounts":checks})).into_response();
     };
     if p.test_url.is_empty() && id != "telegram" {
         return Json(json!({"ok": false, "status": "untested", "measured": false,
@@ -3415,13 +3493,45 @@ async fn mint_with_lifetime(
             t
         }
     };
+    // A Google grant already rejected is tried once an hour, not on every
+    // mint (AF-1742: gcal and the canary re-presented a dead token for weeks).
+    let now = now_ts();
+    if family == "google" {
+        if let google_grant::Gate::Skip { since, next_probe_in } =
+            google_grant::before_refresh(&ctx.home, account, &refresh, now)
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "status": "needs_reauth",
+                    "detail": google_grant::parked_error(account, since, next_probe_in, now),
+                    "next_probe_in_s": next_probe_in.ceil() as u64,
+                    "reconnect": format!("POST /api/connectors/{family}/auth?account={account} → open authorize_url, approve"),
+                })),
+            )
+                .into_response();
+        }
+    }
     let form = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh.clone()),
         ("client_id".to_string(), s("client_id")),
         ("client_secret".to_string(), s("client_secret")),
     ];
-    match ctx.http.post_form(&token_uri, &form).await {
+    let reply = ctx.http.post_form(&token_uri, &form).await;
+    if family == "google" {
+        match &reply {
+            Ok((st, body)) if *st >= 400 || body.get("error").is_some() => {
+                google_grant::refresh_failed(&ctx.home, account, &refresh, *st, body, now)
+            }
+            Ok((_, body)) if body.get("access_token").and_then(Value::as_str).is_some_and(|a| !a.is_empty()) => {
+                google_grant::refresh_ok(&ctx.home, account, &refresh, body, now)
+            }
+            _ => {}
+        }
+    }
+    match reply {
         Ok((_, body)) if matches!(body.get("error").and_then(Value::as_str), Some("invalid_grant" | "invalid_refresh_token" | "token_revoked" | "token_expired" | "invalid_auth")) => {
             tracing::warn!(
                 connector=id, family, account,
@@ -3738,9 +3848,14 @@ pub(crate) async fn accounts_rollup(
                 "account has a Gmail grant but no Google grant: calendar, drive and docs are not authorized"
             );
         }
+        // What amux recorded about the Google grant (AF-1742): consent time,
+        // scopes, mint count, the provider's last refusal, the hourly probe.
+        let grant = (families.contains_key("google") || families.contains_key("gmail"))
+            .then(|| google_grant::public_record(home, &account, now_ts()));
         accounts.push(json!({
             "account": account,
             "families": families,
+            "grant": grant,
             "canary": canaries.get(&account).cloned().map(Value::Object),
             "needs_reauth": !broken.is_empty(),
             "reconnect": reconnect,
@@ -3794,7 +3909,7 @@ pub(crate) async fn accounts_rollup(
 ///   esteininger21@gmail.com               invalid_grant,
 ///                                         "Token has been expired or revoked."
 /// The two that survive are in the same Google Workspace as the Cloud project
-/// that owns the client (mixpeek-inference-463103). That is the documented
+/// that owns the client (the operator's own GCP project). That is the documented
 /// exemption from the 7-day refresh-token expiry an app in TESTING gives every
 /// other user. With this age recorded, the next occurrence says so itself.
 fn grant_last_ok_age_days(path: &std::path::Path) -> Option<f64> {
@@ -3845,13 +3960,24 @@ async fn probe_google_refresh(
             t
         }
     };
+    // The canary obeys the same hourly back-off as every reader (AF-1742).
+    let now = now_ts();
+    if let google_grant::Gate::Skip { .. } = google_grant::before_refresh(home, account, &refresh, now) {
+        return "needs_reauth".into();
+    }
     let form = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
-        ("refresh_token".to_string(), refresh),
+        ("refresh_token".to_string(), refresh.clone()),
         ("client_id".to_string(), s("client_id")),
         ("client_secret".to_string(), s("client_secret")),
     ];
-    match http.post_form(&token_uri, &form).await {
+    let reply = http.post_form(&token_uri, &form).await;
+    if let Ok((st, body)) = &reply {
+        if *st >= 400 {
+            google_grant::refresh_failed(home, account, &refresh, *st, body, now);
+        }
+    }
+    match reply {
         Ok((st, body)) if st < 400 => {
             let access = body
                 .get("access_token")
@@ -3867,6 +3993,7 @@ async fn probe_google_refresh(
             if oauth_store::persist_refresh(home, "google", account, path, &tf, updated).is_err() {
                 return "storage_error".into();
             }
+            google_grant::refresh_ok(home, account, &refresh, &body, now);
             "ok".into()
         }
         Ok((_, body)) if body.to_string().contains("invalid_grant") => {
@@ -4339,6 +4466,19 @@ mod declared_connector_tests {
 
 #[cfg(test)]
 mod tests {
+    /// 2026-12-10: an OAuth grant for @mixpeek stored X_ACCESS_TOKEN_MIXPEEK and the
+    /// connector read only X_ACCESS_TOKEN. A named account counts; a sibling key does not.
+    #[test]
+    fn a_named_accounts_own_key_counts_and_a_lookalike_key_does_not() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("X_ACCESS_TOKEN_MIXPEEK".to_string(), "t".to_string());
+        env.insert("X_ACCESS_TOKEN_SECRET".to_string(), "s".to_string());
+        env.insert("X_ACCESS_TOKEN_EMPTY".to_string(), " ".to_string());
+        env.insert("X_ACCESS_TOKEN_lower".to_string(), "t".to_string());
+        assert_eq!(super::named_accounts(&env, "X_ACCESS_TOKEN"), vec!["mixpeek".to_string()]);
+        assert!(super::named_accounts(&env, "LINKEDIN_ACCESS_TOKEN").is_empty());
+    }
+
     /// Connector e2e, 2026-10-08: Gmail listed "connected" while its own test
     /// failed. A failed real test turns the status into "error" with its words;
     /// a passing test, or a "needs_*" answer that tried nothing, does not.
@@ -4927,6 +5067,8 @@ mod tests {
         assert_eq!(qparam(url, "access_type"), Some("offline"));
         assert_eq!(qparam(url, "code_challenge_method"), Some("S256"));
         assert_eq!(qparam(url, "login_hint"), Some(urlencode(ACCT).as_str()));
+        assert_eq!(qparam(url, "prompt"), Some("consent%20select_account"),
+            "the account chooser, so a second signed-in Workspace account does not 400 (AF-1691)");
         // The redirect URI is the GMAIL one — the only URI already registered
         // on the shared client. Issuing /api/connectors/google/callback here
         // is the regression that dead-ended the first live Reconnect at
@@ -5351,6 +5493,18 @@ mod tests {
                 .contains("/api/connectors/google/auth?account=hello@amux.io"),
             "{v}"
         );
+        // AF-1742: the next mint inside the hour (gcal, a worker) does not
+        // present the rejected token again. The mock has no second answer, so
+        // a call would read as a 502 transport failure, not this 409.
+        let (st, v) = send_json(&app, "POST", "/api/connectors/google-calendar/token?account=hello%40amux.io").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        assert!(v["detail"].as_str().unwrap().starts_with(google_grant::PARKED_PREFIX), "{v}");
+        assert!(v["next_probe_in_s"].as_u64().unwrap() > 3000, "{v}");
+        let (_, accounts) = send_json(&app, "GET", "/api/connectors/accounts").await;
+        let row = &accounts["accounts"][0];
+        assert_eq!(row["grant"]["last_refresh_error"]["error"], json!("invalid_grant"), "{accounts}");
+        assert!(row["grant"]["parked_since"].is_number(), "{accounts}");
+        assert!(!accounts.to_string().contains("PLACEHOLDER_RT"), "the rollup leaked a refresh token");
     }
 
     #[tokio::test]
@@ -5471,16 +5625,23 @@ mod tests {
         run(dead(), t0 + 90_000.0).await;
         assert_eq!(sent(&mail), 2);
         assert!(mail.lock().unwrap()[1].2.contains("broken for 25 hours"), "{:?}", mail.lock().unwrap()[1]);
+        // AF-1742: no daily reminder. Day 2 is quiet, day 3 reminds.
+        run(dead(), t0 + 2.0 * 86_400.0 + 60.0).await;
+        assert_eq!(sent(&mail), 2, "a day-2 reminder was sent");
+        run(dead(), t0 + 3.0 * 86_400.0 + 60.0).await;
+        assert_eq!(sent(&mail), 3);
+        assert!(mail.lock().unwrap()[2].2.contains("once more at 7 days"), "{:?}", mail.lock().unwrap()[2]);
 
         // The report still names it, but the account works now (a cached
         // verdict from before a reconnect): no alert, and the record clears.
-        let out = run(vec![("GET", "/profile", 200, json!({ "emailAddress": "broken@x.io" }))], t0 + 90_100.0).await;
-        assert_eq!(sent(&mail), 2, "{out}");
+        let later = t0 + 3.0 * 86_400.0 + 120.0;
+        let out = run(vec![("GET", "/profile", 200, json!({ "emailAddress": "broken@x.io" }))], later).await;
+        assert_eq!(sent(&mail), 3, "{out}");
         assert_eq!(out["healed"], json!(["broken@x.io"]), "{out}");
         // Broken again: told at once, not a day later.
-        run(dead(), t0 + 90_200.0).await;
-        assert_eq!(sent(&mail), 3);
-        assert!(!mail.lock().unwrap()[2].2.contains("broken for"), "a new break is not a reminder");
+        run(dead(), later + 100.0).await;
+        assert_eq!(sent(&mail), 4);
+        assert!(!mail.lock().unwrap()[3].2.contains("broken for"), "a new break is not a reminder");
     }
 
     #[tokio::test]
