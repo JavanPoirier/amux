@@ -3396,6 +3396,24 @@
       "target": "control-or-request",
       "queue_policy": "transport-declared"
     },
+    "_listViewAdoptPageTab": {
+      "kind": "command._listViewAdoptPageTab",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_listViewBeacon": {
+      "kind": "command._listViewBeacon",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_listViewFollow": {
+      "kind": "command._listViewFollow",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
     "_liveViewKick": {
       "kind": "command._liveViewKick",
       "feedback_required": true,
@@ -6110,6 +6128,12 @@
     },
     "_restoreAttachments": {
       "kind": "command._restoreAttachments",
+      "feedback_required": true,
+      "target": "control-or-request",
+      "queue_policy": "transport-declared"
+    },
+    "_restoreListView": {
+      "kind": "command._restoreListView",
       "feedback_required": true,
       "target": "control-or-request",
       "queue_policy": "transport-declared"

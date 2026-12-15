@@ -31,7 +31,12 @@ test.beforeEach(async ({page}) => {
 test('a new tab opens with no filter while another tab has one', async ({page}) => {
   await page.evaluate(filterTo('alpha', 'working'));
   await expect.poll(() => page.evaluate(() => localStorage.getItem('amux_list_view_v1'))).toContain('alpha');
-  const b = await open(page.context());
+  // On a link no tab shows: a new tab of the bar. A browser tab that opens on
+  // this page's own tab is that tab and shows its filter (shared, below).
+  const b = await page.context().newPage();
+  await b.goto('/#view=board');
+  await b.waitForFunction(READY);
+  await b.evaluate("switchView('sessions')");
   expect(await b.evaluate(STATE), 'the new tab is free and open').toEqual(CLEAN);
   await expect(b.locator('#search-input')).toHaveValue('');
   expect(await page.evaluate(STATE)).toEqual({q: 'alpha', statuses: ['working'], tag: '', input: 'alpha'});
@@ -40,7 +45,14 @@ test('a new tab opens with no filter while another tab has one', async ({page}) 
 test('a tab reloaded behind a worker keeps its own filter when another tab set a different one', async ({page}) => {
   await page.evaluate(filterTo('alpha', 'working'));
   await page.evaluate("openPeek('alpha-one')");
-  const b = await open(page.context());
+  // The second browser tab opens on a link no tab shows, so it is another tab
+  // of the shared bar. One that opened on this page's tab would be the same
+  // tab, which shares its filter (the next test).
+  await expect.poll(() => page.evaluate("localStorage.getItem('amux_chrome_tab_view:' + _chromePageId)"), {timeout: 5000}).toBe('#peek=alpha-one');
+  const b = await page.context().newPage();
+  await b.goto('/#view=board');
+  await b.waitForFunction(READY);
+  expect(await b.evaluate('_chromePageId'), 'the second browser tab is another tab').not.toBe(await page.evaluate('_chromePageId'));
   await b.evaluate(filterTo('beta', 'stopped'));
   await expect.poll(() => b.evaluate(() => localStorage.getItem('amux_list_view_v1'))).toContain('beta');
 
@@ -50,6 +62,21 @@ test('a tab reloaded behind a worker keeps its own filter when another tab set a
   await page.evaluate("typeof closePeek === 'function' && peekSession && closePeek()");
   expect(await page.evaluate(STATE), 'backing out shows this tab\'s list').toEqual({q: 'alpha', statuses: ['working'], tag: '', input: 'alpha'});
   expect(await b.evaluate(STATE)).toEqual({q: 'beta', statuses: ['stopped'], tag: '', input: 'beta'});
+});
+
+// Owner, 2026-12-07: the same tab of the bar is the same tab in every browser
+// tab, its address and its worker's view. Its group and filters too
+// (2026-12-14: a browser tab that came back on a tab showed another tab's group).
+test('two browser tabs on the same tab of the bar share its filter', async ({page}, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'the in-page tab bar is hidden on a phone');
+  await page.evaluate(filterTo('alpha', 'working'));
+  const b = await page.context().newPage();
+  await b.goto('/');   // no link: the tab last open, this page's
+  await b.waitForFunction(READY);
+  expect(await b.evaluate('_chromePageId')).toBe(await page.evaluate('_chromePageId'));
+  expect(await b.evaluate(STATE)).toEqual({q: 'alpha', statuses: ['working'], tag: '', input: 'alpha'});
+  await b.evaluate(filterTo('beta', 'stopped'));
+  await expect.poll(() => page.evaluate(STATE), {timeout: 5000}).toEqual({q: 'beta', statuses: ['stopped', 'working'], tag: '', input: 'beta'});
 });
 
 test('the app reopened with no other page open restores the last view used', async ({page}) => {

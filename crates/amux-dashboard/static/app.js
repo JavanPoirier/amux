@@ -1382,25 +1382,76 @@ function _listDefaultRead() {
   try { const v = JSON.parse(localStorage.getItem(_LIST_DEFAULT_KEY) || 'null'); return v && typeof v === 'object' ? v : null; }
   catch (e) { console.warn('[list-view] saved default unreadable; new tabs start from the tab you came from', e); return null; }
 }
+// ONE TAB HAS ONE LIST VIEW, IN EVERY BROWSER TAB (owner, 2026-12-14: after a
+// server restart or a trial rebuild "the group selection and the current
+// worker view get skewed ... any tab I access has the state of the last tab I
+// was in"). A tab's address and its view of a worker are kept under its id in
+// localStorage, shared by every browser tab (_CHROME_TAB_VIEW_KEY,
+// _PEEK_VIEW_TAB_KEY), but its group and filters were kept in sessionStorage,
+// per browser tab. A browser tab that came back without its sessionStorage (a
+// reopened or restored tab, another window) rebuilt every tab on its own
+// worker and gave each the group of the tab last used (_listSeed below): open
+// tab 3 after leaving tab 1 and it showed tab 1's group. And a page that moved
+// to another tab (a link opened while that tab was showing) kept its own
+// group on that tab's worker. Now the list view is kept beside the address,
+// under the tab's id; sessionStorage is read once, for a view saved before.
+const _LIST_VIEW_SHARED_KEY = 'amux_list_view_v1:tabid:';
+// This page's tab of the in-page bar: the iframe's id, or the tab the page
+// itself is, once the bar has loaded (null before, in the Mac app and in a
+// link viewer, which keep their own copy as before).
+function _listViewTabNum() {
+  if (_listViewTabId !== null) { const n = parseInt(_listViewTabId, 10); return Number.isInteger(n) ? n : null; }
+  try { return typeof _chromeMyTabId === 'function' ? _chromeMyTabId() : null; } catch (e) { return null; }   // the bar is not set up yet
+}
+function _listViewSharedRead(id) {
+  if (id === null || id === undefined) return null;
+  try { const v = JSON.parse(localStorage.getItem(_LIST_VIEW_SHARED_KEY + id) || 'null'); return v && typeof v === 'object' ? v : null; }
+  catch (e) { console.warn('[list-view] tab ' + id + ' list view unreadable', e); return null; }
+}
+function _listViewSharedWrite(id, snap) {
+  if (id === null || id === undefined) return;
+  try { localStorage.setItem(_LIST_VIEW_SHARED_KEY + id, snap); }
+  catch (e) { console.warn('[list-view] tab ' + id + ' list view not saved; another browser tab shows its older one', e); }
+}
+// A tab that already existed came back with no list view of its own: say so
+// in server-rs.log (kind=list-view-restore), not only in product analytics,
+// so a new path that loses a tab's group announces itself.
+function _listViewBeacon(verdict, extra) {
+  try {
+    fetch('/api/client-debug', { method: 'POST', _skipOutbox: true, keepalive: true, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({ kind: 'list-view-restore', verdict, measured: true, n_considered: 1,
+        in_tab_bar: _listViewTabId !== null }, extra || {})) }).catch(() => {});
+  } catch (e) { console.warn('[list-view] list-view-restore beacon not sent', e); }
+}
 // A new tab's starting filters: the saved default, else the tab you were in
-// before it (this browser tab's record), else nothing.
+// before it, else nothing.
 function _listSeed() {
   const d = _listDefaultRead();
   if (d) return { from: 'default', v: d };
   let last = null;
   try { last = sessionStorage.getItem(_LIST_LAST_TAB_KEY); } catch (e) { last = null; }
   if (!last) return null;
-  try { const v = JSON.parse(sessionStorage.getItem(last) || 'null'); if (v && typeof v === 'object') return { from: 'last_tab', v }; }
+  try {
+    // The shared record (now), else a per-browser-tab one noted before it.
+    const raw = (last.startsWith(_LIST_VIEW_SHARED_KEY) ? localStorage.getItem(last) : null) || sessionStorage.getItem(last);
+    const v = JSON.parse(raw || 'null');
+    if (v && typeof v === 'object') return { from: 'last_tab', v };
+  }
   catch (e) { console.warn('[list-view] last tab\'s view unreadable; new tab starts clean', e); }
   return null;
 }
-// The record a tab's view lives under: the page's own, or the tab's iframe copy.
+// The record a tab's view lives under.
 function _listKeyOfTab(id) {
-  return id === _chromePageId ? _LIST_VIEW_PAGE_KEY : _LIST_VIEW_TAB_KEY + id;
+  return _LIST_VIEW_SHARED_KEY + id;
 }
 function _restoreListView() {
   let v = null, verdict = 'own_view';
-  try { v = JSON.parse(_listViewStore().getItem(_listViewKey()) || 'null'); } catch (e) { v = null; }
+  const tab = _listViewTabNum();
+  v = _listViewSharedRead(tab);
+  if (v) verdict = 'tab_view';
+  if (!v) { try { v = JSON.parse(_listViewStore().getItem(_listViewKey()) || 'null'); } catch (e) { v = null; } }
+  // A view saved per browser tab before the shared one: it becomes the tab's.
+  if (v && verdict === 'own_view' && tab !== null) _listViewSharedWrite(tab, JSON.stringify(v));
   if (!v && _listViewTabId === null && !_listViewOtherPageOpen()) {
     try { v = JSON.parse(localStorage.getItem(_LIST_VIEW_KEY) || 'null'); } catch (e) { console.warn('[list-view] last view unreadable', e); v = null; }
     verdict = v ? 'reopened_last_view' : 'none_saved';
@@ -1411,7 +1462,17 @@ function _restoreListView() {
   }
   _applyListView(v);
   // A seeded tab writes its copy now, so a reload keeps the filters it started with.
-  if (verdict.startsWith('seeded_')) { try { _listViewStore().setItem(_listViewKey(), _listViewSnapshot()); } catch (e) { console.warn('[list-view] seeded filters not kept; a reload starts from the default again', e); } }
+  if (verdict.startsWith('seeded_')) {
+    try { _listViewStore().setItem(_listViewKey(), _listViewSnapshot()); } catch (e) { console.warn('[list-view] seeded filters not kept; a reload starts from the default again', e); }
+    _listViewSharedWrite(tab, _listViewSnapshot());
+  }
+  // A tab of the bar that has an address but no list view is a tab that
+  // existed and lost its group: the leak this record replaces.
+  if (_listViewTabId !== null && verdict !== 'tab_view' && verdict !== 'own_view') {
+    let hasAddress = false;
+    try { hasAddress = localStorage.getItem('amux_chrome_tab_view:' + tab) !== null; } catch (e) { hasAddress = false; }
+    if (hasAddress) _listViewBeacon('existing_tab_had_no_list_view', { tab, took: verdict });
+  }
   // The page's own copy now holds whatever it started on, so a reload keeps it.
   if (v && _listViewTabId === null) _listViewSaved = '';
   if (_listViewTabId === null) {
@@ -1439,15 +1500,16 @@ function _saveListView() {
   if (snap === _listViewSaved) return;
   _listViewSaved = snap;
   try { _listViewStore().setItem(_listViewKey(), snap); } catch (e) {}
+  _listViewSharedWrite(_listViewTabNum(), snap);
   // The last view used, for the app reopened; no open page reads it.
   if (_listViewTabId === null) { try { localStorage.setItem(_LIST_VIEW_KEY, snap); } catch (e) { console.warn('[list-view] last view not saved for the app reopened', e); } }
 }
-// Closing the first tab of the in-page tab bar moves this page to the next
-// tab's place (_chromeCloseTab): its list view comes too, or the page would
-// show the closed tab's search and filters on the next tab's screen.
+// Show a tab's list view on this page: the page moved to that tab (closing
+// the first tab, a tab closed in another window, a link opened on a tab), or
+// another browser tab changed it (_listViewFollow).
 function _takeTabListView(id) {
-  let v = null;
-  try { v = JSON.parse(sessionStorage.getItem(_LIST_VIEW_TAB_KEY + id) || 'null'); } catch (e) { v = null; }
+  let v = _listViewSharedRead(id);
+  if (!v) { try { v = JSON.parse(sessionStorage.getItem(_LIST_VIEW_TAB_KEY + id) || 'null'); } catch (e) { v = null; } }
   if (!v || typeof v !== 'object') v = {};
   _applyListView(v);
   _listViewSaved = '';   // the page's own record now holds this view
@@ -1457,6 +1519,36 @@ function _takeTabListView(id) {
   if (wrap) wrap.classList.toggle('has-value', !!searchQuery);
   setLogSearchMode(logSearchMode);   // placeholder, button, chips, and a render
 }
+// The page learns which tab it is only once the bar loads (below the list
+// view's restore). It then shows that tab's list view, as it shows that tab's
+// address (_chromePageAdoptView); a tab with none takes the page's.
+function _listViewAdoptPageTab(why) {
+  if (_listViewTabId !== null) return;
+  const id = _listViewTabNum();
+  if (id === null) return;
+  const v = _listViewSharedRead(id);
+  if (!v) { _listViewSharedWrite(id, _listViewSnapshot()); return; }
+  if (JSON.stringify(v) === _listViewSaved) return;
+  _applyListView(v);
+  _listViewSaved = '';   // the page's own copies (sessionStorage, last view) take it
+  console.info('[amux] list_view_tab_adopted', { why, tab: id });
+  if (document.readyState !== 'loading') { try { _takeTabListView(id); } catch (e) { console.warn('[list-view] tab list view not shown', e); } }
+}
+// Another browser tab changed this tab's list view: follow it.
+function _listViewFollow(raw) {
+  let v = null;
+  try { v = JSON.parse(raw || 'null'); } catch (e) { v = null; }
+  if (!v || typeof v !== 'object' || raw === _listViewSnapshot()) return;
+  const id = _listViewTabNum();
+  if (id === null) return;
+  try { _takeTabListView(id); } catch (e) { console.warn('[list-view] could not follow the list view another window set', e); }
+}
+window.addEventListener('storage', e => {
+  if (e.storageArea && e.storageArea !== localStorage) return;
+  if (!e.key || !e.key.startsWith(_LIST_VIEW_SHARED_KEY) || e.newValue === null) return;
+  const id = _listViewTabNum();
+  if (id !== null && e.key === _LIST_VIEW_SHARED_KEY + id) _listViewFollow(e.newValue);
+});
 // The search box is in the static shell; fill it once the DOM exists.
 function _applyRestoredSearchInput() {
   const inp = document.getElementById('search-input');
@@ -49893,7 +49985,7 @@ function _chromeViewSet(id, h) {
 }
 function _chromeViewDel(id) {
   // Each removal on its own: one that throws must not keep the others.
-  for (const [store, key] of [[localStorage, _CHROME_TAB_VIEW_KEY + id], [localStorage, 'amux_peek_view_tab:' + id], [sessionStorage, _CHROME_TAB_VIEW_KEY + id]]) {
+  for (const [store, key] of [[localStorage, _CHROME_TAB_VIEW_KEY + id], [localStorage, 'amux_peek_view_tab:' + id], [localStorage, _LIST_VIEW_SHARED_KEY + id], [sessionStorage, _CHROME_TAB_VIEW_KEY + id]]) {
     try { store.removeItem(key); }
     catch (e) { console.warn('[tabs] closed tab ' + id + ': ' + key + ' not cleared; a new tab with its id may open on it', e); }
   }
@@ -50110,6 +50202,8 @@ let _chromeBootAdopted = '';
     console.info('[amux] chrome_tab_boot_view', { verdict: 'page_took_its_tab_view', tab: _chromePageId, view: _chromeBootAdopted });
   } catch (e) { console.warn('[tabs] page could not take its tab\'s shared address; it shows its own', e); }
 })();
+// And that tab's group and filters, which may differ from the page's own copy.
+_listViewAdoptPageTab('boot');
 let _chromeNextId = Math.max(..._chromeTabs.map(t => t.id), 0) + 1;
 let _chromeCollapsed = localStorage.getItem('amux_chrome_collapsed') === '1';
 
@@ -50370,7 +50464,7 @@ function _chromeCloseTab(id) {
   // A closed tab's list view goes with it: ids are reused (max + 1), so a later
   // tab would otherwise open on the closed one's search and filters.
   try { sessionStorage.removeItem(_LIST_VIEW_TAB_KEY + id); } catch (e) {}
-  try { if (sessionStorage.getItem(_LIST_LAST_TAB_KEY) === _LIST_VIEW_TAB_KEY + id) sessionStorage.removeItem(_LIST_LAST_TAB_KEY); } catch (e) { console.warn('[tabs] last-tab pointer not cleared for a closed tab', e); }
+  try { if (sessionStorage.getItem(_LIST_LAST_TAB_KEY) === _listKeyOfTab(id)) sessionStorage.removeItem(_LIST_LAST_TAB_KEY); } catch (e) { console.warn('[tabs] last-tab pointer not cleared for a closed tab', e); }
   amuxTrack('chrome_tab_closed', {verdict: closingPage ? 'page_tab_page_moved_to_next' : 'iframe_tab_closed', has_address: moveTo ? 1 : 0, measured: true, n_considered: 1});
   if (moveTo !== null) _chromePageGoTo(moveTo);
   _chromeTabs.splice(idx, 1);
@@ -50479,6 +50573,7 @@ function _linkViewerReturn() {
     _chromeNextId = Math.max(..._chromeTabs.map(t => t.id), 0) + 1;
     const fc = document.getElementById('chrome-tab-frames');
     if (fc) fc.querySelectorAll('iframe').forEach(f => f.remove());
+    _listViewAdoptPageTab('link_viewer_return');
   }
   console.info('[amux] link_viewer_return', { verdict, from_tab: lv.tab, has_worker: !!lv.session });
   amuxTrack('link_viewer_return', { verdict, measured: true, n_considered: 1 });
