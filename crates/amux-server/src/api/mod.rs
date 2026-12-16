@@ -44,6 +44,8 @@ pub mod connector_scope;
 pub mod email_scope;
 pub mod email_welcome;
 pub mod human_proof;
+// Apple Health data (docs/design/health-data.md).
+pub mod healthkit;
 pub mod loopback_trust;
 pub mod contract_fresh;
 pub mod prod_change;
@@ -590,8 +592,10 @@ pub fn router_with_connector_transport(
         .nest("/api/map", map::routes())
         // Models: one inference API for Ollama on this server and on-device runners (models.rs).
         .nest("/api/inference", models::routes())
-        // Bluetooth sensor readings: the Bluetooth tab and the iPhone app (bluetooth.rs).
+        // Bluetooth: a live relay for any BLE device's raw values, nothing stored (bluetooth.rs).
         .nest("/api/bluetooth", bluetooth::routes())
+        // Apple Health data from the iPhone app (api/healthkit.rs): owner-only writes, readable by workers.
+        .nest("/api/healthkit", healthkit::routes())
         // A device's push notification, fetched once by its token
         // (push/mod.rs: the push payload itself carries no content).
         .route("/api/share/push/{token}", axum::routing::get(crate::push::shared_notification))
@@ -746,7 +750,7 @@ pub fn router_with_connector_transport(
         // phone, every payload discarded. The numbers these beacons exist to
         // carry (the rect the menu ACTUALLY landed at, visualViewport offset,
         // innerHeight) never survived the receiver, so the one instrument built
-        // to answer "why does this render off-screen on Ethan's iPhone but not
+        // to answer "why does this render off-screen on the owner's iPhone but not
         // in any simulator" could not answer it. A beacon whose payload is
         // dropped is the same as no beacon, and it costs more, because it
         // reads as covered (ethos rule 4).

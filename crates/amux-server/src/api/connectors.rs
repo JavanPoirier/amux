@@ -5,18 +5,18 @@
 //! primitives do not:
 //!
 //!   1. the PROVIDER REGISTRY ([`REGISTRY`]) — a const table so "add another
-//!      connector" is one row plus Ethan supplying its client/key. This is the
+//!      connector" is one row plus the owner supplying its client/key. This is the
 //!      trivial-to-add mechanism the design promises; the tab renders whatever
 //!      the registry declares, so a new provider needs no new endpoint or UI.
 //!   2. `GET /api/connectors` — every provider with its connection STATUS, the
 //!      env-var NAMES it needs and whether each is SET (masked, never the
 //!      value), the OAuth redirect URI to register, and the human setup note.
-//!   3. `POST /api/connectors/{id}/credentials` — Ethan pastes a key/secret in
+//!   3. `POST /api/connectors/{id}/credentials` — the owner pastes a key/secret in
 //!      the tab; it is written to `~/.amux/server.env` (the ONE place credential
 //!      VALUES live — never the repo, never the DB, never a log) via
 //!      [`crate::api::settings::set_server_env_key`], redacted from logs, and
 //!      only ever echoed back masked.
-//!   4. the OAUTH BROKER (AMUX-3192, Ethan 2026-08-20: "I only need to do it
+//!   4. the OAUTH BROKER (AMUX-3192, the owner 2026-08-20: "I only need to do it
 //!      once for each account") — `auth` starts a grant (state + PKCE +
 //!      pending file), the public `callback` exchanges the code and writes the
 //!      per-account token store (`~/.amux/connectors/<family>/<account>.json`,
@@ -111,6 +111,13 @@ enum Auth {
         password_env: &'static str,
         base_url_env: &'static str,
     },
+    /// A device pushes the data and nothing is pasted or granted here: Apple
+    /// Health has no cloud API, so the amux iPhone app reads it and uploads
+    /// (api/healthkit.rs). Status comes from what the device last sent.
+    Device {
+        /// Where the owner connects it, shown in the tab.
+        connect: &'static str,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -119,7 +126,7 @@ struct Provider {
     label: &'static str,
     category: &'static str,
     auth: Auth,
-    /// One-line note about what Ethan must do out-of-band (a plan tier, admin
+    /// One-line note about what the owner must do out-of-band (a plan tier, admin
     /// consent, an API to enable). Shown in the tab; empty for none.
     setup_note: &'static str,
     /// A docs/console URL the tab links for setup; empty for none.
@@ -130,9 +137,20 @@ struct Provider {
     test_url: &'static str,
 }
 
-/// The registry. Add a connector by adding a row here (plus Ethan supplying its
+/// The registry. Add a connector by adding a row here (plus the owner supplying its
 /// client id/secret or API key). The five in the design plus Slack.
 const REGISTRY: &[Provider] = &[
+    Provider {
+        id: "apple-health",
+        label: "Apple Health",
+        category: "Health",
+        auth: Auth::Device {
+            connect: "On the iPhone: amux > Settings > Apple Health, turn it on and allow the kinds of data to share. The phone uploads to this server; Apple Health has no cloud API.",
+        },
+        setup_note: "Health data is sensitive: only the workers allowed in this connector's scope read it (gainz alone until you allow another). The iPhone app needs the HealthKit build (TestFlight).",
+        docs: "",
+        test_url: "",
+    },
     Provider {
         id: "granola",
         label: "Granola",
@@ -412,7 +430,7 @@ fn provider(id: &str) -> Option<&'static Provider> {
 //
 // The registry above is a const table, which the module header calls "one row"
 // to add a connector. That row is a CODE EDIT: it needs a rebuild, a commit and
-// a deploy before Ethan can paste a key. For a connector whose only novelty is
+// a deploy before the owner can paste a key. For a connector whose only novelty is
 // "this vendor wants an API key in this env var", that is the whole cost, and it
 // is why the tab could show six providers and no way to add a seventh.
 //
@@ -437,7 +455,7 @@ fn custom_store_path(home: &std::path::Path) -> PathBuf {
     home.join("connectors").join("custom.json")
 }
 
-/// A connector Ethan declared in the tab.
+/// A connector the owner declared in the tab.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CustomProvider {
     id: String,
@@ -527,6 +545,7 @@ impl From<&'static Provider> for Def {
                 String::new(),
                 String::new(),
             ),
+            Auth::Device { .. } => ("device", String::new(), String::new(), String::new()),
         };
         Def {
             id: p.id.to_string(),
@@ -612,7 +631,7 @@ fn valid_connector_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-/// An env var name Ethan may declare. Same reasoning: reject, do not rewrite.
+/// An env var name the owner may declare. Same reasoning: reject, do not rewrite.
 fn valid_env_name(k: &str) -> bool {
     !k.is_empty()
         && k.len() <= 128
@@ -637,6 +656,7 @@ fn env_keys(p: &Provider) -> Vec<&'static str> {
             password_env,
             base_url_env,
         } => vec![base_url_env, username_env, password_env],
+        Auth::Device { .. } => vec![],
     }
 }
 
@@ -653,13 +673,29 @@ fn origin() -> String {
 /// both connectors need arrive filled in, where the owner used to copy them
 /// across by hand. Slack shows the manifest for review before it creates
 /// anything.
+/// What a Slack grant lets amux do AS THE PERSON who signs in (owner,
+/// 2026-12-16: "a single sign-on connection via amux into Slack", replies
+/// under his own name). A bot token posts as "amux" and cannot see a Slack
+/// Connect channel it was not invited to, which is where customer threads
+/// live; a user token reads and writes exactly what the person can.
+/// `SLACK_USER_SCOPES` in server.env overrides.
+pub(crate) const SLACK_USER_SCOPES: &str = "channels:read channels:history groups:read groups:history im:read im:history \
+    mpim:read mpim:history chat:write users:read users:read.email search:read reactions:write files:read";
+
+fn slack_user_scopes() -> String {
+    std::env::var("SLACK_USER_SCOPES").ok().filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| SLACK_USER_SCOPES.split_whitespace().collect::<Vec<_>>().join(","))
+        .split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",")
+}
+
 fn slack_create_app_url(redirect_uri: &str) -> String {
     let manifest = json!({
         "display_information": {"name": "amux", "description": "amux workers in Slack"},
         "features": {"bot_user": {"display_name": "amux", "always_online": true}},
         "oauth_config": {
             "redirect_urls": [redirect_uri],
-            "scopes": {"bot": ["channels:read", "chat:write", "channels:history", "im:history"]},
+            "scopes": {"bot": ["channels:read", "chat:write", "channels:history", "im:history"],
+                       "user": slack_user_scopes().split(',').collect::<Vec<_>>()},
         },
         "settings": {"org_deploy_enabled": false, "socket_mode_enabled": false, "token_rotation_enabled": false},
     });
@@ -767,7 +803,7 @@ fn env_val(file_env: &std::collections::BTreeMap<String, String>, key: &str) -> 
 /// Resolve a connector credential VALUE: server.env / process env first (an
 /// explicit override), then, for GOOGLE connectors, the shared
 /// `gmail-oauth-client.json` that `gmail_auth` already uses — so the four Google
-/// connectors REUSE the one OAuth client Ethan already configured, with no secret
+/// connectors REUSE the one OAuth client the owner already configured, with no secret
 /// copied into server.env by hand (AMUX-3341, and the connectors-setup "reuse
 /// this one" note). The value is for presence/masking and the server's own OAuth
 /// flow only; never emitted raw.
@@ -844,7 +880,7 @@ fn resolve_cred(
 
 // ---- OAuth broker: family model, pending state, token store ----------------
 //
-// The broker exists so Ethan authorizes each ACCOUNT once and every worker
+// The broker exists so the owner authorizes each ACCOUNT once and every worker
 // shares the grant (2026-08-20 ask: "implement the scaffolding so that I only
 // need to do it once for each account"). Three pieces:
 //
@@ -1254,6 +1290,7 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
                 // way it does for ApiKey; the credential paste form is the
                 // whole story until POST .../auth actually logs in.
                 Auth::LoginPassword { .. } => ("login_password", Value::Null),
+                Auth::Device { connect } => ("device", json!({"connect": connect})),
             };
             // A Google connector backed by the service-account domain-wide
             // delegation is usable with no per-user grant (AMUX-3347) — but ONLY
@@ -1270,6 +1307,9 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
                 "needs_credentials"
             } else if (kind == "oauth2" || kind == "login_password") && !has_token(p) {
                 "needs_auth"
+            } else if kind == "device" {
+                // Connected means the device has sent data, not that a key exists.
+                super::healthkit::connector_status(&ctx.home).0
             } else {
                 "connected"
             };
@@ -1298,6 +1338,7 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
                 "category": p.category,
                 "auth": kind,
                 "oauth": oauth,
+                "device": if kind == "device" { super::healthkit::connector_status(&ctx.home).1 } else { Value::Null },
                 "env_keys": key_status,
                 "status": status,
                 "last_test": last_test,
@@ -1662,7 +1703,7 @@ async fn delete_connector(Path(id): Path<String>) -> Response {
     .into_response()
 }
 
-/// POST /api/connectors/{id}/credentials — Ethan pastes this provider's
+/// POST /api/connectors/{id}/credentials — the owner pastes this provider's
 /// key(s)/secret(s). Body: `{ "<ENV_NAME>": "<value>", ... }`, restricted to the
 /// env keys THIS provider declares (a paste for one provider can never write an
 /// arbitrary env key). Values go to server.env and are redacted from the log and
@@ -1777,7 +1818,7 @@ async fn set_credentials(Path(id): Path<String>, Json(body): Json<Value>) -> Res
 /// `id` may be a provider (`google-drive`) or the family alias `google` — a
 /// Google grant is family-wide either way (union scopes), so there is exactly
 /// one authorize-once action per account, not one per provider. Google
-/// requires `?account=` (it becomes the `login_hint`, so Ethan's browser picks
+/// requires `?account=` (it becomes the `login_hint`, so the owner's browser picks
 /// the right profile, and it names the token file if the userinfo lookup
 /// cannot). For ApiKey providers there is nothing to authorize.
 async fn begin_auth(
@@ -1865,6 +1906,7 @@ async fn begin_auth(
             "note": "key-only connector: paste the API key, no browser grant needed",
         }))
         .into_response(),
+        Auth::Device { connect } => Json(json!({"ok": true, "auth": "device", "note": connect})).into_response(),
         // No browser redirect — the login itself happens right here, using
         // the username/password already pasted via /credentials. This is the
         // one Auth kind where "begin" and "complete" the grant are the same
@@ -2013,7 +2055,7 @@ async fn begin_auth(
                 )
             } else if p.category == "Google" {
                 // One grant covers the whole Google family: union scopes, so
-                // Ethan approves ONCE per account (see the broker doc above).
+                // The owner approves ONCE per account (see the broker doc above).
                 // select_account beside consent: the same second-account 400
                 // as the Gmail connect (AF-1691, gmail_auth.rs).
                 let scope = google_union_scopes(p);
@@ -2036,10 +2078,11 @@ async fn begin_auth(
             } else {
                 (
                     format!(
-                        "https://slack.com/oauth/v2/authorize?client_id={}&redirect_uri={}&scope={}&state={state}",
+                        "https://slack.com/oauth/v2/authorize?client_id={}&redirect_uri={}&scope={}&user_scope={}&state={state}",
                         urlencode(&client_id),
                         urlencode(&redirect_uri),
                         urlencode(scopes),
+                        urlencode(&slack_user_scopes()),
                     ),
                     None,
                 )
@@ -2397,9 +2440,15 @@ async fn complete_exchange(
             );
         }
     };
-    let access = body
-        .get("access_token")
-        .and_then(Value::as_str)
+    // Slack returns the person's own token under `authed_user` when user
+    // scopes were asked for; it is the one stored, so a worker acts as the
+    // person (their channels, their name). The bot token is the fallback.
+    let slack_user = (family == "slack")
+        .then(|| body.pointer("/authed_user/access_token").and_then(Value::as_str))
+        .flatten()
+        .filter(|t| !t.is_empty());
+    let access = slack_user
+        .or_else(|| body.get("access_token").and_then(Value::as_str))
         .unwrap_or("");
     // Slack answers HTTP 200 with {"ok": false} on failure — status alone lies.
     let slack_not_ok = family != "google" && body.get("ok").is_some_and(|v| v == false);
@@ -2476,11 +2525,16 @@ async fn complete_exchange(
             );
         }
     };
-    let granted_scopes = body
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let granted_scopes = if slack_user.is_some() {
+        body.pointer("/authed_user/scope").and_then(Value::as_str).unwrap_or("").to_string()
+    } else {
+        body.get("scope").and_then(Value::as_str).unwrap_or("").to_string()
+    };
+    if family == "slack" {
+        tracing::info!(target: "amux::connectors", account = %account, as_user = slack_user.is_some(),
+            verdict = if slack_user.is_some() { "slack_grant_user_token" } else { "slack_grant_bot_token" },
+            measured = true, n_considered = 1, "stored a Slack grant");
+    }
     let expires_at = body
         .get("expires_in")
         .and_then(Value::as_f64)
@@ -2731,7 +2785,7 @@ pub(crate) fn record_test(home: &std::path::Path, id: &str, result: &Value) {
 }
 
 /// A new grant is a new credential, so a failed live test recorded before it
-/// no longer describes the connector. On 2026-11-08 Ethan connected hello@amux.io
+/// no longer describes the connector. On 2026-11-08 the owner connected hello@amux.io
 /// and Gmail still read "error" from an Oct 31 service-account test until someone
 /// re-ran the test by hand. Drop those receipts for every row the grant covers;
 /// the list then shows the computed status until the next live test.
@@ -3330,6 +3384,17 @@ async fn mint_for_inner(
                 .into_response();
         }
         Auth::LoginPassword { .. } => unreachable!("handled above"),
+        Auth::Device { .. } => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "status": "unsupported",
+                    "detail": format!("{id} is a device connector: there is no token. Read its data from the server (GET /api/healthkit/types, /daily, /samples) as a worker this connector allows."),
+                })),
+            )
+                .into_response();
+        }
     };
     let scope = q
         .get("scopes")
@@ -3891,7 +3956,7 @@ const CANARY_TARGETS: &[(&str, &str, &str)] = &[
 
 /// Build the per-account rollup: every account amux holds any credential for,
 /// which families cover it, each one's LIVE health, and — when broken — the
-/// ONE reconnect action. This is the view Ethan's "do it once per account"
+/// ONE reconnect action. This is the view the owner's "do it once per account"
 /// resolves through: each row is one approval at most.
 pub(crate) async fn accounts_rollup(
     http: &Arc<dyn HttpTransport>,
@@ -4099,9 +4164,9 @@ pub(crate) async fn accounts_rollup(
 /// This number is the whole point: "needs_reauth" on its own has been true for
 /// these accounts repeatedly and says nothing about the clock they die on.
 /// Measured 2026-09-23 across one OAuth client, five accounts:
-///   ethan@mixpeek.com, info@mixpeek.com   refresh OK
-///   beefinethan@gmail.com, hello@amux.io,
-///   esteininger21@gmail.com               invalid_grant,
+///   owner@mixpeek.com, info@mixpeek.com   refresh OK
+///   family@example.com, hello@amux.io,
+///   personal@example.com               invalid_grant,
 ///                                         "Token has been expired or revoked."
 /// The two that survive are in the same Google Workspace as the Cloud project
 /// that owns the client (the operator's own GCP project). That is the documented
@@ -4471,7 +4536,7 @@ mod declared_connector_tests {
     ///
     /// Before this, the registry was a const table and the module header called
     /// adding a row "trivial" — but it is a code edit, a commit and a deploy
-    /// before Ethan can paste a key. These cells pin the runtime path.
+    /// before the owner can paste a key. These cells pin the runtime path.
     fn home() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }
@@ -4866,7 +4931,7 @@ mod tests {
     /// has said anything about this connector for this lane.
     #[test]
     fn entitlement_fails_closed_when_disabled_or_unset() {
-        let effective: Map<String, Value> = json!({"gmail": {"account": "ethan@mixpeek.com"}})
+        let effective: Map<String, Value> = json!({"gmail": {"account": "owner@mixpeek.com"}})
             .as_object()
             .unwrap()
             .clone();
@@ -4881,19 +4946,19 @@ mod tests {
     #[test]
     fn entitlement_pins_the_scoped_account() {
         let effective: Map<String, Value> = json!({
-            "gmail": {"enabled": true, "account": "ethan@mixpeek.com"}
+            "gmail": {"enabled": true, "account": "owner@mixpeek.com"}
         })
         .as_object()
         .unwrap()
         .clone();
         assert_eq!(
             connector_entitlement_decision(&effective, "w1", "gmail", None),
-            Ok(Some("ethan@mixpeek.com".to_string())),
+            Ok(Some("owner@mixpeek.com".to_string())),
             "no explicit request: the scoped account is handed back as the default"
         );
         assert_eq!(
-            connector_entitlement_decision(&effective, "w1", "gmail", Some("ethan@mixpeek.com")),
-            Ok(Some("ethan@mixpeek.com".to_string())),
+            connector_entitlement_decision(&effective, "w1", "gmail", Some("owner@mixpeek.com")),
+            Ok(Some("owner@mixpeek.com".to_string())),
             "matching request: allowed"
         );
         let denial = connector_entitlement_decision(
@@ -4905,7 +4970,7 @@ mod tests {
         .expect_err("a DIFFERENT explicit account must be denied");
         assert_eq!(denial["blocked"], "connector_scope");
         assert_eq!(denial["requested"], "someone-else@mixpeek.com");
-        assert_eq!(denial["allowed"], "ethan@mixpeek.com");
+        assert_eq!(denial["allowed"], "owner@mixpeek.com");
     }
 
     /// Entitled but with no `account` field pinned (e.g. a bot-scoped Slack
@@ -4928,6 +4993,12 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for p in REGISTRY {
             assert!(seen.insert(p.id), "duplicate connector id {}", p.id);
+            // A device connector (Apple Health) stores nothing on the server:
+            // the phone pushes. Every other connector names its credentials.
+            if matches!(p.auth, Auth::Device { .. }) {
+                assert!(env_keys(p).is_empty(), "{} is a device connector and stores no credential", p.id);
+                continue;
+            }
             assert!(!env_keys(p).is_empty(), "{} declares no env keys", p.id);
         }
     }
@@ -5378,6 +5449,36 @@ mod tests {
         let state = qparam(v["authorize_url"].as_str().unwrap(), "state").unwrap().to_string();
         let (st, page) = send(&app, "GET", &format!("/api/connectors/google/callback?code=c&state={state}")).await;
         (st, page, http)
+    }
+
+    /// Owner, 2026-12-16: Slack through amux as HIMSELF. The sign-in asks for
+    /// user scopes, and the token stored is his user token, not the bot's.
+    #[tokio::test]
+    async fn a_slack_sign_in_asks_for_user_scopes_and_keeps_the_persons_token() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("server.env"), "SLACK_CLIENT_ID=cid\nSLACK_CLIENT_SECRET=csecret\n").unwrap();
+        let http = MockHttp::new(vec![(
+            "FORM",
+            "slack.com/api/oauth.v2.access",
+            200,
+            json!({"ok": true, "access_token": "xoxb-bot", "scope": "chat:write", "team": {"name": "Mixpeek"},
+                   "authed_user": {"id": "U1", "access_token": "xoxp-person", "scope": "chat:write,channels:history"}}),
+        )]);
+        let (app, _d) = app_with(http, home.path());
+        let (st, v) = send_json(&app, "POST", "/api/connectors/slack/auth").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let url = v["authorize_url"].as_str().unwrap();
+        let user = qparam(url, "user_scope").expect("user scopes asked for");
+        for scope in ["chat%3Awrite", "channels%3Ahistory", "groups%3Ahistory", "search%3Aread"] {
+            assert!(user.contains(scope), "{scope} missing from {user}");
+        }
+        let state = qparam(url, "state").unwrap().to_string();
+        let (st, page) = send(&app, "GET", &format!("/api/connectors/slack/callback?code=c&state={state}")).await;
+        assert!(st.is_success(), "{st} {page}");
+        let path = oauth_store::family_path(home.path(), "slack", "Mixpeek").unwrap();
+        let stored: Value = serde_json::from_slice(&crate::integrations::secure_store::read_bytes(&path).unwrap()).unwrap();
+        assert_eq!(stored["token"], "xoxp-person", "the person's token, so a worker acts as them");
+        assert_eq!(stored["scopes"], "chat:write,channels:history");
     }
 
     #[tokio::test]
@@ -6059,7 +6160,7 @@ mod tests {
     async fn accounts_rollup_flags_needs_reauth_with_one_reconnect_per_account() {
         let home = tempfile::tempdir().unwrap();
         // A gmail-only account whose refresh answers invalid_grant (the
-        // esteininger21 shape), and a healthy family-store account.
+        // personal-gmail shape), and a healthy family-store account.
         let gm = home.path().join("gmail-tokens");
         std::fs::create_dir_all(&gm).unwrap();
         std::fs::write(
@@ -6193,7 +6294,7 @@ mod tests {
         assert!(persisted["checked_at"].as_f64().unwrap() > 0.0);
     }
 
-    /// Review finding (esteininger, PR #164, 2026-08-30): `Auth::LoginPassword`
+    /// Review finding (owner-gh, PR #164, 2026-08-30): `Auth::LoginPassword`
     /// had zero coverage despite the harness for exactly this existing
     /// (`MockHttp`/`app_with`). Exercises `begin_auth`'s LoginPassword branch
     /// end to end: credentials in server.env, a scripted login response WITH
@@ -6894,6 +6995,10 @@ mod slack_create_app_tests {
         let decoded = String::from_utf8(raw).expect("utf-8");
         let manifest: serde_json::Value = serde_json::from_str(&decoded).expect("manifest is JSON");
         assert_eq!(manifest["oauth_config"]["redirect_urls"][0], redirect);
+        let user = manifest["oauth_config"]["scopes"]["user"].as_array().unwrap();
+        for scope in ["chat:write", "channels:history", "groups:history", "im:history", "search:read"] {
+            assert!(user.iter().any(|s| s == scope), "user scope {scope} missing from {user:?}");
+        }
         let bot = manifest["oauth_config"]["scopes"]["bot"].as_array().unwrap();
         for scope in ["channels:read", "chat:write", "channels:history", "im:history"] {
             assert!(bot.iter().any(|s| s == scope), "{scope} missing from {bot:?}");

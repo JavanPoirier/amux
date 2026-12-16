@@ -1146,7 +1146,7 @@ async fn get_logs(
         .unwrap_or(200)
         .clamp(1, 2000);
     let category = q.get("category").map(String::as_str).unwrap_or("");
-    // This EARLY RETURN was the bug (Ethan: "these tabs in the logs dont
+    // This EARLY RETURN was the bug (owner: "these tabs in the logs dont
     // work"). It answered empty for every category except http, so five of the
     // six Logs tabs were dead — and the comment justified it by saying the
     // categories "live in python's process", which stopped being true when this
@@ -1485,7 +1485,7 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "ms": latency_ms.round() as i64,
         // Additive (rust request log; the sweep's discriminators):
         //
-        // DERIVED from the family, not hardcoded "http" (Ethan, 2026-08-10:
+        // DERIVED from the family, not hardcoded "http" (owner, 2026-08-10:
         // "these tabs in the logs dont work"). The Logs view offers
         // All/Board/Workers/Memory/Files/HTTP, but every row claimed "http", so
         // five of the six tabs matched ZERO events — the filter worked, the data
@@ -4258,7 +4258,7 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/models",
         methods: &["GET"],
     },
-    // Scratchpad expiry setting (Ethan, 2026-10-09).
+    // Scratchpad expiry setting (owner, 2026-10-09).
     RouteEntry {
         path: "/api/scratchpad/config",
         methods: &["GET", "PUT"],
@@ -4395,6 +4395,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/healthkit/samples",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/healthkit/types",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/healthkit/daily",
+        methods: &["GET"],
+    },
+    RouteEntry {
         path: "/api/map",
         methods: &["GET", "POST"],
     },
@@ -4463,6 +4475,22 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/inference/runtimes",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/inference/models",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/inference/models/{id}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/inference/models/{id}/install",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/inference/run",
         methods: &["POST"],
     },
@@ -4479,20 +4507,8 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
-        path: "/api/bluetooth/samples",
-        methods: &["GET", "POST"],
-    },
-    RouteEntry {
-        path: "/api/bluetooth/sessions",
-        methods: &["GET"],
-    },
-    RouteEntry {
-        path: "/api/bluetooth/devices",
-        methods: &["GET"],
-    },
-    RouteEntry {
-        path: "/api/bluetooth/export",
-        methods: &["GET"],
+        path: "/api/bluetooth/readings",
+        methods: &["POST"],
     },
     RouteEntry {
         path: "/api/bluetooth/live",
@@ -4501,6 +4517,22 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/bluetooth/live/latest",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/devices",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/known",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/forwards",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/forwards/{id}",
+        methods: &["DELETE"],
     },
     RouteEntry {
         path: "/api/map/location/points",
@@ -7367,7 +7399,7 @@ mod tests {
         assert_eq!(v["events"][0]["target"], "/api/sessions/w1/peek");
 
         // `category=board` SELECTS board-family rows. This assertion used to
-        // demand an EMPTY array, which pinned the bug Ethan reported ("these
+        // demand an EMPTY array, which pinned the bug the owner reported ("these
         // tabs in the logs dont work"): the handler short-circuited every
         // non-http category to empty, and the test certified it. The seeded row
         // above is a /api/board request, so the honest expectation is that the
@@ -9555,7 +9587,7 @@ mod tests {
 mod category_tests {
     use super::category_of;
 
-    /// Ethan, 2026-08-10: "these tabs in the logs dont work". Five of the six
+    /// The owner, 2026-08-10: "these tabs in the logs dont work". Five of the six
     /// Logs tabs matched ZERO events because every row was stamped "http". The
     /// tab labels are the contract — each one a user can click must be
     /// reachable by some real family.

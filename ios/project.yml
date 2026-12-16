@@ -102,13 +102,16 @@ targets:
           history: "Location history needs precise location to show the streets and paths you took."
         # audio: a recording started in the Record tab keeps going while the
         # app is hidden or the phone is locked (RecorderBridge.swift).
-        # Bluetooth tab (BluetoothBridge.swift): a heart-rate strap keeps
-        # streaming to the owner's server with the phone locked.
-        NSBluetoothAlwaysUsageDescription: "amux connects to your Bluetooth sensors, like a heart-rate chest strap, and streams their readings to your own amux server."
+        # Bluetooth tab (BluetoothBridge.swift): a device the owner connected
+        # keeps streaming to the owner's server with the phone locked.
+        NSBluetoothAlwaysUsageDescription: "amux connects to the Bluetooth devices you pick and streams their data live to your own amux server."
         UIBackgroundModes:
           - location
           - audio
           - bluetooth-central
+        NSHealthShareUsageDescription: "amux reads your Health data (steps, activity, heart, sleep, workouts, body and nutrition) and saves it only on your own amux server, where your workers can use it."
+        # Asked only by a Debug simulator build, where the e2e test seeds samples; the app never writes to Health.
+        NSHealthUpdateUsageDescription: "Test builds of amux add sample Health data in the simulator. The app you install never writes to Health."
         ITSAppUsesNonExemptEncryption: false
         # Downloads from the dashboard are saved in the app's Documents folder
         # (Downloads.swift); these two make that folder show in the Files app
@@ -134,6 +137,11 @@ targets:
         com.apple.developer.associated-domains:
           - applinks:*.amux.io
           - applinks:sandbox.amux.io
+        # Apple Health, read-only (HealthSync.swift). The App ID capability is
+        # enabled by the create_certs lane, which re-mints the profile.
+        com.apple.developer.healthkit: true
+        com.apple.developer.healthkit.access: []
+        com.apple.developer.healthkit.background-delivery: true
 
   # Unit tests (AMUX-4981). Hostless logic tests: they exercise pure parsing,
   # so they need no app to launch and run in seconds.
@@ -166,6 +174,8 @@ targets:
       - path: AmuxShare/Sources/ShareOutbox.swift
       - path: AmuxApp/Sources/AmuxStore.swift
       - path: AmuxApp/Sources/LocationHistory.swift
+      # Apple Health's upload shape and rules (HealthDataTests).
+      - path: AmuxApp/Sources/HealthData.swift
       - path: AmuxApp/Sources/DeepLink.swift
       - path: AmuxApp/Sources/Downloads.swift
       - path: AmuxApp/Sources/DashboardPage.swift
@@ -173,7 +183,7 @@ targets:
       - path: AmuxApp/Sources/ServerPanes.swift
       # The native Converse conversation's event logic (ConverseCoreTests).
       - path: AmuxApp/Sources/ConverseCore.swift
-      # Heart-rate packet parsing (BluetoothParseTests).
+      # Bluetooth hex encoding and properties (BluetoothParseTests).
       - path: AmuxApp/Sources/BluetoothBridge.swift
       # The native recorder's shared core, tested on the iOS runtime (RecorderCoreTests).
       - path: ../desktop/amux-recorder-core.swift

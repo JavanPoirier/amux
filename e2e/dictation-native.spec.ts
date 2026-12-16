@@ -29,6 +29,8 @@ async function settle(page: Page, opts: { mic?: boolean } = {}): Promise<void> {
   await page.addLocatorHandler(page.locator('#sw-fail-bar'), async (bar) => { await bar.locator('button').last().click(); });
 }
 
+// The save carries ?clip=<take>&session=, so match the path, not the bare URL.
+const DICTATE = /\/api\/dictate(\?|$)/;
 const asked = (page: Page) => page.evaluate(() => (window as any)._asked.map((m: any) => m.op));
 const app = (page: Page, ev: object) => page.evaluate(e => (window as any)._dictNativeEvent(e), ev);
 
@@ -47,7 +49,7 @@ test('holding 🌐 dictates into the box you are in, and letting go puts the wor
   await settle(page);
   const input = await box(page, 'Notes:  end', 7);
   let posted: any = null;
-  await page.route('**/api/dictate', async route => {
+  await page.route(DICTATE, async route => {
     posted = route.request().postDataJSON();
     await route.fulfill({ json: { id: 7, text: 'ship the mixpeek-research plan', engine: 'apple', words: 4 } });
   });
@@ -85,7 +87,7 @@ test('the text still goes in when the server cannot be reached, and a selection 
   await settle(page);
   const input = await box(page, 'say WRONG here', 4);
   await input.evaluate((t: HTMLTextAreaElement) => t.setSelectionRange(4, 9));
-  await page.route('**/api/dictate', route => route.fulfill({ status: 500, json: { error: 'down' } }));
+  await page.route(DICTATE, route => route.fulfill({ status: 500, json: { error: 'down' } }));
   await page.evaluate(() => (window as any)._hkNativeKey('Globe Hold', {}));
   // Each take is started (after the saved settings are read) before the app answers it.
   const starts = async () => (await asked(page)).filter(op => op === 'start').length;
@@ -203,4 +205,79 @@ test('two pages each dictate at once, and each stop names its own take', async (
   expect(stops.map((m: any) => m.take)).toEqual([b]);
   expect(await page.evaluate(() => (globalThis as any).eval('_dictRecording'))).toBe(true);
   await other.close();
+});
+
+// THE OWNER'S REPORT (2026-12-16): Mac takes were missing from both Dictation
+// tabs. The save was aborted at 1.5 s with the audio still uploading (101
+// "Fetch is aborted"), so the composer got the words and the history never
+// did. A slow save must not hold up the composer and must not be cut off.
+test('a slow save still finishes: the words go in at once and the take is kept', async ({ page }) => {
+  await settle(page);
+  const input = await box(page, '', 0);
+  let finished = 0, url = '', body: any = null;
+  await page.route(DICTATE, async route => {
+    url = route.request().url(); body = route.request().postDataJSON();
+    await new Promise(r => setTimeout(r, 3000));
+    finished++;
+    await route.fulfill({ json: { id: 9, text: 'slow but kept', engine: 'apple', words: 3 } }).catch(() => {});
+  });
+  const verdicts: string[] = [];
+  page.on('request', r => { if (r.url().includes('/api/dictation/events')) { try { verdicts.push(r.postDataJSON().verdict); } catch (e) { /* not json */ } } });
+  await page.evaluate(() => (window as any)._hkNativeKey('Globe Hold', {}));
+  await expect.poll(async () => (await asked(page)).filter(op => op === 'start').length).toBe(1);
+  await page.evaluate(() => (window as any)._hkNativeKey('Globe Release'));
+  const t0 = Date.now();
+  await app(page, { type: 'done', text: 'slow but kept', audio: 'AAAA', mime: 'audio/mp4', ms: 1800, finish_ms: 30 });
+  await expect(input).toHaveValue('slow but kept');
+  expect(Date.now() - t0, 'the composer waits at most about 1.5 s').toBeLessThan(2800);
+  await expect.poll(() => finished, { timeout: 8000 }).toBe(1);
+  expect(url).toMatch(/clip=n[A-Za-z0-9_-]+/);
+  expect(body).toMatchObject({ text: 'slow but kept', audio: 'AAAA' });
+  // The page heard the answer, so the request was not cancelled on its side.
+  await expect.poll(() => verdicts.includes('dict_native_saved_late'), { timeout: 5000 }).toBe(true);
+  expect(verdicts).not.toContain('dict_native_save_failed');
+});
+
+// THE OWNER'S REPORT (2026-12-16 1:59 PM: "when I do the dictate, it doesn't
+// work anymore; it should be like what Athena has"). The chosen microphone
+// (a USB one) was connected and sent only silence: every take had peak 0 and
+// ended "Heard nothing". Athena falls back to a microphone that is there; here
+// a take that hears only silence on the chosen one restarts on the Mac's
+// default within ~1.6 s and says so, and the silent one is passed over.
+test('a chosen microphone that sends only silence is swapped for the default mid-take, with a note', async ({ page }) => {
+  await settle(page);
+  await page.evaluate(() => localStorage.setItem('amux_dict_mic', 'ATR2500x-USB Microphone'));
+  await page.evaluate(() => (window as any)._hkNativeKey('Globe Hold', {}));
+  const starts = () => page.evaluate(() => (window as any)._asked.filter((m: any) => m.op === 'start'));
+  await expect.poll(async () => (await starts()).length).toBe(1);
+  expect((await starts())[0].input).toBe('ATR2500x-USB Microphone');
+  for (let i = 0; i < 10; i++) await app(page, { type: 'level', v: 0 });
+  await expect.poll(async () => (await starts()).length, { timeout: 4000 }).toBe(2);
+  const ops = await page.evaluate(() => (window as any)._asked.map((m: any) => m.op));
+  expect(ops).toContain('cancel');
+  expect((await starts())[1].input, 'the second take uses the default microphone').toBe('');
+  await expect(page.locator('#toast')).toContainText('sending no sound');
+  // The dropped take's late answer does not end the new one.
+  const first = (await starts())[0].take;
+  await app(page, { type: 'done', take: first, text: '', ms: 1700 });
+  expect(await page.evaluate(() => !!(window as any).eval('_dictRecording'))).toBe(true);
+  // A microphone that hears you is never swapped.
+  await page.evaluate(() => (window as any)._dictClosePopup(true));
+  await page.evaluate(() => { (window as any).eval('_dictMicSilent = null'); localStorage.setItem('amux_dict_mic', 'Studio Mic'); (window as any)._asked.length = 0; });
+  await page.evaluate(() => (window as any)._hkNativeKey('Globe Hold', {}));
+  await expect.poll(async () => (await starts()).length).toBe(1);
+  for (const v of [0.2, 0.5, 0.3, 0.4, 0.6, 0.2, 0.3]) await app(page, { type: 'level', v });
+  await page.waitForTimeout(2200);
+  expect((await starts()).length, 'a microphone that hears you stays').toBe(1);
+});
+
+// Land review (2026-12-16): a silent microphone plugged in again is used
+// again, and the note says so rather than "keeps using the default".
+test('a silent microphone plugged back in is used again, and the note says so', async ({ page }) => {
+  await settle(page);
+  await page.evaluate(() => { localStorage.setItem('amux_dict_mic', 'ATR2500x-USB Microphone'); (window as any).eval("_dictMicSilent = { name: 'ATR2500x-USB Microphone', at: Date.now() }"); });
+  expect(await page.evaluate(() => (window as any).eval('_dictMic()')), 'passed over while silent').toBe('');
+  await page.evaluate(() => (window as any)._dictMicsChanged({ added: ['ATR2500x-USB Microphone'], removed: [], inputs: ['ATR2500x-USB Microphone', 'MacBook Microphone'], default: 'MacBook Microphone' }));
+  await expect(page.locator('#toast')).toContainText('ATR2500x-USB Microphone connected. Dictation uses it.');
+  expect(await page.evaluate(() => (window as any).eval('_dictMic()'))).toBe('ATR2500x-USB Microphone');
 });

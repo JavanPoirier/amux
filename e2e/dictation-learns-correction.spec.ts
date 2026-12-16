@@ -1,4 +1,4 @@
-// A corrected dictation teaches the dictionary (Ethan, 2026-11-17: "if I have
+// A corrected dictation teaches the dictionary (owner, 2026-11-17: "if I have
 // to change or modify or edit or retype a word, it should prompt me to ask if
 // that change should be added to the dictionary"; 2026-12-12: do it the way
 // Wispr Flow and Athena do). A real fix is learned at once and a toast says
@@ -44,15 +44,15 @@ test('the word pairs a correction yields', async ({ page }) => {
   await setup(page, false);  // pure function: no dictionary request to stub
   const c = (d: string, b: string, a: string) => page.evaluate(([d, b, a]) => (window as any)._dictCorrections(d, b, a), [d, b, a]);
   expect(await c('ping mix peak about pricing', 'ping mix peak about pricing', 'ping Mixpeek about pricing')).toEqual([{ from: 'mix peak', to: 'Mixpeek' }]);
-  expect(await c('call ethan', 'Hi, call ethan.', 'Hi, call Ethan.')).toEqual([{ from: 'ethan', to: 'Ethan' }]);
+  expect(await c('call alex', 'Hi, call alex.', 'Hi, call Alex.')).toEqual([{ from: 'alex', to: 'Alex' }]);
   expect(await c('send it now', 'send it now', 'send now'), 'a deletion is not a misheard word').toEqual([]);
   expect(await c('send it', 'send it', 'send it today'), 'an addition is not a misheard word').toEqual([]);
   expect(await c('hello there', 'typed words hello there', 'changed words hello there'), 'words the person typed are not offered').toEqual([]);
   expect(await c('send it please', 'send it please', 'typed words'), 'replacing the whole text is not a fix').toEqual([]);
-  expect(await c('ethan', 'ethan', 'Ethan'), 'a one-word dictation can be fixed').toEqual([{ from: 'ethan', to: 'Ethan' }]);
+  expect(await c('alex', 'alex', 'Alex'), 'a one-word dictation can be fixed').toEqual([{ from: 'alex', to: 'Alex' }]);
   const taught = (f: string, t: string) => page.evaluate(([f, t]) => (window as any)._dictTaught(f, t), [f, t]);
   expect(await taught('mix peak', 'Mixpeek'), 'a name that sounds alike').toBe(true);
-  expect(await taught('ethan', 'Ethan'), 'a casing').toBe(true);
+  expect(await taught('alex', 'Alex'), 'a casing').toBe(true);
   expect(await taught('cooper netties', 'Kubernetes'), 'a term that sounds alike').toBe(true);
   expect(await taught('hours', 'ours'), 'an everyday word').toBe(false);
   expect(await taught('budget', 'Thursday'), 'a different word is a rewrite').toBe(false);
@@ -156,4 +156,41 @@ test('a correction made just before a second dictation is still learned', async 
   });
   await expect(learned(page)).toContainText('Mixpeek', { timeout: 6000 });
   expect(posted[0]).toEqual({ word: 'mix peak', correct: 'Mixpeek', learned: true });
+});
+
+// Owner, 2026-12-16: "I don't see any kind of automatic dictionary adding".
+// Fixing a name while also adding a sentence used to count as a rewrite and
+// teach nothing (30 takes dropped, 2 words learned). Now the swap inside is
+// learned, and a rewritten sentence still teaches nothing.
+test('a fix inside a bigger edit is still learned; a rewritten sentence is not', async ({ page }) => {
+  const posted = await setup(page);
+  await dictateThenEdit(page, 'ping mix peak about the demo', 'ping Mixpeek about the demo and ask Garik for the signed contract by Friday');
+  await expect(learned(page)).toContainText('Learned Mixpeek');
+  expect(posted).toContainEqual({ word: 'mix peak', correct: 'Mixpeek', learned: true });
+  const before = posted.length;
+  await page.locator('#dict-learned').evaluate(e => e.remove());
+  await dictateThenEdit(page, 'ship the pricing page today', 'I think we should wait on that one');
+  await page.waitForTimeout(600);
+  expect(posted.length, 'a rewritten sentence teaches nothing').toBe(before);
+});
+
+// The server's names pass fixed what the recognizer misheard: that is learned
+// without the person touching the text, as Wispr Flow does with names.
+test('a name the server corrected is learned with no edit at all', async ({ page }) => {
+  const posted = await setup(page);
+  await page.evaluate(() => (window as any)._dictLearnFromNames('send it to mix peak research now', 'send it to mixpeek-research now'));
+  await expect(learned(page)).toContainText('Learned mixpeek-research');
+  expect(posted).toContainEqual({ word: 'mix peak research', correct: 'mixpeek-research', learned: true });
+});
+
+// Land review F1/F2: a save slower than 1.5 s inserts the words as heard, and
+// its corrected names are still learned when the answer lands.
+test('a late save still teaches the names the server corrected', async ({ page }) => {
+  const posted = await setup(page);
+  await page.route(/\/api\/dictate(\?|$)/, async route => {
+    await new Promise(r => setTimeout(r, 2500));
+    await route.fulfill({ json: { id: 3, text: 'ping mixpeek-research today', engine: 'apple', words: 3 } }).catch(() => {});
+  });
+  await page.evaluate(() => (window as any)._dictNativeDone({ text: 'ping mix peak research today', audio: '', ms: 900 }, { take: 'tlate1' }));
+  await expect.poll(() => posted.some((p: any) => p && p.word === 'mix peak research' && p.correct === 'mixpeek-research'), { timeout: 8000 }).toBe(true);
 });

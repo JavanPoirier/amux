@@ -53,6 +53,37 @@ pub(crate) fn key(worker: &str, id: &str) -> String {
     format!("{worker}@sc-{id}")
 }
 
+/// `<worker>@sc-<id>` back into its worker and id, for the session routes.
+pub(crate) fn parse_key(name: &str) -> Option<(&str, &str)> {
+    let (worker, id) = name.split_once("@sc-")?;
+    (!worker.is_empty() && valid_id(id)).then_some((worker, id))
+}
+
+/// The worker view's own composer and terminal keys address a sidecar as a
+/// session (owner, 2026-12-16: "Sidecar terminal should be the same components
+/// as regular terminal ... just accordions"): `POST /api/sessions/<key>/send`
+/// and `/keys`, `GET /peek`, served here by the same handlers as the sidecar
+/// routes, with the same admission (the owner, or the worker itself). `keys`
+/// also takes one string ("C-c"), as the terminal sends it.
+pub(crate) async fn session_route(headers: &HeaderMap, worker: &str, id: &str, is_post: bool, action: &str, body: &Value) -> Response {
+    let path = AxPath((worker.to_string(), id.to_string()));
+    match (is_post, action) {
+        (true, "send") => send(path, headers.clone(), Json(body.clone())).await,
+        (true, "keys") => {
+            let mut b = body.clone();
+            if let Some(one) = b["keys"].as_str() {
+                b["keys"] = json!(one.split_whitespace().collect::<Vec<_>>());
+            }
+            keys(path, headers.clone(), Json(b)).await
+        }
+        (false, "peek") => peek(path, headers.clone()).await,
+        // The composer reports typing to its target; a sidecar has nobody to tell.
+        (true, "typing") => Json(json!({"ok": true, "ignored": "a sidecar has no typing indicator"})).into_response(),
+        _ => err(StatusCode::NOT_FOUND, "sidecar_refused",
+            &format!("{worker}@sc-{id} is a sidecar: it serves send, keys, peek and typing; manage it under /api/sessions/{worker}/sidecars")),
+    }
+}
+
 fn load(worker: &str) -> Vec<Value> {
     std::fs::read_to_string(records_path(worker)).ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -156,17 +187,31 @@ pub async fn list(AxPath(worker): AxPath<String>, headers: HeaderMap) -> Respons
                 "converse": if has_converse { json!({"key": converse, "name": "Converse"}) } else { Value::Null }})).into_response()
 }
 
+const ID_TRIES: usize = 64;
+
+/// Six hex characters for a new sidecar, not taken by any in `list`. They come
+/// from the END of a new conversation id, its random bits. The id is a ULID, so
+/// its first characters are the clock: taking those gave every sidecar opened
+/// within about 4.7 hours the same candidate, and the second one on a worker
+/// looped forever on the request thread (2026-12-16). Bounded, so a full list
+/// answers with an error instead of spinning.
+fn new_id(list: &[Value]) -> Option<String> {
+    (0..ID_TRIES).find_map(|_| {
+        let hex: Vec<char> = super::chat_worker::new_conversation_id().chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        let candidate: String = hex[hex.len().saturating_sub(6)..].iter().collect::<String>().to_ascii_lowercase();
+        (!list.iter().any(|s| s["id"] == json!(candidate))).then_some(candidate)
+    })
+}
+
 pub async fn create(AxPath(worker): AxPath<String>, headers: HeaderMap, body: Option<Json<Value>>) -> Response {
     if let Err(r) = admit(&worker, &headers) {
         return *r;
     }
     let mut list = load(&worker);
-    let id = loop {
-        // Six hex characters from a new conversation id (random, as that id is).
-        let candidate: String = super::chat_worker::new_conversation_id().chars().filter(|c| c.is_ascii_hexdigit()).take(6).collect::<String>().to_ascii_lowercase();
-        if !list.iter().any(|s| s["id"] == json!(candidate)) {
-            break candidate;
-        }
+    let Some(id) = new_id(&list) else {
+        tracing::warn!(worker, taken = list.len(), measured = true, n_considered = ID_TRIES, verdict = "sidecar_id_exhausted",
+            "no free sidecar id after every try");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "sidecar_id_exhausted", "no free sidecar id; try again");
     };
     let name = body.as_ref().and_then(|b| b["name"].as_str()).map(clean_name).filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("Sidecar {}", list.len() + 1));
@@ -357,6 +402,28 @@ pub async fn keys(AxPath((worker, id)): AxPath<(String, String)>, headers: Heade
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_sidecar_opened_at_once_gets_its_own_id() {
+        let mut list: Vec<Value> = Vec::new();
+        for _ in 0..50 {
+            let id = new_id(&list).expect("a free id");
+            assert_eq!(id.len(), 6);
+            assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(!list.iter().any(|s| s["id"] == json!(id)), "ids made in the same moment differ");
+            list.push(json!({"id": id}));
+        }
+    }
+
+    #[test]
+    fn a_sidecar_key_names_its_worker_and_id_and_nothing_else_does() {
+        assert_eq!(parse_key("w1@sc-a1b2c3"), Some(("w1", "a1b2c3")));
+        assert_eq!(parse_key(&key("w1", "a1b2c3")), Some(("w1", "a1b2c3")), "round-trips with key()");
+        assert_eq!(parse_key("w1@chat"), None);
+        assert_eq!(parse_key("w1"), None);
+        assert_eq!(parse_key("@sc-a1b2c3"), None, "no worker");
+        assert_eq!(parse_key("w1@sc-../x"), None, "not an id");
+    }
 
     #[test]
     fn a_sidecar_key_can_never_be_a_worker_name() {

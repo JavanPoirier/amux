@@ -1,4 +1,4 @@
-// Ethan, 2026-10-03: "make these entire lists an accordion not expanded by
+// The owner, 2026-10-03: "make these entire lists an accordion not expanded by
 // default" (the About panel's token Breakdown). It renders collapsed with a
 // count in the summary. The Connection dialog's interruption history, the
 // other list it named, was removed on 2026-12-04.
