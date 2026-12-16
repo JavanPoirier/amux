@@ -341,6 +341,52 @@ pub fn action_writes(action: &str, body: &Value) -> bool {
     }
 }
 
+/// Pages on an outbound site that set up an account or an app and reach no
+/// person: OAuth consent, the account's connected-apps and tester settings,
+/// and the developer consoles. Approval is for messages and posts people
+/// read (owner, 2026-12-15: "Outbound should be outbound communication like
+/// email, slack, DM ... this kind of shit should just be done"). Returns the
+/// kind of setup page, or None for every other page, which stays gated.
+pub fn setup_page(url: &str) -> Option<&'static str> {
+    let host = host_of(url)?;
+    let rest = url.trim().split_once("://").map(|(_, r)| r).unwrap_or(url.trim());
+    let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
+    let path = path.split(['?', '#']).next().unwrap_or("/").to_ascii_lowercase();
+    const CONSOLES: &[&str] = &["developers.facebook.com", "developer.x.com", "developer.twitter.com", "developer.linkedin.com", "developers.tiktok.com"];
+    if CONSOLES.contains(&host.as_str()) {
+        return Some("developer_console");
+    }
+    let oauth = match host.as_str() {
+        "x.com" | "twitter.com" => path.starts_with("/i/oauth2/authorize") || path.starts_with("/oauth/authorize"),
+        "instagram.com" => path.starts_with("/oauth/") || path.starts_with("/consent"),
+        "linkedin.com" => path.starts_with("/oauth/"),
+        "facebook.com" | "m.facebook.com" => path.starts_with("/dialog/oauth") || (path.starts_with("/v") && path.contains("/dialog/oauth")),
+        _ => false,
+    };
+    if oauth {
+        return Some("oauth_consent");
+    }
+    if host == "instagram.com" && path.starts_with("/accounts/manage_access") {
+        return Some("connected_apps");
+    }
+    // Signing an account in reaches nobody either (owner, 2026-12-15: "You
+    // should be able to do all 4 yourself").
+    let sign_in = match host.as_str() {
+        "x.com" | "twitter.com" => path.starts_with("/i/flow/login") || path == "/login" || path.starts_with("/account/access") || path.starts_with("/account/login_challenge"),
+        "instagram.com" => path.starts_with("/accounts/login") || path.starts_with("/accounts/password/reset") || path.starts_with("/accounts/onetap") || path.starts_with("/challenge") || path.starts_with("/accounts/emailsignup") || path.starts_with("/_n/"),
+        "linkedin.com" => path == "/login" || path.starts_with("/login/") || path.starts_with("/uas/login") || path.starts_with("/checkpoint/"),
+        "facebook.com" | "m.facebook.com" | "business.facebook.com" => {
+            path == "/login" || path.starts_with("/login/") || path.starts_with("/login.php") || path.starts_with("/checkpoint/")
+                || path.starts_with("/recover/") || path.starts_with("/two_step_verification/") || path.starts_with("/business/loginpage")
+        }
+        _ => false,
+    };
+    if sign_in {
+        return Some("sign_in");
+    }
+    None
+}
+
 /// The refusal for a worker's write into an outbound site with no approved
 /// request open, or `None` to let it through. `server_drive` is the server's
 /// own publisher (it holds its own approval: social_publish).
@@ -349,6 +395,11 @@ pub fn browser_gate(state: &AppState, worker: &str, page_url: &str, action: &str
         return None;
     }
     let host = outbound_host(page_url)?;
+    if let Some(kind) = setup_page(page_url) {
+        tracing::info!(worker, host, action, kind, url = %clip(page_url, 200), measured = true, n_considered = 1,
+            verdict = "outbound_browser_setup_page", "outbound: a setup page on an outbound site reaches nobody, so it needs no approval");
+        return None;
+    }
     let open = state.store.read().ok().and_then(|c| window_in(&c, worker, host, now()));
     if let Some(id) = open.as_deref() {
         if let Some(held) = pace_gate(state, id) {
@@ -563,6 +614,7 @@ pub(crate) async fn create(State(state): State<AppState>, headers: HeaderMap, Js
             "wait: you are told when the owner approves or rejects it. Do not post it before then."
         },
         "edit": format!("to change it before the owner decides, POST /api/outbound/{id}/edit {{\"text\": \"<the whole new message>\"}} with your X-Amux-Session; do not file it again"),
+        "withdraw": format!("to take it back before the owner decides, POST /api/outbound/{id}/withdraw {{\"reason\": \"...\"}} with your X-Amux-Session; only the owner approves"),
     }))).into_response()
 }
 
@@ -854,6 +906,65 @@ async fn cancel_route(State(state): State<AppState>, headers: HeaderMap, AxPath(
     }
 }
 
+/// POST /api/outbound/<id>/withdraw {reason?}: the worker that filed a held
+/// message takes it back before the owner decides (owner, 2026-12-14: "Make
+/// sure workers can edit/delete their own outbound stuff just never approve").
+/// A worker could edit a held message and never drop one: mxp-tubescience
+/// tried to withdraw OUT-24 and found no route, so it sat in the owner's queue.
+/// Only the filing worker, only while held. The record is kept as `withdrawn`,
+/// its approval card is resolved, and approving it afterwards is refused (the
+/// approve write requires `held`). The owner still rejects with /reject.
+async fn withdraw_route(State(state): State<AppState>, headers: HeaderMap, AxPath(id): AxPath<String>, b: Option<Json<Value>>) -> Response {
+    let Some(worker) = caller(&headers) else {
+        return bad(StatusCode::BAD_REQUEST, "worker_required",
+            "send X-Amux-Session: the worker that filed the message withdraws it; the owner rejects it in Outbound".into());
+    };
+    let Some(n) = parse_id(&id) else { return bad(StatusCode::BAD_REQUEST, "bad_id", format!("{id} is not OUT-<n>")) };
+    let note = b.map(|Json(v)| v).as_ref().and_then(reason_of).unwrap_or_default();
+    let Some(row) = state.store.read().ok().and_then(|c| get_in(&c, n).ok().flatten()) else {
+        return bad(StatusCode::NOT_FOUND, "not_found", format!("no {id}"));
+    };
+    let owner_of = row["worker"].as_str().unwrap_or("").to_string();
+    let refuse = |code: StatusCode, why: &'static str, msg: String| {
+        tracing::info!(worker = %worker, id = %id, why, measured = true, n_considered = 1, verdict = "outbound_withdraw_refused",
+            "outbound: a worker's withdraw of a held message was refused");
+        bad(code, why, msg)
+    };
+    if !owner_of.eq_ignore_ascii_case(&worker) {
+        return refuse(StatusCode::FORBIDDEN, "not_the_filing_worker", format!("only {owner_of}, the worker that filed {id}, can withdraw it"));
+    }
+    let (at, w, nt) = (now(), worker.clone(), note.clone());
+    let res = state
+        .store
+        .write_async(move |conn| {
+            let k = conn.execute(
+                "UPDATE outbound_requests SET state='withdrawn', done_at=?2,
+                        result_note='withdrawn by ' || ?3 || ' before the owner decided; nothing was sent',
+                        decision_note=CASE WHEN ?4='' THEN decision_note ELSE ?4 END
+                 WHERE id=?1 AND worker=?3 COLLATE NOCASE AND state='held'",
+                rusqlite::params![n, at, w, nt],
+            )?;
+            Ok(crate::db::WriteOutcome { applied: k > 0, events: vec![] })
+        })
+        .await;
+    match res {
+        Ok(r) if r.applied => {
+            crate::api::approval_cards::resolved("outbound", &id, "rejected", &worker,
+                Some(format!("withdrawn by {worker}, the worker that filed it{}", if note.is_empty() { String::new() } else { format!(": {note}") }))).await;
+            tracing::info!(id = %id, worker = %worker, measured = true, n_considered = 1, verdict = "outbound_withdrawn",
+                "outbound: the filing worker withdrew a held message before the owner decided");
+            Json(json!({"ok": true, "id": id, "state": "withdrawn", "sent": false,
+                "note": "withdrawn before the owner decided; nothing was sent and the record is kept"})).into_response()
+        }
+        Ok(_) => {
+            let st_now = state.store.read().ok().and_then(|c| get_in(&c, n).ok().flatten())
+                .and_then(|r| r["state"].as_str().map(str::to_string)).unwrap_or_else(|| "?".into());
+            refuse(StatusCode::CONFLICT, "not_held", format!("{id} is {st_now}: only a message still waiting for the owner can be withdrawn"))
+        }
+        Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, "write_failed", e.to_string()),
+    }
+}
+
 /// POST /api/outbound/<id>/edit {text, send_at?, reason?}: the worker that
 /// filed a held message rewrites it before the owner decides (owner,
 /// 2026-12-07: "Workers responsible for an outbound should be able to edit
@@ -875,7 +986,7 @@ async fn edit_route(State(state): State<AppState>, headers: HeaderMap, AxPath(id
     let reason = s("reason");
     if text.is_empty() && send_at.is_none() && reason.is_empty() {
         return bad(StatusCode::BAD_REQUEST, "nothing_to_change",
-            format!("send {{\"text\": \"<the whole new message>\"}} (and/or send_at, reason). To drop it, ask the owner to reject {id}."));
+            format!("send {{\"text\": \"<the whole new message>\"}} (and/or send_at, reason). To drop it, POST /api/outbound/{id}/withdraw."));
     }
     if text.chars().count() > MAX_TEXT {
         return bad(StatusCode::BAD_REQUEST, "text_too_long", format!("text is over {MAX_TEXT} characters"));
@@ -1089,11 +1200,50 @@ pub fn routes() -> Router<AppState> {
         .route("/api/outbound/{id}/cancel", post(cancel_route))
         .route("/api/outbound/{id}/done", post(done))
         .route("/api/outbound/{id}/edit", post(edit_route))
+        .route("/api/outbound/{id}/withdraw", post(withdraw_route))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_pages_need_no_approval_and_messaging_pages_still_do() {
+        for u in [
+            "https://x.com/i/oauth2/authorize?response_type=code&client_id=a",
+            "https://www.instagram.com/consent/?flow=ig_biz_login_oauth",
+            "https://www.instagram.com/oauth/authorize?client_id=1",
+            "https://www.instagram.com/accounts/manage_access/",
+            "https://www.linkedin.com/oauth/v2/authorization?client_id=1",
+            "https://www.facebook.com/v21.0/dialog/oauth?client_id=1",
+            "https://developers.facebook.com/apps/1/roles/roles/",
+            "https://developer.x.com/en/portal/dashboard",
+            "https://x.com/i/flow/login",
+            "https://www.instagram.com/accounts/login/?next=%2F",
+            "https://www.instagram.com/accounts/password/reset/",
+            "https://www.linkedin.com/uas/login?session_redirect=x",
+            "https://www.linkedin.com/checkpoint/challenge/abc",
+            "https://business.facebook.com/business/loginpage/?next=x",
+            "https://www.facebook.com/login.php?next=x",
+        ] {
+            assert!(setup_page(u).is_some(), "{u} is setup");
+        }
+        for u in [
+            "https://x.com/compose/post",
+            "https://x.com/messages/123",
+            "https://x.com/i/oauth2x",
+            "https://x.com/login_help_someone",
+            "https://www.instagram.com/accounts/edit/",
+            "https://www.instagram.com/direct/inbox/",
+            "https://www.linkedin.com/feed/",
+            "https://www.linkedin.com/messaging/thread/1",
+            "https://www.facebook.com/messages/t/1",
+            "https://business.facebook.com/latest/inbox",
+            "https://app.slack.com/client/T1/C1",
+        ] {
+            assert_eq!(setup_page(u), None, "{u} reaches people and stays gated");
+        }
+    }
 
     #[test]
     fn outbound_sites_are_matched_by_host_and_subdomain() {
@@ -1277,6 +1427,8 @@ mod tests {
         assert_eq!((code, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("outbound_needs_approval")));
         assert!(browser_gate(&st, "gtm", "https://mixpeek.com/", "type", &typing).is_none(), "other sites are not gated");
         assert!(browser_gate(&st, "gtm", "https://x.com/jane", "scroll", &json!({})).is_none(), "reading is not gated");
+        assert!(browser_gate(&st, "gtm", "https://x.com/i/oauth2/authorize?client_id=a", "type", &typing).is_none(), "OAuth consent reaches nobody");
+        assert!(browser_gate(&st, "gtm", "https://developers.facebook.com/apps/1/roles/roles/", "eval", &json!({"script":"b.click()"})).is_none(), "a developer console reaches nobody");
 
         let (code, v) = json_of(decide(&st, &worker("gtm"), &id, true, None).await).await;
         assert_eq!(code, StatusCode::FORBIDDEN, "a worker cannot approve its own request: {v}");
@@ -1445,6 +1597,46 @@ mod tests {
         let (code, v) = json_of(edit("gtm", json!({"text": "too late"})).await).await;
         assert_eq!((code, v["code"].as_str()), (StatusCode::CONFLICT, Some("not_held")), "a decided message's words are fixed: {v}");
         assert_eq!(get_in(&st.store.read().unwrap(), n).unwrap().unwrap()["text"].as_str(), Some("intro v2: verifiable architecture in production"));
+    }
+
+    /// Owner, 2026-12-14: a worker edits and withdraws its own held message and
+    /// never approves. Another worker cannot withdraw it, the owner rejects
+    /// instead, a withdrawn message cannot then be approved, and a decided one
+    /// cannot be withdrawn.
+    #[tokio::test]
+    async fn the_filing_worker_withdraws_its_held_message_and_it_can_never_be_approved() {
+        let (home, st) = state();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        let mk = |t: &'static str| json!({"channel": "linkedin", "action": "dm", "to": "doug", "target_url": "https://www.linkedin.com/in/doug", "text": t, "reason": "r"});
+        let (code, v) = json_of(create(State(st.clone()), worker("gtm"), Json(mk("first"))).await).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{v}");
+        assert!(v["withdraw"].as_str().unwrap_or("").contains("/withdraw"), "the worker is told how to withdraw: {v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let n = parse_id(&id).unwrap();
+        let wd = |h: HeaderMap, id: String| withdraw_route(State(st.clone()), h, AxPath(id), Some(Json(json!({"reason": "copy changed"}))));
+
+        let (code, v) = json_of(wd(worker("other"), id.clone()).await).await;
+        assert_eq!((code, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_the_filing_worker")), "{v}");
+        let (code, _) = json_of(wd(HeaderMap::new(), id.clone()).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "no session: the owner rejects instead");
+        assert_eq!(get_in(&st.store.read().unwrap(), n).unwrap().unwrap()["state"].as_str(), Some("held"));
+
+        let (code, v) = json_of(wd(worker("gtm"), id.clone()).await).await;
+        assert_eq!((code, v["state"].as_str(), v["sent"].as_bool()), (StatusCode::OK, Some("withdrawn"), Some(false)), "{v}");
+        let row = get_in(&st.store.read().unwrap(), n).unwrap().unwrap();
+        assert_eq!((row["state"].as_str(), row["text"].as_str()), (Some("withdrawn"), Some("first")), "the record is kept");
+        let (code, v) = json_of(decide(&st, &HeaderMap::new(), &id, true, None).await).await;
+        assert_ne!(code, StatusCode::OK, "a withdrawn message is never approved: {v}");
+        assert_eq!(get_in(&st.store.read().unwrap(), n).unwrap().unwrap()["state"].as_str(), Some("withdrawn"));
+        let (code, v) = json_of(wd(worker("gtm"), id.clone()).await).await;
+        assert_eq!((code, v["code"].as_str()), (StatusCode::CONFLICT, Some("not_held")), "{v}");
+
+        let (_, v) = json_of(create(State(st.clone()), worker("gtm"), Json(mk("second"))).await).await;
+        let id2 = v["id"].as_str().unwrap().to_string();
+        let (code, _) = json_of(decide(&st, &HeaderMap::new(), &id2, true, None).await).await;
+        assert_eq!(code, StatusCode::OK);
+        let (code, v) = json_of(wd(worker("gtm"), id2.clone()).await).await;
+        assert_eq!((code, v["code"].as_str()), (StatusCode::CONFLICT, Some("not_held")), "the owner's decision stands: {v}");
     }
 
     /// Owner, 12-04 via gtm-campaigns: an iMessage or WhatsApp a worker sends

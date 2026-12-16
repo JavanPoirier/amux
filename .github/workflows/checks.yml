@@ -111,6 +111,8 @@ jobs:
         run: python3 scripts/test_land_review_outside_diff.py
       - name: the land gate runs the repo-wide checks a change touches (AF-1821)
         run: python3 scripts/test-land-gate-checks-leg.py
+      - name: the land gate runs the push hook's own pushed-commit checks
+        run: python3 scripts/test-land-gate-push-hooks-leg.py
       # A public repo: no job a pull request can trigger may run on a self-hosted
       # runner (docs/design/cicd-two-minutes.md, Z9).
       - name: no self-hosted job is reachable from a pull request
@@ -123,6 +125,8 @@ jobs:
         run: bash scripts/test-land-ssh-keepalive.sh
       - name: amux box makes a private, expiring, narrowly granted machine and removes all of it
         run: bash scripts/test-amux-box.sh
+      - name: amux export --no-workers leaves workers, cards and schedules out
+        run: python3 scripts/test-amux-export-no-workers.py
       # A strained Mac gets a polite deploy build (nice 10, half the cores).
       - name: deploy build yields on a strained host
         run: bash scripts/test-deploy-strained-yield.sh
@@ -140,8 +144,11 @@ jobs:
         run: node --test tests/browser-methods.test.mjs
       # amux cdp asks the outbound hold before any command that can put words
       # on a page (owner, 12-11: Slack DMs had gone out through cdp unheld).
-      - name: amux cdp outbound hold
-        run: node --test skills/chrome-cdp/scripts/cdp-outbound.test.mjs
+      # And `type` fails when nothing editable has focus or the text did not
+      # land, instead of reporting success (12-14: an approved Slack DM typed
+      # six times into a composer that read back empty).
+      - name: amux cdp outbound hold, and type says when the text did not land
+        run: node --test skills/chrome-cdp/scripts/cdp-outbound.test.mjs skills/chrome-cdp/scripts/cdp-type.test.mjs
       # The stall watchdog pages the owner only for a wake that is absent from
       # the worker's history after a retry, and counts a worker's own sends as
       # progress (2026-10-26 13:47Z false page).
@@ -699,6 +706,11 @@ jobs:
           set -uo pipefail
           command -v tmux >/dev/null || { sudo apt-get update && sudo apt-get install -y tmux; } || exit 1
           bash scripts/test-cli-start-after-stop.sh
+      - name: start-all gets past a worker whose folder is gone
+        run: |
+          set -uo pipefail
+          command -v tmux >/dev/null || { sudo apt-get update && sudo apt-get install -y tmux; } || exit 1
+          bash scripts/test-cli-start-all-bad-dir.sh
       - name: the commit-intent manifest round-trips
         run: |
           set -uo pipefail
@@ -974,7 +986,10 @@ jobs:
           python3 ./scripts/git-hooks/test_remove_correction.py || exit $?
           python3 ./scripts/git-hooks/test_token_print.py || exit $?
           python3 ./scripts/git-hooks/test_post_push_verify.py || exit $?
-          python3 ./scripts/git-hooks/test_land_push_guard.py
+          python3 ./scripts/git-hooks/test_land_push_guard.py || exit $?
+          python3 ./scripts/git-hooks/test_full_worktree_guard.py || exit $?
+          # Outside apps: build plan, installer check-then-switch, worker MCP proxy.
+          python3 ./scripts/tools/test_tools.py
       # CLI dispatch tests (AEAB-17). Language-agnostic like the two steps above,
       # and they belong HERE rather than in rust.yml because rust.yml is
       # path-filtered to `crates/**`, `Cargo.*` and `e2e/**` — so a change to
@@ -1104,6 +1119,7 @@ jobs:
           bash scripts/test-safe-cargo-nice.sh
           bash scripts/test-safe-cargo-env.sh
           bash scripts/test-safe-cargo-split.sh
+          bash scripts/test-safe-cargo-critical.sh || exit 1
           ./scripts/test-build-activation-authority.sh
           ./scripts/test-build-restamp.sh || exit 1
           ./scripts/test-build-activation-launcher.sh

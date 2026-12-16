@@ -67,6 +67,7 @@ pub mod chat_stream;
 pub mod chat_delegate;
 pub mod chat_context;
 pub mod chat_worker;
+pub mod sidecars;
 pub mod commit_mentions;
 pub mod computer;
 pub mod computer_mac;
@@ -102,6 +103,7 @@ pub mod email_links;
 pub mod email_prior;
 pub mod email_intel;
 pub mod env_config;
+pub mod file_pins;
 pub mod file_viewer;
 pub mod media_hls;
 pub mod files;
@@ -155,7 +157,9 @@ pub mod sso;
 pub mod log_search;
 pub mod lookup;
 pub mod location;
+pub mod bluetooth;
 pub mod map;
+pub mod models;
 pub mod map_store;
 pub mod mcp;
 pub mod mdai;
@@ -186,6 +190,7 @@ pub mod pinned;
 pub mod planning;
 pub mod policy;
 pub mod boxes;
+pub mod box_ui;
 pub mod prefs;
 pub mod py_proxy;
 pub mod recipient_history;
@@ -221,6 +226,7 @@ pub mod skill_examples;
 pub mod skills;
 pub mod signals;
 pub mod event_subs;
+pub mod worker_deleted;
 pub mod standing_approvals;
 pub mod skin;
 pub mod speedtest;
@@ -229,6 +235,7 @@ pub mod live;
 pub mod sse;
 pub mod typing;
 pub mod rt;
+pub mod rt_y;
 pub mod conversations;
 /// The one writer of `steering_queue` rows (primitive integrity audit 2026-11-26).
 pub(crate) mod steering_store;
@@ -241,6 +248,8 @@ pub mod sync;
 pub mod telegram;
 pub mod tailnet_join;
 pub mod terminal;
+// Outside apps: installed list and each app's browser build (docs/design/external-tools.md).
+pub mod tools;
 pub mod torrents;
 pub mod tts;
 pub mod tunnel;
@@ -454,6 +463,8 @@ pub fn router_with_connector_transport(
         // streaming + vtt + ffmpeg prepare/transcode with durable job state
         // (api/file_viewer.rs; was PROXIED_FAMILIES' /api/file namespace row).
         .nest("/api/file", file_viewer::routes())
+        // Outside apps the installer put on this machine (api/tools.rs).
+        .nest("/api/tools", tools::routes())
         // Ebook library index (calibre metadata.db / opf scan) — top-level
         // path in python, so top-level here.
         .route("/api/library", axum::routing::any(file_viewer::library))
@@ -508,6 +519,7 @@ pub fn router_with_connector_transport(
         // Social posting and results (AA-42): YouTube first, the rest report their gate.
         .nest("/api/social", social::routes())
         .nest("/api/pinned", pinned::routes())
+        .nest("/api/file-pins", file_pins::routes())
         // The New Worker / Connect modals' supporting reads (AMUX-2871).
         .merge(worker_create::routes())
         .merge(outcome_plan::routes())
@@ -576,6 +588,10 @@ pub fn router_with_connector_transport(
         .nest("/api/pages", pages::api_routes())
         .nest("/api/slash-commands", skills::slash_routes())
         .nest("/api/map", map::routes())
+        // Models: one inference API for Ollama on this server and on-device runners (models.rs).
+        .nest("/api/inference", models::routes())
+        // Bluetooth sensor readings: the Bluetooth tab and the iPhone app (bluetooth.rs).
+        .nest("/api/bluetooth", bluetooth::routes())
         // A device's push notification, fetched once by its token
         // (push/mod.rs: the push payload itself carries no content).
         .route("/api/share/push/{token}", axum::routing::get(crate::push::shared_notification))

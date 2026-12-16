@@ -2574,6 +2574,20 @@ fn job_label(cmd: &str) -> String {
     one.chars().take(60).collect()
 }
 
+/// Claude Code runs some of its OWN helpers (a `git` it keeps open for file
+/// tracking, a search) under `sh -c 'exec 3<&0; "$@" & watcher=$!; ...'`, a
+/// wrapper that kills the helper when Claude closes its stdin. Those shells are
+/// children of `claude` like a Bash-tool job, but no command of the worker's
+/// runs in them: a Bash-tool job always runs inside `eval '…'`. Counting one
+/// showed a worker as "BACKGROUND JOB 6H06M" for a git process (owner, 12-15).
+fn is_claude_helper_spawn(args: &str) -> bool {
+    !args.contains("eval '") && args.contains("exec 3<&0;") && args.contains("watcher=$!")
+}
+
+/// Helper shells already reported, so each is logged once, not on every refresh.
+static HELPER_SPAWNS_SEEN: std::sync::LazyLock<std::sync::Mutex<BTreeSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
+
 /// Parse `ps -o pid=,etime=,args=` for the shells in `shells` into jobs.
 fn background_jobs_from_ps(shells: &BTreeMap<String, Vec<String>>, ps_args: &str) -> BTreeMap<String, Vec<BackgroundJob>> {
     let mut by_pid: BTreeMap<String, (i64, String)> = BTreeMap::new();
@@ -2585,7 +2599,15 @@ fn background_jobs_from_ps(shells: &BTreeMap<String, Vec<String>>, ps_args: &str
     }
     let mut out = BTreeMap::new();
     for (session, pids) in shells {
-        let mut jobs: Vec<BackgroundJob> = pids.iter().filter_map(|p| by_pid.get(p).map(|(secs, args)| {
+        let mut jobs: Vec<BackgroundJob> = pids.iter().filter_map(|p| by_pid.get(p).filter(|(secs, args)| {
+            if !is_claude_helper_spawn(args) { return true; }
+            if HELPER_SPAWNS_SEEN.lock().map(|mut seen| seen.insert(format!("{session}:{p}"))).unwrap_or(false) {
+                tracing::info!(session = %session, pid = %p, elapsed_s = *secs, measured = true, n_considered = 1,
+                    verdict = "background_job_skipped_claude_helper",
+                    "a Claude Code helper shell is not the worker's background job");
+            }
+            false
+        }).map(|(secs, args)| {
             let cmd = shell_command(args);
             let waiting = is_watch_command(&cmd);
             // The count needs every process on the machine, which this `ps`
@@ -6679,6 +6701,13 @@ pub async fn create_session_legacy(
     if !desc.is_empty() {
         pairs.push(("CC_DESC", desc));
     }
+    // A worker Intent created for one request (owner, 2026-12-16: "Intent ...
+    // spins up bespoke workers and then the workers stay alive, creating
+    // bloat"): board-drive archives it once its work is done and it has sat
+    // idle (board_drive::retire_intent_workers).
+    if body.get("retire_when_done").and_then(serde_json::Value::as_bool) == Some(true) {
+        pairs.push((crate::runtime_jobs::board_drive::RETIRE_WHEN_DONE_KEY, "1".to_string()));
+    }
     if let Err(e) = write_env_file(&path, &pairs) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -7808,7 +7837,12 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
                 claimed_card,
                 claimed_card_valid,
                 selection.conflicting_live_claims,
-                marker.is_some_and(|(_, _, cardless, _)| *cardless),
+                // A worker with no board (its board switched off, or isolated)
+                // cannot hold a card, so its work is cardless by definition.
+                // Without this it read "unattributed" all day while working
+                // (amux-frustrations, 2026-12-15, board off).
+                marker.is_some_and(|(_, _, cardless, _)| *cardless)
+                    || !crate::api::board_lifecycle::lane_has_board(&name),
                 doing_count,
             );
             let truth = apply_verifying(
@@ -12012,6 +12046,20 @@ Checked, nothing of mine was at risk, no action needed from you.
         let jobs = super::background_jobs_from_ps(&shells, &args);
         assert_eq!(jobs["tsp"], vec![super::BackgroundJob { pid: "102".into(), label: "etl_rest2.sh".into(), elapsed_s: 3725, waiting: false, waits_on: None }]);
         assert!(jobs["lfv"][0].waiting, "an until/sleep loop only waits");
+
+        // Claude's own helper (a git it keeps open) runs under its stdin-watcher
+        // wrapper, not eval '…': it is not the worker's job (owner, 12-15).
+        let helper = "/bin/sh -c exec 3<&0; \"$@\" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh /usr/bin/git -c protocol.ext.allow=never status";
+        assert!(super::is_claude_helper_spawn(helper));
+        assert!(!super::is_claude_helper_spawn(&wrap("cd /w && bash etl_rest2.sh")));
+        assert!(!super::is_claude_helper_spawn(&wrap("exec 3<&0; watcher=$!; real job")), "a Bash-tool command that happens to use the same words is still a job");
+        let with_helper: std::collections::BTreeMap<String, Vec<String>> = [("tsp".to_string(), vec!["102".to_string(), "104".to_string()])].into();
+        let args = format!("102 1:02:05 {}\n104 6:07:13 {helper}\n", wrap("cd /w && bash etl_rest2.sh"));
+        let jobs = super::background_jobs_from_ps(&with_helper, &args);
+        assert_eq!(jobs["tsp"].iter().map(|j| j.pid.as_str()).collect::<Vec<_>>(), vec!["102"], "only the Bash-tool job is listed");
+        let only_helper: std::collections::BTreeMap<String, Vec<String>> = [("lfv".to_string(), vec!["104".to_string()])].into();
+        assert!(!super::background_jobs_from_ps(&only_helper, &format!("104 6:07:13 {helper}\n")).contains_key("lfv"),
+            "a lane whose only shell is a Claude helper has no background job");
 
         // AF-1843: a loop waiting for a pattern to vanish machine-wide says
         // so, with how many processes match now (two other lanes' gates here),

@@ -703,6 +703,17 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
             </select>
           </div>
           <div style="font-size:var(--fs-2xs);color:var(--dim);margin-top:var(--space-0-5);">Counts stay visible in every mode</div>
+          <!-- Keep the screen on (owner, 2026-12-15): per tab, for this device. -->
+          <div class="settings-row" style="justify-content:space-between;align-items:center;margin-top:var(--space-2);gap:var(--space-2);">
+            <label for="keep-awake-select" style="font-size:var(--fs-lg);">Keep screen on</label>
+            <select id="keep-awake-select" class="input" onchange="_keepAwakeSetMode(this.value)" style="min-height:44px;width:auto;">
+              <option value="never">Never</option>
+              <option value="tabs">On the tabs I pick</option>
+              <option value="always">Whenever amux is open</option>
+            </select>
+          </div>
+          <div id="keep-awake-tabs" class="keep-awake-tabs"></div>
+          <div class="ui-help" style="margin-top:var(--space-0-5);">For this device. The screen stays on while one of these tabs is open and in front.</div>
           <div class="settings-row" style="justify-content:space-between;align-items:center;margin-top:var(--space-2);gap:var(--space-2);">
             <label for="settings-font-select" style="font-size:var(--fs-lg);">Font</label>
             <select id="settings-font-select" onchange="saveUiFont(this.value)"
@@ -780,7 +791,7 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
 <div class="tab-bar-outer">
 <div class="tab-bar">
   <button id="tab-home" title="Intent: ask for anything, and see what is coming up" onclick="switchView('home')"><span class="tab-ico">&#x1F4AC;</span><span class="tab-lbl">Intent</span></button>
-  <button id="tab-everything" title="Everything else: the full workspace" onclick="_homeShowEverything()"><span class="tab-ico">&#x22EF;</span><span class="tab-lbl">Everything else</span></button>
+  <button id="tab-everything" title="More: add a tab to your bar" onclick="_homeShowEverything()"><span class="tab-ico">&#x22EF;</span><span class="tab-lbl">More</span></button>
   <button id="tab-sessions" class="active" onclick="switchView('sessions')"><span class="tab-ico">▦</span><span class="tab-lbl">Workers</span></button>
   <button id="tab-board" onclick="switchView('board')"><span class="tab-ico">☷</span><span class="tab-lbl">Board</span></button>
   <button id="tab-crm" title="CRM: people, companies, deals and follow-ups, for Mixpeek, amux and personal" onclick="switchView('crm')"><span class="tab-ico">&#x1F465;</span><span class="tab-lbl">CRM</span></button>
@@ -794,9 +805,12 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
   <button id="tab-files" onclick="switchView('files')"><span class="tab-ico">🗂</span><span class="tab-lbl">Files</span></button>
   <button id="tab-scratchpad" onclick="switchView('scratchpad')"><span class="tab-ico">📝</span><span class="tab-lbl">Scratchpad</span></button>
   <button id="tab-record" onclick="switchView('record')"><span class="tab-ico">🎙</span><span class="tab-lbl">Record</span></button>
+  <button id="tab-models" title="Models: run a model on this server (Ollama), in this browser, the iPhone app or the Mac app, through one amux API" onclick="switchView('models')"><span class="tab-ico">&#x1F9E0;</span><span class="tab-lbl">Models</span></button>
+  <button id="tab-bluetooth" title="Bluetooth: connect a heart-rate strap or other sensor and stream it to amux live" onclick="switchView('bluetooth')"><span class="tab-ico">&#x1F493;</span><span class="tab-lbl">Bluetooth</span></button>
   <button id="tab-dictation" title="Dictation: the dictionary and settings every worker, the Mac app and the phone dictate with" onclick="switchView('dictation')"><span class="tab-ico">🎤</span><span class="tab-lbl">Dictation</span></button>
   <button id="tab-mdai" onclick="switchView('mdai')"><span class="tab-ico">&#x2726;</span><span class="tab-lbl">MDAI</span></button>
   <button id="tab-pages" title="Apps: apps with a backend, and files shared outside amux" onclick="switchView('pages')"><span class="tab-ico">&#x25A4;</span><span class="tab-lbl">Apps</span></button>
+  <button id="tab-craft" title="Craft: every app from the storytold repos (FigCraft, DeckCraft, PdfCraft...), built and kept current by amux" onclick="switchView('craft')"><span class="tab-ico">&#x2756;</span><span class="tab-lbl">Craft</span></button>
   <button id="tab-artifacts" title="Artifacts: the decks, PDFs, pages and images your workers made" onclick="switchView('artifacts')"><span class="tab-ico">&#x1F4C4;</span><span class="tab-lbl">Artifacts</span></button>
   <button id="tab-photos" onclick="switchView('photos')"><span class="tab-ico">&#x1F5BC;</span><span class="tab-lbl">Photos</span></button>
   <button id="tab-email" onclick="switchView('email')"><span class="tab-ico">📥</span><span class="tab-lbl">Email</span></button>
@@ -1091,6 +1105,63 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
 <!-- Record view (AMUX-4625): tap to record on this device; each second is
      saved locally as it arrives and the recording syncs to the configured
      folder when amux is reachable. -->
+<div id="models-view" style="display:none;flex-direction:column;flex:1;min-height:0;">
+  <div class="recorder-wrap rec-app mdl-wrap">
+    <div class="rec-head">
+      <div class="rec-head-text">
+        <div class="rec-title">Models</div>
+        <div class="rec-sub ui-help">Run a model on this server with Ollama, or on a device: this browser, the iPhone app or the Mac app. Workers and apps reach every one through the same amux API.</div>
+      </div>
+    </div>
+    <div class="mdl-me">
+      <label class="mdl-toggle"><span>Run models on this device</span><label class="theme-toggle"><input type="checkbox" id="mdl-runner" aria-label="Run models on this device" onchange="_mdlSetRunner(this.checked)"><span class="theme-track"><span class="theme-thumb"></span></span></label></label>
+      <span id="mdl-me" class="ui-help"></span>
+    </div>
+    <div class="mdl-section-label">Where models run</div>
+    <div id="mdl-targets" class="mdl-list"></div>
+    <div class="mdl-section-label">Try a text classifier</div>
+    <div class="mdl-try">
+      <textarea id="mdl-input" class="input mdl-input" rows="3" aria-label="Text to classify"></textarea>
+      <input id="mdl-labels" class="input" value="positive, negative, neutral" aria-label="Labels, separated by commas">
+      <div class="mdl-row">
+        <select id="mdl-target" class="input" aria-label="Where to run" onchange="_mdlRenderModelSelect()"></select>
+        <select id="mdl-model" class="input" aria-label="Model"></select>
+      </div>
+      <div class="mdl-row">
+        <button class="btn primary" id="mdl-run" type="button" onclick="_mdlRun()">Run</button>
+        <button class="btn" id="mdl-run-all" type="button" onclick="_mdlRunAll()">Run on every target</button>
+      </div>
+      <div id="mdl-status" class="ui-help mdl-status" role="status" aria-live="polite"></div>
+      <div id="mdl-results" class="mdl-list"></div>
+    </div>
+    <div class="mdl-section-label">Use it from a worker or an app</div>
+    <pre id="mdl-api" class="mdl-api"></pre>
+  </div>
+</div>
+<div id="bluetooth-view" style="display:none;flex-direction:column;flex:1;min-height:0;">
+  <div class="recorder-wrap rec-app bt-wrap">
+    <div class="rec-head">
+      <div class="rec-head-text">
+        <div class="rec-title">Bluetooth</div>
+        <div class="rec-sub ui-help" id="bt-how">Connect a heart-rate strap or other sensor and stream it to amux live.</div>
+      </div>
+    </div>
+    <div class="bt-actions">
+      <button class="btn primary bt-needs-radio" id="bt-scan-hr" type="button" onclick="_btScan(true)">Find heart-rate sensor</button>
+      <button class="btn bt-needs-radio" id="bt-scan-all" type="button" onclick="_btScan(false)">Scan all devices</button>
+      <label class="bt-toggle"><span>Record</span><label class="theme-toggle"><input type="checkbox" id="bt-record" aria-label="Record readings" onchange="_btSetRecording(this.checked)"><span class="theme-track"><span class="theme-thumb"></span></span></label></label>
+      <label class="bt-toggle"><span>Keep screen on</span><label class="theme-toggle"><input type="checkbox" id="bt-awake" aria-label="Keep the screen on while this tab is open" onchange="_keepAwakeSetTab('bluetooth', this.checked)"><span class="theme-track"><span class="theme-thumb"></span></span></label></label>
+    </div>
+    <div id="bt-status" class="ui-help bt-status" role="status" aria-live="polite"></div>
+    <div class="bt-section-label">Live <span id="bt-live-state" class="ui-help"></span></div>
+    <div id="bt-live" class="bt-live"></div>
+    <canvas id="bt-chart" class="bt-chart" aria-label="Heart rate, last 5 minutes"></canvas>
+    <div class="bt-section-label">Devices</div>
+    <div id="bt-devices" class="bt-list"></div>
+    <div class="bt-section-label">Recorded sessions</div>
+    <div id="bt-sessions" class="bt-list"></div>
+  </div>
+</div>
 <div id="record-view" style="display:none;flex-direction:column;flex:1;min-height:0;">
   <div class="recorder-wrap rec-app">
     <div class="rec-head">
@@ -1659,14 +1730,38 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
   </div>
   <div id="policies-body" class="pol-body"></div>
 </div>
+<!-- Craft (docs/design/external-tools.md): one sub-tab per app in
+     tools/registry.json. The bar is the view's one row of controls (title and
+     sub-tabs, scrolling sideways on a phone). -->
+<div id="craft-view" style="display:none;flex-direction:column;flex:1;min-height:0;">
+  <div class="craft-bar" id="craft-bar">
+    <span class="craft-title">Craft</span>
+    <div class="craft-tabs" id="craft-tabs" role="tablist" aria-label="Craft apps"></div>
+  </div>
+  <div id="craft-body" class="craft-body"></div>
+</div>
 <div id="boxes-view" style="display:none;flex-direction:column;flex:1;min-height:0;">
-  <div class="pol-bar">
+  <div class="pol-bar" id="boxes-list-bar">
     <div class="pol-title">Boxes</div>
+    <button class="btn primary" onclick="_boxNew()" aria-label="+ New box">+ New<span class="box-new-word"> box</span></button>
     <select class="input box-filter" id="box-group" aria-label="Group" onchange="_boxFilter()"></select>
     <select class="input box-filter" id="box-worker" aria-label="Worker" onchange="_boxFilter()"></select>
-    <button class="btn primary" onclick="_boxNew()">+ Box</button>
+    <select class="input box-filter" id="box-state" aria-label="State" onchange="_boxFilter()"><option value="running" selected>Running</option><option value="ended">Ended</option><option value="">All</option></select>
+    <button class="box-spend" id="box-spend" onclick="_boxReceipts()"></button>
   </div>
   <div id="boxes-body" class="pol-body"></div>
+  <div id="box-ui" class="box-ui" style="display:none;">
+    <div class="pol-bar box-ui-bar">
+      <button class="btn" id="box-ui-back" onclick="_boxUiBack()" aria-label="Back to boxes">Boxes</button>
+      <span id="box-ui-dot"></span><b class="box-id" id="box-ui-id"></b>
+      <span class="box-dim box-ui-meta" id="box-ui-meta"></span>
+      <span class="box-dim box-ui-status" id="box-ui-status" role="status"></span>
+      <button class="btn" id="box-ui-files" onclick="_boxUiFiles()" aria-label="Files">Files</button>
+      <button class="btn" id="box-ui-window" onclick="_boxUiWindow()" aria-label="Open in window" title="Open in window">Window</button>
+      <button class="btn" id="box-ui-more" onclick="_boxUiMore(this)" aria-label="More box actions" aria-haspopup="menu" title="Extend, Verify, Run command, Copy ssh, Stop">More</button>
+    </div>
+    <div class="box-ui-body" id="box-ui-body"></div>
+  </div>
 </div>
 <div id="connectors-view" style="display:none;flex-direction:column;flex:1;min-height:0;overflow-y:auto;">
   <div class="cx-page">
@@ -2083,30 +2178,34 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
 </div>
 <div id="pages-view" style="display:none;flex-direction:column;flex:1;min-height:0;">
   <div id="pages-list-wrap" class="pages-list-wrap">
-    <div class="pages-top">
-      <div class="pages-top-text"><h1 class="pages-h1">Apps</h1><p class="ui-help">Apps with a backend, inside amux or public, and files shared outside amux.</p></div>
-      <input id="pages-search" class="input pages-search" type="search" placeholder="Search apps or files&hellip;"
-        aria-label="Search apps or files" autocomplete="off" oninput="_pagesFilter(this.value)">
+    <div class="pages-top apps-top">
+      <div class="pages-top-text"><h1 class="pages-h1">Apps</h1><p class="ui-help">What your workers built for you. Open one, point at what to change, and its worker gets the note.</p></div>
+      <span class="pages-head-actions apps-actions">
+        <button class="btn" onclick="_pubNew('internal')">Add a running app</button>
+        <button class="btn" onclick="_pubNew('app')">Share an app</button>
+        <button class="btn primary" onclick="_pagesNew()">Ask a worker for an app</button>
+      </span>
     </div>
-    <section class="pages-sec pages-sec-inside" aria-labelledby="pages-h-inside">
-      <div class="pages-head"><span class="pages-icon" aria-hidden="true">&#x25A4;</span>
-        <div class="pages-head-text"><h2 id="pages-h-inside">Inside amux</h2><p class="ui-help">HTML apps whose backend is a worker and a database, and apps running on this machine. Only you, signed in.</p></div>
-        <span class="pages-head-actions"><button class="btn primary" onclick="_pagesNew()">+ New HTML app</button>
-        <button class="btn" onclick="_pubNew('internal')">+ Add app</button></span></div>
-      <div class="pages-grid"><div id="pages-list" class="pages-list"></div><div id="pub-internal" class="pub-cards"></div></div>
-    </section>
-    <section class="pages-sec pages-sec-public" aria-labelledby="pages-h-public">
-      <div class="pages-head"><span class="pages-icon" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg></span>
-        <div class="pages-head-text"><h2 id="pages-h-public">Public apps</h2><p class="ui-help">An app on this machine for anyone with the link, no amux sign-in, until you turn it off.</p></div>
-        <span class="pages-head-actions"><button class="btn primary" onclick="_pubNew('app')">Share an app</button></span></div>
+    <div class="apps-bar">
+      <div id="apps-chips" class="apps-chips" role="group" aria-label="Show"></div>
+      <button id="pub-waiting" class="btn pub-waiting" hidden onclick="_pubJumpWaiting()"></button>
+      <input id="pages-search" class="input pages-search" type="search" placeholder="Search apps"
+        aria-label="Search apps" autocomplete="off" oninput="_pagesFilter(this.value)">
+    </div>
+    <!-- One grid: apps waiting on you first, then every app, whatever its kind. The three lists
+         keep their ids and are display:contents, so their cards are the grid's items. -->
+    <div id="apps-grid" class="apps-grid" aria-label="Apps">
+      <div id="pub-internal" class="pub-cards"></div>
       <div id="pub-apps" class="pub-cards"></div>
-    </section>
-    <section class="pages-sec pages-sec-files" aria-labelledby="pages-h-files">
-      <div class="pages-head"><span class="pages-icon" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></span>
-        <div class="pages-head-text"><h2 id="pages-h-files">Public files</h2><p class="ui-help">A file or folder for anyone with the link. Only what you add here is public.</p></div>
-        <span class="pages-head-actions"><button class="btn primary" onclick="_pubNew('file')">Share a file</button></span></div>
+      <div id="pages-list" class="pages-list"></div>
+    </div>
+    <div id="apps-empty" class="apps-empty" hidden></div>
+    <details id="apps-files" class="apps-files">
+      <summary><span class="apps-files-title">Files shared outside amux</span> <span id="apps-files-n" class="ui-help"></span>
+        <span class="pages-head-actions"><button class="btn" onclick="event.preventDefault();_pubNew('file')">Share a file</button></span></summary>
+      <p class="ui-help">A file or folder for anyone with the link. Only what you add here is public.</p>
       <div id="pub-files" class="pub-files"></div>
-    </section>
+    </details>
   </div>
   <div id="pages-open" class="pages-open" style="display:none;">
     <div class="pages-bar">
@@ -2121,10 +2220,22 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
         <button class="btn" onclick="_pagesVersions()">Versions</button>
         <button class="btn" onclick="_pagesEditHtml()">Edit HTML</button>
         </span>
+        <span id="pages-here" class="pub-status pub-status-on pages-here" hidden></span>
+        <button class="btn" id="pages-annotate" style="display:none;" aria-pressed="false" onclick="_annToggle()">Annotate</button>
         <a class="btn" id="pages-standalone" target="_blank" rel="noopener">Open &#x2197;</a>
       </span>
     </div>
     <div id="pages-frame" class="pages-frame"></div>
+    <div id="ann-panel" class="ann-panel" hidden>
+      <div class="ann-head"><b>Notes</b><span id="ann-to" class="ui-help"></span></div>
+      <p class="ui-help ann-hint">Click to pin a note, drag to mark an area &middot; Esc to stop</p>
+      <ol id="ann-list" class="ann-list"></ol>
+      <p id="ann-empty" class="ui-help">Click the app where something should change.</p>
+      <textarea id="ann-page-note" class="input ann-page-note" aria-label="A note for the whole page" placeholder="Anything else for the whole page? (optional)"></textarea>
+      <div id="ann-sent" class="ann-sent ui-help" hidden></div>
+      <div class="ann-actions"><button class="btn" onclick="_annToggle(false)">Done</button>
+        <button class="btn primary" id="ann-send" onclick="_annSend()" disabled>Send</button></div>
+    </div>
   </div>
 </div>
 
@@ -2830,6 +2941,13 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
 </div>
 
 <!-- Teleprompter overlay -->
+<!-- A take that keeps recording while you use amux (app.js _tpMinimize). -->
+<div id="tp-float" class="tp-float" hidden role="region" aria-label="Recording with the camera">
+  <video id="tp-float-video" class="tp-float-video" playsinline muted autoplay></video>
+  <div class="tp-float-bar"><span class="tp-float-dot" aria-hidden="true"></span><span id="tp-float-time" class="tp-float-time">0:00</span>
+    <button type="button" class="btn" onclick="_tpReopen()" aria-label="Back to the teleprompter">Teleprompter</button>
+    <button type="button" class="btn danger" id="tp-float-stop" onclick="_tpFloatStop()" aria-label="Stop recording and save">Stop</button></div>
+</div>
 <div id="teleprompter-overlay" style="display:none;position:fixed;inset:0;z-index:10002;background:var(--shade);color:var(--on-solid);font-family:var(--font-ui);">
   <!-- Selfie camera behind the script (AA-39): mirrored like a mirror, the take itself is not -->
   <video id="tp-camera" playsinline muted autoplay style="display:none;position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);"></video>
@@ -3577,7 +3695,9 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
     <button class="peek-tab" id="peek-tab-cli" onclick="setPeekTab('cli')" title="This chat worker's own conversation in its terminal CLI. While it is open, messages go to it." style="display:none;"><span class="tab-ico">⮞</span><span class="tab-lbl">Terminal</span></button>
     <button class="peek-tab" id="peek-tab-files" onclick="peekSession&&_browseWorkerFiles(peekSession,'peek-tab')" title="Open this worker's directory in Files (the same as clicking its path)"><span class="tab-ico">🗂</span><span class="tab-lbl">Files</span></button>
     <button class="peek-tab" id="peek-tab-outbound" onclick="setPeekTab('outbound')" title="Every message this worker wants to send outside, to approve, edit or discard: the Outbound tab, for this worker"><span class="tab-ico">&#x27A4;</span><span class="tab-lbl">Outbound</span><span class="peek-tab-count" id="peek-tab-outbound-count"></span></button>
+    <button class="peek-tab" id="peek-tab-sidecars" onclick="setPeekTab('sidecars')" title="Named terminals beside this worker: its CLI and folder, each with its own history; nothing is delivered to them"><span class="tab-ico">&#x29C9;</span><span class="tab-lbl">Sidecars</span><span class="peek-tab-count" id="peek-tab-sidecars-count"></span></button>
     <button class="peek-tab" id="peek-tab-artifacts" onclick="setPeekTab('artifacts')" title="The decks, PDFs, pages and images this worker made"><span class="tab-ico">&#x1F4C4;</span><span class="tab-lbl">Artifacts</span></button>
+    <button class="peek-tab" id="peek-tab-apps" onclick="setPeekTab('apps')" title="The apps aligned to this worker: its HTML apps, apps inside amux and public apps and files. Assign one in Apps"><span class="tab-ico">&#x25A4;</span><span class="tab-lbl">Apps</span><span class="peek-tab-count" id="peek-tab-apps-count"></span></button>
     <button class="peek-tab" id="peek-tab-simple" onclick="setPeekTab('simple')" title="Translate this worker's output — plain English by default, or your own prompt"><span class="tab-ico">◍</span><span class="tab-lbl">Translate</span></button>
     <button class="peek-tab" id="peek-tab-chat" onclick="setPeekTab('chat')" title="Chat about this worker's work: ask its status in plain language and direct it"><span class="tab-ico">&#128172;</span><span class="tab-lbl">Chat</span></button>
     <button class="peek-tab" id="peek-tab-converse" onclick="setPeekTab('converse')" title="Talk with this worker hands-free by voice; every conversation is logged to replay and expires automatically"><span class="tab-ico">&#x1F399;</span><span class="tab-lbl">Converse</span></button>
@@ -3955,8 +4075,19 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
   <div id="peek-outbound-panel" class="peek-tasks-panel" style="padding:0;gap:0;flex-direction:column;">
     <div id="obp-view" class="ob-view-root ob-in-peek" data-where="peek"></div>
   </div>
+  <div id="peek-sidecars-panel" class="peek-tasks-panel sc-panel">
+    <div class="sc-head">
+      <div class="sc-head-text"><b>Sidecars</b><span class="ui-help">Terminals beside this worker: its CLI, folder and tools, each on its own conversation. Nothing is delivered to them.</span></div>
+      <button class="btn primary" onclick="_scNew()">New sidecar</button>
+    </div>
+    <div id="sc-list" class="sc-list" aria-live="polite"></div>
+  </div>
   <div id="peek-artifacts-panel" class="peek-tasks-panel" style="padding:0;gap:0;flex-direction:column;">
     <div id="art-peek" class="art-root" data-where="peek"></div>
+  </div>
+  <!-- A worker's own apps: Apps entries whose worker is this one (app.js _peekApps*). -->
+  <div id="peek-apps-panel" class="peek-tasks-panel" style="padding:0;gap:0;overflow-y:auto;-webkit-overflow-scrolling:touch;">
+    <div id="peek-apps-list" class="wapp-list"></div>
   </div>
   <div id="peek-intent-panel" class="peek-tasks-panel" style="padding:0;gap:0;overflow-y:auto;-webkit-overflow-scrolling:touch;">
     <div id="peek-msg-convs" class="peek-msg-convs"></div>
@@ -4459,6 +4590,7 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
       <button class="file-view-tab" id="file-tab-print" onclick="_filePrint()" title="Print this file">&#x2399; Print&#x2026;</button>
       <button class="file-view-tab" id="file-download-btn" onclick="_fileDownload()" title="Save a copy of this file to this device" style="display:none;"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg> Download</button>
       <button class="file-view-tab" id="file-tab-share" onclick="_fileShare()" title="Share this file">&#x2197; Share&#x2026;</button>
+      <button class="file-view-tab" id="file-tab-public" onclick="_fileMakePublic(_fvNeedPath())" title="Make a public link to this file, listed in Apps, and copy it"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg> Make public</button>
       <button class="file-view-tab" id="file-tab-teleprompter" onclick="_filesOpenTeleprompter()" title="Teleprompter mode" style="display:none;">&#x25B6; Teleprompter</button>
       <button class="file-view-tab" id="file-tab-search" onclick="_mdSearchToggle()" title="Find in markdown" style="display:none;"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg> Find</button>
       <button class="file-view-tab" id="file-tab-readaloud" onclick="_ttsSpeak(_mdToSpeech(_fileData&&_fileData.content),this)" title="Read aloud" style="display:none;"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/></svg> Read Aloud</button>

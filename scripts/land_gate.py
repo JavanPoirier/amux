@@ -23,6 +23,9 @@ Legs, in order, each with a computed verdict:
            module plus every integration test of a changed crate.
   e2e      the Playwright specs scripts/ci-affected.mjs selects, desktop and
            mobile, built from the composed tree.
+  push_hooks  the pushed-commit checks scripts/git-hooks/pre-push runs
+           (spa-gates suites, harness guard, checks.yml script tests), from
+           the composed tree's hook, so a gate pass is not refused at the push.
   review   scripts/land_review.py, at the change's tier.
 
 A test that fails, passes on one rerun, is flaky and does not block. A test
@@ -540,11 +543,82 @@ NEXTEST_FAIL = re.compile(r"^\s+(?:FAIL|SIGSEGV|SIGABRT|TIMEOUT) \[[^\]]*\] (?:\
 
 SAFE_CARGO = os.path.join(HERE, "safe-cargo.sh")
 
+# The gate's own target directory. Cargo allows one build per target directory
+# at a time, and every lane's clippy and test run shared ~/.amux/rust-build-target:
+# on 2026-12-14 four lane clippy runs queued 30 to 120 minutes on its lock and
+# the gate's lib-harness prebuild waited 3492 s behind them with no compile
+# running (docs/design/cicd-two-minutes.md). Seed a new one with
+# `cp -c -R ~/.amux/rust-build-target ~/.amux/land-gate-target` (an APFS clone).
+LAND_GATE_TARGET = "~/.amux/land-gate-target"
+
 
 BINARY_ID = re.compile(r"\(binary_id\(=([^)]+)\) & test\(=[^)]*\)\)")
 
 
-def build_scope(expr):
+FILTER_CLAUSE = re.compile(r"\(package\(=([^)]+)\) & (?:binary\(=([^)]+)\)|kind\((lib|bin|test)\)"
+                           r"((?: & test\(/[^/]*/\))?(?: & !binary\(=[^)]+\))*))\)")
+
+
+def test_targets(tree, crate_dir):
+    """The integration test target names cargo discovers in one crate."""
+    tdir = os.path.join(tree, "crates", crate_dir, "tests")
+    names = {os.path.basename(p)[:-3] for p in glob.glob(os.path.join(tdir, "*.rs"))}
+    return names | {os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(tdir, "*", "main.rs"))}
+
+
+def filter_scope(expr, tree):
+    """build_scope for a first-pass filter (rust_filter's clauses): the
+    packages it names, their library harness, bins and only the integration
+    binaries it can run. `--workspace` compiled and linked all 127 of
+    amux-server's (28 GB of executables) to run 5 to 32 of them
+    (docs/design/cicd-two-minutes.md, 2026-12-14). None when unreadable."""
+    clauses = [c.strip() for c in expr.split(" | ")]
+    parsed = [FILTER_CLAUSE.fullmatch(c) for c in clauses]
+    if not tree or not all(parsed):
+        return None
+    dirs = {v: k for k, v in crate_pkgs(tree).items()}
+    pkgs, lib, bins, tests = set(), False, False, set()
+    for m in parsed:
+        pkg, binary, kind, rest = m.groups()
+        if pkg not in dirs:
+            return None
+        pkgs.add(pkg)
+        if binary:
+            if binary not in test_targets(tree, dirs[pkg]):
+                return None
+            tests.add(binary)
+        elif kind == "lib":
+            if not os.path.isfile(os.path.join(tree, "crates", dirs[pkg], "src", "lib.rs")):
+                return None
+            lib = True
+        elif kind == "bin":
+            bins = True
+        else:
+            tests |= test_targets(tree, dirs[pkg]) - set(re.findall(r"!binary\(=([^)]+)\)", rest))
+    if not (lib or bins or tests):
+        return None
+    out = [f for pkg in sorted(pkgs) for f in ("-p", pkg)]
+    out += ["--lib"] if lib else []
+    out += ["--bins"] if bins else []
+    return out + [f for t in sorted(tests) for f in ("--test", t)]
+
+
+def prune_unbuilt(expr, scope):
+    """`expr` without the `!binary(=X)` exclusions of binaries `scope` does not
+    build. filter_scope builds only the integration binaries a clause can run,
+    so a crate-wide clause's exclusions of the slow binaries name binaries that
+    are not in the build, and nextest refuses the whole filterset ("operator
+    didn't match any binary names", exit 94): every change touching a module
+    root (api/mod.rs) came back rust_unmeasured with no test run (12-15, the
+    file-pins and HealthKit lands). An exclusion of an unbuilt binary excludes
+    nothing, so dropping it changes no selection."""
+    if "--workspace" in scope:
+        return expr
+    built = {scope[i + 1] for i, f in enumerate(scope[:-1]) if f == "--test"}
+    return re.sub(r" & !binary\(=([^)]+)\)", lambda m: m.group(0) if m.group(1) in built else "", expr)
+
+
+def build_scope(expr, tree=None):
     """Cargo target flags that build only the test binaries `expr` names.
 
     `nextest run --workspace` compiles every test target of every crate before
@@ -558,7 +632,7 @@ def build_scope(expr):
     clauses = [c.strip() for c in expr.split(" | ")]
     ids = [m.group(1) for c in clauses if (m := BINARY_ID.fullmatch(c))]
     if not ids or len(ids) != len(clauses):
-        return ["--workspace"]
+        return filter_scope(expr, tree) or ["--workspace"]
     pkgs, flags = set(), []
     for bid in ids:
         pkg, _, target = bid.partition("::")
@@ -608,20 +682,23 @@ def prebuild_lib_harnesses(cargo, tree, env, expr, timeout):
 
 def nextest(tree, expr, extra=(), timeout=RUST_TIMEOUT_S):
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.expanduser(
-        os.environ.get("AMUX_LAND_GATE_TARGET", "~/.amux/rust-build-target")))
+        os.environ.get("AMUX_LAND_GATE_TARGET", LAND_GATE_TARGET)))
     cargo = [SAFE_CARGO] if os.path.isfile(SAFE_CARGO) else ["cargo"]
     # t0 starts BEFORE the prebuild: the leg's secs used to start after it, so a
     # land whose lib-harness prebuild took 20 minutes reported a 5-minute rust leg
     # while the gate's wall clock said 70 (2026-12-13, docs/design/cicd-two-minutes.md).
     t0 = time.time()
-    scope = build_scope(expr)
+    scope = build_scope(expr, tree)
     if scope != ["--workspace"]:
         log("verdict=rust_build_scoped targets=%s" % " ".join(scope))
-    else:
-        prebuild_lib_harnesses(cargo, tree, env, expr, timeout)
+    prebuild_lib_harnesses(cargo, tree, env, expr, timeout)
     prebuild_s = time.time() - t0
     if prebuild_s >= 5:
         log("verdict=rust_prebuild_secs prebuild_s=%d" % prebuild_s)
+    pruned = prune_unbuilt(expr, scope)
+    if pruned != expr:
+        log("verdict=rust_filter_pruned dropped exclusions of binaries this scope does not build")
+        expr = pruned
     cmd = [*cargo, "nextest", "run", *scope, "--no-fail-fast", "--no-tests=pass", "-E", expr, *extra]
     try:
         r = sh(cmd, cwd=tree, env=env, timeout=timeout)
@@ -758,7 +835,7 @@ def e2e_server(tree, base):
                  "AMUX_DASHBOARD_DIR": os.path.join(tree, "crates", "amux-dashboard", "static")}, "prebuilt")
     # Built once, in the composed tree with the Rust leg's target dir, so the
     # library the Rust leg compiles is reused (same paths, same fingerprints).
-    target = os.path.expanduser(os.environ.get("AMUX_LAND_GATE_TARGET", "~/.amux/rust-build-target"))
+    target = os.path.expanduser(os.environ.get("AMUX_LAND_GATE_TARGET", LAND_GATE_TARGET))
     cargo = [SAFE_CARGO] if os.path.isfile(SAFE_CARGO) else ["cargo"]
     t0 = time.time()
     try:
@@ -981,6 +1058,94 @@ def checks_leg(tree, files, added, base_tree_fn):
             "failing": failing, "inherited": inherited, "details": details, "secs": round(time.time() - t0)}
 
 
+# The pushed-commit checks scripts/git-hooks/pre-push runs: rust.yml's
+# spa-gates suites, AF-561's harness guard and the checks.yml script tests a
+# changed script selects. The gate did not run them, so a gate pass could still
+# be refused at the push (owner, 2026-12-14, after a dashboard land passed the
+# gate and the push failed 14 outage-recovery tests). They run from the
+# composed tree's own hook, so the gate and the push read one definition, and
+# a failure the remote's tip shares stays inherited there as it does at push.
+PUSH_HOOK_GATES = ("_spa_gates", "_harness_guard_gate", "_script_tests_gate")
+PUSH_HOOKS_TIMEOUT_S = 900
+_PUSH_HOOKS_RUNNER = r"""
+import importlib.machinery, importlib.util, json, sys
+hook, composed, main, files, names = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), sys.argv[5:]
+loader = importlib.machinery.SourceFileLoader("amux_pre_push", hook)
+spec = importlib.util.spec_from_loader("amux_pre_push", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+refs = [(composed, main, files)]
+out, errs = {}, {}
+for n in names:
+    f = getattr(m, n, None)
+    if f is None:
+        out[n] = "missing"
+        continue
+    try:
+        out[n] = "fail" if f(refs) else "pass"
+    except BaseException as e:  # SystemExit too: one check must not swallow the others' results
+        import traceback
+        out[n] = "error"
+        errs[n] = (type(e).__name__ + ": " + str(e))[:300] + " | " + traceback.format_exc()[-900:]
+print("PUSH_HOOKS " + json.dumps(out))
+if errs:
+    print("PUSH_HOOKS_ERRORS " + json.dumps(errs))
+"""
+
+
+# Leg verdicts that stop a land. Every leg's "unmeasured" is here: a check that did not run is
+# not a pass (review F1, 2026-12-14: push_hooks_unmeasured was missing).
+BLOCKING = frozenset({"owner_pending", "owner_unmeasured", "revert_missing", "rust_fail", "rust_unmeasured",
+                      "e2e_fail", "e2e_unmeasured", "checks_fail", "checks_unmeasured", "push_hooks_fail",
+                      "push_hooks_unmeasured", "review_blocking", "review_unmeasured"})
+
+
+def push_hooks_leg(repo, tree, composed, main, files):
+    hook = os.path.join(tree, "scripts", "git-hooks", "pre-push")
+    if not os.path.exists(hook):
+        return {"verdict": "push_hooks_unmeasured", "measured": False, "why_unmeasured": "no scripts/git-hooks/pre-push in the composed tree"}
+    env = dict(os.environ)
+    nm = os.path.join(repo, "node_modules")
+    if not env.get("AMUX_SPA_GATE_NODE_MODULES") and os.path.isdir(nm):
+        env["AMUX_SPA_GATE_NODE_MODULES"] = nm
+    t0 = time.time()
+    # One retry when a run measured nothing or a check errored: an unmeasured leg blocks every
+    # lane's land, so a transient crash (load, a peer rewriting node_modules) must not (2026-12-15).
+    for attempt in (1, 2):
+        try:
+            r = subprocess.run([sys.executable, "-c", _PUSH_HOOKS_RUNNER, hook, composed, main, json.dumps(files)]
+                               + list(PUSH_HOOK_GATES), cwd=tree, env=env, capture_output=True, text=True,
+                               timeout=PUSH_HOOKS_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return {"verdict": "push_hooks_unmeasured", "measured": False,
+                    "why_unmeasured": "timed out after %ds" % PUSH_HOOKS_TIMEOUT_S}
+        line = next((l for l in r.stdout.splitlines() if l.startswith("PUSH_HOOKS ")), None)
+        errs = next((json.loads(l[len("PUSH_HOOKS_ERRORS "):]) for l in r.stdout.splitlines()
+                     if l.startswith("PUSH_HOOKS_ERRORS ")), {})
+        if line is not None and not errs:
+            break
+        log("verdict=push_hooks_retry attempt=%d exit=%d errors=%s" % (attempt, r.returncode, ",".join(errs) or "no result line"))
+    if line is None:
+        return {"verdict": "push_hooks_unmeasured", "measured": False,
+                "why_unmeasured": "the hook's checks printed no result (exit %d): %s"
+                % (r.returncode, ((r.stderr or "") + (r.stdout or "")).strip()[-600:])}
+    ran = json.loads(line[len("PUSH_HOOKS "):])
+    if errs:
+        return {"verdict": "push_hooks_unmeasured", "measured": False, "ran": ran, "errors": errs,
+                "why_unmeasured": "check(s) raised twice: " + "; ".join("%s: %s" % kv for kv in errs.items())[:900]}
+    failing = [n for n, v in ran.items() if v == "fail"]
+    missing = [n for n, v in ran.items() if v == "missing"]
+    verdict = "push_hooks_fail" if failing else "push_hooks_pass"
+    log("verdict=%s ran=%s secs=%d" % (verdict, ",".join("%s=%s" % kv for kv in ran.items()), time.time() - t0))
+    out = {"verdict": verdict, "measured": True, "n_considered": len(ran), "ran": ran,
+           "failing": failing, "secs": round(time.time() - t0),
+           # The hook's own lines: what failed, what was inherited, how to reproduce.
+           "detail": "\n".join(l for l in (r.stderr or "").splitlines() if l.strip())[-3000:]}
+    if missing:
+        out["missing"] = missing
+    return out
+
+
 def wait_for_load():
     """The same pressure the resources boundary refuses heavy commands on:
     wait (bounded, said out loud) while load per core is over the limit, then
@@ -1138,9 +1303,12 @@ def gate(a):
             side["e2e"] = {"verdict": "e2e_skipped", "why": a.no_e2e} if a.no_e2e else e2e_leg(repo, tree, main, base_tree)
             added = {f for f in git(repo, "diff", "--name-only", "--diff-filter=AR", base, head).splitlines() if f}
             side["checks"] = {"verdict": "checks_skipped", "why": skip} if skip else checks_leg(tree, files, added, base_tree)
+            side["push_hooks"] = ({"verdict": "push_hooks_skipped", "why": skip} if skip
+                                  else push_hooks_leg(repo, tree, composed, main, files))
         except Exception as e:  # a leg is never the gate's crash
             side.setdefault("e2e", {"verdict": "e2e_unmeasured", "detail": str(e)})
             side.setdefault("checks", {"verdict": "checks_unmeasured", "detail": str(e)})
+            side.setdefault("push_hooks", {"verdict": "push_hooks_unmeasured", "detail": str(e)})
     t_legs = time.time()
     ts = threading.Thread(target=do_side)
     ts.start()
@@ -1148,14 +1316,13 @@ def gate(a):
     ts.join()
     legs["e2e"] = side.get("e2e") or {"verdict": "e2e_unmeasured"}
     legs["checks"] = side.get("checks") or {"verdict": "checks_unmeasured"}
+    legs["push_hooks"] = side.get("push_hooks") or {"verdict": "push_hooks_unmeasured"}
     th.join()
     log("verdict=land_gate_legs_wall legs_wall_s=%d rust_s=%s e2e_s=%s review_s=%s" % (
         time.time() - t_legs, legs["rust"].get("secs", "-"), legs["e2e"].get("secs", "-"),
         (review_out.get("r") or {}).get("secs", "-")))
     legs["review"] = review_out.get("r") or {"verdict": "review_unmeasured"}
-    blocking = {"owner_pending", "owner_unmeasured", "revert_missing", "rust_fail", "rust_unmeasured",
-                "e2e_fail", "e2e_unmeasured", "checks_fail", "checks_unmeasured",
-                "review_blocking", "review_unmeasured"}
+    blocking = BLOCKING
     bad = [k for k, v in legs.items() if v.get("verdict") in blocking]
     rec = {"patch_id": whole, "commit_patch_ids": sorted(set(cpids.values())), "head": head, "base": base,
            "main": main, "composed": composed, "files": files, "tier": tier, "lane": lane(),
@@ -1221,6 +1388,13 @@ def render(legs):
             out.append("  inherited %s (also fails on origin/main, does not block)" % n)
         if ck.get("why_unmeasured"):
             out.append("  unmeasured: " + ck["why_unmeasured"])
+    ph = legs.get("push_hooks") or {}
+    if ph:
+        out.append("push hooks: %s %s" % (ph["verdict"], " ".join("%s=%s" % kv for kv in (ph.get("ran") or {}).items())))
+        if ph.get("failing") and ph.get("detail"):
+            out.append("\n".join("  " + l for l in ph["detail"].splitlines()[-25:]))
+        if ph.get("why_unmeasured"):
+            out.append("  unmeasured (the push hook still runs these): " + ph["why_unmeasured"])
     rv = legs["review"]
     if "round" in rv:
         out.append(land_review.render(rv))

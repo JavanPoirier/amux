@@ -27,6 +27,7 @@ use super::social_publish::{BoxFut, Draft, Failure, Published, Publisher};
 use super::AppState;
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +60,14 @@ pub fn token_key(platform: &str) -> Option<&'static str> {
 /// Instagram (None), which has no browser publisher.
 pub fn backend_for(ctx: &SocialCtx, platform: &str, account: &str) -> Option<Backend> {
     let key = token_key(platform)?;
+    // A LinkedIn company page posts through the API only when the app holds
+    // the page scopes (LinkedIn's Community Management approval). Without
+    // them a member token posted on the member's own profile under the
+    // page's account name (2026-12-15: "mixpeek" posts landed on the owner's
+    // profile), so a page goes through the browser, which posts as the page.
+    if platform == "linkedin" && social_browser::is_page(account) && social::env_val(ctx, "AMUX_LINKEDIN_ORG_SCOPES").as_deref() != Some("1") {
+        return Some(Backend::Browser);
+    }
     if social::credential(ctx, key, account).is_some() {
         return Some(Backend::Api);
     }
@@ -245,7 +254,6 @@ fn age(post: &Value) -> i64 {
 
 /// X's append size for a chunked media upload.
 const X_CHUNK: usize = 4 * 1024 * 1024;
-const X_MAX_CHARS: usize = 280;
 /// Polls of a media upload's processing state before giving up.
 const MAX_POLLS: usize = 120;
 
@@ -278,8 +286,8 @@ fn x_check(ctx: &SocialCtx, d: &Draft) -> Result<(), Failure> {
     if n == 0 {
         return Err(bad("an X post needs a caption"));
     }
-    if n > X_MAX_CHARS {
-        return Err(bad(format!("an X post is at most {X_MAX_CHARS} characters; this one is {n}")));
+    if let Some(why) = social::x_too_long(ctx, &d.account, n) {
+        return Err(bad(why));
     }
     let files = media(d);
     files_exist(&files)?;
@@ -827,6 +835,64 @@ fn ig_check(ctx: &SocialCtx, d: &Draft) -> Result<(), Failure> {
     public_guard(ctx, d, "Instagram")
 }
 
+/// The service-account key that signs media URLs: `AMUX_SOCIAL_MEDIA_SIGNER_KEY_FILE`,
+/// else the key gcloud itself holds for `AMUX_SOCIAL_GCLOUD_ACCOUNT` (the
+/// account that uploaded the object). Returns (path, client_email, private_key).
+fn media_signer_key(ctx: &SocialCtx) -> Option<(String, String, String)> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let explicit = social::env_val(ctx, "AMUX_SOCIAL_MEDIA_SIGNER_KEY_FILE").map(|p| p.replacen('~', &home, 1));
+    let gcloud = gcloud_account().map(|a| format!("{home}/.config/gcloud/legacy_credentials/{a}/adc.json"));
+    for path in explicit.into_iter().chain(gcloud) {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+        if let (Some(email), Some(pem)) = (v["client_email"].as_str(), v["private_key"].as_str()) {
+            return Some((path, email.to_string(), pem.to_string()));
+        }
+    }
+    None
+}
+
+fn pct(s: &str, keep_slash: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') || (keep_slash && b == b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The V4 canonical query and string to sign for a GET of `object` in
+/// `bucket`, valid `expires` seconds from `at` (cloud.google.com/storage/docs/access-control/signing-urls-manually).
+fn v4_parts(email: &str, bucket: &str, object: &str, at: chrono::DateTime<chrono::Utc>, expires: u32) -> (String, String, String) {
+    let ts = at.format("%Y%m%dT%H%M%SZ").to_string();
+    let scope = format!("{}/auto/storage/goog4_request", at.format("%Y%m%d"));
+    let mut q = [
+        ("X-Goog-Algorithm", "GOOG4-RSA-SHA256".to_string()),
+        ("X-Goog-Credential", format!("{email}/{scope}")),
+        ("X-Goog-Date", ts.clone()),
+        ("X-Goog-Expires", expires.to_string()),
+        ("X-Goog-SignedHeaders", "host".to_string()),
+    ];
+    q.sort_by(|a, b| a.0.cmp(b.0));
+    let query = q.iter().map(|(k, v)| format!("{}={}", pct(k, false), pct(v, false))).collect::<Vec<_>>().join("&");
+    let path = format!("/{bucket}/{}", pct(object, true));
+    let canonical = format!("GET\n{path}\n{query}\nhost:storage.googleapis.com\n\nhost\nUNSIGNED-PAYLOAD");
+    let digest = hex::encode(Sha256::digest(canonical.as_bytes()));
+    (path, query, format!("GOOG4-RSA-SHA256\n{ts}\n{scope}\n{digest}"))
+}
+
+fn v4_signed_url(email: &str, pem: &str, bucket: &str, object: &str, at: chrono::DateTime<chrono::Utc>, expires: u32) -> Result<String, String> {
+    use base64::Engine as _;
+    let (path, query, to_sign) = v4_parts(email, bucket, object, at, expires);
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).map_err(|e| format!("service-account key: {e}"))?;
+    let b64 = jsonwebtoken::crypto::sign(to_sign.as_bytes(), &key, jsonwebtoken::Algorithm::RS256).map_err(|e| format!("sign: {e}"))?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64.trim_end_matches('=')).map_err(|e| format!("signature: {e}"))?;
+    Ok(format!("https://storage.googleapis.com{path}?{query}&X-Goog-Signature={}", hex::encode(raw)))
+}
+
 fn object_name(path: &str) -> String {
     let base = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("media");
     base.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect()
@@ -894,6 +960,19 @@ pub async fn public_media_url(ctx: &SocialCtx, path: &str) -> Result<String, Fai
     gcloud(&["storage", "cp", path, &object], 1800).await?;
     if social::env_val(ctx, "AMUX_SOCIAL_MEDIA_BUCKET_PUBLIC").as_deref() == Some("1") {
         return Ok(format!("https://storage.googleapis.com/{name}/{key}"));
+    }
+    // Sign in-process with a service-account key when one is at hand. gcloud's
+    // own `sign-url` needs pyOpenSSL in gcloud's Python and crashed on this Mac
+    // (2026-12-15: missing module, then `OpenSSL.crypto` has no `sign`), which
+    // failed every Instagram post at this step.
+    if let Some((path, email, pem)) = media_signer_key(ctx) {
+        match v4_signed_url(&email, &pem, name, &key, chrono::Utc::now(), 7200) {
+            Ok(url) => {
+                tracing::info!(signer = %path, verdict = "social_media_url_signed_in_process", measured = true, n_considered = 1, "social: media URL signed with the service-account key");
+                return Ok(url);
+            }
+            Err(e) => tracing::warn!(signer = %path, error = %e, verdict = "social_media_sign_failed", measured = true, n_considered = 1, "social: in-process signing failed; trying gcloud sign-url"),
+        }
     }
     let signed = gcloud(&["storage", "sign-url", &object, "--duration=2h"], 120).await?;
     signed
@@ -1397,11 +1476,49 @@ mod tests {
     }
 
     #[test]
+    fn v4_signing_matches_the_documented_canonical_request() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-15T16:30:00Z").unwrap().with_timezone(&chrono::Utc);
+        let (path, query, to_sign) = v4_parts("signer@example.iam.gserviceaccount.com", "media-bucket", "amux-social/1797350000-reel.mp4", at, 7200);
+        assert_eq!(path, "/media-bucket/amux-social/1797350000-reel.mp4");
+        // Expected values computed independently (Python, the documented algorithm).
+        assert_eq!(query, "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=signer%40example.iam.gserviceaccount.com%2F20261215%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261215T163000Z&X-Goog-Expires=7200&X-Goog-SignedHeaders=host");
+        assert_eq!(to_sign, "GOOG4-RSA-SHA256\n20261215T163000Z\n20261215/auto/storage/goog4_request\n837d58b39e24dee273f44b4660b00ad2aaf7efd460cbac52f938a0f1ea8b8421");
+    }
+
+    #[test]
+    fn v4_signed_url_carries_a_verifiable_rsa_signature() {
+        // A throwaway key made for this test; skipped where openssl is absent.
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("k.pem");
+        let ok = std::process::Command::new("openssl").args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out"]).arg(&key).output().map(|o| o.status.success()).unwrap_or(false);
+        if !ok {
+            eprintln!("openssl unavailable: skipped");
+            return;
+        }
+        let pubk = std::process::Command::new("openssl").args(["pkey", "-pubout", "-in"]).arg(&key).output().unwrap().stdout;
+        let pem = std::fs::read_to_string(&key).unwrap();
+        let at = chrono::Utc::now();
+        let url = v4_signed_url("s@example.com", &pem, "b", "amux-social/x.jpg", at, 7200).unwrap();
+        let (_, _, to_sign) = v4_parts("s@example.com", "b", "amux-social/x.jpg", at, 7200);
+        let sig_hex = url.rsplit_once("X-Goog-Signature=").unwrap().1;
+        use base64::Engine as _;
+        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hex::decode(sig_hex).unwrap());
+        let dk = jsonwebtoken::DecodingKey::from_rsa_pem(&pubk).unwrap();
+        assert!(jsonwebtoken::crypto::verify(&sig, to_sign.as_bytes(), &dk, jsonwebtoken::Algorithm::RS256).unwrap());
+        assert!(url.starts_with("https://storage.googleapis.com/b/amux-social/x.jpg?X-Goog-Algorithm=GOOG4-RSA-SHA256&"));
+    }
+
+    #[test]
     fn the_credential_picks_the_backend() {
         let none = SocialCtx::fake("http://127.0.0.1:9", "t", &[("AMUX_SOCIAL_PUBLIC", "1")]);
         assert_eq!(backend_for(&none, "x", "ethan"), Some(Backend::Browser));
         assert_eq!(backend_for(&none, "linkedin", "amux"), Some(Backend::Browser));
         assert_eq!(backend_for(&none, "instagram", "amux_io"), None, "Instagram has no browser publisher");
+        let li = SocialCtx::fake("http://x", "t", &[("LINKEDIN_ACCESS_TOKEN_AMUX", "member"), ("LINKEDIN_ACCESS_TOKEN_ETHAN", "member")]);
+        assert_eq!(backend_for(&li, "linkedin", "amux"), Some(Backend::Browser), "a member token never posts for a page");
+        assert_eq!(backend_for(&li, "linkedin", "ethan"), Some(Backend::Api), "a person posts with their own token");
+        let li_org = SocialCtx::fake("http://x", "t", &[("LINKEDIN_ACCESS_TOKEN_AMUX", "org"), ("AMUX_LINKEDIN_ORG_SCOPES", "1")]);
+        assert_eq!(backend_for(&li_org, "linkedin", "amux"), Some(Backend::Api), "with the page scopes the API posts as the page");
         let x = SocialCtx::fake("http://127.0.0.1:9", "t", &[("AMUX_SOCIAL_PUBLIC", "1"), ("X_ACCESS_TOKEN_AMUX", "k")]);
         assert_eq!(backend_for(&x, "x", "amux"), Some(Backend::Api));
         assert_eq!(backend_for(&x, "x", "ethan"), Some(Backend::Browser), "a second account's key is that account's only");

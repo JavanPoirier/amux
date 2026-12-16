@@ -73,6 +73,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 mod preview;
+mod zipdir;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -92,6 +93,8 @@ pub fn routes() -> Router<AppState> {
         // Previews of files a browser cannot show itself (file_viewer/preview.rs).
         .route("/preview-image", any(preview::image))
         .route("/archive", any(preview::archive))
+        // A folder downloaded as one streamed zip (file_viewer/zipdir.rs).
+        .route("/zip", any(zipdir::zip))
         .route("/sqlite", any(preview::sqlite))
         .route("/{*rest}", any(not_found))
         // Python has no body cap on PUT /api/file; axum's 2MB default would
@@ -961,7 +964,7 @@ async fn put_file(req: Request) -> Response {
     // only formats on BINARY_WRITABLE_EXTS may be written that way.
     let binary = body.get("content_base64").and_then(|v| v.as_str());
     if binary.is_some() {
-        if !BINARY_WRITABLE_EXTS.contains(&ext.as_str()) {
+        if !BINARY_WRITABLE_EXTS.contains(&ext.as_str()) && !crate::api::tools::writable_exts().contains(&ext) {
             return j(
                 400,
                 json!({"error": format!("binary content not writable for: {ext}")}),
@@ -1038,7 +1041,8 @@ async fn put_file(req: Request) -> Response {
 }
 
 /// Formats the viewer may write as bytes. Kept separate from TEXT_UNWRITABLE_EXTS:
-/// those are text the editor round-trips as a string.
+/// those are text the editor round-trips as a string. An installed outside
+/// app's browser build adds the extensions it saves (api/tools.rs).
 const BINARY_WRITABLE_EXTS: &[&str] = &[".xlsx"];
 
 /// The same ETag GET /api/file/raw serves for this path, or None when absent.
@@ -3970,5 +3974,42 @@ pub(crate) mod tests {
         // urllib.parse.quote("/a b/ü.png") == '/a%20b/%C3%BC.png'
         assert_eq!(py_quote("/a b/ü.png"), "/a%20b/%C3%BC.png");
         assert_eq!(py_quote("/plain/path.mp4"), "/plain/path.mp4");
+    }
+
+    /// The route end to end: `?check=1` counts, a file is refused with JSON,
+    /// and the streamed body is a zip that opens and holds the folder.
+    #[tokio::test]
+    async fn zip_route_streams_a_folder_that_unzips() {
+        let app = app();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("my proj");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), "alpha").unwrap();
+        std::fs::write(root.join("sub/b.txt"), "beta").unwrap();
+        let q = enc(root.to_str().unwrap());
+
+        let (status, v) = get(&app, &format!("/api/file/zip?path={q}&check=1")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!((v["files"].as_u64(), v["dirs"].as_u64(), v["bytes"].as_u64()), (Some(2), Some(1), Some(9)));
+        assert_eq!(v["name"], "my proj.zip");
+
+        let (status, v) = get(&app, &format!("/api/file/zip?path={}", enc(root.join("a.txt").to_str().unwrap()))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        let (status, _) = get(&app, &format!("/api/file/zip?path={q}%2Fnope")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, h, body) = send(
+            &app,
+            HttpRequest::builder().uri(format!("/api/file/zip?path={q}")).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h["content-type"], "application/zip");
+        assert!(h["content-disposition"].to_str().unwrap().starts_with("attachment; filename=\"my proj.zip\""));
+        let mut ar = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut ar.by_name("my proj/sub/b.txt").unwrap(), &mut s).unwrap();
+        assert_eq!(s, "beta");
+        assert!(ar.by_name("my proj/a.txt").is_ok());
     }
 }

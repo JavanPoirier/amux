@@ -1046,7 +1046,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url, let app = app {
-            if app.isServerURL(url) {
+            if app.isServerURL(url) || app.isBoxWindowURL(url) {
                 if app.frozen("page_new_window") { return nil }
                 dlog("verdict=page_opened_window url=\(url.absoluteString) from=\(webView.url?.absoluteString ?? "-")")
                 let c = app.openWindow(url: nil, frame: nil, configuration: configuration)
@@ -1057,6 +1057,13 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
             if url.scheme == "blob" || url.scheme == "data" {
                 dlog("verdict=download_started url_scheme=\(url.scheme ?? "-") via=new_window")
                 webView.startDownload(using: navigationAction.request) { $0.delegate = self }
+                return nil
+            }
+            // A blank window (window.open('') before its address is known) is not something macOS
+            // can open: handed to NSWorkspace it showed "The application can't be opened. -50"
+            // (Apps Open, 2026-12-15). Say so in the log and open nothing.
+            if url.scheme == "about" || url.absoluteString.isEmpty {
+                dlog("verdict=blank_window_refused url=\(url.absoluteString) from=\(webView.url?.absoluteString ?? "-")")
                 return nil
             }
             NSWorkspace.shared.open(url)
@@ -1223,6 +1230,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     func isServerURL(_ url: URL) -> Bool {
         guard let s = serverURL else { return false }
         return url.host == s.host && (url.port ?? (url.scheme == "https" ? 443 : 80)) == (s.port ?? (s.scheme == "https" ? 443 : 80))
+    }
+
+    /// A box's own amux, opened from the Boxes tab's "Open in window": this server's host on a
+    /// port of its own, with a one-time handoff (api/box_ui.rs). It opens as another amux
+    /// window rather than in the browser.
+    func isBoxWindowURL(_ url: URL) -> Bool {
+        guard let s = serverURL, url.scheme == "https", url.host == s.host else { return false }
+        return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains { $0.name == "amux_t" } ?? false
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {

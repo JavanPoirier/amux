@@ -3648,7 +3648,10 @@ cmd_start_all() {
     fi
     # --detach is mandatory here (see (3) above). `|| true`-style capture keeps
     # one bad worker from taking down the other 55 (see (2) above).
-    if cmd_start "$name" --detach; then
+    # The subshell is load-bearing: cmd_start reports a bad worker with `die`,
+    # which is `exit 1`, and `if` does not catch an exit. Without it one deleted
+    # worktree ended start-all, and every later worker was never tried.
+    if ( cmd_start "$name" --detach ); then
       started=$((started + 1))
       # Stagger. `tmux new-session -d` returns immediately, so with no delay all
       # 56 agent processes begin their startup work in the same instant — and the
@@ -6683,22 +6686,31 @@ USAGE
 # allowlist. Import only ADDS rows (existing ones are left as they are) and
 # always shows a dry run first.
 cmd_export() {
-  local out="" from="${AMUX_API:-https://localhost:8824}" worker=""
+  local out="" from="${AMUX_API:-https://localhost:8824}" worker="" no_workers=0 settings_only=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --from) from="${2:?--from needs a URL}"; shift 2 ;;
       --worker) worker="${2:?--worker needs a worker name}"; shift 2 ;;
+      --no-workers) no_workers=1; shift ;;
+      --settings-only) settings_only=1; shift ;;
       -h|--help)
-        echo "usage: amux export [file] [--from <url>] [--worker <name>]"
+        echo "usage: amux export [file] [--from <url>] [--worker <name> | --no-workers]"
         echo "  writes the move bundle (default amux-<host>-<YYYYMMDD>.amuxmove.json)"
         echo "  --worker  one worker only: its open cards, schedules, memory, scope env"
         echo "            (credential-shaped keys stay behind, listed by name) and /goal"
+        echo "  --no-workers  the server without its workers: no worker declarations and none of"
+        echo "            their work (cards, schedules, memories, messages). Skins, columns, skills,"
+        echo "            CRM, calendar and journal stay in."
+        echo "  --settings-only  only settings-type rows: skins, board columns and skills. No cards,"
+        echo "            schedules, memories, messages, CRM, calendar or journal. amux box uses"
+        echo "            --no-workers --settings-only for a new box."
         echo "  then: amux import <file> --to https://<you>.amux.io"
         return 0 ;;
       -*) die "amux export: unknown option '$1'" ;;
       *) out="$1"; shift ;;
     esac
   done
+  [[ -n "$worker" && "$no_workers$settings_only" != 00 ]] && die "amux export: --worker does not combine with --no-workers or --settings-only"
   [[ -n "$out" ]] || out="amux-$(hostname -s 2>/dev/null || hostname)${worker:+-$worker}-$(date +%Y%m%d).amuxmove.json"
   local q=""
   [[ -n "$worker" ]] && q="?worker=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$worker")"
@@ -6716,11 +6728,34 @@ cmd_export() {
     rm -f "$tmp"
     die "amux export: ${from%/}/api/move/export answered HTTP $code${why:+: $why}"
   fi
-  python3 - "$tmp" <<'PY' || { rm -f "$tmp"; die "amux export: the server did not return a move bundle"; }
-import json, sys
+  python3 - "$tmp" "$no_workers" "$settings_only" <<'PY' || { rm -f "$tmp"; die "amux export: the server did not return a move bundle"; }
+import json, os, sys
 d = json.load(open(sys.argv[1]))
 if d.get("format") != "amuxmove":
     sys.exit(1)
+if sys.argv[2] == "1" or sys.argv[3] == "1":
+    # The server without its workers: declarations, and the tables that are their work. With
+    # --settings-only every data table goes too, leaving settings-type rows (skills). Done here so
+    # any server's export can be trimmed, whatever version it runs.
+    WORK = ("issues", "issue_tags", "issue_files", "schedules", "_amux_memories", "conversation_posts")
+    if sys.argv[3] == "1":
+        WORK += tuple(t for t in d.get("tables", {}) if t != "skills" and t not in WORK)
+    left = {t: len(d.get("tables", {}).get(t) or []) for t in WORK}
+    left["workers"] = len((d.get("config") or {}).get("workers") or [])
+    for t in WORK:
+        if t in d.get("tables", {}):
+            d["tables"][t] = []
+        if t in (d.get("counts") or {}):
+            d["counts"][t] = 0
+    if isinstance(d.get("config"), dict):
+        d["config"]["workers"] = []
+    d["without"] = "workers" if sys.argv[3] != "1" else "workers,data"
+    tmp2 = sys.argv[1] + ".nw"
+    with open(os.open(tmp2, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(d, f)
+    os.replace(tmp2, sys.argv[1])
+    print("left out (%s): " % ("--settings-only" if sys.argv[3] == "1" else "--no-workers")
+          + ", ".join("%s %d" % (k, v) for k, v in left.items()))
 counts = d.get("counts") or {k: len(v) for k, v in (d.get("tables") or {}).items()}
 total = sum(counts.values())
 cfg = d.get("config") or {}
@@ -8319,6 +8354,7 @@ ${BOLD}Coordination:${RESET}
   amux receipts [--keep] [<worker>]
                                  Read (and consume) outcomes held back so they would not wake you
   amux memory [add --stdin]      Show, or append to, your worker memory (the Memory tab)
+  amux remember "<note>" [--group G|--global|--worker W] [--stdin]   Add a note to a memory layer every worker in it reads
   amux signal wait <CARD> <name> Park YOUR card until a peer raises <name>
   amux signal raise <name> --note <text>
                                  Raise it: clears every waiting card, wakes their lanes
@@ -8374,6 +8410,8 @@ ${BOLD}Dashboard:${RESET}
   amux                           Interactive dashboard (optimized for phone)
   amux pin <file> [--opacity 0.85] [--x X] [--y Y] [--width W] [--height H]
                                  Float a file as an always-on-top macOS overlay window
+  amux files pin <path> [--group G | --global | --worker W]
+                                 Pin a file or folder to the file viewer (saved on the server); unpin, pins
 
 ${BOLD}Web Dashboard:${RESET}
   amux serve [port]              Start the Rust server (normally launchd's job;
@@ -9083,6 +9121,60 @@ print("Listed in the Apps tab; remove with: amux publish --revoke " + d["id"], f
 ' "$token_dir"
 }
 
+# amux files pin|unpin|pins: the file viewer's Pinned shortcuts, saved on the
+# server (/api/file-pins, api/file_pins.rs), for one worker, a group or
+# everyone. A worker pins to itself by default; the owner names the worker.
+cmd_files() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    pin|unpin)
+      local path="" scope="" label=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --group) scope="group:${2:?--group needs a name}"; shift 2 ;;
+          --global|--everyone) scope="global"; shift ;;
+          --worker) scope="worker:${2:?--worker needs a name}"; shift 2 ;;
+          --label) label="${2:?--label needs text}"; shift 2 ;;
+          -*) die "amux files $sub: unknown option $1" ;;
+          *) path="$1"; shift ;;
+        esac
+      done
+      [[ -n "$path" ]] || die "amux files $sub <path> [--group <name> | --global | --worker <name>] [--label <text>]"
+      [[ "$path" = /* ]] || path="$(cd "$(dirname "$path")" 2>/dev/null && pwd)/$(basename "$path")"
+      local method=POST; [[ "$sub" == unpin ]] && method=DELETE
+      local json
+      json=$(python3 -c 'import json,sys; print(json.dumps({k: v for k, v in (("path", sys.argv[1]), ("scope", sys.argv[2]), ("label", sys.argv[3])) if v}))' "$path" "$scope" "$label") || exit 1
+      _curl -sk -X "$method" -H 'Content-Type: application/json' -H "X-Amux-Session: ${AMUX_SESSION:-}" -d "$json" "$AMUX_API/api/file-pins" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit("amux files: the server gave no JSON answer")
+if d.get("error"):
+    sys.exit("amux files: %s (%s)" % (d["error"], d.get("code", "")))
+print("%s %s: %s" % (d.get("note"), d.get("scope"), d.get("path")))' ;;
+    pins|ls|"")
+      local worker="${1:-${AMUX_SESSION:-}}"
+      _curl -sk -H "X-Amux-Session: ${AMUX_SESSION:-}" "$AMUX_API/api/file-pins?worker=$worker" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if d.get("error"):
+    sys.exit("amux files: %s" % d["error"])
+for p in d.get("pins") or []:
+    print("%-22s %-5s %s%s" % (p.get("scope"), p.get("type") or "", p.get("path"), "" if p.get("label") == p.get("path", "").rsplit("/", 1)[-1] else "  (" + str(p.get("label")) + ")"))
+print("%d pin(s) for %s" % (len(d.get("pins") or []), d.get("worker") or "everyone"), file=sys.stderr)' ;;
+    -h|--help|help)
+      echo "Usage: amux files pin <path> [--group <name> | --global | --worker <name>] [--label <text>]"
+      echo "       amux files unpin <path> [--group <name> | --global | --worker <name>]"
+      echo "       amux files pins [worker]"
+      echo "Pin a file or folder to the file viewer's Pinned shortcuts, saved on the server."
+      echo "Default: your own worker's file view. A worker pins to itself, a group it is in, or everyone;"
+      echo "it removes from a group or everyone only what it pinned. API: GET/POST/DELETE /api/file-pins"
+      echo "{\"path\":\"/abs/path\",\"scope\":\"worker|worker:<w>|group:<g>|global\",\"label\":\"...\"}." ;;
+    *) die "amux files: unknown command $sub (pin, unpin, pins)" ;;
+  esac
+}
+
 cmd_pin() {
   local file="${1:-}"
   if [[ -z "$file" || "$file" == "-h" || "$file" == "--help" ]]; then
@@ -9092,6 +9184,7 @@ cmd_pin() {
     echo "Supports full markdown rendering with interactive checkboxes and editing."
     echo "--worker pins the files to that worker (its Pinned list) instead of opening them;"
     echo "several files pin as one group. API: POST /api/pinned {\"file_paths\":[...],\"session\":\"<worker>\"}."
+    echo "To pin to the file viewer's Pinned shortcuts (a worker, a group or everyone): amux files pin."
     return 0
   fi
   if [[ "$file" == "--worker" ]]; then
@@ -10026,6 +10119,21 @@ _land_precheck_admit() {
     printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck runs at once: this ticket heads the queue, so it takes no slot and waits on no memory (verdict=land_precheck_head_runs)" >> "$log"
     return 0
   fi
+  # A GRANTED --priority LAND GOES FIRST HERE TOO (mixpeek-meta-worker, 12-14
+  # 18:0xZ). Priority ordered the merge queue only: mixpeek-cicd-lag's granted
+  # land, due before an always_on entry expired at 18:00:00Z, waited 600 s on
+  # a critical machine and then sat at place 10 of 10 for a precheck slot,
+  # missed 18:00Z, and main's floors check read red until it landed. A
+  # priority land (cmd_land's priority, or a queued 000... ticket, read
+  # through bash's dynamic scope) skips the critical wait and its slot ticket
+  # sorts ahead of every other waiter, rechecks included. It still takes a
+  # slot, so the machine's bound on prechecks running at once holds.
+  local _prio=0
+  if [ -n "${q:-}" ] && [ -n "${tname:-}" ]; then
+    case "$tname" in 000*) _prio=1 ;; esac
+  elif [ "${priority:-0}" = 1 ]; then
+    _prio=1
+  fi
   while [ "$mw" -gt 0 ]; do
     if _land_pc_is_head; then
       printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck stops waiting: this ticket now heads the queue (verdict=land_precheck_head_runs)" >> "$log"
@@ -10037,6 +10145,10 @@ _land_precheck_admit() {
     fi
     lvl="$(_land_guard_level)"
     [ "$lvl" = critical ] || break
+    if [ "$_prio" = 1 ]; then
+      printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck does not wait for the critical machine: this is a granted --priority land (verdict=land_precheck_priority_skips_mem_wait)" >> "$log"
+      break
+    fi
     if [ $(( $(date +%s) - t0 )) -ge "$mw" ]; then
       printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck waited ${mw}s for the machine to leave critical and runs anyway (verdict=land_precheck_mem_bound_passed)" >> "$log"
       break
@@ -10063,6 +10175,9 @@ _land_precheck_admit() {
   # keep arrival order among themselves.
   local _pfx="wait-"
   case "$phase" in recheck|skip-recheck) _pfx="wait-0-" ;; esac
+  # A priority ticket is wait--<ts>-<pid>: the second '-' sorts below the '0'
+  # of both other forms, so it is first in line; priorities keep arrival order.
+  [ "$_prio" = 1 ] && _pfx="wait--"
   _LAND_PC_WAIT="$d/${_pfx}$(printf '%012d' "$(date +%s)")-$$"
   ln -sfn "$mine" "$_LAND_PC_WAIT" 2>/dev/null || _LAND_PC_WAIT=""
   while :; do
@@ -10087,6 +10202,7 @@ _land_precheck_admit() {
         if ln -s "$mine" "$f" 2>/dev/null; then
           _LAND_PC_SLOT="$f"; _land_pc_wait_drop
           [ -z "$said" ] || printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck took slot $i of $n after $(( $(date +%s) - t0 ))s, at place $place of $live_w in line$([ "$_pfx" = wait-0- ] && printf ', ahead of first prechecks as a recheck') (verdict=land_precheck_slot_taken)" >> "$log"
+          [ "$_prio" != 1 ] || printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "$phase precheck took slot $i of $n after $(( $(date +%s) - t0 ))s as a granted --priority land, ahead of every other waiter (verdict=land_precheck_priority_first)" >> "$log"
           return 0
         fi
       done
@@ -17486,6 +17602,45 @@ cmd_cdp() {
 # amux memory add --stdin | <text>  append a note to it
 # amux memory curate --stdin         replace it with a curated rewrite (the prior is kept)
 # --worker NAME targets another worker (the owner's use).
+# amux remember: add a note to a memory layer (owner, 2026-12-14: "Should remember be a command that
+# creates a memory for the worker, group, global"). It appends through the Scope tab's memory, the
+# text amux puts into the context of every worker in that layer: your own worker by default, a group
+# you are in with --group, everyone with --global (the owner's). An append never replaces what is there.
+cmd_remember() {
+  local level="worker" name="${AMUX_WORKER:-${AMUX_SESSION:-}}" text="" from_stdin=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --group|--worker)
+        [[ $# -ge 2 && -n "${2:-}" && "${2:0:2}" != "--" ]] || die "amux remember: $1 needs a name"
+        level="${1#--}"; name="$2"; shift 2 ;;
+      --global) level="global"; name=""; shift ;;
+      --stdin)  from_stdin=1; shift ;;
+      -h|--help|help)
+        echo 'Usage: amux remember "<note>" [--group NAME | --global | --worker NAME] [--stdin]'
+        echo "Adds the note to that layer's memory (Scope tab); every worker in the layer reads it at its next launch."
+        echo "A worker may add to its own memory and to a group it is in; --global and other workers are the owner's."
+        return 0 ;;
+      *)        text="${text:+$text }$1"; shift ;;
+    esac
+  done
+  [[ -n "$from_stdin" ]] && text="$(cat)"
+  [[ -n "${text//[[:space:]]/}" ]] || die 'Usage: amux remember "<note>" [--group NAME | --global | --worker NAME] [--stdin]'
+  [[ "$level" == global || -n "$name" ]] || die "amux remember: no worker (set AMUX_SESSION, or pass --worker/--group/--global)"
+  local resp
+  resp=$(LEVEL="$level" NAME="$name" TEXT="$text" python3 -c 'import json,os; print(json.dumps({"level": os.environ["LEVEL"], "name": os.environ["NAME"], "capability": "memory", "value": {"append": os.environ["TEXT"]}}))' \
+    | _curl -sk -X PUT -H 'Content-Type: application/json' -H "X-Amux-Session: ${AMUX_WORKER:-${AMUX_SESSION:-}}" \
+        -d @- -w '\n%{http_code}' "$AMUX_API/api/scope") || die "amux remember: cannot reach the server"
+  local code="${resp##*$'\n'}" body="${resp%$'\n'*}"
+  if [[ "$code" == 2* ]]; then
+    echo "remembered in the ${level}${name:+ $name} memory (Scope tab); workers in it read it at their next launch"
+  else
+    echo "amux remember refused ($code): $(printf '%s' "$body" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("error",""))
+except Exception: print("")')" >&2
+    return 1
+  fi
+}
+
 cmd_memory() {
   local sub="show" who="${AMUX_WORKER:-${AMUX_SESSION:-}}" text="" from_stdin=""
   if [[ "${1:-}" == "add" || "${1:-}" == "show" || "${1:-}" == "curate" ]]; then sub="$1"; shift; fi
@@ -17903,6 +18058,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
     subscriptions)    shift; cmd_subscriptions "$@" ;;
     social)           shift; cmd_social "$@" ;;
     memory|mem)       shift; cmd_memory "$@" ;;
+    remember)         shift; cmd_remember "$@" ;;
     land)             shift; cmd_land "$@" ;;
     explain)          shift; cmd_explain "$@" ;;
     ci)               shift; cmd_ci "$@" ;;
@@ -17943,6 +18099,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
     fresh)            shift; cmd_fresh "$@" ;;
     url)              shift; cmd_url "$@" ;;
     pin)              shift; cmd_pin "$@" ;;
+    files)            shift; cmd_files "$@" ;;
     help|--help|-h)
       # `amux help computer` is how the access-ladder rule names this verb.
       if [[ "${2:-}" == "computer" || "${2:-}" == "cu" ]]; then cmd_computer help; else cmd_help; fi ;;

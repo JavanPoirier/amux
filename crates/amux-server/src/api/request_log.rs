@@ -2194,6 +2194,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/boxes/quote",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/boxes/{id}/ui",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/boxes/{id}/ui/release",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/policy",
         methods: &["GET", "PUT"],
     },
@@ -2380,6 +2392,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/palette/history/import",
         methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/file-pins",
+        methods: &["GET", "POST", "DELETE"],
     },
     RouteEntry {
         path: "/api/pinned",
@@ -2584,6 +2600,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/usage/accounts",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/usage/accounts/pin",
+        methods: &["GET", "POST"],
     },
     RouteEntry {
         path: "/api/usage/accounts/readings",
@@ -3174,6 +3194,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: ANY,
     },
     RouteEntry {
+        path: "/api/file/zip",
+        methods: ANY,
+    },
+    RouteEntry {
         path: "/api/file/transcode",
         methods: ANY,
     },
@@ -3562,6 +3586,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/sessions/{name}/chat/terminal",
         methods: &["POST"],
     },
+    // -- sidecars: named terminals beside a worker (api/sidecars.rs)
+    RouteEntry { path: "/api/sessions/{name}/sidecars", methods: &["GET", "POST"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}", methods: &["PATCH", "DELETE"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}/stop", methods: &["POST"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}/start", methods: &["POST"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}/peek", methods: &["GET"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}/send", methods: &["POST"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}/keys", methods: &["POST"] },
     // -- realtime rooms (api/rt.rs): WebSocket + SSE/POST fallback + debug
     RouteEntry { path: "/api/rt", methods: &["GET"] },
     RouteEntry { path: "/api/rt/events", methods: &["GET"] },
@@ -3611,6 +3643,7 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry { path: "/api/task-history/requests", methods: &["GET"] },
     // -- Converse tab: voice conversations with a worker (api/converse.rs)
     RouteEntry { path: "/api/converse/config", methods: &["GET"] },
+    RouteEntry { path: "/api/converse/tools", methods: &["GET"] },
     RouteEntry { path: "/api/converse/sweep", methods: &["POST"] },
     RouteEntry { path: "/api/converse/{worker}/realtime-session", methods: &["POST"] },
     RouteEntry { path: "/api/converse/{worker}/tool", methods: &["POST"] },
@@ -3934,6 +3967,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/discover",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/openapi.json",
         methods: &["GET"],
     },
     RouteEntry {
@@ -4354,6 +4391,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/tools",
+        methods: &["GET"],
+    },
+    RouteEntry {
         path: "/api/map",
         methods: &["GET", "POST"],
     },
@@ -4415,6 +4456,50 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/s/map/{token}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/inference/targets",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/inference/run",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/inference/ollama/pull",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/inference/runners/connect",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/inference/runners/result",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/samples",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/sessions",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/devices",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/export",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/live",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/live/latest",
         methods: &["GET"],
     },
     RouteEntry {
@@ -5047,6 +5132,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/outbound/{id}/reject",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/withdraw",
         methods: &["POST"],
     },
     RouteEntry {

@@ -46,6 +46,11 @@
 # AMUX_IMAGE_BUILD=1 prepares that golden image: packages, the amux binaries,
 # litestream, restic, the door and the fleet agent, then stops before anything
 # that belongs to one customer (cloud/control/build_image.py snapshots it).
+# AMUX_PRIVATE=1 is a standalone server with no public address (`amux box`, BYO cloud: reached
+# only through an IAP or Tailscale SSH forward). Everything else is the same as an amux.io/start
+# server: the door, the owner login, self-updates. The difference is the edge: AMUX_DOMAIN defaults
+# to localhost, Caddy signs with its internal CA (no Let's Encrypt without a public name) and binds
+# 127.0.0.1, amux and RDP bind loopback, and ufw opens no web port.
 set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
@@ -73,6 +78,8 @@ if [[ -f "$FLEET_ENV" ]]; then
   DOMAIN="${AMUX_SLUG:?fleet.env has no AMUX_SLUG}.${AMUX_CUSTOMER_DOMAIN:-amux.io}"
 fi
 LOG=/var/log/amux-desktop-setup.log
+PRIVATE="${AMUX_PRIVATE:-0}"
+if [[ "$PRIVATE" == 1 && -z "$DOMAIN" ]]; then DOMAIN=localhost; fi
 
 log() { echo "[amux-desktop] $(date '+%H:%M:%S') $*" | tee -a "$LOG"; }
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
@@ -99,6 +106,9 @@ if [[ "${AMUX_SKIP_PACKAGES:-0}" == 1 ]]; then
   log "packages: skipped (AMUX_SKIP_PACKAGES=1, prepared image)"
 else
 log "installing desktop, xrdp, caddy and amux runtime deps"
+# Wait for the dpkg lock instead of failing on it: a new cloud VM runs its own first-boot apt
+# (guest agent, unattended upgrades, a Tailscale install) while this starts.
+echo 'DPkg::Lock::Timeout "600";' > /etc/apt/apt.conf.d/90amux-lock-wait
 # No recommended extras: they pulled 735 packages into a server (printers, iPhone USB, speech
 # recognition) and one of them, usbmuxd, failed dpkg on a fresh Hetzner Ubuntu 24.04 and stopped the
 # golden image build (2026-10-14). One repair-and-retry covers a transient dpkg failure.
@@ -175,11 +185,27 @@ for d in .local .local/bin .local/share .config .cache; do
   install -d -o "$USER_NAME" -g "$USER_NAME" "$HOME_DIR/$d"
 done
 
+# ── Grok Build CLI: xAI's own installer into the user's ~/.grok, linked onto the system PATH that
+# the server's systemd unit sees (claude, codex and gemini are npm globals in /usr/bin). ──
+if [[ "${AMUX_SKIP_GROK:-0}" != 1 ]]; then
+  if [[ -x "$HOME_DIR/.grok/bin/grok" ]] || as_user bash -c 'curl -fsSL https://x.ai/cli/install.sh | bash' >/dev/null 2>&1; then
+    ln -sf "$HOME_DIR/.grok/bin/grok" /usr/local/bin/grok
+    log "grok: installed at $HOME_DIR/.grok/bin/grok"
+  else
+    log "WARN: grok install failed (curl -fsSL https://x.ai/cli/install.sh | bash, as $USER_NAME)"
+  fi
+fi
+
 # ── xrdp → XFCE ──
 echo "startxfce4" > "$HOME_DIR/.xsession"
 chown "$USER_NAME:$USER_NAME" "$HOME_DIR/.xsession"
 # xrdp reads the TLS key through the ssl-cert group.
 adduser xrdp ssl-cert >/dev/null 2>&1 || true
+# Private: RDP on loopback only, reached through the same SSH forward as everything else.
+if [[ "$PRIVATE" == 1 && -f /etc/xrdp/xrdp.ini ]]; then
+  sed -i '0,/^port=/s#^port=.*#port=tcp://127.0.0.1:3389#' /etc/xrdp/xrdp.ini
+  systemctl restart xrdp >/dev/null 2>&1 || true
+fi
 systemctl enable --now xrdp >/dev/null
 
 # Chrome opens on login with a CDP port on loopback, so an agent on this box
@@ -206,9 +232,11 @@ fi
 ufw default deny incoming >/dev/null
 ufw default allow outgoing >/dev/null
 ufw allow 22/tcp >/dev/null
+if [[ "$PRIVATE" != 1 ]]; then   # private: no web port at all, SSH is the only way in
 ufw allow 80/tcp >/dev/null    # ACME http-01 challenge + redirect to 443
 ufw allow 443/tcp >/dev/null
 ufw allow 8443/tcp >/dev/null   # apps inside amux, on their own origin (caddy-apps-origin.caddy)
+fi
 ip link show tailscale0 &>/dev/null && ufw allow in on tailscale0 >/dev/null
 ufw --force enable >/dev/null
 
@@ -357,17 +385,21 @@ fi
 # 401s the whole dashboard (first real run). Same arrangement as the cloud
 # containers behind their gateway: amux auth off, 8824 closed by ufw.
 set_env AMUX_AUTH_TOKEN none
+# amux on loopback on every host. Caddy reaches it at 127.0.0.1 either way, and with auth off
+# behind the door a public bind left ufw as the only layer between the internet and owner access
+# on 8824/8825 (security review 2026-12-14 #3).
+set_env AMUX_RS_BIND 127.0.0.1
 # amux Cloud: Settings links the owner to billing and account deletion (the signup sets it).
 [[ -n "${AMUX_ACCOUNT_URL:-}" ]] && set_env AMUX_ACCOUNT_URL "$AMUX_ACCOUNT_URL"
 # The address workers build links from (static_files/public_links.rs): without it a worker
 # handed the owner a link on the raw IP (sandbox, 2026-10-25).
-[[ -n "$DOMAIN" ]] && set_env AMUX_PUBLIC_URL "https://$DOMAIN"
+[[ -n "$DOMAIN" && "$PRIVATE" != 1 ]] && set_env AMUX_PUBLIC_URL "https://$DOMAIN"
 # Where Google and Slack send the browser back after a connector sign-in: the domain, since
 # nothing reaches this server at localhost (sandbox, 2026-10-28: "i cant connect gmail").
-[[ -n "$DOMAIN" ]] && set_env AMUX_OAUTH_ORIGIN "https://$DOMAIN"
+[[ -n "$DOMAIN" && "$PRIVATE" != 1 ]] && set_env AMUX_OAUTH_ORIGIN "https://$DOMAIN"
 # Apps inside amux run on their own origin (static_files/apps_origin.rs): Caddy serves the
 # apps listener (amux's port + 1) at https://<domain>:8443.
-[[ -n "$DOMAIN" ]] && set_env AMUX_APPS_URL "https://$DOMAIN:8443"
+[[ -n "$DOMAIN" && "$PRIVATE" != 1 ]] && set_env AMUX_APPS_URL "https://$DOMAIN:8443"
 # Source mode: the Pull button and the served-commit check find the checkout.
 [[ "$UPDATES" == source ]] && set_env AMUX_REPO_DIR "$SRC"
 # One owner, one checkout: Pull from remote sends local amux changes upstream as a pull
@@ -621,7 +653,16 @@ systemctl enable amux-door >/dev/null
 systemctl restart amux-door
 install -d -o caddy -g caddy /var/log/caddy
 TLS_LINE=""
-if [[ "$FLEET" == 1 && "${AMUX_TLS_MODE:-origin}" == acme ]]; then
+BIND_LINE=""
+GLOBAL_OPTS=""
+if [[ "$PRIVATE" == 1 ]]; then
+  # No public name, so no ACME: Caddy's own CA signs localhost, it listens on loopback only, and no
+  # HTTP redirect listener opens on :80.
+  TLS_LINE="  tls internal"
+  BIND_LINE="  bind 127.0.0.1"
+  GLOBAL_OPTS=$'{\n  auto_https disable_redirects\n}'
+  log "TLS: private server, Caddy's internal CA on 127.0.0.1 (reach it through an SSH forward)"
+elif [[ "$FLEET" == 1 && "${AMUX_TLS_MODE:-origin}" == acme ]]; then
   log "TLS: Caddy gets its own Let's Encrypt certificate (DNS-only record; Origin CA was not available)"
 elif [[ "$FLEET" == 1 ]]; then
   [[ -s /etc/amux/origin.crt && -s /etc/amux/origin.key ]] || { log "FATAL: fleet mode needs /etc/amux/origin.{crt,key} from the fleet agent"; exit 1; }
@@ -643,8 +684,10 @@ if [[ -f "$APPS_PAGE" ]]; then install -m 644 "$APPS_PAGE" /etc/caddy/amux-apps-
 cat > /etc/caddy/Caddyfile <<EOF
 # Generated by amux cloud/desktop/bootstrap.sh. Re-run the script to change users.
 # Member tokens live in /etc/amux-door/members, not here.
+$GLOBAL_OPTS
 $DOMAIN {
 $TLS_LINE
+$BIND_LINE
   log {
     output file /var/log/caddy/amux-access.log {
       roll_size 50MiB
@@ -704,6 +747,7 @@ $TLS_LINE
 }
 $DOMAIN:8443 {
 $TLS_LINE
+$BIND_LINE
   import /etc/caddy/amux-apps-origin.caddy
 }
 EOF
@@ -720,6 +764,8 @@ systemctl reload caddy 2>/dev/null || systemctl restart caddy
 # update.sh re-runs it so Cloudflare's list stays current). ──
 install -d /etc/amux
 if [[ "${AMUX_BEHIND_CLOUDFLARE:-0}" == 1 ]]; then echo cloudflare > /etc/amux/edge; fi
+# update.sh reads this too: a private server never gets a web port opened.
+if [[ "$PRIVATE" == 1 ]]; then echo private > /etc/amux/edge; fi
 EDGE_SH="$(dirname "$(readlink -f "$0")")/edge-harden.sh"
 [[ -f "$EDGE_SH" ]] || EDGE_SH="$SRC/cloud/desktop/edge-harden.sh"
 if [[ -f "$EDGE_SH" ]]; then bash "$EDGE_SH" | while read -r l; do log "$l"; done; else log "WARN: edge-harden.sh not found; host not hardened"; fi
@@ -731,6 +777,16 @@ if [[ -f "$EDGE_SH" ]]; then bash "$EDGE_SH" | while read -r l; do log "$l"; don
 # Source mode too: its server is built by the builder, but the door, Caddy snippets and CLIs come
 # from this script, so a source-mode host left without it never got their fixes.
 if [[ "$FLEET" == 0 && "${AMUX_AUTO_UPDATE:-1}" == 1 ]]; then
+  # Root runs the updater from a clone only root can write (security review 2026-12-14 #4), never
+  # from the amux user's checkout, which any worker can edit. update.sh keeps it current.
+  UPDATER="$SRC/cloud/desktop/update.sh"
+  install -d -o root -g root -m 755 /opt/amux
+  if [[ -d /opt/amux/src/.git ]] || git clone -q --depth 1 --branch main https://github.com/mixpeek/amux.git /opt/amux/src; then
+    chown -R root:root /opt/amux/src; chmod -R go-w /opt/amux/src
+    UPDATER=/opt/amux/src/cloud/desktop/update.sh
+  else
+    log "WARN: could not clone the root-owned updater copy; update.sh moves the unit to it on a later run"
+  fi
   cat > /etc/systemd/system/amux-update.service <<UNIT
 [Unit]
 Description=amux: follow the newest CI-green amux and keep the server up (cloud/desktop/update.sh)
@@ -738,7 +794,7 @@ After=network-online.target docker.service
 Wants=network-online.target
 [Service]
 Type=oneshot
-ExecStart=/bin/bash $SRC/cloud/desktop/update.sh
+ExecStart=/bin/bash $UPDATER
 TimeoutStartSec=900
 UNIT
   cat > /etc/systemd/system/amux-update.timer <<'UNIT'

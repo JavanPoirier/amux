@@ -239,14 +239,66 @@ pub(crate) fn env_val(ctx: &SocialCtx, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// The longest X post an account may send. X counts 280 for an account
+/// without Premium and 25,000 for one with it; amux cannot read which an
+/// account has, so the owner names the Premium accounts in
+/// `AMUX_SOCIAL_X_LONG_ACCOUNTS` (comma-separated amux account names, e.g.
+/// `ethan`). Owner, 2026-12-14: "Why can't amux scheduler take that? I have a
+/// Premium account" (a 1,221-character post for ethan was refused at 280).
+pub(crate) const X_MAX_CHARS: usize = 280;
+pub(crate) const X_PREMIUM_MAX_CHARS: usize = 25_000;
+pub(crate) fn x_max_chars(ctx: &SocialCtx, account: &str) -> usize {
+    let account = account.trim().to_ascii_lowercase();
+    let long = env_val(ctx, "AMUX_SOCIAL_X_LONG_ACCOUNTS").unwrap_or_default();
+    if !account.is_empty() && long.split(',').any(|a| a.trim().to_ascii_lowercase() == account) {
+        X_PREMIUM_MAX_CHARS
+    } else {
+        X_MAX_CHARS
+    }
+}
+
+/// The over-limit refusal, naming the switch when it is the 280 limit.
+pub(crate) fn x_too_long(ctx: &SocialCtx, account: &str, n: usize) -> Option<String> {
+    let max = x_max_chars(ctx, account);
+    (n > max).then(|| {
+        tracing::info!(target: "amux::social", account, n, max, verdict = "x_post_too_long", measured = true, n_considered = 1,
+            "an X post is over its account's limit");
+        if max == X_MAX_CHARS {
+            format!("an X post is at most {max} characters; this one is {n}. If {account:?} has X Premium, add it to AMUX_SOCIAL_X_LONG_ACCOUNTS (server.env or the Scope tab) for up to {X_PREMIUM_MAX_CHARS}")
+        } else {
+            format!("an X post is at most {max} characters for a Premium account; this one is {n}")
+        }
+    })
+}
+
 /// The account a platform posts as: the request's, else
 /// `AMUX_SOCIAL_<PLATFORM>_ACCOUNT` from server.env.
 pub(crate) fn account_for(ctx: &SocialCtx, platform: &str, requested: Option<&str>) -> Option<String> {
-    requested
+    let account = requested
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .map(String::from)
-        .or_else(|| env_val(ctx, &format!("AMUX_SOCIAL_{}_ACCOUNT", platform.to_ascii_uppercase())))
+        .or_else(|| env_val(ctx, &format!("AMUX_SOCIAL_{}_ACCOUNT", platform.to_ascii_uppercase())))?;
+    Some(match (platform, &ctx.oauth_home) {
+        ("youtube", Some(home)) => youtube_brand_alias(home, account),
+        _ => account,
+    })
+}
+
+/// `mixpeek` posts as `mixpeek@youtube.brand` when that channel is connected
+/// and no Google account is stored under the bare name.
+fn youtube_brand_alias(home: &std::path::Path, account: String) -> String {
+    use crate::integrations::oauth_store;
+    let brand = format!("{account}{}", oauth_store::YOUTUBE_BRAND_SUFFIX);
+    let held = |name: &str| {
+        oauth_store::family_path(home, "google", name).is_ok_and(|p| p.exists())
+            || home.join("gmail-tokens").join(format!("{name}.json")).exists()
+    };
+    if account.contains('@') || !oauth_store::is_youtube_brand(&brand) || held(&account) || !held(&brand) {
+        return account;
+    }
+    tracing::debug!(platform = "youtube", %account, %brand, verdict = "youtube_brand_alias_resolved", "a bare channel label resolved to its brand account");
+    brand
 }
 
 /// A platform credential for an account, from the connector's env key: the
@@ -1094,5 +1146,25 @@ mod metrics_status_tests {
         assert_eq!(metrics_failure_status(none_yet), StatusCode::OK);
         assert_eq!(metrics_failure_status("HTTP 500 Internal: x"), StatusCode::BAD_GATEWAY);
         assert_eq!(metrics_failure_status("connection reset"), StatusCode::BAD_GATEWAY);
+    }
+}
+
+#[cfg(test)]
+mod youtube_brand_alias_tests {
+    use super::youtube_brand_alias;
+
+    #[test]
+    fn a_bare_label_posts_as_its_brand_channel_unless_an_account_holds_the_name() {
+        let home = tempfile::tempdir().unwrap();
+        let google = home.path().join("connectors").join("google");
+        std::fs::create_dir_all(&google).unwrap();
+        let alias = |a: &str| youtube_brand_alias(home.path(), a.to_string());
+        assert_eq!(alias("mixpeek"), "mixpeek", "no channel connected: the name is left alone");
+        std::fs::write(google.join("mixpeek@youtube.brand.json"), "{}").unwrap();
+        assert_eq!(alias("mixpeek"), "mixpeek@youtube.brand");
+        assert_eq!(alias("mixpeek@youtube.brand"), "mixpeek@youtube.brand");
+        assert_eq!(alias("hello@amux.io"), "hello@amux.io", "an email is never aliased");
+        std::fs::write(google.join("mixpeek.json"), "{}").unwrap();
+        assert_eq!(alias("mixpeek"), "mixpeek", "a stored account of that exact name wins");
     }
 }
