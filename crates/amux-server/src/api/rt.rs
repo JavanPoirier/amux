@@ -1010,7 +1010,11 @@ fn y_state_on_join(room: &str, fresh: bool) -> Option<Value> {
     let mut docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
     if !docs.contains_key(room) {
         let backing = super::rt_y::backing_for(&home, room)?;
-        docs.insert(room.to_string(), super::rt_y::YRoom::open(backing));
+        let kept = match &backing {
+            super::rt_y::Backing::Markdown(file) => Some(super::rt_y::kept_path(&home, file)),
+            _ => None,
+        };
+        docs.insert(room.to_string(), super::rt_y::YRoom::open_kept(backing, kept));
         drop(docs);
         ensure_y_saver();
         docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
@@ -1041,6 +1045,10 @@ fn ensure_y_saver() {
         return;
     };
     rt.spawn(async {
+        let pruned = super::rt_y::prune_kept(&crate::config::amux_home());
+        if pruned > 0 {
+            tracing::info!(pruned, verdict = "rt_y_kept_pruned", "kept states of markdown files not opened in 30 days were deleted");
+        }
         loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
             y_save_pass();

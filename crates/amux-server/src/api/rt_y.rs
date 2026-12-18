@@ -16,6 +16,11 @@
 //!   file: the server fills it from disk on first use and writes the merged
 //!   text back (debounced). A change made on disk by anything else (a worker,
 //!   an editor) is read back into the doc and reaches every client.
+//!   Its Yjs state is kept too (`<AMUX_HOME>/rt/md/`), so a room that
+//!   empties and reopens, or a restart, continues the SAME doc. A page keeps
+//!   its doc across a reconnect and sends back what the server lacks; a doc
+//!   rebuilt from the file would be new text to it, and merging the two
+//!   doubled the file (2026-12-18).
 //! - any other room gets a doc the first time someone sends a Yjs update in
 //!   it, held in memory only.
 //!
@@ -63,6 +68,8 @@ pub(crate) struct YRoom {
     told_saved: Option<String>,
     /// The file went missing: since when, and whether members were told.
     gone: Option<(Instant, bool)>,
+    /// Where a markdown room's Yjs state is kept between opens.
+    kept: Option<PathBuf>,
 }
 
 /// A file replaced by unlink and create is missing for a moment; only one
@@ -108,6 +115,43 @@ pub(crate) fn backing_for(home: &Path, room: &str) -> Option<Backing> {
     (lower.ends_with(".md") || lower.ends_with(".markdown")).then(|| Backing::Markdown(PathBuf::from(path)))
 }
 
+/// Where a markdown file's room keeps its Yjs state between opens.
+pub(crate) fn kept_path(home: &Path, file: &Path) -> PathBuf {
+    use sha2::Digest as _;
+    let h = hex::encode(sha2::Sha256::digest(file.to_string_lossy().as_bytes()));
+    home.join("rt").join("md").join(format!("{}.yjs", &h[..32]))
+}
+
+/// Kept states of files nobody has opened for this long are deleted.
+const KEPT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+/// Delete kept states not touched for `KEPT_MAX_AGE`. Returns how many.
+pub(crate) fn prune_kept(home: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(home.join("rt").join("md")) else { return 0 };
+    let now = SystemTime::now();
+    let mut n = 0;
+    for e in rd.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age > KEPT_MAX_AGE);
+        if old && std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn load_kept(path: &Path) -> Option<Doc> {
+    let bytes = std::fs::read(path).ok()?;
+    let doc = new_doc();
+    let applied = Update::decode_v1(&bytes).map_err(|e| e.to_string()).and_then(|u| doc.transact_mut().apply_update(u).map_err(|e| e.to_string()));
+    match applied {
+        Ok(()) => Some(doc),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, verdict = "rt_y_kept_unreadable", "a markdown room's kept state could not be read; the room starts from the file");
+            None
+        }
+    }
+}
+
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -116,8 +160,14 @@ impl YRoom {
     /// Open a room's doc from its backing: the saved state, the file's text,
     /// or nothing.
     pub(crate) fn open(backing: Backing) -> Self {
+        Self::open_kept(backing, None)
+    }
+
+    /// The same, continuing a markdown room's doc kept at `kept` when there
+    /// is one, brought to what the file holds now.
+    pub(crate) fn open_kept(backing: Backing, kept: Option<PathBuf>) -> Self {
         let doc = new_doc();
-        let mut room = YRoom { doc, backing, dirty: None, disk_mtime: None, disk_text: String::new(), base: None, told_saved: None, gone: None };
+        let mut room = YRoom { doc, backing, dirty: None, disk_mtime: None, disk_text: String::new(), base: None, told_saved: None, gone: None, kept };
         match room.backing.clone() {
             Backing::Doc(path) => {
                 if let Ok(bytes) = std::fs::read(&path) {
@@ -133,16 +183,38 @@ impl YRoom {
             }
             Backing::Markdown(path) => {
                 let small = std::fs::metadata(&path).map(|m| m.len() <= MAX_MD_BYTES).unwrap_or(true);
-                let text = if small { std::fs::read_to_string(&path).unwrap_or_default() } else { String::new() };
-                if !text.is_empty() {
-                    let t = room.doc.get_or_insert_text(MD_TEXT);
-                    let mut txn = room.doc.transact_mut();
-                    t.insert(&mut txn, 0, &text);
-                }
-                room.disk_text = text;
+                let read = if small { std::fs::read_to_string(&path).ok() } else { None };
+                // Only a file that was read continues its kept doc: an empty
+                // stand-in would delete the kept text.
+                let restored = if read.is_some() { room.kept.as_deref().and_then(load_kept) } else { None };
+                let text = read.unwrap_or_default();
                 room.disk_mtime = mtime(&path);
                 room.base = Some(new_doc());
-                room.sync_base();
+                if let Some(doc) = restored {
+                    room.doc = doc;
+                    room.sync_base();
+                    room.disk_text = room.text(MD_TEXT);
+                    let changed = room.disk_text != text;
+                    if changed {
+                        if let Err(e) = room.merge_disk(&text) {
+                            tracing::warn!(path = %path.display(), error = %e, verdict = "rt_y_kept_merge_failed", "a markdown room's kept doc could not take the file's change");
+                        }
+                    }
+                    room.disk_text = text;
+                    room.dirty = None;
+                    tracing::info!(path = %path.display(), changed_on_disk = changed, verdict = "rt_y_md_continued", "a shared markdown file's room continued its kept doc");
+                } else {
+                    if !text.is_empty() {
+                        let t = room.doc.get_or_insert_text(MD_TEXT);
+                        let mut txn = room.doc.transact_mut();
+                        t.insert(&mut txn, 0, &text);
+                    }
+                    room.disk_text = text;
+                    room.sync_base();
+                }
+                if room.text(MD_TEXT) == room.disk_text {
+                    room.keep();
+                }
             }
             Backing::Memory => {}
         }
@@ -152,9 +224,26 @@ impl YRoom {
     /// Apply a client's update. The returned bytes are what to relay.
     pub(crate) fn apply(&mut self, bytes: &[u8]) -> Result<(), String> {
         let u = Update::decode_v1(bytes).map_err(|e| format!("not a Yjs update: {e}"))?;
+        let md = matches!(self.backing, Backing::Markdown(_));
+        let len = |d: &Doc| if md { d.get_or_insert_text(MD_TEXT).len(&d.transact()) } else { 0 };
+        let before = len(&self.doc);
         self.doc.transact_mut().apply_update(u).map_err(|e| format!("Yjs update could not be applied: {e}"))?;
+        let after = len(&self.doc);
+        if before >= 64 && after >= before * 2 {
+            // What a doc from before the room's history merged in looks like.
+            tracing::warn!(file = ?self.backing, before, after, update_bytes = bytes.len(), verdict = "rt_y_text_doubled",
+                "one update at least doubled a shared markdown file");
+        }
         self.dirty = Some(Instant::now());
         Ok(())
+    }
+
+    /// Keep a markdown room's doc, so the next open continues it.
+    fn keep(&self) {
+        let Some(path) = &self.kept else { return };
+        if let Err(e) = write_atomic(path, &self.state(None)) {
+            tracing::warn!(path = %path.display(), error = %e, verdict = "rt_y_keep_failed", "a markdown room's doc could not be kept; its next open starts from the file");
+        }
     }
 
     /// The disk now holds this doc's text: bring the disk copy to it.
@@ -287,6 +376,7 @@ pub(crate) fn save_room(r: &mut YRoom, now: Instant, force: bool) -> Saved {
                         Ok(upd) => {
                             if r.text(MD_TEXT) == r.disk_text {
                                 r.dirty = None;
+                                r.keep();
                             }
                             // Closing: there is no later pass to write the merge.
                             if force && r.dirty.is_some() {
@@ -313,6 +403,7 @@ pub(crate) fn save_room(r: &mut YRoom, now: Instant, force: bool) -> Saved {
                     r.disk_mtime = mtime(&path);
                     r.dirty = None;
                     r.sync_base();
+                    r.keep();
                     Saved::Wrote
                 }
                 Err(e) => Saved::Failed(e),
@@ -615,6 +706,49 @@ mod tests {
         save_room(&mut r, Instant::now(), true);
         let end = std::fs::read_to_string(&f).unwrap();
         assert!(end.contains("AGAIN") && end.contains("line 3\n"), "{end}");
+    }
+
+    /// A page keeps its doc when it reconnects (rtJoinY) and sends back what
+    /// the server lacks. 2026-12-18: the room emptied on every reconnect and
+    /// was rebuilt from the file as new text, so the kept doc merged a second
+    /// copy into it; a tester's guide reached 1,024 copies in two hours.
+    #[test]
+    fn a_page_that_outlives_its_room_rejoins_without_a_second_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("guide.md");
+        let kept = dir.path().join("kept").join("guide.yjs");
+        let src = "# Guide\n\n- No email after a day? Message us.\n- Done\n";
+        std::fs::write(&f, src).unwrap();
+        let rejoin = |c: &Doc, r: &mut YRoom| {
+            apply(c, &r.state(None));
+            let sv = StateVector::decode_v1(&r.state_vector()).unwrap();
+            r.apply(&c.transact().encode_state_as_update_v1(&sv)).unwrap();
+        };
+        let mut r = YRoom::open_kept(Backing::Markdown(f.clone()), Some(kept.clone()));
+        let c = client();
+        rejoin(&c, &mut r);
+        let mut want = src.to_string();
+        for n in 1..=5 {
+            // The last member drops: the room saves and lets its doc go.
+            save_room(&mut r, Instant::now(), true);
+            drop(r);
+            // A worker rewrites a line while nobody is in the room (or nothing at all).
+            if n % 2 == 1 {
+                want = want.replace("Message us.", &format!("Message us ({n})."));
+                std::fs::write(&f, &want).unwrap();
+            }
+            // The page comes back with the doc it kept.
+            r = YRoom::open_kept(Backing::Markdown(f.clone()), Some(kept.clone()));
+            rejoin(&c, &mut r);
+            assert_eq!(r.text(MD_TEXT), want, "rejoin {n}: the room holds one copy");
+            assert_eq!(text(&c), want, "rejoin {n}: so does the page");
+            save_room(&mut r, Instant::now(), true);
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), want, "rejoin {n}: and the file");
+        }
+        // Typing after all that still reaches the file.
+        r.apply(&edit(&c, 0, "> ")).unwrap();
+        save_room(&mut r, Instant::now(), true);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("> {want}"));
     }
 
     #[test]
