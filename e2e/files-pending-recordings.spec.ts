@@ -31,7 +31,7 @@ async function seed(page: Page, clips: any[]) {
     await g.eval('_upqRenderBadge')();
   }, clips);
 }
-const badge = (page: Page) => page.locator('#files-cache-status .upq-badge');
+const badge = (page: Page) => page.locator('#files-upq-badge');
 
 // WEBKIT GAP, CAUSE FOUND (2026-10-31): Playwright's WebKit runs an ephemeral
 // (private) context, and WebKit refuses to store a Blob in IndexedDB there:

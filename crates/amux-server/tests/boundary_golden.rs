@@ -94,6 +94,11 @@ fn normalize(v: &Value, roots: &[(String, String)], case: &str) -> Value {
                     // `opened` (when the dashboard last opened a file) is a
                     // native addition the recording predates; it is a time too.
                     "modified" | "elapsed_ms" | "opened" => continue,
+                    // `writable` (may this server create a file in the listed
+                    // folder) is a native addition the recording predates too;
+                    // fs.rs `the_listing_says_whether_the_folder_is_writable`
+                    // pins it.
+                    "writable" => continue,
                     // Directory byte-size is filesystem trivia.
                     "size" if is_dir_entry => {
                         out.insert(k.clone(), Value::from(0));
