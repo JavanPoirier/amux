@@ -751,6 +751,35 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("> {want}"));
     }
 
+    /// 2026-12-18: a guide restored on disk to one copy came back as 512,
+    /// because the room still held the copies. A read-back replaces.
+    #[test]
+    fn a_file_restored_on_disk_replaces_the_rooms_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("guide.md");
+        let one: String = (0..90).map(|i| format!("- line {i} of the guide\n")).collect();
+        std::fs::write(&f, &one).unwrap();
+        let later = |n: u64| {
+            let at = std::time::SystemTime::now() + std::time::Duration::from_secs(n);
+            std::fs::File::options().write(true).open(&f).unwrap().set_modified(at).unwrap();
+        };
+        let mut r = YRoom::open(Backing::Markdown(f.clone()));
+        // Copies arrive from docs with unrelated histories, as before the fix.
+        for _ in 0..9 {
+            let stray = client();
+            r.apply(&edit(&stray, 0, &r.text(MD_TEXT))).unwrap();
+        }
+        assert_eq!(save_room(&mut r, Instant::now(), true), Saved::Wrote);
+        assert_eq!(std::fs::read_to_string(&f).unwrap().len(), one.len() * 512);
+        // Restored on disk while the room lives.
+        std::fs::write(&f, &one).unwrap();
+        later(10);
+        assert!(matches!(save_room(&mut r, Instant::now(), false), Saved::ReadBack(_)));
+        assert_eq!(r.text(MD_TEXT), one, "the room holds the restored text");
+        save_room(&mut r, Instant::now(), true);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), one, "and nothing writes the copies back");
+    }
+
     #[test]
     fn a_file_deleted_while_open_is_said_once_and_not_written_back() {
         let dir = tempfile::tempdir().unwrap();
