@@ -37,6 +37,7 @@ struct ContentView: View {
 /// One server's dashboard and the native controls around it: the offline strip, the way
 /// back from a page that is not the dashboard, and the error screen.
 struct ServerPaneView: View {
+    @EnvironmentObject var serverManager: ServerManager
     let pane: ServerPanes.Pane
     let isActive: Bool
     @Binding var showSettings: Bool
@@ -59,6 +60,9 @@ struct ServerPaneView: View {
             if let badge = offline, loadError == nil {
                 offlineStrip(badge)
             }
+            if let from = linkBack {
+                linkBackStrip(from)
+            }
             WebView(
                     url: pane.url,
                     isActive: isActive,
@@ -71,12 +75,17 @@ struct ServerPaneView: View {
                     onWebView: { webViewRef = $0 },
                     onNavigationAction: handleNavigation,
                     onSettingsGesture: { showSettings = true },
-                    onAppBridge: { _ in showSettings = true }
+                    // "health" (Connectors > Apple Health) turns the sync on, which asks
+                    // iOS for access; the sheet then shows it working. Any other op opens it.
+                    onAppBridge: { op in
+                        if op == "health" { HealthSync.shared.setEnabled(true) }
+                        showSettings = true
+                    }
                 )
                 .id(webViewId)
                 // With the strip shown it owns the status-bar area, so the
                 // page starts below it and its safe-area padding drops to 0.
-                .ignoresSafeArea(edges: (offline != nil && loadError == nil) ? .bottom : .all)
+                .ignoresSafeArea(edges: ((offline != nil && loadError == nil) || linkBack != nil) ? .bottom : .all)
             }
 
             // A page opened from the dashboard (a public app, a shared file,
@@ -84,7 +93,7 @@ struct ServerPaneView: View {
             // controls of its own. A password-protected app left the owner
             // with no way out but quitting (2026-11-05), so any page that is
             // not the dashboard gets a way back to it.
-            if offDashboard && loadError == nil {
+            if offDashboard && loadError == nil && linkBack == nil {
                 HStack {
                     Button(action: backToDashboard) {
                         Label("amux", systemImage: "chevron.left")
@@ -184,6 +193,42 @@ struct ServerPaneView: View {
         .background(Color(red: 0.129, green: 0.129, blue: 0.129).ignoresSafeArea(edges: .top))
         .accessibilityLabel(OfflineCopy.label(savedAt: badge.savedAt) + ". Retry or switch server")
         .accessibilityIdentifier("offline-badge")
+    }
+
+    /// A link from another server opened this one (DeepLink.returnTo). Its
+    /// sign-in or dashboard is "the dashboard" to this pane, so the way back is
+    /// to the server the link came from. Above the page, like the offline
+    /// strip: floated over it, it covered the dashboard's own header.
+    private func linkBackStrip(_ from: URL) -> some View {
+        HStack(spacing: 0) {
+            Button(action: { serverManager.returnFromLink() }) {
+                Label(from.host ?? "amux", systemImage: "chevron.left")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Back to " + (from.host ?? "amux"))
+            .accessibilityIdentifier("link-back")
+            Button(action: { serverManager.dismissLinkBack() }) {
+                Image(systemName: "xmark")
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Stay on this server")
+            .accessibilityIdentifier("link-back-close")
+        }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(Color.accentColor)
+        .background(Color(red: 0.129, green: 0.129, blue: 0.129).ignoresSafeArea(edges: .top))
+    }
+
+    /// The server to go back to when a link opened this pane from another one.
+    private var linkBack: URL? {
+        guard isActive, let from = serverManager.linkedFrom,
+              ServerPanes.key(of: from) != ServerPanes.key(of: pane.url) else { return nil }
+        return from
     }
 
     /// Back to the newest dashboard page in this web view's history, which

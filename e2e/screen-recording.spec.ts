@@ -10,14 +10,15 @@
 // getDisplayMedia is the shipped code: the Web Audio mix, MediaRecorder, the
 // upload, the server's filing, the list and the player.
 import { test, expect, Page } from './fixtures';
+import { useRecordingsDir } from './recordings-dir';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { execFileSync, spawnSync } from 'child_process';
 
 declare function switchView(view: string): void;
 
-test.use({ launchOptions: { args: ['--autoplay-policy=no-user-gesture-required'] } });
+// --mute-audio as in playwright.config.ts: this option replaces the config's args.
+test.use({ launchOptions: { args: ['--autoplay-policy=no-user-gesture-required', ...(process.env.AMUX_E2E_AUDIO === '1' ? [] : ['--mute-audio'])] } });
 test.skip(({ browserName }) => browserName !== 'chromium', 'MediaRecorder is only dependable in the Chromium build');
 
 test.beforeEach(async ({ context }) => {
@@ -55,13 +56,9 @@ test.beforeEach(async ({ context }) => {
 });
 
 async function useTempFolder(page: Page): Promise<{ dir: string; token: string }> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amux-e2e-screenrec-'));
   await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
   await page.goto('/');
-  const token = await page.evaluate(() => (window as any)._AMUX_AUTH_TOKEN as string);
-  const saved = await page.request.post('/api/recordings/config', { headers: { Authorization: `Bearer ${token}` }, data: { dir } });
-  expect(saved.status(), await saved.text()).toBe(200);
-  return { dir, token };
+  return useRecordingsDir(page);
 }
 
 async function openRecord(page: Page) {
@@ -88,6 +85,8 @@ function meanVolumeDb(file: string): number | null {
 test('the browser records the screen with its sound and the mic, and the video lands in the folder and the list', async ({ page }) => {
   const { dir, token } = await useTempFolder(page);
   await openRecord(page);
+  const recordings = async () => (await (await page.request.get('/api/recordings', { headers: { Authorization: `Bearer ${token}` } })).json()).recordings as any[];
+  const before = new Set((await recordings()).map(r => r.id));
   const btn = page.locator('#rec-screen-btn');
   await expect(btn).toHaveText('Record screen');
   await expect(page.locator('#rec-screen')).toHaveAttribute('data-engine', 'browser');
@@ -106,9 +105,8 @@ test('the browser records the screen with its sound and the mic, and the video l
   await expect(page.locator('#rec-screen-help')).toContainText('Saved ', { timeout: 30_000 });
   await expect(btn).toHaveAttribute('aria-pressed', 'false');
 
-  const list = await page.request.get('/api/recordings', { headers: { Authorization: `Bearer ${token}` } });
-  const rows = (await list.json()).recordings as any[];
-  const v = rows.find(r => r.media === 'video');
+  const rows = await recordings();
+  const v = rows.find(r => r.media === 'video' && !before.has(r.id));
   expect(v, JSON.stringify(rows)).toBeTruthy();
   expect(v.source).toBe('browser');
   expect(v.dur_ms).toBeGreaterThan(3000);

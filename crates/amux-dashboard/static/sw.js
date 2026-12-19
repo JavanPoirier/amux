@@ -169,6 +169,14 @@ self.addEventListener('message', e => {
   }
 });
 
+// The front door redirected `/`: tell every open window (the one this load is
+// creating may not exist yet, so all of them) to sign in again. Each window
+// decides when to navigate; the message carries no credential.
+async function _signinRequired(clientId) {
+  const all = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+  for (const c of all) c.postMessage({ type: 'amux-signin-required', forClient: clientId || '' });
+}
+
 self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET') return;
@@ -192,12 +200,11 @@ self.addEventListener('fetch', e => {
     // a clean URL. Never answer that one-time exchange from the canonical `/`
     // cache: doing so drops the query before the server sees it and leaves the
     // correct owner credential looking exactly like an unauthenticated peer.
-    // `fetch(e.request)` follows the server redirect on the network, applying
-    // Set-Cookie before the clean owner shell is returned.
-    if (url.searchParams.has('_token') || url.searchParams.has('_fresh')) {
-      e.respondWith(fetch(e.request));
-      return;
-    }
+    // The browser takes these loads itself: it applies Set-Cookie, and follows
+    // a sign-in proxy's redirect to another site. Answered from here, that
+    // redirect failed in WebKit ("internal error", nightly run 50329640463)
+    // and left the saved copy up with no login page.
+    if (url.searchParams.has('_token') || url.searchParams.has('_fresh')) return;
     const canonical = new Request('/', { headers: { 'Accept': 'text/html' } });
     // STALE-WHILE-REVALIDATE, not network-first. The shell is ~1.6MB of inline
     // HTML/CSS/JS; network-first meant every single load blocked on that full
@@ -210,9 +217,22 @@ self.addEventListener('fetch', e => {
     // real deploy installs a new SW, whose activate wipes the old cache and
     // whose install re-fetches '/' fresh, then controllerchange reloads. The
     // worst case is being one load behind within a single version.
+    //
+    // A sign-in proxy in front (Cloudflare Access) answers an expired sign-in
+    // with a redirect to its own login site. amux never redirects a plain `/`,
+    // so a redirect here means "sign in again". Followed inside this fetch it
+    // fails as a cross-origin error and the app kept opening its saved copy
+    // with nothing behind it and no login prompt (Android app, 2026-12-15).
+    // Fetch with redirect:'manual' instead and tell the open windows, which
+    // navigate to the login page at the top level (app.js).
     e.respondWith(
       caches.open(CACHE).then(c => c.match(canonical).then(cached => {
-        const net = fetch(canonical).then(response => {
+        const net = fetch(canonical, { redirect: 'manual' }).then(response => {
+          if (response.type === 'opaqueredirect') {
+            // Returned, so waitUntil(net) keeps the worker alive until the
+            // message is posted (land gate F1, 2026-12-15).
+            return _signinRequired(e.resultingClientId || e.clientId).then(() => null, () => null);
+          }
           if (response.ok) c.put(canonical, response.clone());
           return response;
         }).catch(() => null);
@@ -220,9 +240,12 @@ self.addEventListener('fetch', e => {
           e.waitUntil(net);   // keep the SW alive for the background refresh
           return cached;
         }
-        return net.then(r => r || new Response('Offline — please reload when connected', {
-          status: 503, headers: { 'Content-Type': 'text/plain' }
-        }));
+        // Nothing saved: a navigation can take the redirect itself.
+        return net.then(r => r || (e.request.mode === 'navigate'
+          ? fetch(e.request).catch(() => null) : null))
+          .then(r => r || new Response('Offline — please reload when connected', {
+            status: 503, headers: { 'Content-Type': 'text/plain' }
+          }));
       }))
     );
     return;

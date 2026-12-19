@@ -3521,10 +3521,11 @@ reap_lane_tmp() { # <dry:0|1>
   fi
   [ -n "$notice_dir" ] && held_dir="$notice_dir/.held" && mkdir -p "$held_dir"
   db=${LANE_TMP_SCHED_DB:-${AMUX_HOME:-$HOME/.amux}/amux.db}
-  # Every ~/.amux/tmp/<worker>/<entry> an enabled schedule names, as
+  # Every ~/.amux/tmp/<worker>/<entry> an enabled schedule names, in its command
+  # or in the check that decides whether it runs (when_check), as
   # "<worker>/<entry>" lines. `~`, $HOME and the literal home all count.
   if ! named=$(sqlite3 -readonly -cmd '.timeout 5000' "$db" \
-      "SELECT command FROM schedules WHERE enabled=1 AND deleted IS NULL" 2>/dev/null); then
+      "SELECT command || ' ' || COALESCE(when_check,'') FROM schedules WHERE enabled=1 AND deleted IS NULL" 2>/dev/null); then
     echo "mac-cleanup: lane tmp: WARN schedules unreadable ($db), reaped nothing this tick (verdict=lane_tmp_schedules_unmeasured)"
     return 0
   fi
@@ -3552,7 +3553,8 @@ reap_lane_tmp() { # <dry:0|1>
   fi
   refs=$( { printf '%s\n' "$lsall" | sed -n 's/^n//p'; ps -axww -o args= 2>/dev/null | tr -s " \t=:,;'\"" '\n\n\n\n\n\n\n\n'; } \
     | sed -e 's|^/private||' -e "s|^$root/|$root_c/|" | grep -F "$root_c/" | sort -u)
-  local n_open=0
+  local n_open=0 n_cold=0 cold_root
+  cold_root=$(sed -n 's/.*"cold_root"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${LANE_TMP_TIERING:-${AMUX_HOME:-$HOME/.amux}/tiering.json}" 2>/dev/null | head -1)
   # Resumes where the last pass ran out of time or hit the cap, as reap_claude_tmp
   # does, so the same front entries cannot use up every tick's budget.
   local -a ents=(); local j nall start=0 stopped="" rc out n_unk=0 n_unsized=0 n_over=0 t_setup=$(( SECONDS - t0 ))
@@ -3572,11 +3574,20 @@ reap_lane_tmp() { # <dry:0|1>
   # to apply to every step, so an entry begun near the end could take four or
   # five floors and two unbounded du's past the share (Mac self RCA
   # 20261130-140620: 51-63s of a 21-27s share, three ticks skipping arms).
-  local edl=0
+  local edl=0 co_last=""
   _lt_wl() { wl=$(( budget - (SECONDS - t0) )); local x=$(( edl - SECONDS )); [ "$wl" -ge "$x" ] || wl=$x; [ "$wl" -le "$walk" ] || wl=$walk; [ "$wl" -ge 1 ] || wl=1; }
   for ((j=0; j<nall; j++)); do
     e=${ents[$(( (start + j) % nall ))]}
     [ -e "$e" ] || continue
+    # A checkout made straight in the root (~/.amux/tmp/wt-x) is one thing, not
+    # a lane with entries. Judged piece by piece, its node_modules and every
+    # folder nobody had edited were held while a land was using it (amux-app,
+    # 2026-12-17: three worktrees lost 104 tracked files each). Whole worktrees
+    # are the worktrees arm's to judge.
+    if [ -e "${e%/*}/.git" ]; then
+      [ "${e%/*}" = "$co_last" ] || { co_last=${e%/*}; echo "mac-cleanup:   lane tmp left $co_last whole: it is a git checkout, not a lane folder (verdict=lane_tmp_checkout_left_whole)"; }
+      continue
+    fi
     edl=$(( SECONDS + step_min ))
     if [ "$n" -ge "${LANE_TMP_MAX:-300}" ]; then capped=1; stopped=$e; break; fi
     # Spent: count what is left and stop. Visiting each remaining entry only
@@ -3598,6 +3609,15 @@ reap_lane_tmp() { # <dry:0|1>
       continue
     fi
     if printf '%s\n' "$named" | grep -qxF "${e#"$root"/}"; then n_named=$((n_named+1)); continue; fi
+    # A link tiering left for a folder it moved to the cold drive is that
+    # folder, not idle junk. It never changes, so it always read as idle, and
+    # every keep below tests a real directory. Removing it drops the folder:
+    # tiering deletes a cold copy whose link is gone after 14 days (2026-12-17:
+    # 2,066 of 2,067 unlinked cold folders had lost their link here, one a
+    # production alarm's helper). It frees nothing on this disk either way.
+    if [ -n "$cold_root" ] && [ -L "$e" ]; then
+      case "$(readlink "$e" 2>/dev/null)" in "$cold_root"/*) n_cold=$((n_cold+1)); continue ;; esac
+    fi
     if [ -d "$e" ] && [ ! -L "$e" ] && [ -e "$e/.amux-keep" ]; then n_marked=$((n_marked+1)); continue; fi
     # A git checkout holding work that exists nowhere else is kept (amux,
     # 2026-11-12): ~/.amux/tmp/amux/wt-ui, a worktree with a tested, uncommitted
@@ -3723,7 +3743,7 @@ reap_lane_tmp() { # <dry:0|1>
   if [ "$dry" != 1 ] && [ -n "$cursor_file" ]; then
     if [ -n "$stopped" ]; then mkdir -p "$STATE_DIR" && printf '%s\n' "$stopped" > "$cursor_file"; else rm -f "$cursor_file"; fi
   fi
-  echo "mac-cleanup: lane tmp: $([ "$dry" = 1 ] && echo 'would remove' || echo removed) $n entr$([ "$n" = 1 ] && echo y || echo ies) idle over ${LANE_TMP_IDLE_MIN} min, $(awk -v k="$kb" 'BEGIN{printf "%.1fG", k/1048576}') ($root); kept $n_named named by an enabled schedule, $n_small small file(s) under ${small_kb}K, $n_small_dir small dir(s) (<= ${keep_dir_files} files, under ${keep_dir_kb}K in all), $n_marked marked .amux-keep, $n_unsaved git checkout(s) with unsaved work, $n_open open or named by a running process (verdict=lane_tmp_in_use_kept)$([ "$n_held" -gt 0 ] && echo "; $n_held of them held in $held_root for ${hold_h} h")$([ "$n_purged" -gt 0 ] && echo "; deleted $n_purged held past ${hold_h} h")$([ "$n_purge_left" -gt 0 ] && echo "; $n_purge_left held past ${hold_h} h left for the next tick, the ${budget}s budget spent (verdict=lane_tmp_held_purge_deferred)")$([ "$n_notice" -gt 0 ] && echo "; gave notice for $n_notice large entr(ies)")$([ "$n_notice_wait" -gt 0 ] && echo "; $n_notice_wait large entr(ies) inside their ${notice_min} min notice")$([ "$capped" = 1 ] && echo "; capped at $LANE_TMP_MAX this tick, the rest next tick")$([ "$n_unk" -gt 0 ] && echo "; kept $n_unk whose idle walk ran past ${walk}s (idleness unknown)")$([ "$n_unsized" -gt 0 ] && echo "; kept $n_unsized idle whose size could not be read (verdict=lane_tmp_size_unmeasured)")$([ "$n_over" -gt 0 ] && echo "; $n_over not reached inside the ${budget}s budget")$([ -n "$stopped" ] && [ "$dry" != 1 ] && echo ", the next tick starts at ${stopped#"$root"/}"); setup (held purge, schedules, open files) ${t_setup}s of the ${budget}s budget"
+  echo "mac-cleanup: lane tmp: $([ "$dry" = 1 ] && echo 'would remove' || echo removed) $n entr$([ "$n" = 1 ] && echo y || echo ies) idle over ${LANE_TMP_IDLE_MIN} min, $(awk -v k="$kb" 'BEGIN{printf "%.1fG", k/1048576}') ($root); kept $n_named named by an enabled schedule, $n_small small file(s) under ${small_kb}K, $n_small_dir small dir(s) (<= ${keep_dir_files} files, under ${keep_dir_kb}K in all), $n_marked marked .amux-keep, $n_cold moved to the cold drive (verdict=lane_tmp_cold_link_kept), $n_unsaved git checkout(s) with unsaved work, $n_open open or named by a running process (verdict=lane_tmp_in_use_kept)$([ "$n_held" -gt 0 ] && echo "; $n_held of them held in $held_root for ${hold_h} h")$([ "$n_purged" -gt 0 ] && echo "; deleted $n_purged held past ${hold_h} h")$([ "$n_purge_left" -gt 0 ] && echo "; $n_purge_left held past ${hold_h} h left for the next tick, the ${budget}s budget spent (verdict=lane_tmp_held_purge_deferred)")$([ "$n_notice" -gt 0 ] && echo "; gave notice for $n_notice large entr(ies)")$([ "$n_notice_wait" -gt 0 ] && echo "; $n_notice_wait large entr(ies) inside their ${notice_min} min notice")$([ "$capped" = 1 ] && echo "; capped at $LANE_TMP_MAX this tick, the rest next tick")$([ "$n_unk" -gt 0 ] && echo "; kept $n_unk whose idle walk ran past ${walk}s (idleness unknown)")$([ "$n_unsized" -gt 0 ] && echo "; kept $n_unsized idle whose size could not be read (verdict=lane_tmp_size_unmeasured)")$([ "$n_over" -gt 0 ] && echo "; $n_over not reached inside the ${budget}s budget")$([ -n "$stopped" ] && [ "$dry" != 1 ] && echo ", the next tick starts at ${stopped#"$root"/}"); setup (held purge, schedules, open files) ${t_setup}s of the ${budget}s budget"
 }
 
 reap_user_tmp() { # <dry:0|1>

@@ -753,13 +753,11 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
 
     func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
                  completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let host = challenge.protectionSpace.host
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           isLocalHost(host) || host == app?.serverURL?.host,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
+        // Any certificate only from a local host; the configured server's
+        // name is not enough, since a spoofed name is exactly the attack and
+        // these windows carry the owner's session cookies.
+        answerServerTrust(challenge, surface: "webkit") { d, c in
+            DispatchQueue.main.async { completionHandler(d, c) }
         }
     }
 
@@ -790,6 +788,12 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
             let c = app.keyController ?? app.controllers.first(where: { app.isServerURL($0.webView.url ?? url) })
             if let c = c { c.webView.load(URLRequest(url: url)); c.window?.makeKeyAndOrderFront(nil) } else { _ = app.openWindow(url: url, frame: nil) }
             activateApp()
+        } else if app.isSigninURL(url), let c = app.keyController ?? app.controllers.first, app.browserSigninWanted() {
+            // The server's sign-in proxy: sign in through the browser and hand
+            // the session back (amux-handoff.swift), not a browser tab that
+            // leaves the app signed out.
+            dlog("verdict=settings_window_link to=browser_signin")
+            app.signinWithBrowser(from: c)
         } else {
             dlog("verdict=settings_window_link to=browser")
             NSWorkspace.shared.open(url)

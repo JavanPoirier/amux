@@ -261,11 +261,12 @@ final class MacComputer {
         req.httpMethod = body == nil ? "GET" : "POST"
         req.timeoutInterval = timeout
         req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        req.addWebCookies()
         if let b = body, let data = try? JSONSerialization.data(withJSONObject: b) {
             req.httpBody = data
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let session = URLSession(configuration: .ephemeral, delegate: InsecureDelegate(), delegateQueue: nil)
+        let session = URLSession(configuration: .ephemeral, delegate: ServerTrustDelegate(), delegateQueue: nil)
         session.dataTask(with: req) { data, resp, _ in
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
@@ -275,7 +276,7 @@ final class MacComputer {
                 done(status, obj)
             }
             session.finishTasksAndInvalidate()
-        }.resume()
+        }.resumeSameHost()
     }
 
     /// Removes endpoint.json only when it names this app's own driver. Any

@@ -46,6 +46,8 @@ let recorderPendingReasonMs: Int64 = 5000
 let recorderSegmentSeconds: Double = Double(ProcessInfo.processInfo.environment["AMUX_RECORDER_SEGMENT_S"] ?? "") ?? 10
 /// A buffer starting this long after the last one ended is a gap.
 let recorderGapSlackMs: Int64 = 250
+/// A delay under this, on a source clock that lost nothing, is late delivery.
+let recorderLateMs: Int64 = 1000
 /// Buffers waiting for a writer past this many seconds of audio are dropped,
 /// and the drop is recorded as a gap. 30 s (about 11 MB at 48 kHz stereo
 /// float) rides out a stalled disk: 5 s dropped 10 s of a two-hour test run
@@ -211,6 +213,14 @@ final class TrackWriter {
             startMs = lastEndMs + max(0, gapMs)
         } else if lastEndMs > 0 {
             gapMs = startMs - lastEndMs
+            // Audio already in flight when a call began can arrive late. The
+            // source's clock says nothing was lost, so it is no gap, and the
+            // reason stays for the silence that follows: a 277 ms delay took
+            // the label and the call's 3 s were filed as "dropped" (iOS CI,
+            // 2026-12-18). A longer one is real: a clock can stop in sleep.
+            if let src = sourceMs, let prev = lastSourceEndMs, abs(src - prev) <= Double(recorderGapSlackMs), gapMs < recorderLateMs {
+                gapMs = 0
+            }
         }
         lastSourceEndMs = sourceMs.map { $0 + Double(buffer.frameLength) / buffer.format.sampleRate * 1000 }
         if lastEndMs > 0, gapMs > recorderGapSlackMs {
@@ -882,6 +892,7 @@ final class NativeRecorder {
         req.httpMethod = method
         req.timeoutInterval = 60
         if let t = token { req.setValue("Bearer " + t, forHTTPHeaderField: "Authorization") }
+        req.addWebCookies()
         req.setValue(contentType, forHTTPHeaderField: "Content-Type")
         if let j = json { req.httpBody = try? JSONSerialization.data(withJSONObject: j) } else { req.httpBody = body }
         let done = DispatchSemaphore(value: 0)
@@ -892,7 +903,7 @@ final class NativeRecorder {
             status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             done.signal()
-        }.resume()
+        }.resumeSameHost()
         _ = done.wait(timeout: .now() + 90)
         session.finishTasksAndInvalidate()
         return (status, obj)

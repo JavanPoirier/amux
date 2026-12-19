@@ -196,6 +196,7 @@ pub(crate) fn workspace_isolation_exports(name: &str) -> String {
     if rule4_on(name) {
         out.push_str("export AMUX_RULE4_ISOLATED=1; ");
     }
+    out.push_str(&runtime_isolation_exports(name));
     if auto_continue_on(scoped_setting_in(&home(), name, "AMUX_KUBE_IMPERSONATE").as_deref()) {
         let src = std::env::var("KUBECONFIG")
             .ok()
@@ -430,6 +431,90 @@ pub(crate) fn docker_vm_exports(name: &str) -> String {
     out
 }
 
+/// Docker Compose names a project's containers, networks and volumes after its
+/// folder, and worktrees of one repo often share a folder name, so two
+/// isolated workers' `docker compose up` landed on the same project, and both
+/// started servers on the same ports (GitHub #501). Each isolated worker gets
+/// its own Compose project (a scope value wins) and a block of ports of its own
+/// (always the registry's, so no two workers can share one). Ports a compose file or a script hard-codes still collide; this
+/// gives a stack a place to read its own from.
+pub(crate) const PORT_BLOCK: u16 = 100;
+const PORT_FIRST: u16 = 20_000;
+const PORT_LAST: u16 = 59_900;
+
+pub(crate) fn compose_project_name(name: &str) -> String {
+    let n: String = name.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+    format!("amux-{n}")
+}
+
+/// Every read-modify-write of ~/.amux/port-blocks.json holds this one lock,
+/// so an assignment and a delete cannot each write a map missing the other's
+/// change (land review F1).
+static PORT_BLOCKS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The worker's port block, kept in ~/.amux/port-blocks.json so it stays the
+/// same across restarts and no two workers share one. None when every block is
+/// taken or the file cannot be written.
+pub(crate) fn port_block(name: &str) -> Option<u16> {
+    let _g = PORT_BLOCKS_LOCK.lock().ok()?;
+    let path = home().join("port-blocks.json");
+    let mut m: std::collections::BTreeMap<String, u16> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if let Some(b) = m.get(name) {
+        return Some(*b);
+    }
+    let taken: std::collections::HashSet<u16> = m.values().copied().collect();
+    let base = (PORT_FIRST..=PORT_LAST).step_by(PORT_BLOCK as usize).find(|b| !taken.contains(b));
+    let Some(base) = base else {
+        tracing::warn!(session = name, measured = true, n_considered = m.len(), verdict = "port_block_exhausted",
+            "every worker port block is taken; this worker gets no AMUX_PORT_BASE");
+        return None;
+    };
+    m.insert(name.to_string(), base);
+    let tmp = path.with_extension("json.tmp");
+    let saved = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&tmp, b).map_err(|e| e.to_string())).and_then(|_| std::fs::rename(&tmp, &path).map_err(|e| e.to_string()));
+    if let Err(e) = saved {
+        tracing::warn!(session = name, error = %e, measured = true, n_considered = 1, verdict = "port_block_not_saved",
+            "a worker port block could not be saved; this worker gets no AMUX_PORT_BASE");
+        return None;
+    }
+    tracing::info!(session = name, base, measured = true, n_considered = m.len(), verdict = "port_block_assigned",
+        "an isolated worker got its own block of ports");
+    Some(base)
+}
+
+/// Change a worker's entry in the port-block registry: `to = None` frees its
+/// block (the worker was deleted), `Some(new)` moves it (renamed). Without
+/// this a deleted worker kept its block for good, and the 400 blocks would
+/// run out. Returns whether an entry changed.
+pub(crate) fn port_block_update(name: &str, to: Option<&str>) -> bool {
+    let Ok(_g) = PORT_BLOCKS_LOCK.lock() else { return false };
+    let path = home().join("port-blocks.json");
+    let Some(mut m) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<std::collections::BTreeMap<String, u16>>(&b).ok()) else {
+        return false;
+    };
+    let Some(base) = m.remove(name) else { return false };
+    if let Some(new) = to {
+        m.insert(new.to_string(), base);
+    }
+    let tmp = path.with_extension("json.tmp");
+    let saved = serde_json::to_vec_pretty(&m).ok().is_some_and(|b| std::fs::write(&tmp, b).is_ok() && std::fs::rename(&tmp, &path).is_ok());
+    tracing::info!(session = name, to = ?to, base, saved, measured = true, n_considered = m.len(),
+        verdict = if to.is_some() { "port_block_moved" } else { "port_block_released" },
+        "a worker's port block followed its delete or rename");
+    saved
+}
+
+fn runtime_isolation_exports(name: &str) -> String {
+    let mut out = format!("export COMPOSE_PROJECT_NAME=\"${{COMPOSE_PROJECT_NAME:-{}}}\"; ", compose_project_name(name));
+    if let Some(base) = port_block(name) {
+        // Always the registry's block, never a scope value: a base set by hand is
+        // a block the registry does not know, so a later worker was given the
+        // same ports (land review F1).
+        out.push_str(&format!("export AMUX_PORT_BASE={base} AMUX_PORT_COUNT={PORT_BLOCK}; "));
+    }
+    out
+}
+
 /// What a SURVIVING tmux shell needs on restart to match a fresh start: undo
 /// the values an earlier workspace-isolation start exported (so turning the
 /// switch off works too), re-source the scope layers, then re-apply the
@@ -442,10 +527,12 @@ pub(crate) fn surviving_shell_scope_rc(name: &str) -> String {
     let mut rc = format!(
         "case \"${{TMPDIR:-}}\" in {}*) export TMPDIR=\"$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo /tmp/)\";; esac; \
          [ \"${{KUBECONFIG:-}}\" = {} ] && unset KUBECONFIG; unset AMUX_PUSH_STRATEGY; \
+         [ \"${{COMPOSE_PROJECT_NAME:-}}\" = {} ] && unset COMPOSE_PROJECT_NAME; unset AMUX_PORT_BASE AMUX_PORT_COUNT; \
          if [ \"${{AMUX_DOCKER_VM_DERIVED:-}}\" = 1 ]; then unset DOCKER_CONTEXT AMUX_DOCKER_VM AMUX_DOCKER_VM_DERIVED; \
          PATH=\"$(printf '%s' \"$PATH\" | tr ':' '\\n' | grep -vxF {} | paste -sd: -)\"; fi; ",
         sh_quote(&tmpd.to_string_lossy()),
         sh_quote(&kc.to_string_lossy()),
+        sh_quote(&compose_project_name(name)),
         sh_quote(&docker_vm_shim_dir().to_string_lossy())
     );
     for f in scope_env_layers(&home(), name) {
@@ -3823,6 +3910,11 @@ fn clean_gemini_frame(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Claude's project-dir encoding: EVERY non-alphanumeric char becomes '-'.
+/// The readable end of `name`'s conversation with `provider`.
+pub(crate) fn readable_conversation(name: &str, provider: &str, budget: usize) -> Result<String, &'static str> {
+    transcript_history::snapshot(name, provider, budget).map(|p| strip_ansi(&p.text))
+}
+
 pub(crate) fn project_name(work_dir: &str) -> String {
     let resolved = expanduser(work_dir)
         .canonicalize()
@@ -3949,6 +4041,27 @@ mod private_server_git_tests {
     }
 }
 
+/// Can Claude resume this conversation when launched in `work_dir`?
+///
+/// Claude files a transcript under the directory it STARTED in and keeps it
+/// there; `--resume <id>` finds it from any directory (checked on 2.1.351,
+/// `-p` and interactive). Looking only under the new directory's project
+/// called it missing, so changing a worker's directory started it with an
+/// empty conversation (niche-channels, 2026-12-17).
+fn resumable_conversation(name: &str, projects: &Path, work_dir: &str, conv_id: &str) -> bool {
+    let file = format!("{conv_id}.jsonl");
+    if projects.join(project_name(work_dir)).join(&file).is_file() {
+        return true;
+    }
+    let Some(found) = find_conversation_jsonl(projects, conv_id) else {
+        return false;
+    };
+    tracing::info!(session = name, conv_id, transcript = %found.display(), work_dir, measured = true,
+        n_considered = 1, verdict = "conversation_resumed_across_directories",
+        "the worker's directory changed; its conversation is resumed from where Claude filed it");
+    true
+}
+
 /// Why a worker that has run before is about to start with no conversation to
 /// resume. `None` for a first start, or when it will resume.
 fn conversation_lost_reason(conv_id: &str, resumable: bool, start_count: i64) -> Option<&'static str> {
@@ -4005,11 +4118,21 @@ fn transcript_path_for(name: &str) -> Option<PathBuf> {
         return None;
     }
     let wd = work_dir_of(&parse_env(name));
-    let p = super::claude_config::for_session(name)
-        .join("projects")
-        .join(project_name(&wd))
-        .join(format!("{conv}.jsonl"));
-    p.exists().then_some(p)
+    let projects = super::claude_config::for_session(name).join("projects");
+    let p = projects.join(project_name(&wd)).join(format!("{conv}.jsonl"));
+    if p.exists() {
+        return Some(p);
+    }
+    // Under another project when the worker's directory changed since the
+    // conversation began. A miss is remembered: this runs on every list build.
+    if conversation_miss_is_cached(&conv) {
+        return None;
+    }
+    let found = find_conversation_jsonl(&projects, &conv);
+    if found.is_none() {
+        remember_conversation_miss(&conv);
+    }
+    found
 }
 
 /// How many times this lane's conversation has been compacted — the meter for
@@ -6978,7 +7101,10 @@ pub(crate) fn default_model_for_provider(provider: &str) -> String {
         // 2026-11-02): a pinned gpt-5.5 overrode `model = ...` in
         // ~/.codex/config.toml, and a ChatGPT login refuses gpt-5.5, so a
         // worker created with no model failed its first prompt.
-        "codex" => codex_config_model().unwrap_or_else(|| "gpt-5.5".into()),
+        "codex" => {
+            super::ai_credits::sync();   // on prepaid credits the default model comes from there
+            codex_config_model().unwrap_or_else(|| "gpt-5.5".into())
+        }
         "gemini" => "auto".into(),
         // Ollama runs via `codex --oss --local-provider ollama --model <model>`.
         "ollama" => crate::provider::static_providers::ollama_default_model(),
@@ -7955,7 +8081,14 @@ mod muse_launch_tests {
     }
 }
 
-fn provider_label(provider: &str) -> &str {
+/// The error a CLI left above the shell prompt it exited to.
+fn exit_error_line(screen: &str) -> String {
+    screen.lines().rev().map(str::trim)
+        .find(|l| l.to_ascii_lowercase().starts_with("error"))
+        .map(|l| l.chars().take(200).collect()).unwrap_or_default()
+}
+
+pub(crate) fn provider_label(provider: &str) -> &str {
     match provider {
         "claude" => "Claude Code",
         "codex" => "Codex",
@@ -10911,10 +11044,12 @@ async fn steer_enqueue_precond_with_id(
                         return Ok(crate::db::WriteOutcome {applied:false,events:vec![]});
                     }
                 }
+                // A row someone REMOVED was never delivered: sending the same
+                // text again is a new request, not a duplicate.
                 let delivered = conn
                     .query_row(
-                        "SELECT 1 FROM steering_history WHERE id=?1 LIMIT 1",
-                        rusqlite::params![fixed],
+                        "SELECT 1 FROM steering_history WHERE id=?1 AND COALESCE(outcome,'')<>?2 LIMIT 1",
+                        rusqlite::params![fixed, STEER_REMOVED],
                         |_| Ok(true),
                     )
                     .unwrap_or(false);
@@ -11048,7 +11183,7 @@ fn acceptance_is_uncertain(now: i64, reserved_at: i64, boot_at: Option<f64>) -> 
 /// Reserve one transport identity before acting, then acknowledge it only once
 /// the terminal accepted it or the server queue durably stored it. A concurrent
 /// retry must never turn the first request's reservation into "already sent".
-async fn send_dedup_gate(state: &AppState, name: &str, msg_id: &str) -> Option<Response> {
+pub(crate) async fn send_dedup_gate(state: &AppState, name: &str, msg_id: &str) -> Option<Response> {
     if msg_id.is_empty() {
         return None;
     }
@@ -11114,7 +11249,7 @@ async fn send_dedup_gate(state: &AppState, name: &str, msg_id: &str) -> Option<R
 
 // Read the durable acceptance fact without repeating the send or waiting for
 // downstream semantic board intake to finish the original HTTP request.
-fn send_receipt(state: &AppState, name: &str, msg_id: &str) -> Response {
+pub(crate) fn send_receipt(state: &AppState, name: &str, msg_id: &str) -> Response {
     if msg_id.is_empty() || msg_id.len() > 256 {
         return jresp(
             StatusCode::BAD_REQUEST,
@@ -11728,7 +11863,7 @@ fn send_dedup_at_reservation(
     Ok(changed)
 }
 
-async fn send_dedup_accept(state: &AppState, name: &str, msg_id: &str, receipt_id: &str) {
+pub(crate) async fn send_dedup_accept(state: &AppState, name: &str, msg_id: &str, receipt_id: &str) {
     if msg_id.is_empty() {
         return;
     }
@@ -11761,7 +11896,7 @@ async fn send_dedup_accept(state: &AppState, name: &str, msg_id: &str, receipt_i
     }
 }
 
-async fn send_dedup_forget(state: &AppState, name: &str, msg_id: &str) {
+pub(crate) async fn send_dedup_forget(state: &AppState, name: &str, msg_id: &str) {
     if msg_id.is_empty() {
         return;
     }
@@ -14087,12 +14222,20 @@ pub(crate) fn all_lane_names() -> Vec<String> {
     names
 }
 
+/// [`queue_boot_prompt_with_id`] for a caller that records no Messages row.
+async fn queue_boot_prompt(state: &AppState, name: &str, text: &str, origin: SendOrigin) -> (bool, String) {
+    queue_boot_prompt_with_id(state, name, text, origin, &mut None).await
+}
+
 /// A deferred boot prompt is durable input, not a confirmed submission.
-async fn queue_boot_prompt(
+/// `queue_id` names the queued row, so the send's Messages row is linked to it
+/// and reads delivered, or removed, when the row is.
+async fn queue_boot_prompt_with_id(
     state: &AppState,
     name: &str,
     text: &str,
     origin: SendOrigin,
+    queue_id: &mut Option<String>,
 ) -> (bool, String) {
     // Empty input is a control probe, never future model work. In particular,
     // a startup picker cannot consume a suggested prompt that does not exist.
@@ -14118,6 +14261,7 @@ async fn queue_boot_prompt(
                 verdict = "boot_delivery_queued",
                 "exact boot prompt retained for the single durable delivery claimant"
             );
+            *queue_id = Some(row.id);
             (
                 true,
                 "queued (steering) — waiting for fresh boot readiness".into(),
@@ -15087,7 +15231,7 @@ async fn send_text_inner_bound_body(
                 "boot readiness not freshly observed; durable message remains queued".into(),
             );
         } else {
-            return queue_boot_prompt(state, name, text, origin).await;
+            return queue_boot_prompt_with_id(state, name, text, origin, queue_id).await;
         }
     } else if boot_pending {
         update_meta(name, &[("boot_readiness_pending", json!(false))]);
@@ -15179,7 +15323,7 @@ async fn send_text_inner_bound_body(
         tracing::warn!(session = name, measured = false, n_considered = 1,
             verdict = "send_held_tmux_unanswered",
             "tmux did not answer, so the send queued instead of starting the worker");
-        let (ok, msg) = queue_boot_prompt(state, name, text, origin).await;
+        let (ok, msg) = queue_boot_prompt_with_id(state, name, text, origin, queue_id).await;
         return if ok && !text.trim().is_empty() {
             (true, "queued (steering) — tmux did not answer, worker left as it is".into())
         } else {
@@ -15197,7 +15341,7 @@ async fn send_text_inner_bound_body(
             return (false, "not running".into());
         }
         // Persist before boot; failure/restart cannot lose the accepted bytes.
-        let queued = queue_boot_prompt(state, name, text, origin).await;
+        let queued = queue_boot_prompt_with_id(state, name, text, origin, queue_id).await;
         if !queued.0 {
             return queued;
         }
@@ -16815,8 +16959,25 @@ async fn startup_shell_command(
         launch,
         deadline.saturating_duration_since(started),
         |line| async move {
+            // On a loaded box tmux can miss one send (it timed out or the new
+            // pane was not ready), and a single miss left sidecars and workers
+            // stopped with "tmux did not accept shell command submission"
+            // (2026-12-16, load ~45). Up to three sends, inside the deadline.
             let target = pt(name);
-            matches!(tmux(&shell_line_args(&target,&line)).await,Some(o) if o.status.success())
+            for attempt in 1..=3u32 {
+                if matches!(tmux(&shell_line_args(&target, &line)).await, Some(o) if o.status.success()) {
+                    if attempt > 1 {
+                        tracing::warn!(session = name, attempt, measured = true, n_considered = 1,
+                            verdict = "shell_submission_retried", "tmux took the start command on a retry");
+                    }
+                    return true;
+                }
+                if attempt == 3 || tokio::time::Instant::now() + Duration::from_secs(2) >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(800 * attempt as u64)).await;
+            }
+            false
         },
     )
     .await;
@@ -17389,6 +17550,20 @@ fn seed_gemini_include_trust(session: &str, path: &Path, dirs: &[String]) {
 /// A linked worktree's .git is a pointer file. Git writes objects in its
 /// common dir and the index/HEAD in its per-worktree git dir; neither can be
 /// inferred by appending /.git to the checkout. Resolve only this repository.
+/// The folders beside its own a sandboxed Codex may write, as a config value.
+/// Never `--add-dir`: Codex 0.178 refuses to RESUME with it ("Cannot confirm
+/// --add-dir in the current workspace before resuming") and exits, so every
+/// Codex worker with a conversation failed its next start (short-form-videos,
+/// 2026-12-17). A worker that bypasses the sandbox needs none.
+fn codex_write_roots_opt(opts: &str, roots: &[String]) -> String {
+    let wanted: Vec<&String> = roots.iter().filter(|r| !opts.contains(r.as_str())).collect();
+    if wanted.is_empty() || opts.contains("--dangerously-bypass") {
+        return String::new();
+    }
+    let list = serde_json::to_string(&wanted).unwrap_or_else(|_| "[]".into());
+    format!(" -c {}", sh_quote(&format!("sandbox_workspace_write.writable_roots={list}")))
+}
+
 async fn codex_repository_write_dirs(work_dir: &str) -> Vec<PathBuf> {
     let Some(out) = run_cmd(
         "git",
@@ -18079,13 +18254,8 @@ pub(crate) async fn start_session(
             // Under the folder the worker's Claude last ran in: a resume that
             // looked only in ~/.claude found no file for a worker on another
             // CLAUDE_CONFIG_DIR and started it fresh, dropping its conversation.
-            let conv_file = super::claude_config::for_session(name)
-                .join("projects")
-                .join(project_name(&work_dir))
-                .join(format!("{conv_id}.jsonl"));
-            if conv_file.exists() {
-                resumable = true;
-            }
+            resumable = resumable_conversation(
+                name, &super::claude_config::for_session(name).join("projects"), &work_dir, &conv_id);
         }
         session_flag = claude_session_flag(name, &conv_id, resumable);
         let lost = conversation_lost_reason(&conv_id, resumable, meta_i64(&meta, "start_count"));
@@ -18114,6 +18284,7 @@ pub(crate) async fn start_session(
     let cmd = match provider.as_str() {
         "codex" => {
             codex_login_with_saved_key(name).await;
+            super::ai_credits::sync();
             // py:24380 — codex command construction (trust-db side effect not
             // ported).
             let codex_session_id = if skip_conv_id {
@@ -18158,16 +18329,12 @@ pub(crate) async fn start_session(
                 opts += " --sandbox workspace-write";
             }
             codex_allow_sandbox_network(&mut opts);
-            let logs = logs_dir().to_string_lossy().into_owned();
-            if !isolated && !opts.contains(&logs) {
-                opts += &format!(" --add-dir {}", sh_quote(&logs));
+            let mut roots: Vec<String> = Vec::new();
+            if !isolated {
+                roots.push(logs_dir().to_string_lossy().into_owned());
             }
-            for path in codex_repository_write_dirs(&work_dir).await {
-                let path = path.to_string_lossy();
-                if !opts.contains(path.as_ref()) {
-                    opts += &format!(" --add-dir {}", sh_quote(&path));
-                }
-            }
+            roots.extend(codex_repository_write_dirs(&work_dir).await.iter().map(|p| p.to_string_lossy().into_owned()));
+            opts += &codex_write_roots_opt(&opts, &roots);
             opts += &rules_opts;
             let ctx_prompt = if isolated {
                 None
@@ -18180,6 +18347,12 @@ pub(crate) async fn start_session(
                 )
             };
             if !codex_session_id.is_empty() {
+                // Named, so Codex never asks: after a folder change its resume
+                // opened on "Use session directory / current directory" and the
+                // worker waited there for good (2026-12-17).
+                if !opts.contains(" -C ") && !opts.contains("--cd") {
+                    opts += &format!(" -C {}", sh_quote(&work_dir));
+                }
                 match ctx_prompt {
                     Some(p) => format!("{base_bin} resume{opts} {codex_session_id} {}", sh_quote(&p)),
                     None => format!("{base_bin} resume{opts} {codex_session_id}"),
@@ -18630,6 +18803,14 @@ pub(crate) async fn start_session(
     for k in ["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
         if let Some(v) = provider_value(k) {
             deferred_secrets.push((k.to_string(), v));
+        }
+    }
+    // Gemini CLI signed in with "gemini-api-key" reads GEMINI_API_KEY, else a key
+    // it saved itself, and never GOOGLE_API_KEY alone: a server that keeps only
+    // that one had every Gemini worker answer 401 from a stale saved key.
+    if provider == "gemini" && provider_value("GEMINI_API_KEY").is_none_or(|v| v.is_empty()) {
+        if let Some(v) = provider_value("GOOGLE_API_KEY").filter(|v| !v.is_empty()) {
+            deferred_secrets.push(("GEMINI_API_KEY".into(), v));
         }
     }
     for k in [
@@ -19148,6 +19329,20 @@ pub(crate) async fn start_session(
             }
         }
     }
+    // A CLI that printed an error and exited did not start, whatever its
+    // provider: the change that restarted it was recorded as applied while the
+    // worker sat at a shell prompt (short-form-videos, 2026-12-17). Both signs
+    // are required, so a slow boot is never called a failure.
+    if !launched && provider != "claude" && pane_has_live_child(name).await == Some(false) {
+        let screen = strip_ansi(&tmux_capture(name, 12).await);
+        if at_shell_prompt(&screen) {
+            let said = exit_error_line(&screen);
+            tracing::warn!(session = name, provider = %provider, said = %said, measured = true, n_considered = 1,
+                verdict = "provider_exited_at_launch", "the provider CLI exited instead of starting");
+            return (false, if said.is_empty() { format!("{} exited instead of starting", provider_label(&provider)) }
+                else { format!("{} exited instead of starting: {said}", provider_label(&provider)) });
+        }
+    }
     if !launched && !skip_conv_id && provider == "claude" {
         let mut out_check = strip_ansi(&tmux_capture(name, 10).await);
         if at_resume_picker(&out_check) {
@@ -19441,6 +19636,9 @@ pub(crate) async fn start_session(
     } else {
         tracing::info!(session = name, caller, measured = true, n_considered = 1,
             verdict = "session_started_by", "worker started");
+        // What a later stop reads: by then a provider change has already
+        // rewritten the config to the next provider.
+        update_meta(name, &[("launched_provider", json!(provider))]);
     }
     let generation = state.store.read().ok().and_then(|conn| {
         conn.query_row(
@@ -20068,25 +20266,6 @@ pub(crate) async fn run_worktree_script(
     run_cmd("env", &argv, timeout).await
 }
 
-/// Parse `worktree.sh profiles`: `name  0.87G  dir dir ...` per line.
-pub(crate) fn parse_worktree_profiles(stdout: &str) -> Vec<serde_json::Value> {
-    let re = cached_re!(r"^(\S+)\s+([0-9.]+)G\s+(.*)$");
-    stdout
-        .lines()
-        .filter_map(|l| re.captures(l.trim_end()))
-        .map(|c| {
-            let rest = c[3].trim();
-            let full = rest == "(everything)" || rest == "*";
-            json!({
-                "name": &c[1],
-                "tracked_gb": c[2].parse::<f64>().unwrap_or(0.0),
-                "full": full,
-                "folders": if full { vec![] } else { rest.split_whitespace().collect::<Vec<_>>() },
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod worktree_profile_tests {
     use super::*;
@@ -20099,20 +20278,6 @@ mod worktree_profile_tests {
         for bad in ["", "a,,b", "../x", "--ref", "a b", "a;rm", "x/y"] {
             assert!(!valid_worktree_profile(bad), "{bad:?} must be refused");
         }
-    }
-
-    #[test]
-    fn profiles_output_parses_sizes_folders_and_full() {
-        let out = "server        0.87G  .githooks .github docs/api-reference server\n\
-                   full          3.93G  (everything)\n\
-                   (tracked bytes at origin/main; untracked build output is extra)\n";
-        let p = parse_worktree_profiles(out);
-        assert_eq!(p.len(), 2, "the trailing note is not a profile");
-        assert_eq!(p[0]["name"], "server");
-        assert_eq!(p[0]["tracked_gb"], 0.87);
-        assert_eq!(p[0]["folders"][3], "server");
-        assert_eq!(p[1]["full"], true);
-        assert_eq!(p[1]["folders"].as_array().unwrap().len(), 0);
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -20430,10 +20595,22 @@ pub(crate) async fn stop_session_process(name: &str) -> (bool, String) {
     let _ = send_literal(name, "/exit").await;
     sleep_ms(150).await;
     send_key(name, "Enter").await;
-    for _ in 0..30 {
+    // Claude saves as it exits, so it gets the full 15 s. The others write their
+    // conversation as they go and can sit on /exit for good: a busy Gemini made
+    // every model or provider change wait out all of it (2026-12-17).
+    // The provider that is RUNNING, recorded at its launch: a provider change
+    // writes the new one to the config before it stops the old, so reading the
+    // config gave a Gemini worker Claude's 15 s (2026-12-17).
+    let running = meta_str(&load_meta(name), "launched_provider");
+    let running = if running.is_empty() { provider_of(&cfg) } else { running };
+    let tries = if running == "claude" { 30 } else { 8 };
+    for _ in 0..tries {
         sleep_ms(500).await;
         let out = tmux_capture(name, 10).await;
-        if at_shell_prompt(&strip_ansi(&out)) {
+        // The process table too: Claude 2.1.351 leaves its last frame above the
+        // prompt, the prompt was not recognised, and a provider switch waited
+        // out all 15 s for a CLI that had exited after 3 (2026-12-17).
+        if at_shell_prompt(&strip_ansi(&out)) || pane_has_live_child(name).await == Some(false) {
             return (true, "stopped".into());
         }
     }
@@ -20443,12 +20620,12 @@ pub(crate) async fn stop_session_process(name: &str) -> (bool, String) {
     let tail = strip_ansi(&tmux_capture(name, 3).await);
     tracing::warn!(
         session = name,
-        waited_ms = 15_000u64,
+        waited_ms = tries * 500u64,
         verdict = "stop_exit_unanswered",
         measured = true,
         n_considered = 1,
         tail = %tail.trim_end(),
-        "worker did not exit on /exit within 15s; hard-killing its pane children"
+        "worker did not exit on /exit in time; hard-killing its pane children"
     );
     // Hard kill: the pane shell's children (py:25028).
     if let Some(out) = tmux(&["list-panes", "-t", &stq, "-F", "#{pane_pid}"]).await {
@@ -28371,7 +28548,7 @@ async fn dispatch_named(
     // A sidecar (`<worker>@sc-<id>`) is not a worker either: the worker view's
     // composer and keys reach it here (api/sidecars.rs session_route).
     if let Some((worker, id)) = super::sidecars::parse_key(&name) {
-        return super::sidecars::session_route(&headers, worker, id, method == Method::POST, &action, &body).await;
+        return super::sidecars::session_route(&state, &headers, worker, id, method == Method::POST, &action, qs_get(&qs, "msg_id"), &body).await;
     }
     if super::chat_worker::companion_parent(&name).is_some() {
         let receipt = qs_get(&qs, "msg_id");
@@ -28758,8 +28935,14 @@ async fn debug_needsyou_digest(State(state): State<AppState>, RawQuery(q): RawQu
         }
     };
     let now = crate::config::now_f64();
-    let (rows, total) = match crate::db::board_store::needsyou_digest(&conn, now, cap) {
-        Ok(v) => v,
+    let (rows, total, asks) = match crate::db::board_store::needsyou_digest(&conn, now, usize::MAX) {
+        Ok((mut v, total)) => {
+            // Every ask as [card, asked_at], uncapped: the bell counts the ones
+            // its owner has not cleared, which a capped list cannot say.
+            let asks: Vec<Value> = v.iter().map(|r| json!([r.id, r.asked_at])).collect();
+            v.truncate(cap);
+            (v, total, asks)
+        }
         Err(e) => {
             return jresp(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -28793,6 +28976,7 @@ async fn debug_needsyou_digest(State(state): State<AppState>, RawQuery(q): RawQu
             "cap": cap,
             "truncated": total > rows.len(),
             "shown": rows.len(),
+            "asks": asks,
             "by_lane": by_lane.into_iter().map(|(s, cards)| json!({"session": s, "cards": cards})).collect::<Vec<_>>(),
             "note": "oldest needs:you ask fleet-wide first, per lane below it. `shown` can be \
                      less than `n_considered` when `truncated` is true -- that is the cap \
@@ -29547,18 +29731,9 @@ async fn worktree_get_verb(name: &str, subid: &str) -> Response {
     if subid == "profiles" {
         let dir = cfg.get_or("CC_DIR", "").to_string();
         let repo = repo_toplevel(&dir).await.unwrap_or(dir);
-        let Some(script) = worktree_script_at(&repo, "origin/main").await else {
-            return j200(json!({"measured": true, "n_considered": 0, "supported": false,
-                "profiles": [], "why": format!("{repo} has no {WORKTREE_SCRIPT} at origin/main")}));
-        };
-        let out = run_worktree_script(&script, &repo, &["profiles"], OP_TIMEOUT * 6).await;
-        let stdout = out.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let profiles = parse_worktree_profiles(&stdout);
-        return j200(json!({
-            "measured": out.is_some(), "n_considered": profiles.len(), "supported": true,
-            "profiles": profiles, "current": profile,
-            "why_unmeasured": if out.is_none() { json!("worktree.sh profiles timed out") } else { Value::Null },
-        }));
+        let mut v = super::worktree_profiles::listing(&repo).await;
+        v["current"] = json!(profile);
+        return j200(v);
     }
     let Some(path) = worker_worktree(name) else {
         return j200(json!({"measured": true, "n_considered": 0, "worktree": false, "profile": profile}));
@@ -30125,6 +30300,29 @@ pub(crate) fn steer_guard_is_system(guard: &str) -> bool {
     !guard.is_empty() && guard != "selector-answer"
 }
 
+/// The outcome of a queued message somebody removed before it was delivered.
+pub(crate) const STEER_REMOVED: &str = "void:removed by request";
+
+/// Record queued rows about to be deleted as removed. Without this the delete
+/// left no trace: the Messages row read `queued` for good, `amux requests` kept
+/// the request open, and a removed message looked exactly like a lost one
+/// (MSG-155775, velocity audit 2026-12-18). The 0086 trigger turns the `void:`
+/// outcome into delivery `voided` on the linked Messages row.
+fn record_steer_removed(conn: &rusqlite::Connection, filter: &'static str, key: &str) -> rusqlite::Result<()> {
+    let rows: Vec<(String, String)> = conn
+        .prepare(&format!("SELECT id, text FROM steering_queue WHERE {filter}"))?
+        .query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, text) in rows {
+        conn.execute(
+            "INSERT OR REPLACE INTO steering_history(id,session,text,queued_at,delivered_at,outcome,guard,sender) \
+             SELECT id,session,?2,queued_at,?3,?4,guard,sender FROM steering_queue WHERE id=?1",
+            rusqlite::params![id, redact_secrets(&text), now_f64(), STEER_REMOVED],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn steer_mutate(
     state: &AppState,
     name: &str,
@@ -30175,8 +30373,12 @@ pub(crate) async fn steer_mutate(
                         )
                         .ok();
                     sent_src = steer_row_source(conn, &id2);
+                    if !sent {
+                        record_steer_removed(conn, "id=?1", &id2)?;
+                    }
                     removed = conn.execute("DELETE FROM steering_queue WHERE id=?", [&id2])? as i64;
                 } else if include_system {
+                    record_steer_removed(conn, "session=?1", &session)?;
                     removed = conn.execute("DELETE FROM steering_queue WHERE session=?", [&session])? as i64;
                 } else {
                     // Clear-all spares SYSTEM rows (board pushes, schedules —
@@ -30190,6 +30392,8 @@ pub(crate) async fn steer_mutate(
                         [&session],
                         |r| r.get::<_, i64>(0),
                     )?;
+                    record_steer_removed(
+                        conn, "session=?1 AND (COALESCE(guard,'')='' OR guard = 'selector-answer')", &session)?;
                     removed = conn.execute(
                         "DELETE FROM steering_queue WHERE session=? \
                          AND (COALESCE(guard,'')='' OR guard = 'selector-answer')",
@@ -30230,6 +30434,11 @@ pub(crate) async fn steer_mutate(
         return match reply {
             Ok(_) => {
                 let cleared = n_cleared.load(std::sync::atomic::Ordering::SeqCst);
+                if cleared > 0 && !sent {
+                    tracing::info!(session = %name, queue_id = %msg_id, cleared, measured = true, n_considered = cleared,
+                        verdict = "steering_removed_by_request",
+                        "queued messages were removed before delivery; their Messages rows read voided");
+                }
                 let spared = n_spared.load(std::sync::atomic::Ordering::SeqCst);
                 // `spared` rides along so `cleared: 0` explains itself. A
                 // clear-all on a lane holding nothing but system rows is a
@@ -30253,6 +30462,9 @@ pub(crate) async fn steer_mutate(
         let mut text = body_str(body, "text");
         if text.is_empty() {
             return jresp(StatusCode::BAD_REQUEST, json!({"error": "missing 'text'"}));
+        }
+        if let Some(refusal) = goal_length_refusal(name, &text) {
+            return refusal;
         }
         let client_id: String = body_str(body, "msg_id").trim().chars().take(64).collect();
         // Strip [no-board] before ENQUEUE (AC-183): decide, then strip.
@@ -30379,10 +30591,12 @@ pub(crate) async fn steer_mutate(
         // as for the edit in steer_edit_response: the dashboard refetches once
         // on message.queued, and without this it got the list from before the
         // message and had no reason to ask again (steering-edit red on main,
-        // runs 44856032789 and 44866191571, 2026-11-21).
-        crate::api::sessions_legacy::invalidate_sessions_cache();
+        // runs 44856032789 and 44866191571, 2026-11-21). The new queue is laid
+        // over the list being served, so the refetch has it at once and no
+        // reader waits for a fleet build (5 to 15 s live, 2026-12-18).
+        let overlaid = crate::api::sessions_legacy::overlay_steering_queue(&state.store, name).await;
         tracing::info!(session = name, id = %msg_id, measured = true, n_considered = 1,
-            sessions_cache_invalidated = true, verdict = "steering_queued", "a steering message was queued");
+            sessions_queue_overlaid = overlaid, verdict = "steering_queued", "a steering message was queued");
         let deliver_at = steer_deliver_at_from(body, now_f64()).unwrap_or(0.0);
         if deliver_at > 0.0 {
             let id2 = msg_id.clone();
@@ -30613,12 +30827,10 @@ async fn steer_edit_response(state: &AppState, name: &str, msg_id: &str, text: &
     // The sessions list carries each worker's queue and is cached for 2s: an
     // edit that does not invalidate it is painted back to the old text by the
     // dashboard's next poll (steering-edit flaked red on main, 2026-10-25).
-    let invalidated = matches!(outcome, Some(SteerEdit::Edited(_)));
-    if invalidated {
-        crate::api::sessions_legacy::invalidate_sessions_cache();
-    }
+    let overlaid = matches!(outcome, Some(SteerEdit::Edited(_)))
+        && crate::api::sessions_legacy::overlay_steering_queue(&state.store, name).await;
     tracing::info!(session = name, id = msg_id, outcome = ?outcome, measured = reply.is_ok(), n_considered = 1,
-        sessions_cache_invalidated = invalidated, verdict = "steering_edited", "a queued steering message was edited");
+        sessions_queue_overlaid = overlaid, verdict = "steering_edited", "a queued steering message was edited");
     match (reply, outcome) {
         (Err(e), _) => jresp(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
         (Ok(_), Some(SteerEdit::Edited(h))) => {
@@ -31411,6 +31623,15 @@ pub(crate) fn peer_input_refusal(origin: &str, target: &str) -> Option<PeerInput
     if owner_mention_grant_allows(origin, target) {
         return None;
     }
+    // GitHub #528: `target` wrote to `origin` across a group boundary, so
+    // `origin` may answer it (one way, REPLY_TTL_SECS). Quiet when a roster asks.
+    if let Some(g) = super::mention_grants::active_reply(&crate::config::amux_home(), origin, target, now_f64() as i64) {
+        if !super::worker_messaging::quiet() {
+            tracing::info!(origin, target, expires = g.expires, verdict = "reply_grant_used", measured = true,
+                n_considered = 1, "worker input allowed outside a shared group: an answer to a message the target sent");
+        }
+        return None;
+    }
     // CC_PEERS (09baa60a2): when both lanes name each other the group boundary
     // does not apply. This sits after the receiver's explicit CC_RECEIVE_DENY,
     // which stays the strongest rule, and before the shared-group check, which
@@ -31476,6 +31697,30 @@ pub(crate) fn refused_reply_notice(
          with `amux peek {origin}` and answer it there. (verdict=admin_reply_refused)"
     );
     Some((text, format!("admin-reply-refused-{origin}-{target}-{}", at_unix / 3600)))
+}
+
+#[cfg(test)]
+mod reply_grant_tests {
+    use super::*;
+
+    /// GitHub #528, through the real boundary check: a worker outside a sender's
+    /// groups may answer it after the sender's message, and only it.
+    #[test]
+    fn a_worker_may_answer_a_message_from_outside_its_groups_and_start_nothing_new() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::api::settings::test_env::set_home(home.path());
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        for (n, g) in [("coord", "admin"), ("studio", "plg"), ("other", "gtm")] {
+            std::fs::write(home.path().join("sessions").join(format!("{n}.env")), format!("CC_DIR=\"/tmp\"\nCC_TAGS=\"{g}\"\n")).unwrap();
+        }
+        assert_eq!(peer_input_refusal("studio", "coord").map(|r| r.code), Some("worker_group_boundary"),
+            "before any message, the answer is refused, as today");
+        super::super::mention_grants::record_reply(home.path(), "studio", "coord", now_f64() as i64);
+        assert!(peer_input_refusal("studio", "coord").is_none(), "the answer now goes through");
+        assert_eq!(peer_input_refusal("studio", "other").map(|r| r.code), Some("worker_group_boundary"),
+            "no one else is opened");
+        assert_eq!(peer_input_refusal("other", "studio").map(|r| r.code), Some("worker_group_boundary"));
+    }
 }
 
 #[cfg(test)]
@@ -31820,6 +32065,97 @@ pub(crate) fn peer_lifecycle_verdict(
         "paused" if queue_enabled => PeerLifecycle::Hold("paused"),
         _ => PeerLifecycle::RefuseLifecycle,
     }
+}
+
+/// A paused worker's scripts keep running, and what they send the worker is
+/// about its own work: deploy alerts, a check that failed. That was refused as
+/// automation, so the content was dropped and a sender that keeps a note until
+/// it goes retried it every minute: 17,488 refusals in a day, 63 distinct
+/// notes, 85% of the error log (velocity audit 2026-12-18, B5).
+fn own_note_hold(name: &str, headers: &HeaderMap) -> Option<PeerHold> {
+    let own = super::org::local_member_actor(headers).is_none() && hdr_worker(headers).trim() == name;
+    (own && lane_lifecycle(name) == "paused"
+        && paused_send_queue_enabled_in(&home(), name, crate::environment::process(PAUSED_SEND_QUEUE_KEY).as_deref()))
+    .then(|| PeerHold { reason: "paused", since: Some(meta_i64(&load_meta(name), "paused_at")).filter(|t| *t > 0) })
+}
+
+/// How much of its own notes a paused worker is handed on resume.
+const OWN_NOTES_MAX_CHARS: usize = 24_000;
+const OWN_NOTES_FULL: &str = "\n\n---\n\n[amux] More notes came while you were paused and were not kept here. Check the schedules that sent these.";
+
+const OWN_NOTES_FULL_REFUSAL: &str = "target is paused and already holds as many of its own notes as it can take on resume; \
+this one was not kept. Keep it and send it again once the worker is resumed.";
+
+/// What became of a paused worker's note to itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnNote { Held, AlreadyHeld, Full }
+
+/// Keep a paused worker's note to itself in ONE row per pause, so resuming
+/// costs one turn and not one per note (AMUX-4574 refused automation here after
+/// 48 callbacks landed at once).
+async fn hold_own_note(state: &AppState, name: &str, text: &str, hold: &PeerHold) -> anyhow::Result<(String, OwnNote)> {
+    use rusqlite::OptionalExtension;
+    // One note at a time: queueing a stable id that is already waiting replaces its text, so a
+    // second first note would overwrite the first.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let base = format!("own-notes:{name}:{}", hold.since.unwrap_or(0));
+    let note = text.trim().to_string();
+    // The row this pause's notes already wait in, if there is one.
+    let (row, text) = (base.clone(), note.clone());
+    let found = std::sync::Arc::new(std::sync::Mutex::new(None::<(String, OwnNote)>));
+    let found_w = found.clone();
+    state.store.write_async(move |conn| {
+        ensure_fleet_tables(conn)?;
+        let held: Option<(String, String)> = conn
+            .query_row("SELECT id, text FROM steering_queue WHERE id=?1 OR substr(id,1,length(?1)+1)=?1||':' ORDER BY queued_at DESC LIMIT 1",
+                [&row], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((id, held)) = held else { return Ok(crate::db::WriteOutcome { applied: false, events: vec![] }) };
+        let (fate, more) = if held.split("\n\n---\n\n").any(|n| n == text) {
+            (OwnNote::AlreadyHeld, None)
+        } else if held.ends_with(OWN_NOTES_FULL) {
+            (OwnNote::Full, None)
+        } else if held.chars().count() + text.chars().count() > OWN_NOTES_MAX_CHARS {
+            (OwnNote::Full, Some(OWN_NOTES_FULL.to_string()))
+        } else {
+            (OwnNote::Held, Some(format!("\n\n---\n\n{text}")))
+        };
+        if let Some(more) = &more {
+            conn.execute("UPDATE steering_queue SET text=text||?1 WHERE id=?2", rusqlite::params![more, id])?;
+        }
+        if let Ok(mut f) = found_w.lock() { *f = Some((id, fate)); }
+        Ok(crate::db::WriteOutcome { applied: more.is_some(), events: vec![] })
+    }).await?;
+    let found = found.lock().map(|f| f.clone()).map_err(|_| anyhow::anyhow!("the note's outcome could not be read"))?;
+    let (id, fate) = match found {
+        Some(f) => f,
+        // The first of this pause goes through the queue's chokepoint, with its refusals. An empty
+        // guard: a deliberate message of the worker's own, not amux automation.
+        None => {
+            let queue = |id: String| {
+                let note = note.clone();
+                async move {
+                    steer_enqueue_precond_with_id(&state.store, name, &note, "", name, None, Some(&id)).await
+                        .map_err(|why| anyhow::anyhow!("not queued: {why}"))
+                }
+            };
+            let mut queued = queue(base.clone()).await?;
+            // Sent by hand during this same pause: a new note is a new row.
+            if queued.disposition == StableEnqueueDisposition::AlreadyDelivered {
+                queued = queue(format!("{base}:{}", chrono::Utc::now().timestamp_micros())).await?;
+            }
+            (queued.id, OwnNote::Held)
+        }
+    };
+    match fate {
+        OwnNote::Held => tracing::info!(session = name, queue_id = %id, measured = true, n_considered = 1, verdict = "own_note_held_for_resume",
+            "a paused worker's own script reported to it; kept in one row for its resume"),
+        OwnNote::Full => tracing::warn!(session = name, queue_id = %id, max_chars = OWN_NOTES_MAX_CHARS, measured = true, n_considered = 1,
+            verdict = "own_note_refused_full", "a paused worker's held notes are full; this one was refused, not kept"),
+        OwnNote::AlreadyHeld => {}
+    }
+    Ok((id, fate))
 }
 
 /// The sentence a held send answers with. Starts with "queued" on purpose:
@@ -32266,6 +32602,20 @@ async fn send_post_detached(
 /// and no record_history: `amux send` from outside any worker, or a script.
 const UNIDENTIFIED_SEND_ORIGIN: &str = "api (no worker identity)";
 
+/// Refuse a `/goal` Claude Code would not take, with the count and the limit,
+/// before anything is typed or queued.
+fn goal_length_refusal(name: &str, text: &str) -> Option<Response> {
+    let got = super::goal_loop::goal_over_limit(text)?;
+    if provider_of(&parse_env(name)) != "claude" {
+        return None;
+    }
+    let max = super::goal_loop::GOAL_MAX_CHARS;
+    tracing::warn!(session = name, got, max, measured = true, n_considered = 1, verdict = "goal_too_long_refused",
+        "a /goal over the provider's limit was refused before it was typed");
+    Some(jresp(StatusCode::BAD_REQUEST, json!({"ok": false, "code": "goal_too_long", "submitted": false, "got": got, "max": max,
+        "error": format!("this /goal is {got} characters; Claude Code takes at most {max}. Shorten it by {} or point it at a file.", got - max)})))
+}
+
 pub(crate) async fn send_post(state: &AppState, name: &str, headers: &HeaderMap, body: &Value) -> Response {
     if let Some(refusal) = probe_refusal(state, name, headers, &body_str(body, "text")).await {
         return refusal;
@@ -32298,6 +32648,9 @@ pub(crate) async fn send_post(state: &AppState, name: &str, headers: &HeaderMap,
         Ok(hold) => hold,
         Err(refusal) => return refusal,
     };
+    let own_note = own_note_hold(name, headers);
+    let is_own_note = own_note.is_some();
+    let hold = hold.or(own_note);
     // GROUP SCOPING, before anything is delivered or recorded. The origin is the
     // SERVER-VERIFIED stamp (AMUX-1768), never a body-supplied claim, so a lane
     // cannot talk its way across a group boundary.
@@ -32317,9 +32670,19 @@ pub(crate) async fn send_post(state: &AppState, name: &str, headers: &HeaderMap,
         !send_origin.is_empty() && !crate::db::board_store::board_delegation_allowed(Some(name));
     // Group membership is checked before any send/queue mutation. No legacy
     // environment toggle or one-off grant can authorize worker cross-group input.
+    // A message that crosses a group boundary lets its receiver answer the
+    // sender (GitHub #528). Recorded only after both group checks passed.
+    // A reply sent on a reply grant opens no grant back, so a crossing the
+    // owner allowed cannot become a standing conversation.
+    let crossed = !send_origin.is_empty() && send_origin != name
+        && lane_groups(&send_origin).is_disjoint(&lane_groups(name))
+        && super::mention_grants::active_reply(&home(), &send_origin, name, now_i64()).is_none();
     if let Err(reason) = cross_group_policy_ok(&send_origin, name) {
         return jresp(StatusCode::FORBIDDEN,
             json!({"ok":false,"code":"worker_group_boundary","error":reason,"submitted":false}));
+    }
+    if crossed {
+        super::mention_grants::record_reply(&home(), name, &send_origin, now_i64());
     }
     let isolated = session_is_isolated(name);
     let mut text = body_str(body, "text");
@@ -32366,6 +32729,9 @@ pub(crate) async fn send_post(state: &AppState, name: &str, headers: &HeaderMap,
     // recorded is what the worker reads.
     if let Some(with_notes) = attach_ask_owner_notes(state, name, &text).await {
         text = with_notes;
+    }
+    if let Some(refusal) = goal_length_refusal(name, &body_str(body, "text")) {
+        return refusal;
     }
     let msg_id: String = body_str(body, "msg_id").trim().chars().take(64).collect();
     if let Some(response) = send_dedup_gate(state, name, &msg_id).await {
@@ -32517,6 +32883,12 @@ pub(crate) async fn send_post(state: &AppState, name: &str, headers: &HeaderMap,
         text = format!("{}{text}", super::repeat_ask::note(rid, rts));
     }
     let repeat_of = repeat.map(|(rid, _)| rid);
+    // The first message after a provider change carries the conversation so far.
+    if !isolated && plain_message {
+        if let Some(note) = super::conversation_carry::take_note(name) {
+            text = format!("{note}{text}");
+        }
+    }
     // THE SAME REQUEST TO ANOTHER LANE IS NAMED (AF-985, repeat_ask.rs). The
     // sender always learns it from the result; a lane that receives the text
     // directly gets a note, an isolated lane the owner's words untouched.
@@ -32607,7 +32979,26 @@ pub(crate) async fn send_post(state: &AppState, name: &str, headers: &HeaderMap,
     }
     let mut queue_id = None;
     let goal_sent_at = now_f64();
-    let (ok, msg) = if let Some(h) = hold.as_ref() {
+    let (ok, msg) = if let (true, Some(h)) = (is_own_note, hold.as_ref()) {
+        match hold_own_note(state, name, &text, h).await {
+            Ok((_, OwnNote::Full)) => {
+                // Not kept, so never "held": the sender still has its copy.
+                (false, OWN_NOTES_FULL_REFUSAL.to_string())
+            }
+            Ok((id, OwnNote::AlreadyHeld)) => {
+                // Already waiting: one history row says it, not one per retry.
+                send_dedup_accept(state, name, &msg_id, &send_response_id(name, &msg_id)).await;
+                return j200(json!({"ok": true, "message": held_send_message(name, h), "id": send_response_id(name, &msg_id),
+                    "queue_id": id, "submitted": null, "submission": "deferred", "held_for_resume": true,
+                    "already_held": true, "target_lifecycle": "paused", "paused_since": h.since}));
+            }
+            Ok((id, OwnNote::Held)) => {
+                queue_id = Some(id);
+                (true, held_send_message(name, h))
+            }
+            Err(error) => (false, format!("could not hold the note for resume: {error}")),
+        }
+    } else if let Some(h) = hold.as_ref() {
         // EMPTY guard, the sender recorded: this is a verified peer's own
         // words, not an automated producer, so the AMUX-4574 refusal of
         // automation into paused lanes does not apply. The row waits under
@@ -35331,6 +35722,7 @@ async fn delete_post_inner(state: &AppState, name: &str, headers: &HeaderMap) ->
     // reaper for that, which this origin does not run.
     kill_tmux_session(name).await;
     let _ = std::fs::remove_file(env_path(name));
+    port_block_update(name, None);
     let _ = std::fs::remove_file(mem_file(name));
     let _ = std::fs::remove_file(meta_path(name));
     let _ = std::fs::remove_file(log_path(name));
@@ -36891,7 +37283,11 @@ async fn restart_for_swap(state: &AppState, name: &str, provider: &str) -> bool 
     }
     let _ = stop_session(state, name).await;
     kill_tmux_session(name).await;
-    let (ok, _msg) = start_session_as("provider-swap", state, name, "", false).await;
+    let (ok, why) = start_session_as("provider-swap", state, name, "", false).await;
+    if !ok {
+        tracing::warn!(session = name, why = %why, measured = true, n_considered = 1, verdict = "swap_restart_failed",
+            "the worker did not come back after a provider or model change");
+    }
     ok
 }
 
@@ -37317,6 +37713,9 @@ async fn rename_session(state: &AppState, name: &str, raw_new: &str) -> Response
         &mut steps,
     ) {
         return fail(&steps, e);
+    }
+    if port_block_update(name, Some(&new_name)) {
+        steps.push("port-block: moved".into());
     }
     // 7. Claude project symlink repair (py:76354) — best-effort, reported.
     if !work_dir.is_empty() {
@@ -38613,6 +39012,13 @@ async fn config_patch_with_liveness(
         cfg.set("CC_PROVIDER", &provider_val);
         cfg.set("CC_FLAGS", &flags);
         let was_running = running;
+        // Gemini keeps no transcript amux reads: its screen's scrollback stands in.
+        let screen = if running && !matches!(old_provider.as_str(), "claude" | "codex" | "ollama") {
+            strip_ansi(&tmux_capture(name, 3000).await)
+        } else {
+            String::new()
+        };
+        super::conversation_carry::save_before_switch(name, &old_provider, &provider_val, session_is_isolated(name), &screen);
         if let Err((status, error)) =
             write_swap_config(state, name, &cfg, was_running, "provider swap")
         {
@@ -39061,6 +39467,15 @@ async fn config_patch_with_liveness(
     if let Some(dv) = body.get("dir") {
         let new_dir = dv.as_str().unwrap_or("").trim().to_string();
         let old_dir = cfg.get_or("CC_DIR", "").to_string();
+        // Refused before anything is written or stopped: a mistyped path used
+        // to be saved, and the running worker was killed and could not start.
+        if new_dir != old_dir && !new_dir.is_empty() && !expanduser(&new_dir).is_dir() {
+            tracing::warn!(session = name, dir = %new_dir, measured = true, n_considered = 1,
+                verdict = "directory_change_refused",
+                "directory change refused: that folder does not exist; the worker was left as it was");
+            return jresp(StatusCode::BAD_REQUEST,
+                json!({"error": format!("no such folder: {new_dir}"), "dir": old_dir}));
+        }
         // Explicit owner directory change supersedes the previous runtime cwd.
         let mut meta = load_meta(name);
         meta.remove("cc_cwd");
@@ -39074,17 +39489,15 @@ async fn config_patch_with_liveness(
             );
         }
         if new_dir != old_dir && is_running(name).await {
-            let st2 = state.clone();
-            let n = name.to_string();
-            crate::db::interactions::spawn(async move {
-                // py:76651 _restart_in_new_dir: hard-kill then start. The
-                // graceful stop records the resumable name first.
-                let _ = stop_session(&st2, &n).await;
-                kill_tmux_session(&n).await;
-                sleep_ms(2000).await;
-                let _ = start_session_as("config-restart", &st2, &n, "", false).await;
-            });
-            return j200(json!({"ok": true, "message": "directory updated — restarting session"}));
+            // Answered when it is done, as a provider change is. The restart used
+            // to run after the answer, so a message sent next met a stopped
+            // worker and waited a minute in its queue (owner, 2026-12-17).
+            let _ = stop_session(state, name).await;
+            kill_tmux_session(name).await;
+            let (ok, why) = start_session_as("config-restart", state, name, "", false).await;
+            let out = json!({"ok": ok, "applied": ok, "message": if ok { "directory updated (session restarted)".to_string() }
+                else { format!("directory saved, but the worker did not start there: {why}") }});
+            return if ok { j200_slow_ok(out, "worker-restart") } else { jresp(StatusCode::SERVICE_UNAVAILABLE, out) };
         }
         return j200(json!({"ok": true, "message": "directory updated"}));
     }
@@ -42183,6 +42596,78 @@ mod tests {
         assert_eq!(meta_i64(&load_meta("mixpeek-observability"), "paused_at"), 0);
     }
 
+    /// B5 of the 2026-12-18 velocity audit, through the shipped handler: the
+    /// worker's own schedules report while it is paused.
+    #[tokio::test]
+    async fn a_paused_workers_own_notes_wait_in_one_row_and_a_repeat_adds_nothing() {
+        let (state, dir) = state();
+        let _g = crate::api::settings::test_env::set_home(dir.path());
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("cicd.env"), "CC_TAGS=ops\n").unwrap();
+        set_legacy_paused("cicd", true).unwrap();
+        let mut own = axum::http::HeaderMap::new();
+        own.insert("x-amux-session", "cicd".parse().unwrap());
+        let send = |text: String| {
+            let (state, own) = (state.clone(), own.clone());
+            async move {
+                let r = send_post(&state, "cicd", &own, &json!({"text": text})).await;
+                let status = r.status();
+                let b: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+                (status, b)
+            }
+        };
+        let rows = || {
+            let c = state.store.read().unwrap();
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM steering_queue WHERE session='cicd'", [], |r| r.get(0)).unwrap();
+            let t: String = c.query_row("SELECT text FROM steering_queue WHERE session='cicd'", [], |r| r.get(0)).unwrap();
+            let h: i64 = c.query_row("SELECT COUNT(*) FROM cmd_history WHERE session='cicd'", [], |r| r.get(0)).unwrap();
+            (n, t, h)
+        };
+
+        let (status, b) = send("deploy 41 failed its probe".into()).await;
+        assert_eq!((status, &b["ok"], &b["held_for_resume"]), (StatusCode::OK, &json!(true), &json!(true)), "{b}");
+        let (_, b) = send("deploy 41 failed its probe".into()).await;
+        assert_eq!(b["already_held"], json!(true), "the sender is told it is kept, so it stops retrying: {b}");
+        send("deploy 42 failed its probe".into()).await;
+        let (n, text, history) = rows();
+        assert_eq!(n, 1, "one row, one turn on resume");
+        assert_eq!(text.matches("deploy 41").count(), 1, "{text}");
+        assert!(text.contains("deploy 42"), "{text}");
+        assert_eq!(history, 2, "a repeat writes no history row");
+
+        // Bounded, and it says when it stopped keeping them.
+        for dropped in ["x".repeat(OWN_NOTES_MAX_CHARS), "after the cap".to_string()] {
+            let (status, b) = send(dropped).await;
+            assert_eq!(status, StatusCode::CONFLICT, "a note that was not kept is refused: {b}");
+            assert!(b["ok"] == json!(false) && b["held_for_resume"].is_null() && b["message"].as_str().unwrap().contains("not kept"), "{b}");
+        }
+        let (_, b) = send("deploy 42 failed its probe".into()).await;
+        assert_eq!(b["already_held"], json!(true), "one kept before the cap still reads as held: {b}");
+        let (n, text, _) = rows();
+        assert!(n == 1 && text.ends_with(OWN_NOTES_FULL) && !text.contains("after the cap"), "{}", text.len());
+
+        // The owner delivers the row by hand during the same pause: the next notes wait in a new one,
+        // and two arriving together are both kept.
+        state.store.write_async(|c| {
+            c.execute("INSERT INTO steering_history (id, session, text, delivered_at, outcome) SELECT id, session, text, queued_at, 'sent' FROM steering_queue WHERE session='cicd'", [])?;
+            c.execute("DELETE FROM steering_queue WHERE session='cicd'", [])?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).await.unwrap();
+        let hold = own_note_hold("cicd", &own).unwrap();
+        let (a, b) = tokio::join!(hold_own_note(&state, "cicd", "deploy 43", &hold), hold_own_note(&state, "cicd", "deploy 44", &hold));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!((a.1, b.1, &a.0), (OwnNote::Held, OwnNote::Held, &b.0), "both held, in one row");
+        let (n, text, _) = rows();
+        assert!(n == 1 && text.contains("deploy 43") && text.contains("deploy 44"), "{text}");
+
+        // On resume the drain delivers it: a worker's own row is not a refused peer.
+        assert!(queued_peer_input_refusal("cicd", "cicd").is_none());
+        // An active worker's note to itself is not held.
+        set_legacy_paused("cicd", false).unwrap();
+        assert!(own_note_hold("cicd", &own).is_none());
+    }
+
     /// Holding does not route around the group boundary: a paused target in a
     /// group the sender may not reach is refused by the group policy, exactly
     /// as it would be if the target were active.
@@ -42302,6 +42787,31 @@ mod tests {
     /// The second half is that `cleared` was `if applied { 1 } else { 0 }`, a
     /// bool wearing a count's clothes: a 21-row drain reported 1.
     #[tokio::test]
+    async fn an_over_long_goal_is_refused_on_both_send_paths_and_only_for_claude() {
+        let (st, dir) = state();
+        let _g = crate::api::settings::test_env::set_home(dir.path());
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("goaler.env"), "CC_DIR=/tmp\nCC_PAUSED=1\n").unwrap();
+        std::fs::write(sessions.join("cx.env"), "CC_DIR=/tmp\nCC_PAUSED=1\nCC_PROVIDER=codex\n").unwrap();
+        let long = json!({"text": format!("/goal {}", "x".repeat(4026))});
+        let sent = send_post(&st, "goaler", &HeaderMap::new(), &long).await;
+        let steered = steer_mutate(&st, "goaler", &Method::POST, &HeaderMap::new(), &long).await;
+        for r in [sent, steered] {
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            let b: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+            assert_eq!((&b["code"], &b["got"], &b["max"]), (&json!("goal_too_long"), &json!(4026), &json!(4000)), "{b}");
+        }
+        let queued = || st.store.read().unwrap()
+            .query_row("SELECT COUNT(*) FROM steering_queue", [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        assert_eq!(queued(), 0, "a refused goal leaves nothing queued");
+        assert!(goal_length_refusal("cx", long["text"].as_str().unwrap()).is_none(), "another provider has its own limits");
+        let fits = json!({"text": format!("/goal {}", "x".repeat(4000))});
+        assert_eq!(steer_mutate(&st, "goaler", &Method::POST, &HeaderMap::new(), &fits).await.status(), StatusCode::OK);
+        assert_eq!(queued(), 1, "a goal at the limit is queued");
+    }
+
+    #[tokio::test]
     async fn a_clear_all_reports_what_it_removed_and_what_it_spared() {
         let (st, dir) = state();
         let _g = crate::api::settings::test_env::set_home(dir.path());
@@ -42382,6 +42892,54 @@ mod tests {
         .unwrap();
         assert_eq!(body["cleared"], 4, "the full sweep takes the system rows: {body}");
         assert_eq!(body["spared_system"], 0, "nothing was spared: {body}");
+    }
+
+    /// MSG-155775: the owner's message to a paused worker, removed from its
+    /// queue on resume, read `queued` with no queue row, so it looked lost.
+    #[tokio::test]
+    async fn a_removed_message_reads_voided_and_the_same_text_can_be_sent_again() {
+        let (st, dir) = state();
+        let _g = crate::api::settings::test_env::set_home(dir.path());
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("napping.env"), "CC_DIR=/tmp\nCC_PAUSED=1\n").unwrap();
+        let text = "Review and merge each PR";
+        let queue = |text: &'static str| {
+            let st = st.clone();
+            async move {
+                let mut id = None;
+                let (ok, msg) = queue_boot_prompt_with_id(&st, "napping", text, SendOrigin::Owner, &mut id).await;
+                assert!(ok, "{msg}");
+                id.expect("a queued boot prompt names its row")
+            }
+        };
+        let count = |sql: &'static str| st.store.read().unwrap().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+
+        let id = queue(text).await;
+        let linked = id.clone();
+        st.store.write_async(move |c| {
+            c.execute("INSERT INTO cmd_history(id,text,type,session,ts,origin,delivery) VALUES(7,'Review and merge each PR','user','napping',1,'','queued')", [])?;
+            c.execute("UPDATE cmd_history SET queue_id=?1 WHERE id=7", [&linked])?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).await.unwrap();
+
+        let r = steer_mutate(&st, "napping", &Method::DELETE, &HeaderMap::new(), &json!({"id": id})).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(count("SELECT COUNT(*) FROM steering_queue"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM steering_history WHERE outcome='void:removed by request'"), 1, "the removal is on record");
+        assert_eq!(count("SELECT COUNT(*) FROM cmd_history WHERE id=7 AND delivery='voided' AND delivered_at IS NULL"), 1,
+            "the message says it was removed, not that it is still queued");
+
+        // The same text again is a new request, not a duplicate of a delivery.
+        assert_eq!(queue(text).await, id);
+        assert_eq!(count("SELECT COUNT(*) FROM steering_queue"), 1, "a removed message can be sent again");
+
+        // Clear-all records every row it takes, and "Send now" is a delivery.
+        steer_mutate(&st, "napping", &Method::DELETE, &HeaderMap::new(), &json!({})).await;
+        let sent = queue("a second message").await;
+        steer_mutate(&st, "napping", &Method::DELETE, &HeaderMap::new(), &json!({"id": sent, "sent": true})).await;
+        assert_eq!(count("SELECT COUNT(*) FROM steering_history WHERE outcome='void:removed by request'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM steering_history WHERE outcome LIKE 'sent%'"), 1, "a sent row is never recorded as removed");
     }
 
     #[tokio::test]
@@ -51729,6 +52287,12 @@ with open(sys.argv[1],'ab',buffering=0) as log:
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(parse_env("probe").get("CC_TAGS"), Some("x, y"));
+        // A folder that does not exist is refused with nothing changed.
+        let before = parse_env("probe").get("CC_DIR").map(str::to_string);
+        let (st, v) = call(&app, "PATCH", "/api/sessions/probe/config", Some(json!({"dir": "/no/such/folder"}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("/no/such/folder"), "{v}");
+        assert_eq!(parse_env("probe").get("CC_DIR").map(str::to_string), before);
         let (st, _) = call(
             &app,
             "PATCH",
@@ -56896,6 +57460,24 @@ mod steer_freeze_tests {
         assert_eq!(find_conversation_jsonl(projects, "../x"), None);
     }
 
+    /// niche-channels, 2026-12-17: the owner changed its directory and it
+    /// restarted on an empty conversation, because only the new directory's
+    /// project was looked in.
+    #[test]
+    fn a_worker_whose_directory_changed_still_resumes_its_conversation() {
+        let d = tempfile::tempdir().unwrap();
+        let (projects, old, new) = (d.path().join("projects"), d.path().join("social"), d.path().join("social/niche"));
+        std::fs::create_dir_all(&new).unwrap();
+        let (old, new) = (old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned());
+        let id = "55d20d28-0c6d-4657-9e91-cf2f6d8d2bea";
+        assert!(!resumable_conversation("w", &projects, &new, id), "no transcript anywhere is a real loss");
+        let filed = projects.join(project_name(&old));
+        std::fs::create_dir_all(&filed).unwrap();
+        std::fs::write(filed.join(format!("{id}.jsonl")), "{}").unwrap();
+        assert!(resumable_conversation("w", &projects, &old, id));
+        assert!(resumable_conversation("w", &projects, &new, id), "found by id from the new directory");
+    }
+
     /// RCA 20261031-164721: the walk ran again on every sessions-list build.
     /// A find is remembered; a moved transcript is found again.
     #[test]
@@ -58284,6 +58866,22 @@ mod delivery_mode_tests {
     }
 
     /// AMUX-5759 live test 5: an unknown id restarted the worker onto it.
+    #[test]
+    fn codex_write_folders_never_use_add_dir_and_a_bypassed_worker_needs_none() {
+        let roots = ["/h/logs".to_string(), "/r/.git".to_string()];
+        let o = codex_write_roots_opt(" -a never --sandbox workspace-write", &roots);
+        assert_eq!(o, " -c 'sandbox_workspace_write.writable_roots=[\"/h/logs\",\"/r/.git\"]'");
+        assert_eq!(codex_write_roots_opt(" --dangerously-bypass-approvals-and-sandbox", &roots), "");
+        assert_eq!(codex_write_roots_opt(" --x /h/logs /r/.git", &roots), "", "already given by the owner's flags");
+    }
+
+    #[test]
+    fn the_reason_a_cli_exited_is_read_off_its_screen() {
+        let s = "videos$ . /tmp/amux-shell/command\nError: Cannot confirm --add-dir in the current workspace before resuming.\nvideos$ ";
+        assert_eq!(exit_error_line(s), "Error: Cannot confirm --add-dir in the current workspace before resuming.");
+        assert_eq!(exit_error_line("videos$ "), "");
+    }
+
     #[test]
     fn only_known_claude_models_pass_the_switch_check() {
         // The SPA picker's own values must all pass (spa_picker_values_pass_through_verbatim).
@@ -61819,6 +62417,19 @@ mod workspace_isolation_tests {
         assert!(ex.contains(&format!("export TMPDIR={}", sh_quote(&tmp.to_string_lossy()))), "{ex}");
         assert!(tmp.is_dir(), "the worker's TMPDIR is created");
         assert!(ex.contains("AMUX_PUSH_STRATEGY=\"${AMUX_PUSH_STRATEGY:-rebase}\""), "{ex}");
+        // GitHub #501: its own Compose project and a port block that stays its own.
+        assert!(ex.contains("COMPOSE_PROJECT_NAME=\"${COMPOSE_PROJECT_NAME:-amux-lane}\""), "{ex}");
+        assert!(ex.contains("export AMUX_PORT_BASE=20000 AMUX_PORT_COUNT=100"), "{ex}");
+        assert_eq!(port_block("lane"), Some(20_000), "the same block on every start");
+        assert_eq!(port_block("other"), Some(20_100), "no two workers share a block");
+        assert_eq!(compose_project_name("Mxp.Lane 2"), "amux-mxp-lane-2");
+        // A rename keeps the block under the new name; a delete frees it for
+        // the next worker.
+        assert!(port_block_update("other", Some("renamed")));
+        assert_eq!(port_block("renamed"), Some(20_100), "the renamed worker keeps its ports");
+        assert!(port_block_update("renamed", None));
+        assert_eq!(port_block("third"), Some(20_100), "a freed block is given out again");
+        assert!(!port_block_update("never-had-one", None));
 
         // The kube identity knob rewrites every user in a copy of the kubeconfig.
         let src = home.path().join("kubeconfig");
@@ -61843,9 +62454,11 @@ mod workspace_isolation_tests {
         let run = |rc: &str, tmpdir: &str| -> String {
             let out = std::process::Command::new("bash")
                 .arg("-c")
-                .arg(format!("{rc} printf '%s|%s|%s' \"$TMPDIR\" \"${{AMUX_PUSH_STRATEGY:-}}\" \"${{KUBECONFIG:-none}}\""))
+                .arg(format!("{rc} printf '%s|%s|%s|%s|%s' \"$TMPDIR\" \"${{AMUX_PUSH_STRATEGY:-}}\" \"${{KUBECONFIG:-none}}\" \"${{COMPOSE_PROJECT_NAME:-none}}\" \"${{AMUX_PORT_BASE:-none}}\""))
                 .env("TMPDIR", tmpdir)
                 .env("AMUX_PUSH_STRATEGY", "rebase")
+                .env("COMPOSE_PROJECT_NAME", "amux-lane")
+                .env("AMUX_PORT_BASE", "20000")
                 .env("KUBECONFIG", home.path().join("kube").join("lane.config"))
                 .output()
                 .unwrap();
@@ -61858,10 +62471,12 @@ mod workspace_isolation_tests {
         assert!(!parts[0].starts_with(&stale), "stale TMPDIR survived: {off}");
         assert_eq!(parts[1], "", "stale push strategy survived: {off}");
         assert_eq!(parts[2], "none", "stale KUBECONFIG survived: {off}");
+        assert_eq!((parts[3], parts[4]), ("none", "none"), "stale compose project or port block survived: {off}");
         std::fs::write(home.path().join("sessions").join("lane.env"), "CC_DIR=\"/tmp\"\n").unwrap();
         let on = run(&surviving_shell_scope_rc("lane"), "/var/tmp/");
         assert!(on.starts_with(&home.path().join("tmp").join("lane").display().to_string()), "{on}");
         assert!(on.contains("|rebase|"), "{on}");
+        assert!(on.ends_with("|amux-lane|20000"), "{on}");
 
         // Worker scope can turn it back off for one lane.
         std::fs::write(home.path().join("sessions").join("lane.env"), "CC_DIR=\"/tmp\"\nAMUX_WORKSPACE_ISOLATION=0\n").unwrap();

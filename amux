@@ -3807,7 +3807,7 @@ Ordinary choices should proceed. If no human act is required, work the blocker:
   amux board block $id --on \"<the peer card or lane it waits on>\"     waits on a peer: stays out of pickup
   amux board doing $id                                                work the blocker
 
-  amux board needsyou $id --actor the owner --ask decision --question \"...?\" --unblocks \"...\""
+  amux board needsyou $id --actor <their name> --ask decision --question \"...?\" --unblocks \"...\""
 }
 
 # A response can be unreadable AFTER a write landed. Stop before any dependent
@@ -3840,7 +3840,7 @@ except Exception:
 _board_transition() {
   local id="$1" status="$2"; shift 2
   local ack="" newtype="" override="" rev="" outcome="" trigger="" force_reason="" verify_cmd=""
-  local folded_into=""
+  local folded_into="" declined=""
   local reviewer="" want_stdin="" evidence="" want_ev_stdin=""
   local checked=()
   while [[ $# -gt 0 ]]; do
@@ -3897,6 +3897,9 @@ _board_transition() {
       # MF-888/MF-890/MF-893 did NOT, because they folded by hand with
       # `board progress` then `board discard`. Same shape, wrong summary.
       --folded-into) folded_into="${2:-}"; [[ -n "$folded_into" ]] || die "--folded-into needs an ISSUE-ID"; shift 2 ;;
+      # --declined: this asked something of you and you will not do it. The
+      # reason goes back to the sender, who decides whether to own it.
+      --declined) declined="${2:-}"; [[ -n "$declined" ]] || die "--declined needs a reason (why it is not yours, and who owns it if you know)"; shift 2 ;;
       --ack) ack=1; shift ;;
       --checked)
         shift
@@ -3919,7 +3922,9 @@ _board_transition() {
       *) die "amux board: unknown flag '$1'
 Usage: amux board <status> <ID> [--checked \"crit\" ...] [--ack] [--type T] [--reviewer W] [--override-doing] [--trigger \"cond\"] [--verify-cmd \"cmd\"] [--evidence-stdin] [--force \"reason\"]
   discard only: [--folded-into <ID>]  the card whose work absorbed this one, so the
-                                      callback names it instead of reading as a drop" ;;
+                                      callback names it instead of reading as a drop
+                [--declined \"why\"]   it asked something of you that you will not do; the
+                                      sender is told why and decides whether to own it" ;;
     esac
   done
   # Now that argv is known-good, drain stdin. See --outcome-stdin above: doing
@@ -4111,13 +4116,14 @@ if ign:
   # empty, while 9 of those cards carried a good "[FORCED] <why>" in the desc:
   # --force had already refused to run without a reason, and it simply never
   # reached the ledger.
-  body=$(S="$status" A="$ack" T="$newtype" O="$override" R="$rev" G="$trigger" F="$force_reason" V="$reviewer" FI="$folded_into" VC="$verify_cmd" python3 -c '
+  body=$(S="$status" A="$ack" T="$newtype" O="$override" R="$rev" G="$trigger" F="$force_reason" V="$reviewer" FI="$folded_into" DC="$declined" VC="$verify_cmd" python3 -c '
 import json, os, sys, time
 b = {"status": os.environ["S"]}
 if os.environ.get("A"): b["gate_ack"] = True
 if os.environ.get("T"): b["type"] = os.environ["T"]
 if os.environ.get("V"): b["reviewer"] = os.environ["V"]
 if os.environ.get("FI"): b["folded_into"] = os.environ["FI"]
+if os.environ.get("DC"): b["declined"] = os.environ["DC"]
 if os.environ.get("VC"): b["verify_cmd"] = os.environ["VC"]
 if os.environ.get("O"): b["override_doing"] = True
 if os.environ.get("R"): b["rev"] = int(os.environ["R"])
@@ -4710,6 +4716,15 @@ cmd_board() {
   local subcmd="${1:-help}"; shift 2>/dev/null || true
 
   case "$subcmd" in
+    decline)
+      # A request you received that you will not do: a discard with
+      # --declined, so its sender is told why and decides whether to own it
+      # (owner, 2026-12-16).
+      [[ -n "${1:-}" && -n "${2:-}" ]] || die "Usage: amux board decline <ISSUE-ID> \"why it is not yours, and who owns it if you know\""
+      local _did="$1" _why="$2"; shift 2
+      cmd_board discard "$_did" --declined "$_why" "$@"
+      return $?
+      ;;
     graph)
       # A projection of the board, not another store or planner. --check is a
       # CI gate; --json preserves the whole versioned snapshot for replay.
@@ -4786,8 +4801,8 @@ sys.exit(1 if sys.argv[2]=="1" and not v["valid"] else 0)
       local ask="${ask_q:-$*}"
       _needsyou_types_or_die "$ask_type" "$id"
       case "$(printf '%s' "$ask_actor" | tr '[:upper:]' '[:lower:]')" in
-        ''|human|user|owner|someone|you|me) die "amux board needsyou: --actor must name the specific person or external actor who can answer.
-Generic placeholders are not routable. Example: --actor the owner or --actor vendor-support" ;;
+        ''|human|user|owner|the|'the owner'|someone|you|me) die "amux board needsyou: --actor must name the specific person or external actor who can answer.
+Generic placeholders are not routable. Use their name, or an outside party such as --actor vendor-support" ;;
       esac
       [[ -n "$ask" ]] || die "amux board needsyou: --question is required — one sentence, what you are asking.
   amux board needsyou $id --actor $ask_actor --ask $ask_type --question \"...?\" --unblocks \"...\""
@@ -5836,7 +5851,7 @@ never-due rather than failing loudly."
         # of spaces would otherwise file a plain todo with no ask.
         [[ -n "${a_actor// /}" && -n "${a_type// /}" && -n "${a_q//[[:space:]]/}" && -n "${a_unblocks//[[:space:]]/}" ]] \
           || die "amux board add: an owner ask needs all four of --actor, --ask, --question and --unblocks.
-  amux board add \"<title>\" --actor the owner --ask decision --question \"...?\" --unblocks \"...\""
+  amux board add \"<title>\" --actor <their name> --ask decision --question \"...?\" --unblocks \"...\""
         _needsyou_types_or_die "$a_type" "(new card)"
       fi
       local body result
@@ -6444,6 +6459,7 @@ ${BOLD}amux board${RESET} — manage board issues from the CLI
   amux board status-update <ID> …  (for the owning worker) post status to the board
                                    (prose, --stdin or --file <path>; NOT the gate flags below)
   amux board discard <ID>          Retire a card that is not a unit of work (ungated).
+  amux board decline <ID> "why"    A request you will not do: its sender is told why and decides whether to own it.
                                    --folded-into <ID> when its work moved to another
                                    card: the terminal callback names that card instead
                                    of telling the sender their request was dropped
@@ -7381,8 +7397,10 @@ print(d.get("deal_id"), "->", d.get("to"), "| next:", d.get("next_step"), "| cal
       # amux crm accepted TCH-1: a sent LinkedIn connect was accepted. A sequence
       # step that waits for it ("after": "accepted") is planned now; the reply's
       # "planned" names it. Emits crm.touch.accepted.
-      local tid="${1:-}"; [ -n "$tid" ] || die "Usage: amux crm accepted TCH-1"
-      _curl -sk -X POST -H "X-Amux-Session: ${AMUX_SESSION:-}" "$AMUX_API/api/crm/touches/$tid/accepted"; echo
+      # --undo clears one recorded by mistake and removes the unsent step.
+      local tid="${1:-}" verb=POST; [ -n "$tid" ] || die "Usage: amux crm accepted TCH-1 [--undo]"
+      [ "${2:-}" = --undo ] && verb=DELETE
+      _curl -sk -X "$verb" -H "X-Amux-Session: ${AMUX_SESSION:-}" "$AMUX_API/api/crm/touches/$tid/accepted"; echo
       ;;
     skip)
       # amux crm skip TCH-1 [--stdin for why]: close a touch without doing it. A
@@ -7480,6 +7498,7 @@ Agents (docs/design/crm.md):
   amux crm done TCH-1 [url=U] [failed] --stdin       Record a touch done (outward ones need approval first)
   amux crm skip TCH-1 --stdin                         Close a touch without doing it, with why
   amux crm accepted TCH-1                             A sent LinkedIn connect was accepted; plans a step waiting for it
+  amux crm accepted TCH-1 --undo                      It was recorded by mistake; removes the unsent step it planned
   amux crm window TCH-1                               Starting a touch an approved sequence covers: opens its browser window now
   amux crm seq-approval SEQ-1                         What one Approve of a sequence covers, and its recorded approval
   amux crm demo-done DEAL-1 trial|proposal "next step" [notes="..."]   After the demo: move the deal on, close the owner's demo card
@@ -8450,6 +8469,10 @@ ${BOLD}Map pins:${RESET}
   amux map visits                                   Mark pins "been" from location history
   amux map dups | amux map merge KEEP DROP          Find and merge duplicate pins
 
+${BOLD}Bluetooth:${RESET}
+  tail -F ~/.amux/bluetooth/live.jsonl              Every reading from a connected device, live, one JSON line each
+                                                    (connect devices in the Bluetooth tab; GET /api/bluetooth/file for its state)
+
 ${BOLD}Board:${RESET}
   amux board ls                  List all board issues
   amux board add <title>         Create a new issue (--type/--desc*; see \`amux board\`)
@@ -8815,7 +8838,7 @@ print("%d item(s); values are never shown here" % len(d.get("items") or []), fil
 
 cmd_order() {
   local amount="" merchant="" purpose="" session="${AMUX_SESSION:-}" item_name=""
-  local url="" quantity="1" auto_submit="" profile="default"
+  local url="" quantity="1" auto_submit="" dry_run="" profile="default"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --amount)      amount="${2:-}"; shift 2 ;;
@@ -8826,6 +8849,7 @@ cmd_order() {
       --url)         url="${2:-}"; shift 2 ;;
       --quantity)    quantity="${2:-}"; shift 2 ;;
       --auto-submit) auto_submit="true"; shift ;;
+      --dry-run)     dry_run="true"; shift ;;
       --profile)     profile="${2:-}"; shift 2 ;;
       --help|-h)
         cat <<'HELP'
@@ -8843,6 +8867,10 @@ ever enters your session.
   --url          product/event page URL (harness drives full checkout)
   --quantity     ticket/item quantity (default: 1)
   --auto-submit  click the submit/place-order button after filling
+  --dry-run      do everything up to the submit button, report what was filled
+                 and where the button is, then clear the page. Nothing is
+                 charged. The card's rules still apply: above the approval
+                 limit it asks the owner, and it uses that approval.
   --item         vault item name filter (optional; uses the first active item)
   --profile      Chrome profile to use (default: default)
   --session      override session (default: $AMUX_SESSION)
@@ -8855,9 +8883,10 @@ HELP
   [[ -n "$amount" ]]   || die "amux order: --amount is required"
   [[ -n "$merchant" ]] || die "amux order: --merchant is required"
   [[ -n "$purpose" ]]  || die "amux order: --purpose is required"
+  [[ -z "$dry_run" || -z "$auto_submit" ]] || die "amux order: --dry-run and --auto-submit exclude each other"
   local body result
   body=$(A="$amount" M="$merchant" P="$purpose" S="$session" I="$item_name" \
-    U="$url" Q="$quantity" AS="$auto_submit" PR="$profile" python3 -c '
+    U="$url" Q="$quantity" AS="$auto_submit" DR="$dry_run" PR="$profile" python3 -c '
 import json, os
 d = {
   "amount_usd": float(os.environ["A"]),
@@ -8873,6 +8902,8 @@ if os.environ["U"]:
   d["url"] = os.environ["U"]
 if os.environ["AS"]:
   d["auto_submit"] = True
+if os.environ["DR"]:
+  d["dry_run"] = True
 print(json.dumps(d))' 2>/dev/null) || die "amux order: bad --amount (must be a number)"
   result=$(_curl -sk -X POST -H 'Content-Type: application/json' \
     -H "X-Amux-Session: ${AMUX_SESSION:-}" \
@@ -8887,6 +8918,28 @@ print(json.dumps(d))' 2>/dev/null) || die "amux order: bad --amount (must be a n
       return 1
     fi
     echo "order form filled by the harness (fields: $filled)"
+    if [[ -n "$dry_run" ]]; then
+      echo "$result" | python3 -c '
+import json,sys
+d=json.load(sys.stdin); s=d.get("submit") or {}
+if not d.get("dry_run"):
+  print("amux order: this server does not know --dry-run; it filled the form and did not submit it", file=sys.stderr); sys.exit(1)
+fr=d.get("frames") or []
+print("  frames reached: " + (", ".join(str(f.get("host") or f) if isinstance(f,dict) else str(f) for f in fr) or "none"))
+if d.get("not_found"): print("  not found: " + ", ".join(d["not_found"]))
+ok=bool(s.get("located"))
+if ok: print("  submit button: \"%s\" in %s" % (s.get("button") or "?", s.get("where") or "page"))
+else: print("  submit button: not found (%s)" % (s.get("reason") or "no answer"))
+if s.get("link_unticked"): print("  save-my-information box: unticked")
+for e in s.get("errors") or []: print("  form error: " + e)
+for f in s.get("fields") or []:
+  flags=[k for k in ("empty","invalid") if f.get(k)]
+  if flags: print("  field %s \"%s\" [%s]" % (f.get("name") or "?", f.get("label") or "", ", ".join(flags)))
+if d.get("cleared"): print("dry run done: nothing was submitted, the page was cleared, and nothing counts against the card")
+else: print("dry run done: nothing was submitted, but the page could not be confirmed clear (%s); the amount stays counted against the card limits" % d.get("not_cleared_why"))
+sys.exit(0 if ok and not s.get("errors") and d.get("cleared") else 1)'
+      return $?
+    fi
     local submitted
     submitted=$(echo "$result" | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d.get("submit",{}); print("yes" if s.get("submitted") else "no")' 2>/dev/null || echo "?")
     local form_errors
@@ -11340,7 +11393,7 @@ _land_cancel_for() {
     else
       kill -TERM "$want" 2>/dev/null || true
     fi
-    sleep 2; kill -0 "$want" 2>/dev/null && { kill -KILL -- "-${pg:-$want}" 2>/dev/null || kill -KILL "$want" 2>/dev/null || true; }
+    _land_await_exit "$want" "${pg:-$want}"
     rm -f -- "${tk:?}"
     [ -n "$pg" ] && rm -f -- "$HOME/.amux/locks/detached/$pg"
     printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "cancelled $lane's queued land (waiter pid $want, pgid ${pg:-?}, ticket ${tk##*/}); reason: $reason" >> "$HOME/.amux/logs/land.log"
@@ -11376,8 +11429,7 @@ _land_cancel_for() {
     for k in $(printf '%s\n' $kids | awk 'NF' | tail -r 2>/dev/null || printf '%s\n' $kids | awk 'NF' | tac); do
       [ "$k" = "$$" ] || kill -TERM "$k" 2>/dev/null || true
     done
-    sleep 3
-    kill -0 "$want" 2>/dev/null && kill -KILL "$want" 2>/dev/null
+    _land_await_exit "$want"
     [ "$(cat "$lk/pid" 2>/dev/null)" = "$want" ] && rm -rf -- "${lk:?}"
     printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "cancelled $lane's HOLD on ${lk##*/} (holder pid $want and its children); the queue moves on; reason: $reason" >> "$HOME/.amux/logs/land.log"
     echo "amux land: cancelled $lane's hold (holder pid $want); the lock is released and queued waiters keep their place; $lane is told"
@@ -11547,6 +11599,25 @@ _land_cancel_in_batch() {
   return 0
 }
 
+# _land_await_exit <pid> [pgid of its own]: after a TERM, wait for the land to finish its
+# own cleanup, then KILL what is left. Its cleanup releases the remote lease
+# over the network; killed after 3 s on a busy CI machine it left the lease to
+# expire, and every other machine waited for that (2026-12-19).
+_land_await_exit() {
+  local pid="$1" pg="${2:-}" max="${AMUX_LAND_CANCEL_GRACE_S:-30}" t0; t0="$(date +%s)"
+  # Never our own group: a land started from this shell shares it.
+  [ "$pg" = "$(ps -o pgid= -p $$ | tr -d ' ')" ] && pg=""
+  while { [ -n "$pg" ] && kill -0 -- "-$pg" 2>/dev/null; } || kill -0 "$pid" 2>/dev/null; do
+    if [ $(( $(date +%s) - t0 )) -ge "$max" ]; then
+      { [ -n "$pg" ] && kill -KILL -- "-$pg" 2>/dev/null; } || kill -KILL "$pid" 2>/dev/null || true
+      echo "amux land: WARN verdict=land_cancel_killed: land pid $pid was still cleaning up after ${max}s and was killed; a lease it held on the remote stays until it expires" >&2
+      printf '%s %s %s\n' "$(date -u +%FT%TZ)" "${AMUX_WORKER:-${AMUX_SESSION:-$(whoami)}}" "WARN verdict=land_cancel_killed pid=$pid waited=${max}s" >> "$HOME/.amux/logs/land.log"
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
 _land_cancel() {
   local want="${1:-}" me="${AMUX_WORKER:-${AMUX_SESSION:-$(whoami)}}" d="$HOME/.amux/locks/detached" f pid who where here n=0 all=0
   # --all: every detached land of this session, whatever checkout it came from
@@ -11579,6 +11650,8 @@ _land_cancel() {
       echo "amux land: cancelled detached land pid $pid (process group) for $me in ${where:-unknown checkout}"
       printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "cancelled detached land (pid $pid, ${where:-unknown checkout})" >> "$HOME/.amux/logs/land.log"
       _land_cancel_in_batch "$pid" "$me" "$_ib"
+      # Gone before the search below: it found this same land mid-cleanup.
+      _land_await_exit "$pid" "$pid"
       n=$((n + 1))
     fi
     rm -f -- "${f:?}"
@@ -11616,8 +11689,7 @@ _land_cancel() {
       local _ibu; _ibu="$(_land_inbatch "$pgid")"
       kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
       _land_cancel_in_batch "$pid" "$me" "$_ibu"
-      sleep 3
-      kill -0 "$pid" 2>/dev/null && { kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; }
+      _land_await_exit "$pid" "$pgid"
       echo "amux land: cancelled unrecorded land pid $pid (process group $pgid) in $here"
       printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "cancelled unrecorded land (pid $pid, pgid $pgid, $here)" >> "$HOME/.amux/logs/land.log"
       n=$((n + 1))
@@ -11638,7 +11710,7 @@ _land_cancel() {
         local _ibw; _ibw="$(_land_inbatch "$want")"
         kill -TERM -- "-${_pg:-$want}" 2>/dev/null || kill -TERM "$want" 2>/dev/null || true
         _land_cancel_in_batch "$want" "$me" "$_ibw"
-        sleep 2; kill -0 "$want" 2>/dev/null && { kill -KILL -- "-${_pg:-$want}" 2>/dev/null || kill -KILL "$want" 2>/dev/null || true; }
+        _land_await_exit "$want" "${_pg:-$want}"
         rm -f -- "${_t:?}"
         [ -n "$_pg" ] && rm -f -- "$d/$_pg"
         echo "amux land: cancelled the queued land of $me with waiter pid $want (process group ${_pg:-?}); ticket ${_t##*/} removed"
@@ -12125,6 +12197,8 @@ for w in workers:
             continue  # listed once, under the worker that received it
         if now - h.get("ts", 0) > days * 86400000:
             continue
+        if h.get("delivery") == "voided":
+            continue  # removed from the queue before the worker got it: nothing was asked
         text = (h.get("text") or "").strip()
         if len(text) < 4 or ACK.match(text):
             dropped += 1

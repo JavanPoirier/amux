@@ -71,7 +71,8 @@ pub async fn require_bearer(State(state): State<AppState>, mut req: Request, nex
     req.headers_mut().remove(super::human_proof::OWNER_PROOF_HEADER);
     // The sign-in door's owner proof (loopback_trust.rs). Taken off the request
     // either way; only a match becomes the owner mark.
-    let door_owner = super::loopback_trust::take_front_door_proof(req.headers_mut());
+    let door_peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip());
+    let door_owner = super::loopback_trust::take_front_door_proof(req.headers_mut(), door_peer);
     if door_owner {
         super::loopback_trust::stamp_owner(req.headers_mut());
     }
@@ -171,10 +172,15 @@ pub async fn require_bearer(State(state): State<AppState>, mut req: Request, nex
     // the dashboard shell pass in every mode. AMUX_RS_NO_LOOPBACK_BYPASS=1, the
     // older e2e knob for exercising the TOKEN path over loopback
     // (e2e/phase0.spec.ts, 2026-08-09), now means `enforce`.
+    //
+    // A loopback peer that relays for someone else (a tunnel) falls through to
+    // the remote rule below instead (loopback_trust::relayed_counts_as_remote).
     if req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .is_some_and(|ci| ci.0.ip().is_loopback())
+        && (exempt_from_credential(&req)
+            || !super::loopback_trust::relayed_counts_as_remote(req.headers(), req.uri().path()))
     {
         let exempt = exempt_from_credential(&req);
         return match super::loopback_trust::gate(req.headers(), req.uri().path(), req.method().as_str(), true, exempt) {
@@ -736,6 +742,44 @@ mod tests {
         test_state::set_mode(None);
     }
 
+    /// A tunnel (cloudflared) connects from 127.0.0.1 and names the real client
+    /// in a relay header. Before this, report mode (the default) admitted its
+    /// uncredentialed API calls as if they came from this machine, so the
+    /// tunnel's own sign-in was the only lock on the API (2026-12-15).
+    #[tokio::test]
+    async fn a_tunnel_relaying_from_loopback_is_held_to_the_remote_rule() {
+        use crate::api::loopback_trust::{test_state, Mode};
+        let app = guarded_app(Some("tok123"));
+        async fn via_tunnel(app: &Router, method: &str, uri: &str, bearer: Option<&str>, relay: (&str, &str)) -> StatusCode {
+            let mut b = HttpRequest::builder().method(method).uri(uri).header(relay.0, relay.1);
+            if let Some(t) = bearer {
+                b = b.header("authorization", format!("Bearer {t}"));
+            }
+            let mut req = b.body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo("127.0.0.1:55555".parse::<SocketAddr>().unwrap()));
+            app.clone().oneshot(req).await.unwrap().status()
+        }
+        test_state::set_mode(Some(Mode::Report));
+        for relay in [("cf-connecting-ip", "203.0.113.7"), ("x-forwarded-for", "203.0.113.7"),
+                      ("x-real-ip", "203.0.113.7"), ("forwarded", "for=203.0.113.7")] {
+            assert_eq!(via_tunnel(&app, "GET", "/api/thing", None, relay).await, StatusCode::UNAUTHORIZED,
+                "{relay:?}: report mode no longer admits a relayed API call with no credential");
+            assert_eq!(via_tunnel(&app, "POST", "/api/thing", None, relay).await, StatusCode::UNAUTHORIZED, "{relay:?}");
+            assert_eq!(via_tunnel(&app, "POST", "/api/thing", Some("tok123"), relay).await, StatusCode::OK,
+                "{relay:?}: the owner bearer (the dashboard, the phone app, the Mac app) still passes");
+            assert_eq!(via_tunnel(&app, "GET", "/page", None, relay).await, StatusCode::OK,
+                "{relay:?}: the shell itself needs no credential, as for any remote browser");
+            assert_eq!(via_tunnel(&app, "GET", "/api/branding/asset/logo.png", None, relay).await, StatusCode::OK);
+        }
+        assert_eq!(hit(&app, "POST", "/api/thing", None, Some("127.0.0.1")).await, StatusCode::OK,
+            "a local caller with no relay header is unchanged (report mode admits and counts it)");
+        test_state::TRUST_RELAYED.with(|c| c.set(Some(true)));
+        assert_eq!(via_tunnel(&app, "POST", "/api/thing", None, ("x-forwarded-for", "10.0.0.2")).await, StatusCode::OK,
+            "AMUX_TRUST_RELAYED_LOOPBACK=1 restores the old admission");
+        test_state::TRUST_RELAYED.with(|c| c.set(None));
+        test_state::set_mode(None);
+    }
+
     /// A host with no owner token (behind a sign-in door) proves the owner with
     /// the front-door secret; once it has, local callers need a credential too.
     #[tokio::test]
@@ -753,12 +797,15 @@ mod tests {
             .layer(axum::middleware::from_fn_with_state(st.clone(), require_bearer))
             .with_state(st);
         async fn ask(app: &Router, method: &str, proof: Option<&str>) -> (StatusCode, String) {
+            ask_from(app, method, proof, "127.0.0.1:55555").await
+        }
+        async fn ask_from(app: &Router, method: &str, proof: Option<&str>, peer: &str) -> (StatusCode, String) {
             let mut b = HttpRequest::builder().method(method).uri("/api/who");
             if let Some(p) = proof {
                 b = b.header(FRONT_DOOR_HEADER, p);
             }
             let mut req = b.body(Body::empty()).unwrap();
-            req.extensions_mut().insert(ConnectInfo("127.0.0.1:55555".parse::<SocketAddr>().unwrap()));
+            req.extensions_mut().insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
             let r = app.clone().oneshot(req).await.unwrap();
             let s = r.status();
             (s, String::from_utf8(axum::body::to_bytes(r.into_body(), 4096).await.unwrap().to_vec()).unwrap())
@@ -769,6 +816,11 @@ mod tests {
             "before any door has proven the owner, a token-less host cannot refuse anyone");
         assert_eq!(ask(&app, "POST", Some("wrong")).await, (StatusCode::OK, "unproven".to_string()),
             "a wrong proof is not the owner");
+        // Host review 12-18, item 4: the right secret from any peer but this
+        // machine's sign-in proxy is ignored (a tailnet or LAN address here).
+        assert_eq!(ask_from(&app, "POST", Some("door-secret-1"), "100.64.1.2:44444").await,
+            (StatusCode::OK, "unproven".to_string()), "a remote peer presenting the real secret is not the owner");
+        assert!(!front_door_active(), "and it does not arm the door either");
         assert!(!front_door_active());
         assert_eq!(ask(&app, "POST", Some("door-secret-1")).await, (StatusCode::OK, "owner".to_string()));
         assert!(front_door_active(), "the first valid proof makes the host enforceable");

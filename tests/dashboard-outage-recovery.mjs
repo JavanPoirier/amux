@@ -48,8 +48,8 @@ function fixture(names = [], shared = {}) {
   };
   const ctx = vm.createContext(sandbox);
   // Load production dependencies too: replay must execute, not fail on a stale fixture.
-  for (const name of ['_DELIVERY_STEAL_MS', '_STORAGE_STEAL_MS', '_syncBannerShownAt', '_RECEIPT_TIMEOUT_MSG', '_geoFix', '_GEO_FIX_MAX_AGE_MS', '_OUTBOX_DECIDE_AFTER_MS', '_OUTBOX_STALE_SEND_MS', '_SYNC_STALL_MS', '_SYNC_LOCK_STEAL_MS', '_upqResetSinceOk', '_UPQ_DEAD_MS', '_UPQ_REPORT_EVERY_MS', '_upqEpisode', '_syncPhase', '_outboxOwned', '_outboxAckedMsgIds', '_OUTBOX_SETTLED_KEY']) vm.runInContext(declaration(name), ctx);
-  for (const name of ['_outboxDeliveryLock', '_outboxStorageLock', '_syncSetPhase', '_syncLockRequest', '_upqTimeoutReport', '_upqReadOk', '_upqListBounded', '_syncBannerBeacon', '_sendContext', '_pendingStop', '_localStorageBytes', '_writeUserStorage', '_beaconGate', '_outboxDiagnostic', '_outboxAgeMs', '_outboxIsStalled', '_outboxAgeLabel', '_outboxNeedsAttention', '_localWriteNotice', '_localMessageRequest', '_validateMessageAcknowledgement', '_validateBoardAcknowledgement', '_readQueue', '_lockRequest', '_outboxLock', '_outboxSettledRead', '_outboxRestoreOwned', '_outboxOwnedMissing', '_mutateQueue', '_outboxViewsRefresh', '_outboxQueueable', '_outboxMessageId', '_outboxMessageProgress', '_outboxUncertainMessage', '_outboxConfirmMessage', '_queueOp', '_boundedMutationFetch', '_syncOneDraft', '_syncBackoffReset', '_scheduleSyncRetry', '_clearSyncTransientToast', '_outboxPermanentRefusal', '_runSyncBanner', 'runSyncBanner', ...names, '_outboxIsMessage', '_outboxNeedsDecision', '_outboxMarkDecision', '_outboxServerAnswered', '_outboxBlockedMessageDecision', '_outboxRearmUnreached', '_outboxSettleDecisions']) vm.runInContext(code(name), ctx);
+  for (const name of ['_DELIVERY_STEAL_MS', '_LIFECYCLE_KEEP_MS', '_STORAGE_STEAL_MS', '_syncBannerShownAt', '_RECEIPT_TIMEOUT_MSG', '_geoFix', '_GEO_FIX_MAX_AGE_MS', '_OUTBOX_DECIDE_AFTER_MS', '_OUTBOX_STALE_SEND_MS', '_SYNC_STALL_MS', '_SYNC_LOCK_STEAL_MS', '_upqResetSinceOk', '_UPQ_DEAD_MS', '_UPQ_REPORT_EVERY_MS', '_upqEpisode', '_syncPhase', '_outboxOwned', '_outboxAckedMsgIds', '_OUTBOX_SETTLED_KEY']) vm.runInContext(declaration(name), ctx);
+  for (const name of ['_outboxDeliveryLock', '_lifecyclePress', '_outboxDropLifecycle', '_outboxSettleLifecycle', '_ageLabel', '_outboxStorageLock', '_syncSetPhase', '_syncLockRequest', '_upqTimeoutReport', '_upqReadOk', '_upqListBounded', '_syncBannerBeacon', '_sendContext', '_pendingStop', '_localStorageBytes', '_writeUserStorage', '_beaconGate', '_outboxDiagnostic', '_outboxAgeMs', '_outboxIsStalled', '_outboxAgeLabel', '_outboxNeedsAttention', '_localWriteNotice', '_localMessageRequest', '_validateMessageAcknowledgement', '_validateBoardAcknowledgement', '_readQueue', '_lockRequest', '_outboxLock', '_outboxSettledRead', '_outboxRestoreOwned', '_outboxOwnedMissing', '_mutateQueue', '_outboxViewsRefresh', '_outboxQueueable', '_outboxMessageId', '_outboxMessageProgress', '_outboxUncertainMessage', '_outboxConfirmMessage', '_queueOp', '_boundedMutationFetch', '_syncOneDraft', '_syncBackoffReset', '_scheduleSyncRetry', '_clearSyncTransientToast', '_outboxPermanentRefusal', '_runSyncBanner', 'runSyncBanner', ...names, '_outboxIsMessage', '_outboxNeedsDecision', '_outboxMarkDecision', '_outboxServerAnswered', '_outboxBlockedMessageDecision', '_outboxRearmUnreached', '_outboxSettleDecisions']) vm.runInContext(code(name), ctx);
   return {ctx, stored, timers, timerDelays, element};
 }
 const patch = {method:'PATCH', body:'{"title":"saved","expect_rev":1}'};
@@ -105,6 +105,22 @@ test('409 retains a visible blocked intent and automatic retries do not overwrit
   assert.equal(calls, 1);
   assert.equal(ctx.offlineQueue[0].state, 'blocked');
   assert.match(ctx.offlineQueue[0].error, /rev conflict/);
+});
+
+test('an old Pause or Resume press leaves unsent, the newest recent one is sent (MSG-156279)', async () => {
+  const {ctx} = fixture(); const sent = [];
+  ctx.sessions = [{name:'a', lifecycle:'paused'}, {name:'b', lifecycle:'paused'}];
+  const said = []; ctx.showToast = m => said.push(m);
+  ctx._origFetch = async url => { sent.push(String(url)); return new Response('{}', {status:200}); };
+  for (const [url, ageMin] of [['/api/workers/a/resume', 5037], ['/api/workers/b/pause', 5], ['/api/workers/b/resume', 1]]) {
+    assert.equal(await ctx._queueOp(url, {method:'POST', body:'{}'}), true);
+    const i = ctx.offlineQueue.findIndex(q => q.url === url);
+    await ctx._mutateQueue(list => { list[i].timestamp = Date.now() - ageMin * 60000; });
+  }
+  await ctx.runSyncBanner();
+  assert.deepEqual(sent.filter(u => /workers/.test(u)).map(u => u.replace(/^.*\/api/, '/api')), ['/api/workers/b/resume']);
+  assert.equal(ctx.offlineQueue.length, 0);
+  assert.match(said.join(' '), /Resume a from 3d 11h ago was never sent/);
 });
 
 test('full device storage refuses a new queue entry without false acceptance', async () => {
@@ -968,7 +984,7 @@ test('identity arriving after settings opened refreshes billing without another 
     fetch:async()=>({ok:true,status:200,json:async()=>({is_cloud:true,email:'owner@example.test',has_api_key:true})}),
     // _initIdentity calls these too (2aa72c6b6 added _cloudOfferInit); a missing
     // one throws inside its try and the billing refresh this test pins never runs.
-    _applyIdentityToSettings(){},_cloudOfferInit(){},loadTeamSection(){},_loadGatewayOrgs(){},
+    _applyIdentityToSettings(){},_cloudOfferInit(){},_hdrSave(){},loadTeamSection(){},_loadGatewayOrgs(){},
     _loadCloudPlan(){calls.push('plan')},loadBillingSection(){calls.push('billing')}});
   vm.runInContext(code('_initIdentity'),ctx);await ctx._initIdentity();
   assert.deepEqual(calls,['plan','billing']);assert.equal(ctx._cloudEmail,'owner@example.test');

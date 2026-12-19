@@ -6,6 +6,7 @@
 
 pub mod account_switch;
 pub mod agent_limit_resume;
+pub mod ai_credits;
 pub mod alerts;
 pub mod aliases;
 pub mod auth;
@@ -17,6 +18,7 @@ pub mod boundaries;
 pub mod bridge;
 pub mod contract;
 pub mod deep_links;
+pub mod desktop_handoff;
 pub mod discover;
 pub mod scratchpad;
 pub(crate) mod send_profile;
@@ -105,6 +107,7 @@ pub mod email_links;
 pub mod email_prior;
 pub mod email_intel;
 pub mod env_config;
+pub(crate) mod env_view;
 pub mod file_pins;
 pub mod file_viewer;
 pub mod media_hls;
@@ -217,7 +220,11 @@ pub mod self_update;
 pub(crate) mod repeat_ask;
 pub(crate) mod send_probe;
 pub mod session_verbs;
+#[cfg(test)]
+mod shell_owner_proof_independent;
 pub mod sessions_git;
+pub mod worker_worktrees;
+pub(crate) mod owner_sessions;
 pub mod sessions_legacy;
 pub mod worker_files;
 pub mod artifacts;
@@ -241,6 +248,7 @@ pub mod rt_y;
 pub mod conversations;
 /// The one writer of `steering_queue` rows (primitive integrity audit 2026-11-26).
 pub(crate) mod steering_store;
+pub(crate) mod conversation_carry;
 pub mod converse;
 pub mod converse_tools;
 pub mod static_files;
@@ -264,6 +272,7 @@ pub mod usage_accounts;
 pub mod verify;
 pub mod why;
 pub mod worker_create;
+pub(crate) mod worktree_profiles;
 pub mod outcome_plan;
 pub mod intent;
 pub mod intent_store;
@@ -441,6 +450,8 @@ pub fn router_with_connector_transport(
         // this server already reads — NATIVE, not a fleet capability
         // (AMUX-2597 addendum: the SPA's _initIdentity boot call 404'd here).
         .route("/api/identity", axum::routing::get(identity))
+        .route("/api/ai-credits", axum::routing::get(ai_credits::read).post(ai_credits::switch))
+        .route("/api/ai-credits/portal", axum::routing::post(ai_credits::portal))
         // Uniform per-capability scope read/write — NATIVE (AMUX-2608: the
         // LAST python-proxied family; its cutover emptied PROXIED_FAMILIES).
         .nest("/api/scope", scope::routes())
@@ -592,7 +603,7 @@ pub fn router_with_connector_transport(
         .nest("/api/map", map::routes())
         // Models: one inference API for Ollama on this server and on-device runners (models.rs).
         .nest("/api/inference", models::routes())
-        // Bluetooth: a live relay for any BLE device's raw values, nothing stored (bluetooth.rs).
+        // Bluetooth: any BLE device's raw values, to one bounded file and live subscribers (bluetooth.rs).
         .nest("/api/bluetooth", bluetooth::routes())
         // Apple Health data from the iPhone app (api/healthkit.rs): owner-only writes, readable by workers.
         .nest("/api/healthkit", healthkit::routes())
@@ -663,6 +674,10 @@ pub fn router_with_connector_transport(
         .route(
             "/api/sessions-git",
             axum::routing::get(sessions_git::sessions_git),
+        )
+        .route(
+            "/api/worker-worktrees",
+            axum::routing::get(worker_worktrees::worker_worktrees),
         )
         .route(
             "/api/board/themes",
@@ -930,6 +945,9 @@ pub fn router_with_connector_transport(
         // Copied file links (/f/<path>) and the file that lets the iOS app
         // claim them; neither reveals anything (deep_links.rs).
         .merge(deep_links::public_routes())
+        // The Mac app's sign-in through the person's browser; each handler
+        // checks the owner for itself (desktop_handoff.rs).
+        .merge(desktop_handoff::public_routes())
         // What amux can do, for an agent pointed at it: the guide and the family
         // index as markdown (no data in it, so no login). The API and MCP halves
         // are behind auth with everything else (discover.rs).
@@ -1533,6 +1551,9 @@ async fn identity(headers: axum::http::HeaderMap) -> axum::Json<serde_json::Valu
     // python answers before its first validation — null/"" — rather than
     // inventing a verdict (Invariant 20: never invent state).
     let is_local_member = org::is_verified_local_member(&headers);
+    // Prepaid credits (an amux Cloud server): true when Codex workers use them, false when they
+    // are there and switched off. Not a model sign-in: an empty balance runs nothing.
+    let ai_credits = if is_local_member { None } else { ai_credits::sync().map(|r| r.unwrap_or(false)) };
     let access_scope = org::local_member_scope(&headers)
         .map(|scope| serde_json::json!({"level": scope.level(), "name": scope.name()}));
     let team = org::local_member_team(&headers);
@@ -1556,6 +1577,7 @@ async fn identity(headers: axum::http::HeaderMap) -> axum::Json<serde_json::Valu
         "key_valid": serde_json::Value::Null,
         "key_error": "",
         "account_url": account_url(&env_text_all, is_local_member),
+        "ai_credits": ai_credits,
     }))
 }
 

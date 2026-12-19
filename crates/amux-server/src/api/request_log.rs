@@ -1701,6 +1701,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST", "DELETE"],
     },
     RouteEntry {
+        path: "/api/connection/sessions",
+        methods: &["GET", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/connection/sessions/{id}",
+        methods: &["DELETE"],
+    },
+    RouteEntry {
+        path: "/desktop/handoff",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
         path: "/api/connection/certificate",
         methods: &["POST"],
     },
@@ -2610,6 +2622,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/ai-credits",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/ai-credits/portal",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/alert/config",
         methods: &["GET", "PATCH"],
     },
@@ -2725,7 +2745,7 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/cal-events/{id}",
         methods: &["PATCH", "DELETE"],
     },
-    // Google Calendar (api/gcal.rs): live read-through and create against
+    // Google Calendar (api/gcal.rs): live read, create, edit, answer, move and delete against
     // the connected Google grants. Distinct from /api/cal-events above.
     RouteEntry {
         path: "/api/gcal/accounts",
@@ -2735,6 +2755,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/gcal/events",
         methods: &["GET", "POST"],
     },
+    RouteEntry {
+        path: "/api/gcal/events/{account}/{calendar}/{event}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/gcal/events/{account}/{calendar}/{event}/rsvp",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/gcal/events/{account}/{calendar}/{event}/move",
+        methods: &["POST"],
+    },
     // -- sessions (legacy list + native per-name verbs) / identity / scope
     RouteEntry {
         path: "/api/sessions",
@@ -2742,6 +2774,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/sessions-git",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/worker-worktrees",
         methods: &["GET"],
     },
     // The git hooks' endpoint. Listed here because "is it routed?" was the
@@ -3900,6 +3936,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/crm/sequences/{id}/reopen",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/crm/sequences/{id}/preview",
         methods: &["GET"],
     },
@@ -3935,6 +3975,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/crm/sequences/{id}/progress",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/people/{contact}",
         methods: &["GET"],
     },
     RouteEntry {
@@ -4003,7 +4047,7 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/crm/touches/{id}/accepted",
-        methods: &["POST"],
+        methods: &["POST", "DELETE"],
     },
     RouteEntry {
         path: "/api/crm/replies/{id}/intent",
@@ -4195,6 +4239,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/telegram/send",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/telegram/send-file",
         methods: &["POST"],
     },
     RouteEntry {
@@ -4511,6 +4559,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/bluetooth/file",
+        methods: &["GET"],
+    },
+    RouteEntry {
         path: "/api/bluetooth/live",
         methods: &["GET"],
     },
@@ -4521,6 +4573,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/bluetooth/devices",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/system",
+        methods: &["GET", "POST"],
     },
     RouteEntry {
         path: "/api/bluetooth/known",
@@ -4656,6 +4712,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/env/schema",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/env/export",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/env/factory-templates",
         methods: &["GET"],
     },
     RouteEntry {

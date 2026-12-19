@@ -1215,7 +1215,12 @@ async fn finish_turn(
         extra["limit"] = a.limit.clone();
     }
     report_state_with(state, name, st, ev, &turn_id, extra).await;
-    crate::api::sessions_legacy::invalidate_sessions_cache();
+    // Status only, so the last fleet list stays served. Dropping it here made
+    // every reader wait for a full fleet build after each Chat tab answer: four
+    // of five list races on 2026-12-18 followed one, and one became a 30 s 503
+    // for every dashboard. A Chat tab has no row in the list, and a chat
+    // worker's report above is already laid over the list being served.
+    crate::api::sessions_legacy::invalidate_sessions_runtime_cache();
 }
 
 /// What a companion is told before the owner's message (AMUX-5350, the owner
@@ -2863,6 +2868,17 @@ pub(crate) fn read_messages_conn(
     };
     out.reverse();
     out
+}
+
+/// The lane's messages from `since` (epoch seconds), oldest first, at most `limit`.
+pub(crate) fn read_messages_since(conn: &rusqlite::Connection, name: &str, since: f64, limit: i64) -> Vec<Value> {
+    let Ok(mut st) = conn.prepare(
+        "SELECT data FROM session_events WHERE session=?1 AND type=?2 AND ts>=?3 ORDER BY id ASC LIMIT ?4",
+    ) else {
+        return vec![];
+    };
+    let rows = st.query_map(rusqlite::params![name, CHAT_EVENT, since, limit], |r| r.get::<_, Option<String>>(0));
+    rows.map(|it| it.flatten().flatten().filter_map(|d| serde_json::from_str(&d).ok()).collect()).unwrap_or_default()
 }
 
 /// Raw-text surrogate for the fleet-list card preview (ACW-9): a coding

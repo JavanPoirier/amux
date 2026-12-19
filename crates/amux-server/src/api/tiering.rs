@@ -198,6 +198,9 @@ pub(crate) struct Config {
     /// adding it. See `discover_scratch`.
     #[serde(default = "yes")]
     pub watch_scratch: bool,
+    /// When a tick first found the cold drive not connected; None while it is.
+    #[serde(default)]
+    pub offline_since: Option<i64>,
 }
 
 fn default_recall() -> u32 {
@@ -225,6 +228,7 @@ impl Default for Config {
             target_free_pct: default_target(),
             residency_hours: default_residency(),
             watch_scratch: true,
+            offline_since: None,
         }
     }
 }
@@ -808,6 +812,62 @@ pub(crate) fn run_op(path: &str, op: &Op, set_phase: &dyn Fn(Phase)) -> Result<(
 
 // ── gates ───────────────────────────────────────────────────────────────────
 
+/// Folder -> the enabled schedule that names it or something inside it.
+pub(crate) type ScheduleUse = std::collections::HashMap<PathBuf, String>;
+
+static STATE: std::sync::OnceLock<AppState> = std::sync::OnceLock::new();
+
+/// Every folder the enabled schedules' commands and `when` checks point into.
+///
+/// Idle time cannot see these: a daily script, or a check that exits before it
+/// reads anything, looks unused, and its folder went to the cold drive. When
+/// that drive was unplugged the schedules broke with it, and a `when` check
+/// that is missing just skips its schedule (mixpeek-finances, 2026-12-17: an
+/// alarm was off that way). A path with a space in it is read up to the space.
+pub(crate) fn schedule_use<'a>(schedules: impl IntoIterator<Item = (&'a str, &'a str)>, home: &Path) -> ScheduleUse {
+    let home_s = home.to_string_lossy();
+    let mut out = ScheduleUse::new();
+    for (id, text) in schedules {
+        let text = text.replace("${HOME}/", &format!("{home_s}/")).replace("$HOME/", &format!("{home_s}/")).replace("~/", &format!("{home_s}/"));
+        for token in text.split(|c: char| c.is_whitespace() || "\"'`;|&<>(),=:".contains(c)) {
+            let path = Path::new(token.trim_end_matches('.'));
+            if !path.starts_with(home) {
+                continue;
+            }
+            for dir in path.ancestors().take_while(|d| *d != home) {
+                out.entry(dir.to_path_buf()).or_insert_with(|| id.to_string());
+            }
+        }
+    }
+    out
+}
+
+async fn read_schedule_use() -> Result<ScheduleUse, String> {
+    let state = STATE.get().cloned().ok_or("the schedule list is not available yet")?;
+    tokio::task::spawn_blocking(move || {
+        let conn = state.store.read().map_err(|e| e.to_string())?;
+        let mut q = conn
+            .prepare("SELECT id, command || char(10) || COALESCE(when_check,'') FROM schedules WHERE deleted IS NULL AND enabled=1")
+            .map_err(|e| e.to_string())?;
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|e| e.to_string())?;
+        Ok(schedule_use(rows.iter().map(|(i, t)| (i.as_str(), t.as_str())), &home_dir()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Why a folder a schedule uses stays on the Mac. An unread schedule list
+/// refuses too: the folder might be one of them.
+pub(crate) fn schedule_refusal(path: &str, used: &Result<ScheduleUse, String>) -> Option<(String, String)> {
+    match used {
+        Ok(used) => used.get(Path::new(path)).map(|id| ("scheduled".into(), format!("{id} runs from it or reads it, so it stays on this Mac"))),
+        Err(e) => Some(("unmeasured".into(), format!("could not read which folders the schedules use: {e}"))),
+    }
+}
+
 /// `None` when the folder may move to the cold drive; otherwise (class, why).
 async fn gate_to_hdd(f: &Folder, cold_root: &Path, owners: &reclaim_owner::Owners) -> Option<(String, String)> {
     let src = PathBuf::from(&f.path);
@@ -968,6 +1028,39 @@ async fn cold_root_blocked(cold_root: &Path) -> Option<String> {
     }
     let root = cold_root.to_path_buf();
     tokio::task::spawn_blocking(move || cold_read_blocked(COLD_READ_LIMIT, &PENDING, move || std::fs::read_dir(&root).map(|_| ()))).await.unwrap_or(None)
+}
+
+/// The cold drive's volume when it is not connected; None when it is, or when
+/// the cold folder is not under /Volumes.
+fn offline_volume(cold_root: &Path) -> Option<PathBuf> {
+    volume_of(cold_root).filter(|v| !is_mount(v))
+}
+
+/// The drive is not connected: remember since when, and answer a queued click
+/// as `gate_to_hdd` would. Every other entry keeps its size, its link and its
+/// place in the grace period. True the first time.
+pub(crate) fn pause_offline(c: &mut Config, why: &str, now: i64) -> bool {
+    for f in &mut c.folders {
+        if f.op.as_ref().is_some_and(|o| o.phase == Phase::Queued) {
+            f.op = None;
+            f.last_refusal = Some(note("drive_unavailable", why));
+        }
+    }
+    let first = c.offline_since.is_none();
+    c.offline_since.get_or_insert(now);
+    first
+}
+
+/// The drive is back: an orphan's grace period did not run while nobody could
+/// restore its copy. Returns (seconds away, orphans given them back).
+pub(crate) fn resume_online(c: &mut Config, now: i64) -> Option<(i64, usize)> {
+    let away = (now - c.offline_since.take()?).max(0);
+    let mut n = 0;
+    for t in c.folders.iter_mut().filter_map(|f| f.orphaned_at.as_mut()) {
+        *t = (*t + away).min(now);
+        n += 1;
+    }
+    Some((away, n))
 }
 
 fn ensure_cold_root(cold_root: &Path) -> Result<(), String> {
@@ -1228,7 +1321,8 @@ async fn reap_orphans(cfg: &Config, cold_root: &Path, rep: &mut TickReport) {
 
 // ── the tick ────────────────────────────────────────────────────────────────
 
-pub fn spawn(_state: AppState) -> crate::runtime_jobs::PeriodicTask {
+pub fn spawn(state: AppState) -> crate::runtime_jobs::PeriodicTask {
+    STATE.get_or_init(|| state);
     STARTED.get_or_init(Instant::now);
     // First pass shortly after startup, so a move interrupted by the restart
     // resumes in minutes rather than at the first interval.
@@ -1294,7 +1388,7 @@ async fn tick_inner(trigger: &'static str) -> Option<TickReport> {
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, verdict = "tier_state_write_failed", "tiering: could not refresh watched roots"),
     }
-    let cfg = match load() {
+    let mut cfg = match load() {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, verdict = "tier_config_unreadable", "tiering: config unreadable; nothing moves until it is fixed");
@@ -1305,14 +1399,54 @@ async fn tick_inner(trigger: &'static str) -> Option<TickReport> {
         return None;
     }
     let cold_root = PathBuf::from(&cfg.cold_root);
-    let owners = reclaim_owner::Owners::probe().await;
     let mut rep = TickReport { at: now_secs(), trigger: trigger.into(), ..Default::default() };
+    // An unplugged drive pauses everything (mvs-infra, 2026-12-16: the drive went
+    // away with 280 folders on it). An orphan past its grace read as "already
+    // gone", so its entry was dropped and its copy left on the drive with nothing
+    // tracking it; and measuring a dead link recorded the folder as 0 bytes.
+    if let Some(vol) = offline_volume(&cold_root) {
+        let why = format!("{} is not connected", vol.display());
+        rep.notes.push(format!("{why}: nothing is moved, measured or removed until it is back"));
+        let (saved, w) = (rep.clone(), why.clone());
+        match update(move |c| {
+            c.last_tick = Some(saved);
+            pause_offline(c, &w, now_secs())
+        }) {
+            Ok(true) => tracing::warn!(volume = %vol.display(), on_drive = cfg.folders.iter().filter(|f| f.dest.is_some()).count(), measured = true, n_considered = cfg.folders.len(),
+                verdict = "tier_drive_offline", "tiering: the cold drive is not connected; paused until it is back"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, verdict = "tier_state_write_failed", "tiering: could not record that the drive is away"),
+        }
+        return Some(rep);
+    }
+    if cfg.offline_since.is_some() {
+        match update(|c| (resume_online(c, now_secs()), c.clone())) {
+            Ok((back, fresh)) => {
+                if let Some((away_s, orphans)) = back {
+                    tracing::info!(away_s, orphans, measured = true, n_considered = fresh.folders.len(), verdict = "tier_drive_back",
+                        "tiering: the cold drive is back; grace periods resume where they stopped");
+                }
+                cfg = fresh;
+            }
+            Err(e) => {
+                // Without it an orphan could be removed early, so nothing runs.
+                tracing::warn!(error = %e, verdict = "tier_state_write_failed", "tiering: the drive is back but its state could not be saved; waiting for the next tick");
+                return None;
+            }
+        }
+    }
+    let owners = reclaim_owner::Owners::probe().await;
     if let Some(why) = cold_root_blocked(&cold_root).await {
         tracing::warn!(cold_root = %cold_root.display(), why = %why, verdict = "tier_cold_root_blocked", "tiering: cannot read the cold drive, so nothing moves this tick");
         rep.notes.push(format!("cannot read {}: {why}. In System Settings, Privacy & Security, give amux-server-rs Full Disk Access", cold_root.display()));
         return Some(rep);
     }
     reap_orphans(&cfg, &cold_root, &mut rep).await;
+    let scheduled = read_schedule_use().await;
+    if let Err(e) = &scheduled {
+        tracing::warn!(error = %e, measured = false, n_considered = 0, verdict = "tier_schedules_unread",
+            "tiering: could not read the schedules, so nothing moves to the cold drive this tick");
+    }
     // Capacity watermarks: low on space, move the coldest out sooner, until the
     // target is free again. `freed` is what this tick has moved off so far.
     let (mac_free, mac_total) = df_bytes(&home_dir()).unwrap_or((0, 0));
@@ -1378,14 +1512,18 @@ async fn tick_inner(trigger: &'static str) -> Option<TickReport> {
         let want = match &f.op {
             Some(op) => Some((op.kind, true, op.requested_by.clone())),
             None if cfg.auto => {
-                let ctx = PolicyCtx { now: now_secs(), pressure, recall_read_days: cfg.recall_read_days, residency_s: i64::from(cfg.residency_hours) * 3600 };
+                let ctx = PolicyCtx { now: now_secs(), pressure, recall_read_days: cfg.recall_read_days, residency_s: i64::from(cfg.residency_hours) * 3600,
+                    scheduled: scheduled.as_ref().is_ok_and(|u| u.contains_key(Path::new(&path))) };
                 policy(&f, &ctx).map(|k| (k, false, if pressure { "policy (low disk)" } else { "policy" }.to_string()))
             }
             None => None,
         };
         let Some((kind, manual, by)) = want else { continue };
         let refusal = match kind {
-            Kind::ToHdd => gate_to_hdd(&f, &cold_root, &owners).await,
+            Kind::ToHdd => match schedule_refusal(&path, &scheduled) {
+                Some(r) => Some(r),
+                None => gate_to_hdd(&f, &cold_root, &owners).await,
+            },
             Kind::ToMac => gate_to_mac(&f).await,
         };
         if let Some((class, why)) = refusal {
@@ -1444,6 +1582,8 @@ pub(crate) struct PolicyCtx {
     pub pressure: bool,
     pub recall_read_days: u32,
     pub residency_s: i64,
+    /// An enabled schedule names this folder or something inside it.
+    pub scheduled: bool,
 }
 
 /// Record reads seen on a cold folder since its last measurement. Returns
@@ -1479,6 +1619,7 @@ pub(crate) fn policy(f: &Folder, ctx: &PolicyCtx) -> Option<Kind> {
             let limit = if ctx.pressure { (full / 4).max(86_400) } else { full };
             (ctx.now - st.last_used >= limit).then_some(Kind::ToHdd)
         }
+        "hdd" if f.promote_on_use && ctx.scheduled => Some(Kind::ToMac),
         "hdd" if f.promote_on_use => {
             let base = f.baseline_used?;
             if st.newest_write > base + USE_GRACE_S {
@@ -2094,7 +2235,7 @@ mod tests {
     }
 
     fn ctx(now: i64) -> PolicyCtx {
-        PolicyCtx { now, pressure: false, recall_read_days: 3, residency_s: 24 * 3600 }
+        PolicyCtx { now, pressure: false, recall_read_days: 3, residency_s: 24 * 3600, scheduled: false }
     }
 
     fn stats(now: i64, last_used: i64, newest_write: i64) -> Stats {
@@ -2210,6 +2351,47 @@ mod tests {
         assert_eq!(policy(&f, &ctx(now)), None, "a partial walk never moves a folder");
         f.stats = Some(stats(now, now - 86_400, now - 86_400));
         assert_eq!(policy(&f, &ctx(now)), None, "used yesterday, idle limit 14 days");
+    }
+
+    #[test]
+    fn a_folder_a_schedule_uses_is_found_and_stays() {
+        let home = Path::new("/Users/x");
+        let t = "/Users/x/.amux/tmp";
+        let used = Ok(schedule_use(
+            [
+                ("S1", "PATH=/usr/bin:/bin REPO=/Users/x/Dev/m /bin/bash /Users/x/.amux/tmp/a/bin/tick.sh"),
+                ("S2", "Run: python3 ~/.amux/tmp/b/emb/recheck.py 28. Then read $HOME/.amux/tmp/c/notes."),
+                ("S3", "see `/Users/x/.amux/tmp/d/goals/ORDER-<lane>.md`, /Volumes/Bulk/z"),
+            ],
+            home,
+        ));
+        for (dir, id) in [("a/bin", "S1"), ("a", "S1"), ("b/emb", "S2"), ("c/notes", "S2"), ("d/goals", "S3")] {
+            let (class, why) = schedule_refusal(&format!("{t}/{dir}"), &used).unwrap_or_else(|| panic!("{dir} must stay"));
+            assert_eq!(class, "scheduled");
+            assert!(why.contains(id), "{dir}: {why}");
+        }
+        for dir in ["a/bin2", "a/data", "b/em", "e"] {
+            assert_eq!(schedule_refusal(&format!("{t}/{dir}"), &used), None, "{dir} is used by no schedule");
+        }
+        assert!(schedule_refusal("/Users/x/q", &Err("locked".into())).is_some(), "an unread list moves nothing out");
+    }
+
+    #[test]
+    fn a_cold_folder_a_schedule_uses_comes_back() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dest) = (d.path().join("src"), d.path().join("cold"));
+        tree(&dest);
+        std::os::unix::fs::symlink(&dest, &src).unwrap();
+        let now = now_secs();
+        let mut f = folder(&src, Some(&dest));
+        f.baseline_used = Some(now - 90 * 86_400);
+        f.stats = Some(stats(now, now - 90 * 86_400, now - 90 * 86_400));
+        let mut c = ctx(now);
+        assert_eq!(policy(&f, &c), None, "unused and unscheduled: it stays cold");
+        c.scheduled = true;
+        assert_eq!(policy(&f, &c), Some(Kind::ToMac));
+        f.promote_on_use = false;
+        assert_eq!(policy(&f, &c), None, "the owner pinned it to the cold drive");
     }
 
     #[test]
@@ -2598,6 +2780,30 @@ mod tests {
         assert_eq!(remove_orphan(&cold, &dest), Ok(true));
         assert!(!dest.exists() && cold.exists());
         assert_eq!(remove_orphan(&cold, &dest), Ok(false), "already gone is fine");
+    }
+
+    #[test]
+    fn an_unplugged_drive_pauses_the_grace_period_and_forgets_nothing() {
+        assert_eq!(offline_volume(Path::new("/Volumes/amux-test-no-such-drive/tier")), Some(PathBuf::from("/Volumes/amux-test-no-such-drive")));
+        assert_eq!(offline_volume(Path::new("/Users/e/cold")), None, "a cold folder on the Mac is never offline");
+        let gone = Path::new("/amux-test-gone/run1");
+        let now = now_secs();
+        let mut f = folder(gone, Some(Path::new("/Volumes/amux-test-no-such-drive/tier/run1")));
+        // One hour of grace left when the drive goes away for 20 days.
+        f.orphaned_at = Some(now - ORPHAN_GRACE_S + 3600);
+        let mut clicked = folder(Path::new("/amux-test-gone/run2"), None);
+        clicked.op = Some(Op { kind: Kind::ToHdd, phase: Phase::Queued, dest: String::new(), manual: true, requested_by: String::new(), started_at: now, attempts: 0, rsync_pid: None });
+        let mut c = Config { folders: vec![f, clicked], ..Default::default() };
+        assert!(pause_offline(&mut c, "not connected", now), "the first tick says so");
+        assert!(!pause_offline(&mut c, "not connected", now + 300), "later ones do not");
+        assert_eq!(c.offline_since, Some(now), "measured from the first");
+        assert!(c.folders[1].op.is_none() && c.folders[1].last_refusal.as_ref().is_some_and(|n| n.class == "drive_unavailable"), "a click is answered");
+        let back = now + 20 * 86_400;
+        assert_eq!(orphan_state(&c.folders[0], back), Orphan::Due, "premise: without the pause it would go at once");
+        assert_eq!(resume_online(&mut c, back), Some((20 * 86_400, 1)));
+        assert_eq!(orphan_state(&c.folders[0], back), Orphan::No, "it has the hour it had");
+        assert_eq!(orphan_state(&c.folders[0], back + 3600), Orphan::Due);
+        assert_eq!(resume_online(&mut c, back), None, "once");
     }
 
     #[test]

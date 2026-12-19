@@ -227,17 +227,20 @@ func saveConfig(_ config: Config) {
     }
 }
 
+/// `url` with its scheme and host lowercased; the path keeps its case.
+func lowercasedHost(_ url: String) -> String {
+    guard var c = URLComponents(string: url) else { return url }
+    c.scheme = c.scheme?.lowercased()
+    c.host = c.host?.lowercased()
+    return c.string ?? url
+}
+
 func normalized(_ url: String) -> String {
     url.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
 }
 
-/// Self-signed certificates are trusted for local and private-network hosts,
-/// which is where an amux server lives.
-func isLocalHost(_ host: String) -> Bool {
-    host == "localhost" || host == "127.0.0.1" || host.hasSuffix(".local")
-        || host.hasPrefix("10.") || host.hasPrefix("192.168.")
-        || (host.hasPrefix("172.") && (Int(host.split(separator: ".").dropFirst().first ?? "") ?? 0) / 16 == 1)
-}
+// isLocalHost(_:) and the native calls' ServerTrustDelegate live in
+// scripts/amux-menubar.swift, which both this app and the menu bar compile.
 
 
 // ── Connect page HTML ──
@@ -293,7 +296,8 @@ func connectPageHTML(_ config: Config) -> String {
       <h1>amux</h1>
       <div class="subtitle">Connect to an amux server</div>
       <div class="input-row">
-        <input type="text" id="url" placeholder="https://localhost:8824"
+        <input type="url" id="url" placeholder="https://localhost:8824"
+          autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"
           value="\(config.lastUrl)" autofocus
           onkeydown="if(event.key==='Enter')doConnect()">
         <button class="btn" onclick="doConnect()">Connect</button>
@@ -587,6 +591,9 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // Dictation on device (amux-dictation.swift, app.js _dictNativeStart).
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxDictation")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxDictation")
+        // The Bluetooth tab (BluetoothBridge.swift, shared with the iPhone app).
+        cfg.userContentController.removeScriptMessageHandler(forName: "amuxBluetooth")
+        cfg.userContentController.add(WeakScriptHandler(self), name: "amuxBluetooth")
         // Settings > This Mac (app.js _macSettings*, amux-settings.swift settingsAction).
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxSettings")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxSettings")
@@ -626,6 +633,12 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         if message.name == "amuxDictation" {
             if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any] {
                 NativeDictation.shared.message(d, from: self)
+            }
+            return
+        }
+        if message.name == "amuxBluetooth" {
+            if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any] {
+                BluetoothBridge.shared.handle(d, from: webView)
             }
             return
         }
@@ -890,7 +903,9 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // Any amux server this tab shows, not only the default connection: a tab on
         // sandbox.amux.io must remember sandbox, or its new tabs and its saved place
         // fall back to the default server (owner, 2026-10-26).
-        if let u = webView.url, u.scheme == "https" || u.scheme == "http" { lastServerURL = u }
+        // A sign-in proxy's login, or the provider it hands to, is not an amux
+        // server: remembering it made the window save and reopen the login page.
+        if let u = webView.url, u.scheme == "https" || u.scheme == "http", !inSignin { lastServerURL = u }
         app?.loadNextDeferred(after: self)
         applyFreeze()
         // The first dashboard page carries the token the server's copy of the
@@ -909,6 +924,16 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     /// callback for it, or the new page finishing its load, clears it, so a
     /// later crash of the replacement process still recovers.
     var memoryKillPending = false
+
+    /// True from the moment this page goes to a sign-in proxy's login until it
+    /// is back on the server. Every link in between stays in this window: the
+    /// login offers other ways in (Cloudflare Access's "Cloudflare" button goes
+    /// to dash.cloudflare.com), and one that opened in the default browser
+    /// signed the browser in and left the app signed out (owner, 2026-12-16).
+    var inSignin = false
+    /// The main frame's current hop: where its load started, then each server
+    /// redirect. A redirect from the server off it names the sign-in host.
+    var hopURL: URL?
 
     // A page's web process ended: macOS did (memory pressure) or it crashed.
     // A blank tab is left behind, so load the page again in a new process, on
@@ -932,13 +957,11 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     func webView(_ webView: WKWebView,
                  didReceive challenge: URLAuthenticationChallenge,
                  completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let host = challenge.protectionSpace.host
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           isLocalHost(host) || host == app?.serverURL?.host,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
+        // Any certificate only from a local host; the configured server's
+        // name is not enough, since a spoofed name is exactly the attack and
+        // these windows carry the owner's session cookies.
+        answerServerTrust(challenge, surface: "webkit") { d, c in
+            DispatchQueue.main.async { completionHandler(d, c) }
         }
     }
 
@@ -986,8 +1009,30 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         }
         // Links off the amux server open in the default browser. blob: and
         // data: belong to this page, never to another app.
+        // A sign-in proxy's login, and every hop it takes until the server
+        // again, stays here too (SigninSite, inSignin).
+        if navigationAction.targetFrame?.isMainFrame ?? true, url.scheme == "https" || url.scheme == "http" {
+            hopURL = url
+            if app?.isServerURL(url) ?? false {
+                if inSignin { dlog("verdict=signin_returned host=\(url.host ?? "-")") }
+                inSignin = false
+            } else if app?.isSigninURL(url) ?? false, !inSignin {
+                // Sign in through the person's browser first (amux-handoff.swift):
+                // its password manager and sign-ins are there. The login runs in
+                // this window only when that was cancelled or failed.
+                if let app = app, app.browserSigninWanted() {
+                    decisionHandler(.cancel)
+                    app.signinWithBrowser(from: self)
+                    return
+                }
+                inSignin = true
+                dlog("verdict=signin_started host=\(url.host ?? "-")")
+            }
+        }
         if navigationAction.navigationType == .linkActivated, !(app?.isServerURL(url) ?? true),
+           !inSignin, !(app?.isSigninURL(url) ?? false),
            url.scheme != "blob", url.scheme != "data" {
+            dlog("verdict=link_opened_in_browser host=\(url.host ?? "-")")
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
@@ -998,6 +1043,22 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        // A server redirect to a sign-in proxy's login never reaches
+        // decidePolicyFor navigationAction (WebKit follows it inside the load),
+        // so the login page's response is where it is caught (owner, 2026-12-16
+        // 08:37: the app opened Access's login in its window, and the log held
+        // no signin_started).
+        if navigationResponse.isForMainFrame, let url = navigationResponse.response.url,
+           let app = app, app.isSigninURL(url), !inSignin {
+            if app.browserSigninWanted() {
+                dlog("verdict=signin_caught_at=response host=\(url.host ?? "-")")
+                decisionHandler(.cancel)
+                app.signinWithBrowser(from: self)
+                return
+            }
+            inSignin = true
+            dlog("verdict=signin_started host=\(url.host ?? "-") caught_at=response")
+        }
         let disposition = (navigationResponse.response as? HTTPURLResponse)?
             .value(forHTTPHeaderField: "Content-Disposition") ?? ""
         if !navigationResponse.canShowMIMEType || disposition.lowercased().hasPrefix("attachment") {
@@ -1013,6 +1074,20 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         download.delegate = self
+    }
+
+    /// The server redirecting this window's load to another https host is a
+    /// sign-in proxy sending it to its login: that host, and only a host learned
+    /// this way or from a native call's redirect, counts as a sign-in site
+    /// (SigninSite).
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        guard let to = webView.url, let app = app else { return }
+        if let from = hopURL, app.isServerURL(from), !app.isServerURL(to), to.scheme?.lowercased() == "https",
+           let h = to.host?.lowercased(), !app.signinHosts.contains(h) {
+            app.signinHosts.insert(h)
+            dlog("verdict=signin_host_learned host=\(h) via=window_redirect")
+        }
+        hopURL = to
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -1063,6 +1138,13 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
             }
             // A blob: or data: URL opened in a new window (target=_blank) is a
             // file this page made: save it, rather than asking macOS for an app.
+            // A sign-in proxy's login opened as a new window: run it in this
+            // one, so its cookie lands in WebKit and the page returns here.
+            if app.isSigninURL(url) || inSignin {
+                dlog("verdict=signin_kept_in_app host=\(url.host ?? "-") via=new_window")
+                webView.load(navigationAction.request)
+                return nil
+            }
             if url.scheme == "blob" || url.scheme == "data" {
                 dlog("verdict=download_started url_scheme=\(url.scheme ?? "-") via=new_window")
                 webView.startDownload(using: navigationAction.request) { $0.delegate = self }
@@ -1171,7 +1253,7 @@ func registerHotKey() {
         var hk = EventHotKeyID()
         GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                           MemoryLayout<EventHotKeyID>.size, nil, &hk)
-        DispatchQueue.main.async { if hk.id == 2 { recordHotKeyHandler?() } else if hk.id == 3 { stopComputerUseHotKey() } else if hk.id == 4 { QuickAsk.shared.toggle() } else { hotKeyHandler?() } }
+        DispatchQueue.main.async { if hk.id == 2 { recordHotKeyHandler?() } else if hk.id == 3 { stopComputerUseHotKey() } else if hk.id == 4 { QuickAsk.shared.toggle() } else if hk.id == 5 { GlobalDictation.shared.cancel() } else if hk.id == 6 { GlobalDictation.shared.pasteLast() } else { hotKeyHandler?() } }
         return noErr
     }, 1, &spec, nil, nil)
 }
@@ -1238,7 +1320,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
 
     func isServerURL(_ url: URL) -> Bool {
         guard let s = serverURL else { return false }
-        return url.host == s.host && (url.port ?? (url.scheme == "https" ? 443 : 80)) == (s.port ?? (s.scheme == "https" ? 443 : 80))
+        // Hosts compare without case: a saved "Amux.example.com" is the
+        // "amux.example.com" WebKit reports (owner's config, 2026-12-16).
+        return url.host?.lowercased() == s.host?.lowercased() && (url.port ?? (url.scheme == "https" ? 443 : 80)) == (s.port ?? (s.scheme == "https" ? 443 : 80))
     }
 
     /// A box's own amux, opened from the Boxes tab's "Open in window": this server's host on a
@@ -1261,6 +1345,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         routeStderrToLogFile()
         QuietTestCopy.start()
         registerTextCheckingDefaults()
+        WebCookies.shared.start()   // native calls carry a sign-in proxy's cookie
         NSWindow.allowsAutomaticWindowTabbing = true
         buildMenuBar(self)
         NotificationCenter.default.addObserver(forName: .amuxOverlayClosed, object: nil, queue: .main) { [weak self] n in
@@ -1284,6 +1369,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         registerHotKey()
         setUpRecorder()
         MicWatch.shared.start()
+        BluetoothBridge.shared.setUp(host: self)
         startMenuBarItem()
         startComputerUse()
         AgentWatch.shared.start(self)
@@ -1452,8 +1538,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
 
     // ── Connecting ──
     func connect(to urlString: String, in c: DashboardWindowController) {
-        var url = normalized(urlString)
-        if !url.hasPrefix("http") { url = "https://" + url }
+        var url = normalized(urlString.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !url.lowercased().hasPrefix("http") { url = "https://" + url }
+        // A host is case-blind; save it lowercased, as WebKit reports it (the
+        // field capitalized "Amux.javanpoirier.com", owner 2026-12-16).
+        url = lowercasedHost(url)
         config = loadConfig()
         config.lastUrl = url
         if !config.connections.contains(where: { normalized($0.url) == url }) {
@@ -1819,6 +1908,61 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     // a minute from one laptop, so pins and the badge never loaded).
     var apiToken: String?
     var unauthorized = UnauthorizedBackoff()
+    /// Login hosts a sign-in proxy redirected a native call to (SigninSite).
+    var signinHosts = Set<String>()
+
+    // ── Sign-in through the browser (amux-handoff.swift) ──
+    let browserSignin = BrowserSignin()
+    /// When the browser sign-in last started, and whether the person turned it
+    /// down. A second login page within a minute of one means the hand-off did
+    /// not take (say, Access refused the cookie): the window shows the login
+    /// instead of looping through the browser.
+    var browserSigninAt: Date?
+    var browserSigninDeclined = false
+
+    func browserSigninWanted() -> Bool {
+        if browserSigninDeclined || browserSignin.busy { return false }
+        if let t = browserSigninAt, Date().timeIntervalSince(t) < 60 {
+            dlog("verdict=browser_signin_loop seconds=\(Int(Date().timeIntervalSince(t)))")
+            return false
+        }
+        return true
+    }
+
+    func signinWithBrowser(from c: DashboardWindowController) {
+        guard let server = serverURL else { return }
+        browserSigninAt = Date()
+        dlog("verdict=browser_signin_started server=\(server.host ?? "-")")
+        // A quiet test copy never puts a sheet in front of the owner
+        // (desktop/CLAUDE.md); it stops at the line above, which the test reads.
+        if desktopTestMode {
+            dlog("verdict=browser_signin_skipped why=test_copy")
+            return
+        }
+        browserSignin.start(server: server, window: c.window, shown: { [weak c] code in
+            // The window says what the browser's page must show, so a hand-off
+            // another program started (another code) is told apart.
+            c?.webView.loadHTMLString("""
+                <!doctype html><meta charset=utf-8><body style="font:15px -apple-system;color:#888;display:flex;
+                align-items:center;justify-content:center;height:90vh;text-align:center;background:transparent">
+                <div><div style="font-size:17px;color:#444">Signing in through your browser…</div>
+                <p>Continue only if the browser's page shows the code</p>
+                <div style="font:600 28px ui-monospace,monospace;color:#222;letter-spacing:2px">\(code)</div></div>
+                """, baseURL: nil)
+        }) { [weak self, weak c] ok, why in
+            guard let self = self else { return }
+            dlog("verdict=\(ok ? "browser_signin_returned" : "browser_signin_failed") why=\(why)")
+            if ok {
+                self.apiToken = nil
+                self.unauthorized.reset()
+            } else {
+                self.browserSigninDeclined = true
+            }
+            // Signed in, the server answers; declined, the login shows in the window.
+            c?.webView.load(URLRequest(url: server))
+        }
+    }
+    func isSigninURL(_ url: URL) -> Bool { SigninSite.matches(url, learned: signinHosts) }
     enum WorkspacesSync { case never, running, reached }
     var workspacesSync = WorkspacesSync.never
     // One sync at a time: a second waits, so two never read the same server
@@ -1841,7 +1985,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         }
     }
 
-    func api(_ path: String, method: String = "GET", body: Any? = nil, _ done: @escaping (Any?) -> Void) {
+    func api(_ path: String, method: String = "GET", body: Any? = nil, timeout: TimeInterval = 8, _ done: @escaping (Any?) -> Void) {
         guard let s = serverURL, let url = URL(string: normalized(s.absoluteString) + path) else { done(nil); return }
         withAPIToken { [weak self] token in
             // A poll that would repeat a refused call waits out the backoff;
@@ -1849,17 +1993,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             if method == "GET", self?.unauthorized.holds(token) ?? false { done(nil); return }
             var req = URLRequest(url: url)
             req.httpMethod = method
-            req.timeoutInterval = 8
+            req.timeoutInterval = timeout
             if let token = token { req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+            req.addWebCookies()   // a sign-in proxy's cookie (amux-webcookies.swift)
             if let b = body, let data = try? JSONSerialization.data(withJSONObject: b) {
                 req.httpBody = data
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             }
             let session = URLSession(configuration: .ephemeral, delegate: InsecureDelegate(), delegateQueue: nil)
+            let hadCookie = req.value(forHTTPHeaderField: "Cookie") != nil
             session.dataTask(with: req) { data, resp, _ in
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                // A sign-in proxy (Cloudflare Access) answers a call without its
+                // cookie with a redirect to its login site. The redirect is not
+                // followed (SameHostRedirects: the credentials stay on this
+                // host); it is read as a refusal, so it backs off and says so.
+                let loginURL = (resp as? HTTPURLResponse)?.redirectTarget.flatMap { SameHostRedirects.allowed(from: url, to: $0) ? nil : $0 }
+                let proxyLogin = loginURL != nil
+                let status = proxyLogin ? 401 : (resp as? HTTPURLResponse)?.statusCode ?? 0
                 let obj = status == 401 ? nil : data.flatMap { try? JSONSerialization.jsonObject(with: $0) }
                 DispatchQueue.main.async {
+                    if proxyLogin {
+                        if let h = loginURL?.host?.lowercased(), loginURL?.scheme?.lowercased() == "https" { self?.signinHosts.insert(h) }
+                        NSLog("amux-desktop: native_api_proxy_login verdict=native_api_signin_needed path=%@ login_host=%@ had_cookie=%d",
+                              path, loginURL?.host ?? "-", hadCookie ? 1 : 0)
+                    }
                     // A refused token is stale (the owner rotated it): drop it so
                     // the next call reads the dashboard's current one.
                     if status == 401 {
@@ -1872,7 +2029,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
                     done(obj)
                 }
                 session.finishTasksAndInvalidate()
-            }.resume()
+            }.resumeSameHost()
         }
     }
 

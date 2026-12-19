@@ -988,42 +988,36 @@ fn a_shell_the_server_withheld_the_token_from_stops_reloading_and_says_so() {
     );
 
     let body = fn_body(&src, "_staleShellRecover");
-    let guard = body
-        .find("_authWithheld")
-        .expect("_staleShellRecover must special-case the withheld shell");
-
-    // THE ANCHOR MOVED (AF-639, 2026-09-10). This assertion originally pinned
-    // `location.reload`, because a blind reload into an identical shell was the
-    // futile act the guard existed to skip. A separate fix landed on main the
-    // same day and rewrote the recovery path to FETCH the real bootstrap and
-    // act only on a genuinely DIFFERENT token (`location.replace('/?_fresh=auth'
-    // ...)`), which already stops the reload storm and does it better. The
-    // string "location.reload" no longer appears in this function's body at
-    // all, so the old `.expect(...)` PANICS rather than failing an assertion --
-    // confirmed live on origin/main's current app.js, where the merge that
-    // combined both fixes kept the code correct (the withheld guard still
-    // precedes the recovery, and still returns) but left this test anchored to
-    // code that had already moved. A clean merge with no conflict markers is
-    // not proof the result stayed testable (CLAUDE.md's own warning, applied to
-    // a test rather than a feature). What survives is the same property this
-    // cell always checked: the guard must precede whatever the OTHER arm does,
-    // and must return before it. The other arm is now the recovery fetch.
+    // THE ANCHOR MOVED AGAIN (2026-12-15, Cloudflare Access sign-in). A
+    // withheld shell used to return before the recovery fetch, because nothing
+    // a fresh request could bring would differ. Behind a sign-in proxy the
+    // server can verify (cf_access.rs) it does differ: the fresh request is
+    // signed in and gets the owner bootstrap, while an installed phone app is
+    // still running its cached anonymous shell. So a withheld shell now probes
+    // ONCE. What this cell protects is unchanged: no repeated 12s probes, no
+    // reload storm, and a banner whenever the probe brings no credential.
+    let once = body
+        .find("if (_authRecoveryAttempted)")
+        .expect("_staleShellRecover must probe at most once per page");
     let recovery = body
         .find("fetch('/?_fresh=auth'")
         .expect("the recovery fetch is the other arm; if it moved, re-anchor this deliberately");
+    assert!(once < recovery, "the once-guard must precede the recovery fetch");
+    let repeat_arm = &body[once..body[once..].find('\n').map_or(body.len(), |i| once + i)];
     assert!(
-        guard < recovery,
-        "the withheld check must come BEFORE the recovery fetch, or a browser that already \
-         knows it was refused spends a 12s timeout re-learning it"
+        repeat_arm.contains("_authWithheld") && repeat_arm.contains("_amuxAuthWithheldBanner")
+            && repeat_arm.contains("return"),
+        "a repeat call on a withheld shell must show the banner and return, not probe again: {repeat_arm}"
     );
     assert!(
-        body[..guard].find("sessionStorage").is_none(),
-        "the withheld arm must return before the reload rate-limiter, otherwise it burns the \
-         once-per-10-minutes budget that the real stale-shell case needs"
+        body[..recovery].find("sessionStorage").is_none(),
+        "the reload rate-limiter must only be spent after the probe found a new credential"
     );
+    let finally = body.find("finally").expect("the probe's failure arms converge in finally");
     assert!(
-        body[guard..recovery].contains("return"),
-        "the withheld arm must RETURN; falling through reaches the recovery it exists to skip"
+        body[finally..].contains("_authWithheld && !recovering") && body[finally..].contains("_amuxAuthWithheldBanner"),
+        "every way the probe can fail on a withheld shell (no credential, same credential, \
+         network error, rate limit) must leave the banner up"
     );
 
     // And it must leave something a human can act on, not just skip the
@@ -2567,4 +2561,41 @@ fn the_goal_met_notification_tag_matches_the_servers_push() {
     assert!(keeper.contains(r#"&format!("goal-met:{name}")"#), "goal_keeper.rs no longer pushes with tag goal-met:<name>");
     assert!(app.contains("kind === 'goal' && session ? 'goal-met:' + session"), "app.js no longer tags a goal notification goal-met:<name>");
     assert!(sw.contains("tag.startsWith('goal-met:')") && sw.contains("renotify: !shown.some(repeat)"), "sw.js no longer replaces an already-shown notification quietly");
+}
+
+/// `esc()` leaves `'` alone, so inside `onclick="f('...')"` a value holding one
+/// ends the string and the rest runs as script in the page that holds the owner's
+/// token. A git branch may be named `x');alert(1);('`, and a program in a terminal
+/// picks its own title; both were listed this way until 2026-12-19. `escJs()` is
+/// the one for that place.
+#[test]
+fn values_inside_an_inline_handler_string_are_escaped_for_javascript() {
+    let template = regex::Regex::new(r"'\$\{esc\((?:[^()]|\([^()]*\))*\)\}'").unwrap();
+    let joined = regex::Regex::new(r"\\'' *\+ *esc\(").unwrap();
+    let handler = regex::Regex::new(r#"\bon[a-z]+=""#).unwrap();
+    let hole = regex::Regex::new(r"\$\{[^}]*\}").unwrap();
+    // A single-quoted attribute has the same hole, and needs no click.
+    let attribute = regex::Regex::new(r"\b[a-z-]+=(?:\\'' *\+ *esc\(|'\$\{ *esc\()").unwrap();
+    let find = |src: &str| -> Vec<String> {
+        let mut bad = vec![];
+        for (n, line) in src.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
+            bad.extend(attribute.find_iter(line).map(|m| format!("{}: {}", n + 1, m.as_str())));
+            for m in template.find_iter(line).chain(joined.find_iter(line)) {
+                let before = &line[..m.start()];
+                let open = handler.find_iter(before).last()
+                    .is_some_and(|h| !hole.replace_all(&before[h.end()..], "").contains('"'));
+                if open {
+                    bad.push(format!("{}: {}", n + 1, m.as_str()));
+                }
+            }
+        }
+        bad
+    };
+    // The check itself: both spellings are seen, and neither safe use is.
+    assert_eq!(find(r#"`<b onclick="f('${esc(b)}')">`"#).len(), 1);
+    assert_eq!(find(r#"'<b onclick="f(\'' + esc(b) + '\')">'"#).len(), 1);
+    assert_eq!(find(r#"'<b data-x=\'' + esc(b) + '\'>'"#).len(), 1);
+    assert!(find(r#"`<b onclick="f('${escJs(b)}')" title="'${esc(b)}'">`"#).is_empty());
+    let bad = find(&asset("app.js"));
+    assert!(bad.is_empty(), "use escJs() inside a handler's quoted string, and double quotes around an attribute:\n{}", bad.join("\n"));
 }

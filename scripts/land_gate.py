@@ -38,7 +38,7 @@ an agent's push of commits no passing receipt covers (AMUX_LAND_GATE_REQUIRED=0
 turns that off; AMUX_SKIP_LAND_GATE=1 with AMUX_SKIP_LAND_GATE_REASON skips it
 once, logged). Log: ~/.amux/logs/land-gate.log.
 """
-import argparse, glob, hashlib, json, os, random, re, shutil, ssl, subprocess, sys, tempfile, time
+import argparse, fcntl, glob, hashlib, json, os, random, re, shutil, socket, ssl, subprocess, sys, tempfile, time
 import urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -301,6 +301,33 @@ def revert_leg(repo, base, head, tiers):
 
 def gate_tree(name, suffix=""):
     return os.path.join(os.path.expanduser("~/.amux/tmp/land-gate"), re.sub(r"[^\w.-]", "_", name or "human") + suffix)
+
+
+_held = []  # open lock files: a gate holds its checkout until its process ends
+
+
+def claim_tree(name):
+    """The checkout name this gate alone uses: the lane's own, or a numbered one
+    while another gate of the lane is running. Two gates of one lane shared a
+    checkout, and the second reset it under the first: on 2026-12-18 a TLS
+    change's tests ran in a tree that held a gateway change instead. That read
+    rust_unmeasured; a filter both trees could run would have passed untested
+    code. A numbered checkout builds cold, which costs time and no more."""
+    for n in range(1, 10):
+        claimed = name if n == 1 else "%s-%d" % (name or "human", n)
+        path = gate_tree(claimed) + ".lock"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        f = open(path, "w")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            f.close()
+            continue
+        _held.append(f)
+        if n > 1:
+            log("verdict=land_gate_second_tree tree=%s" % claimed)
+        return claimed
+    raise RuntimeError("nine gates of %s are running; wait for one to end" % (name or "human"))
 
 
 def checkout(repo, tree, ref):
@@ -851,13 +878,50 @@ def e2e_server(tree, base):
     return {"AMUX_E2E_SERVER_BIN": binp}, "built"
 
 
+# One e2e run takes a server port every 10 from 18823 (e2e/playwright.config.ts
+# TARGETS), each with its apps on the nine above it and a stub 5000 higher.
+E2E_BASE_PORT, E2E_TARGET_PORTS = 18823, 3
+
+
+def port_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) != 0
+
+
+def e2e_port_offset():
+    """An offset whose whole block is free. Blocks do not overlap: offsets 10
+    apart shared two of their three ports, and a run that met another's server
+    ran no tests and cost the land its whole gate (twice on 2026-12-18)."""
+    blocks = [n * 10 for n in range(30, 90, E2E_TARGET_PORTS)]
+    random.shuffle(blocks)
+    for off in blocks:
+        ports = [E2E_BASE_PORT + off + 10 * t for t in range(E2E_TARGET_PORTS)]
+        if all(port_free(p) and port_free(p + 5000) for p in ports):
+            return off
+    log("verdict=e2e_ports_all_taken blocks=%d" % len(blocks))
+    return blocks[0]
+
+
 def playwright(tree, specs, timeout=E2E_TIMEOUT_S, server_env=None):
+    """Run the specs; again on other ports when another run took these first,
+    which is before any test has run."""
+    out = None
+    for attempt in range(3):
+        out = playwright_once(tree, specs, timeout, server_env)
+        if out[0] is not None or "is already used" not in str(out[1]):
+            return out
+        log("verdict=e2e_port_taken attempt=%d" % (attempt + 1))
+    return out
+
+
+def playwright_once(tree, specs, timeout, server_env):
     nm = os.path.join(tree, "node_modules")
     if not os.path.isdir(nm):
         return None, "no node_modules for the composed tree", 0
     rep = tempfile.mktemp(prefix="land-gate-pw-", suffix=".json")
     env = dict(os.environ, AMUX_E2E_SPECS=json.dumps(specs), PLAYWRIGHT_JSON_OUTPUT_NAME=rep,
-               AMUX_E2E_PORT_OFFSET=str(random.randrange(30, 90) * 10))
+               AMUX_E2E_PORT_OFFSET=str(e2e_port_offset()))
     for k in ("AMUX_SESSION", "AMUX_WORKER", "TMUX", "TMUX_PANE"):
         env.pop(k, None)
     # A worker pane inherits AMUX_DASHBOARD_DIR from server.env and the shared
@@ -1260,7 +1324,8 @@ def gate(a):
     if skip:
         a.no_rust = a.no_e2e = a.no_review = skip
         log("verdict=land_gate_revert_first head=%s lane=%s: %s" % (head[:12], lane() or "human", skip))
-    tree = gate_tree(lane())
+    tree_name = claim_tree(lane())
+    tree = gate_tree(tree_name)
     composed = compose(repo, tree, base, head, main)
     base_cache = {}
 
@@ -1271,7 +1336,7 @@ def gate(a):
         # The Rust leg and the e2e leg run at once and may both ask.
         with base_lock:
             if "t" not in base_cache:
-                bt = gate_tree(lane(), "-base")
+                bt = gate_tree(tree_name, "-base")
                 checkout(repo, bt, main)
                 base_cache["t"] = bt
             return base_cache["t"]

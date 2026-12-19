@@ -388,3 +388,59 @@ Still open:
 - [Airtable onboarding teardown (Candu)](https://www.candu.ai/blog/airtable-vibecoding-onboarding)
 - [Linear's personalized sidebar](https://linear.app/changelog/2024-12-18-personalized-sidebar) and [Slack's sidebar preferences](https://slack.com/help/articles/212596808-Adjust-your-sidebar-preferences)
 - [Progressive disclosure in AI interfaces (Uxcel)](https://app.uxcel.com/courses/ai-fundamentals-for-ux/human-centered-ai-principles-052/progressive-disclosure-in-ai-interfaces-2103) and [AI agent platforms for non-technical users (MindStudio)](https://mindstudio.ai/blog/best-ai-agent-platforms-non-technical)
+
+## Workers first (owner, 2026-12-17)
+
+"I don't like the factory view, I feel like the move is to just teach: create a
+worker for each employee you have and prompt that worker to do everything. Let's
+keep factory and intent hidden in tab view."
+
+- A new person's bar is Workers and More. Intent and Factories join only when
+  someone adds them; a layout someone saved is never changed.
+- With every tab shown, Intent and Factories start hidden for someone with no
+  saved layout.
+- The Results and Builder views center on Workers: Results is Workers, Board and
+  Files; Builder adds Apps, Scheduler and Messages. The YAML `level:` names match.
+- A task opens in its simple form on any short bar.
+- Factories and Intent still work for anyone who adds them.
+
+## A factory is not a group (owner, 2026-12-17)
+
+"You made a group for every worker." A factory used to tag its lead worker with a
+group of its own, so every factory added a one-worker group to the Groups tab. Its
+workers are now the ones its record names (`factory.json` `workers`); making a
+factory or adding a worker to one leaves groups alone. Groups stay what a person
+makes them.
+
+## The line: what makes it a factory (owner, 2026-12-17)
+
+"Factory needs to fully showcase the goal that we have factory for knowledge
+work." Home leads with the outcomes a person has, what needs them first, and
+each shows the anatomy from 4.4 as five steps: Reads, Does the work, Checks it,
+Asks you, Delivers. Every step opens the real part (the folder, the parts list,
+the question, the newest result). The same line sits under a factory's name. On
+a phone it runs down the card, and under Details on the factory's page. `checks`
+is a factory's own words for how its result is checked: each template has one,
+and the YAML takes one (`checks: 22 counts must tie to your answer key`).
+
+## Three layers, one page (owner, 2026-12-16)
+
+A factory is an outcome. amux makes the workers, apps, folders, schedules and
+tasks behind it, and each person decides how much of that to see:
+
+| Layer | For | Opens on | Shows |
+|---|---|---|---|
+| Results | Someone who wants the outcome | Factories, no tab bar | Ask, results, what needs them |
+| Builder | Someone who tweaks the parts | Factories | The same, with "What's inside" open, plus Apps, Files, Board, Scheduler, Workers and Messages |
+| Everything | Whoever runs it | Their last tab | Every tab, and the setup as YAML |
+
+- A layer is a view, not a permission. Member scope is what limits reach.
+- It is kept per signed-in person (`api/prefs.rs` `PERSONAL`), so two people on
+  one server do not overwrite each other.
+- "What's inside" never copies a part. Each row opens the app, folder, worker,
+  schedule, task or log where it already lives. Opened from a chosen layer, its
+  tab shows while it is open and does not join the bar.
+- The same thing as YAML: `view: {level, people, home, tabs, theme, dark_mode,
+  name, tagline, color}`, `resources`, and `factories`, including one over
+  workers and apps that already exist (`workers`, `apps`, `results`, `reads`).
+  `GET /api/env/export` writes it, `POST /api/env/apply?dry_run=1` checks it.

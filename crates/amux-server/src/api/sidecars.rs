@@ -16,7 +16,8 @@
 //! it last showed. Records: `<amux home>/sidecars/<worker>.json`.
 //!
 //! Routes (owner, or the worker itself; never another worker):
-//!   GET    /api/sessions/{name}/sidecars                 list, with Converse's sidecar if it has one
+//!   GET    /api/sessions/{name}/sidecars                 list, with Converse's sidecar if it has one;
+//!                                                        `?q=` keeps those whose name, screen history or messages hold every word
 //!   POST   /api/sessions/{name}/sidecars                 {name} -> create and start
 //!   PATCH  /api/sessions/{name}/sidecars/{id}            {name} -> rename
 //!   DELETE /api/sessions/{name}/sidecars/{id}            stop and forget it, history included
@@ -26,11 +27,18 @@
 //!   POST   /api/sessions/{name}/sidecars/{id}/send       {text} -> typed, then Enter
 //!   POST   /api/sessions/{name}/sidecars/{id}/keys       {keys: ["Escape", "C-c", ...]}
 //!
-//! Verdicts: sidecar_created, sidecar_start_failed, sidecar_stopped, sidecar_deleted,
+//! What the owner sends to one is in its worker's Messages history (type `sidecar`,
+//! `client_meta.sidecar` its name), and stays there when the sidecar is deleted.
+//!
+//! Create and start answer at once and start the terminal in the background
+//! (`starting` in the list while it runs, `error` on the record if it failed).
+//!
+//! Verdicts: sidecar_saved, sidecar_created, sidecar_restarted, sidecar_create_repeated, sidecar_start_failed, sidecar_stopped, sidecar_deleted,
 //! sidecar_renamed, sidecar_send_failed, sidecar_refused.
 
 use super::session_verbs::{self as sv, sh_quote};
-use axum::extract::Path as AxPath;
+use super::AppState;
+use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -65,10 +73,16 @@ pub(crate) fn parse_key(name: &str) -> Option<(&str, &str)> {
 /// and `/keys`, `GET /peek`, served here by the same handlers as the sidecar
 /// routes, with the same admission (the owner, or the worker itself). `keys`
 /// also takes one string ("C-c"), as the terminal sends it.
-pub(crate) async fn session_route(headers: &HeaderMap, worker: &str, id: &str, is_post: bool, action: &str, body: &Value) -> Response {
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn session_route(state: &AppState, headers: &HeaderMap, worker: &str, id: &str, is_post: bool, action: &str, msg_id: Option<&str>, body: &Value) -> Response {
     let path = AxPath((worker.to_string(), id.to_string()));
     match (is_post, action) {
-        (true, "send") => send(path, headers.clone(), Json(body.clone())).await,
+        (true, "send") => send(State(state.clone()), path, headers.clone(), Json(body.clone())).await,
+        // The outbox asking whether a send it lost the answer to was accepted.
+        (false, "send") => match admit(worker, headers) {
+            Ok(()) => sv::send_receipt(state, &key(worker, id), msg_id.unwrap_or("").trim()),
+            Err(r) => *r,
+        },
         (true, "keys") => {
             let mut b = body.clone();
             if let Some(one) = b["keys"].as_str() {
@@ -96,6 +110,14 @@ fn save(worker: &str, list: &[Value]) -> Result<(), String> {
     let tmp = p.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&json!({"sidecars": list})).unwrap_or_default()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+}
+
+/// Held across every read-change-write of a records file, never across an await:
+/// deletes sent together each rewrote the list they had read and brought the
+/// others back.
+fn records_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn err(code: StatusCode, verdict: &'static str, msg: &str) -> Response {
@@ -159,23 +181,180 @@ async fn spawn(worker: &str, id: &str) -> Result<(), String> {
         .map(|d| d.values).unwrap_or_default();
     sv::chat_terminal_spawn(&k, &work_dir, &prelude, &secrets, &launch).await?;
     // The pane stays when its CLI exits, so its last screen is still there to read.
-    let st = sv::st(&k);
-    if !sv::tmux(&["set-option", "-t", &st, "remain-on-exit", "on"]).await.is_some_and(|o| o.status.success()) {
+    // remain-on-exit is a WINDOW option: set on the session (-t =amux-x) tmux
+    // refused it on every start, so a pane closed with its CLI and the
+    // sidecar showed "stopped" with nothing to read (2026-12-16).
+    let st = sv::pt(&k);
+    if !sv::tmux(&["set-option", "-w", "-t", &st, "remain-on-exit", "on"]).await.is_some_and(|o| o.status.success()) {
         tracing::warn!(key = %k, measured = true, n_considered = 1, verdict = "sidecar_keep_on_exit_failed",
             "a sidecar's pane will close with its CLI; its last screen is still kept on disk at each read");
     }
     Ok(())
 }
 
-pub async fn list(AxPath(worker): AxPath<String>, headers: HeaderMap) -> Response {
+/// Sidecars whose terminal is being started right now. Starting a CLI waits
+/// for its shell to come up, which on a loaded machine took minutes; done on
+/// the request, the page showed nothing, the owner pressed New sidecar again,
+/// and six "reranker-q" sidecars were saved with five never started (owner,
+/// 2026-12-16: "Sidecar is super buggy"). Now the request answers at once and
+/// the start runs here, its outcome logged and kept on the record.
+fn starting() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+fn is_starting(k: &str) -> bool {
+    starting().lock().map(|s| s.contains(k)).unwrap_or(false)
+}
+
+/// Start a sidecar's terminal in the background, once at a time per sidecar.
+/// A failure is written to its record (`error`) so the list says why.
+fn spawn_in_background(worker: &str, id: &str, verdict_ok: &'static str) -> bool {
+    let k = key(worker, id);
+    if let Ok(mut s) = starting().lock() {
+        if !s.insert(k.clone()) {
+            return false;
+        }
+    }
+    let (worker, id) = (worker.to_string(), id.to_string());
+    tokio::spawn(async move {
+        let t0 = std::time::Instant::now();
+        let r = spawn(&worker, &id).await;
+        let ms = t0.elapsed().as_millis() as u64;
+        let err_text = r.as_ref().err().cloned();
+        let recorded = {
+            let _held = records_lock();
+            find(&worker, &id).map(|(mut list, i)| {
+                match &err_text {
+                    Some(e) => { list[i]["error"] = json!(e); }
+                    None => { if let Some(o) = list[i].as_object_mut() { o.remove("error"); } }
+                }
+                save(&worker, &list)
+            })
+        };
+        if let Some(saved) = recorded {
+            if let Err(e) = saved {
+                tracing::warn!(worker, id, error = %e, measured = true, n_considered = 1, verdict = "sidecar_record_save_failed",
+                    "a sidecar's start outcome could not be written to its record");
+            }
+        } else if err_text.is_none() {
+            // Deleted while it was starting: its terminal must not outlive it.
+            sv::chat_terminal_kill(&key(&worker, &id)).await;
+            tracing::info!(worker, id, measured = true, n_considered = 1, verdict = "sidecar_start_orphan_closed",
+                "a sidecar deleted while starting had its new terminal closed");
+        }
+        if let Ok(mut s) = starting().lock() {
+            s.remove(&key(&worker, &id));
+        }
+        match err_text {
+            None => tracing::info!(worker, id, ms, measured = true, n_considered = 1, verdict = verdict_ok,
+                "a sidecar's terminal started"),
+            Some(e) => tracing::warn!(worker, id, ms, error = %e, measured = true, n_considered = 1, verdict = "sidecar_start_failed",
+                "a sidecar's terminal could not be started"),
+        }
+    });
+    true
+}
+
+/// A second create with the same name moments after the first is the same
+/// press repeated, not a new sidecar.
+const SAME_NAME_WINDOW_S: f64 = 30.0;
+
+/// A captured screen as its words: colour and cursor codes out.
+fn plain(raw: &str) -> String {
+    let (mut out, mut it) = (String::with_capacity(raw.len()), raw.chars().peekable());
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('[') => { for x in it.by_ref() { if ('@'..='~').contains(&x) { break; } } }
+            Some(']') => {
+                while let Some(x) = it.next() {
+                    if x == '\u{7}' { break; }
+                    if x == '\u{1b}' { it.next(); break; }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where a sidecar holds every word of a search: `(name | terminal | message, the line)`.
+/// The words may be split between the three; the place named is the first that has one.
+fn find_words(words: &[String], name: &str, screen: &str, sent: &[String]) -> Option<(&'static str, String)> {
+    let places: [(&'static str, Vec<&str>); 3] = [
+        ("name", vec![name]),
+        ("message", sent.iter().map(String::as_str).collect()),
+        ("terminal", screen.lines().collect()),
+    ];
+    let mut best: Option<(&'static str, String)> = None;
+    for w in words {
+        let hit = places.iter().find_map(|(p, lines)| lines.iter().find(|l| l.to_lowercase().contains(w.as_str())).map(|l| (*p, *l)))?;
+        if best.is_none() {
+            // The text around the word, not a whole pasted page.
+            let line = hit.1.trim();
+            let at = line.to_lowercase().find(w.as_str()).map(|b| line.to_lowercase()[..b].chars().count()).unwrap_or(0);
+            best = Some((hit.0, line.chars().skip(at.saturating_sub(60)).take(160).collect::<String>().trim().to_string()));
+        }
+    }
+    best
+}
+
+/// The messages sent to each of a worker's sidecars, by sidecar id, newest first.
+fn sent_to(state: &AppState, worker: &str) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+    let conn = state.store.read().map_err(|e| e.to_string())?;
+    let mut st = conn.prepare("SELECT json_extract(client_meta,'$.sidecar_id'), text FROM cmd_history WHERE session=?1 AND type='sidecar' ORDER BY ts DESC LIMIT 5000")
+        .map_err(|e| e.to_string())?;
+    let mut out: std::collections::HashMap<String, Vec<String>> = Default::default();
+    let rows = st.query_map([worker], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    for (id, text) in rows.flatten() {
+        out.entry(id.unwrap_or_default()).or_default().push(text);
+    }
+    Ok(out)
+}
+
+#[derive(serde::Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    q: String,
+}
+
+pub async fn list(State(state): State<AppState>, AxPath(worker): AxPath<String>, Query(query): Query<ListQuery>, headers: HeaderMap) -> Response {
     if let Err(r) = admit(&worker, &headers) {
         return *r;
     }
+    let words: Vec<String> = query.q.to_lowercase().split_whitespace().map(String::from).collect();
+    let sent = if words.is_empty() { Default::default() } else {
+        match sent_to(&state, &worker) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(worker, error = %e, measured = false, n_considered = 0, verdict = "sidecar_search_failed", "a sidecar search could not read the messages");
+                return err(StatusCode::SERVICE_UNAVAILABLE, "sidecar_search_failed", &format!("the messages could not be searched: {e}"));
+            }
+        }
+    };
+    let records = load(&worker);
+    let total = records.len();
     let mut out = Vec::new();
-    for mut s in load(&worker) {
+    for mut s in records {
         let id = s["id"].as_str().unwrap_or("").to_string();
-        let st = pane_state(&key(&worker, &id)).await;
+        let k = key(&worker, &id);
+        if !words.is_empty() {
+            // A live one is read now; its saved screen may be from its last peek.
+            let screen = match snapshot(&worker, &id).await {
+                Some(t) => t,
+                None => std::fs::read_to_string(history_path(&worker, &id)).unwrap_or_default(),
+            };
+            let none = Vec::new();
+            let Some((place, line)) = find_words(&words, s["name"].as_str().unwrap_or(""), &plain(&screen), sent.get(&id).unwrap_or(&none)) else { continue };
+            s["match"] = json!({"in": place, "text": line});
+        }
+        let starting_now = is_starting(&k);
+        let st = if starting_now { None } else { pane_state(&k).await };
         s["running"] = json!(st);
+        s["starting"] = json!(starting_now);
         s["has_history"] = json!(history_path(&worker, &id).is_file());
         out.push(s);
     }
@@ -183,7 +362,9 @@ pub async fn list(AxPath(worker): AxPath<String>, headers: HeaderMap) -> Respons
     let converse = super::chat_worker::converse_key(&worker);
     let has_converse = crate::config::amux_home().join("chat").join("companions")
         .join(format!("{worker}.converse.meta.json")).is_file();
-    Json(json!({"ok": true, "measured": true, "n_considered": out.len(), "worker": worker, "sidecars": out,
+    // Converse's lane has no name or screen to search; its messages are in Messages.
+    let has_converse = has_converse && words.is_empty();
+    Json(json!({"ok": true, "measured": true, "n_considered": total, "worker": worker, "sidecars": out,
                 "converse": if has_converse { json!({"key": converse, "name": "Converse"}) } else { Value::Null }})).into_response()
 }
 
@@ -207,6 +388,7 @@ pub async fn create(AxPath(worker): AxPath<String>, headers: HeaderMap, body: Op
     if let Err(r) = admit(&worker, &headers) {
         return *r;
     }
+    let held = records_lock();
     let mut list = load(&worker);
     let Some(id) = new_id(&list) else {
         tracing::warn!(worker, taken = list.len(), measured = true, n_considered = ID_TRIES, verdict = "sidecar_id_exhausted",
@@ -215,20 +397,24 @@ pub async fn create(AxPath(worker): AxPath<String>, headers: HeaderMap, body: Op
     };
     let name = body.as_ref().and_then(|b| b["name"].as_str()).map(clean_name).filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("Sidecar {}", list.len() + 1));
-    let rec = json!({"id": id, "name": name, "created": crate::config::now_f64(),
+    let now = crate::config::now_f64();
+    if let Some(same) = list.iter().find(|s| s["name"].as_str() == Some(name.as_str())
+        && now - s["created"].as_f64().unwrap_or(0.0) < SAME_NAME_WINDOW_S) {
+        tracing::info!(worker, name = %name, measured = true, n_considered = 1, verdict = "sidecar_create_repeated",
+            "a create repeated within moments returned the sidecar already made");
+        return Json(json!({"ok": true, "sidecar": same, "existing": true})).into_response();
+    }
+    let rec = json!({"id": id, "name": name, "created": now,
                      "provider": super::chat_worker::provider_of(&worker)});
     list.push(rec.clone());
     if let Err(e) = save(&worker, &list) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "sidecar_start_failed", &e);
     }
-    if let Err(e) = spawn(&worker, &id).await {
-        tracing::warn!(worker, id, error = %e, measured = true, n_considered = 1, verdict = "sidecar_start_failed",
-            "a sidecar's terminal could not be started");
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "sidecar": rec, "error": e, "verdict": "sidecar_start_failed"}))).into_response();
-    }
-    tracing::info!(worker, id, name = %name, measured = true, n_considered = 1, verdict = "sidecar_created",
-        "a sidecar terminal was opened beside a worker");
-    (StatusCode::CREATED, Json(json!({"ok": true, "sidecar": rec}))).into_response()
+    drop(held);
+    spawn_in_background(&worker, &id, "sidecar_created");
+    tracing::info!(worker, id, name = %name, measured = true, n_considered = 1, verdict = "sidecar_saved",
+        "a sidecar was saved beside a worker; its terminal is starting");
+    (StatusCode::CREATED, Json(json!({"ok": true, "sidecar": rec, "starting": true}))).into_response()
 }
 
 fn find(worker: &str, id: &str) -> Option<(Vec<Value>, usize)> {
@@ -244,6 +430,7 @@ pub async fn rename(AxPath((worker, id)): AxPath<(String, String)>, headers: Hea
     if let Err(r) = admit(&worker, &headers) {
         return *r;
     }
+    let _held = records_lock();
     let Some((mut list, i)) = find(&worker, &id) else { return err(StatusCode::NOT_FOUND, "sidecar_refused", "no such sidecar") };
     let name = clean_name(body["name"].as_str().unwrap_or(""));
     if name.is_empty() {
@@ -279,28 +466,39 @@ pub async fn start(AxPath((worker, id)): AxPath<(String, String)>, headers: Head
         return err(StatusCode::NOT_FOUND, "sidecar_refused", "no such sidecar");
     }
     let k = key(&worker, &id);
+    if is_starting(&k) {
+        return Json(json!({"ok": true, "started": false, "starting": true})).into_response();
+    }
     if pane_state(&k).await == Some(true) {
         return Json(json!({"ok": true, "started": false})).into_response();
     }
     sv::chat_terminal_kill(&k).await;   // a dead pane kept for its history
-    match spawn(&worker, &id).await {
-        Ok(()) => Json(json!({"ok": true, "started": true})).into_response(),
-        Err(e) => {
-            tracing::warn!(worker, id, error = %e, measured = true, n_considered = 1, verdict = "sidecar_start_failed", "a sidecar could not be started again");
-            err(StatusCode::INTERNAL_SERVER_ERROR, "sidecar_start_failed", &e)
-        }
-    }
+    spawn_in_background(&worker, &id, "sidecar_restarted");
+    Json(json!({"ok": true, "started": true, "starting": true})).into_response()
 }
 
 pub async fn delete(AxPath((worker, id)): AxPath<(String, String)>, headers: HeaderMap) -> Response {
     if let Err(r) = admit(&worker, &headers) {
         return *r;
     }
-    let Some((mut list, i)) = find(&worker, &id) else { return err(StatusCode::NOT_FOUND, "sidecar_refused", "no such sidecar") };
-    sv::chat_terminal_kill(&key(&worker, &id)).await;
-    list.remove(i);
-    if let Err(e) = save(&worker, &list) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "sidecar_refused", &format!("the sidecar list could not be saved: {e}"));
+    if find(&worker, &id).is_none() {
+        return err(StatusCode::NOT_FOUND, "sidecar_refused", "no such sidecar");
+    }
+    let k = key(&worker, &id);
+    sv::chat_terminal_kill(&k).await;
+    // Its record is the only handle on its terminal: while that still runs, keep it.
+    if sv::chat_terminal_alive(&k).await == Some(true) {
+        tracing::warn!(worker, id, measured = true, n_considered = 1, verdict = "sidecar_delete_failed",
+            "a sidecar was not deleted: its terminal is still running after it was told to stop");
+        return err(StatusCode::CONFLICT, "sidecar_delete_failed", "its terminal did not stop, so it was kept; try again");
+    }
+    {
+        let _held = records_lock();
+        let mut list = load(&worker);
+        list.retain(|s| s["id"] != json!(id));
+        if let Err(e) = save(&worker, &list) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "sidecar_refused", &format!("the sidecar list could not be saved: {e}"));
+        }
     }
     if let Err(e) = std::fs::remove_file(history_path(&worker, &id)) {
         if e.kind() != std::io::ErrorKind::NotFound {
@@ -348,27 +546,57 @@ pub async fn peek(AxPath((worker, id)): AxPath<(String, String)>, headers: Heade
     Json(json!({"ok": true, "running": running, "from": "history", "output": text})).into_response()
 }
 
-pub async fn send(AxPath((worker, id)): AxPath<(String, String)>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+/// Type into a sidecar and record it in the worker's Messages history, once:
+/// the dashboard's outbox repeats a send whose answer it lost under the same
+/// `msg_id`, and the repeat is answered from its receipt.
+pub async fn send(State(state): State<AppState>, AxPath((worker, id)): AxPath<(String, String)>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if let Err(r) = admit(&worker, &headers) {
         return *r;
     }
-    if find(&worker, &id).is_none() {
+    let Some((list, i)) = find(&worker, &id) else {
         return err(StatusCode::NOT_FOUND, "sidecar_refused", "no such sidecar");
-    }
+    };
     let k = key(&worker, &id);
-    if pane_state(&k).await != Some(true) {
+    let msg_id: String = body["msg_id"].as_str().unwrap_or("").trim().chars().take(64).collect();
+    if let Some(answered) = sv::send_dedup_gate(&state, &k, &msg_id).await {
+        return answered;
+    }
+    let typed = type_line(&worker, &id, &k, body["text"].as_str().unwrap_or("")).await;
+    if !typed.status().is_success() {
+        sv::send_dedup_forget(&state, &k, &msg_id).await;
+        return typed;
+    }
+    let text = body["text"].as_str().unwrap_or("").trim();
+    let mut recorded = String::new();
+    if !text.is_empty() {
+        let mut meta = body["client_meta"].as_object().filter(|m| Value::Object((*m).clone()).to_string().len() <= 1500).cloned().unwrap_or_default();
+        meta.insert("sidecar".into(), list[i]["name"].clone());
+        meta.insert("sidecar_id".into(), json!(id));
+        let origin = headers.get("x-amux-session").and_then(|v| v.to_str().ok()).unwrap_or("").trim().chars().take(80).collect();
+        let row = super::history::Beside { ts_ms: super::converse::now_ms(), text: text.to_string(), mtype: "sidecar", origin,
+            client_meta: Value::Object(meta), unless_sent_within_ms: None };
+        // It reached the sidecar either way; a history write that failed is logged there.
+        if let Ok(ids) = super::history::record_beside(&state, &worker, vec![row]).await {
+            recorded = ids.first().map(|n| format!("MSG-{n}")).unwrap_or_default();
+        }
+    }
+    sv::send_dedup_accept(&state, &k, &msg_id, if recorded.is_empty() { &k } else { &recorded }).await;
+    Json(json!({"ok": true, "id": recorded, "msg_id": msg_id})).into_response()
+}
+
+async fn type_line(worker: &str, id: &str, k: &str, text: &str) -> Response {
+    if pane_state(k).await != Some(true) {
         return err(StatusCode::CONFLICT, "sidecar_send_failed", "this sidecar is not running; start it first");
     }
-    let text = body["text"].as_str().unwrap_or("");
     if !text.is_empty() {
-        if let Err(e) = sv::send_literal(&k, text).await {
+        if let Err(e) = sv::send_literal(k, text).await {
             tracing::warn!(worker, id, error = %e, measured = true, n_considered = 1, verdict = "sidecar_send_failed", "a sidecar send did not reach its pane");
             return err(StatusCode::BAD_GATEWAY, "sidecar_send_failed", &e);
         }
         // Long input is pasted; give the CLI a moment before Enter, as a worker send does.
         tokio::time::sleep(std::time::Duration::from_millis(if text.len() > 200 { 400 } else { 120 })).await;
     }
-    let pt = sv::pt(&k);
+    let pt = sv::pt(k);
     match sv::tmux(&["send-keys", "-t", &pt, "Enter"]).await {
         Some(o) if o.status.success() => Json(json!({"ok": true})).into_response(),
         _ => {
@@ -413,6 +641,19 @@ mod tests {
             assert!(!list.iter().any(|s| s["id"] == json!(id)), "ids made in the same moment differ");
             list.push(json!({"id": id}));
         }
+    }
+
+    #[test]
+    fn a_search_reads_the_name_the_screen_and_the_messages() {
+        let w = |s: &str| s.to_lowercase().split_whitespace().map(String::from).collect::<Vec<_>>();
+        let screen = plain("\u{1b}[31mthe dep\u{1b}[0mloy broke\u{1b}]0;title\u{7} at noon\nsecond line");
+        assert_eq!(screen, "the deploy broke at noon\nsecond line", "a word split by a colour code is one word");
+        let sent = vec!["why is the Queue stuck?".to_string()];
+        assert_eq!(find_words(&w("REVIEW"), "review", &screen, &sent), Some(("name", "review".into())));
+        assert_eq!(find_words(&w("deploy"), "review", &screen, &sent).unwrap().0, "terminal");
+        assert_eq!(find_words(&w("queue stuck"), "review", &screen, &sent), Some(("message", "why is the Queue stuck?".into())));
+        assert!(find_words(&w("review noon queue"), "review", &screen, &sent).is_some(), "the words may be in different places");
+        assert!(find_words(&w("review absent"), "review", &screen, &sent).is_none(), "every word must be somewhere");
     }
 
     #[test]

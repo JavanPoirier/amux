@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - desktop/**
+      - ios/AmuxApp/Sources/BluetoothBridge.swift
       - scripts/pinned-overlay.swift
       - scripts/amux-menubar.swift
       - assets/icon-512.png
@@ -16,6 +17,7 @@ on:
   pull_request:
     paths:
       - desktop/**
+      - ios/AmuxApp/Sources/BluetoothBridge.swift
       - scripts/pinned-overlay.swift
       - scripts/amux-menubar.swift
       - assets/icon-512.png
@@ -58,6 +60,8 @@ jobs:
 
       - name: Pane grid
         run: xcrun swiftc -parse-as-library -o /tmp/panegrid desktop/amux-panegrid.swift desktop/test/panegrid-test.swift && /tmp/panegrid
+      - name: Dictation bar rules (where it sits, the dictionary, what an edit teaches)
+        run: xcrun swiftc -parse-as-library -o /tmp/dictbarcore desktop/amux-dictbar-core.swift desktop/test/dictbar-core-test.swift && /tmp/dictbarcore
       - name: Tab colors
         run: xcrun swiftc -parse-as-library -o /tmp/tabcolors desktop/amux-tabcolors.swift desktop/test/tabcolors-test.swift && /tmp/tabcolors
       - name: Workspace server addresses
@@ -65,6 +69,8 @@ jobs:
 
       - name: 401 backoff
         run: xcrun swiftc -parse-as-library -D AMUX_APP -o /tmp/backoff scripts/amux-menubar.swift desktop/test/unauthorized-backoff-test.swift -framework Cocoa -framework WebKit && /tmp/backoff
+      - name: Native calls verify public TLS certificates
+        run: xcrun swiftc -parse-as-library -D AMUX_APP -o /tmp/servertrust scripts/amux-menubar.swift desktop/test/server-trust-test.swift -framework Cocoa -framework WebKit && /tmp/servertrust
 
       - name: Zip
         run: ditto -c -k --keepParent Amux.app Amux-macOS.zip && ls -l Amux-macOS.zip

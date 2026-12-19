@@ -679,7 +679,8 @@ struct ListSnapshot {
     stamp: f64,
     /// The serialized array; empty = no snapshot (cold or invalidated).
     json: String,
-    /// `SESSIONS_EPOCH` at build start — serving requires it unchanged.
+    /// `SESSIONS_EPOCH` at build start. Serving needs it at or after the
+    /// reader's own: see [`ListSnapshot::answers`].
     epoch: u64,
     /// Runtime/report epoch. Unlike `epoch`, this may be stale-while-
     /// revalidate because it cannot change who a caller is allowed to see.
@@ -691,6 +692,22 @@ struct ListSnapshot {
     /// [`snapshot_fresh`].
     published: f64,
     build_s: f64,
+}
+
+impl ListSnapshot {
+    /// Whether this list may answer a reader who arrived at epoch `asked`.
+    ///
+    /// AT OR AFTER, never only equal. A reader's epoch is fixed when it
+    /// arrives. If a worker is created while it waits, the builder publishes a
+    /// list at a newer epoch that holds everything the reader asked about;
+    /// comparing for equality rejected it, and no later list could match
+    /// either, so the reader sat out the whole wait (30 s, sessions_cache_stuck)
+    /// and then each such reader rebuilt the list it had just refused (velocity
+    /// audit 2026-12-18; GitHub #487). A later structural change clears `json`,
+    /// and the registry must still match, so an old list is never served.
+    fn answers(&self, store: &std::sync::Weak<crate::db::Store>, asked: u64, registry: impl FnOnce() -> Option<u64>) -> bool {
+        self.store.ptr_eq(store) && !self.json.is_empty() && self.epoch >= asked && registry().is_some_and(|f| self.registry == f)
+    }
 }
 
 /// Whether a published fleet snapshot may still be served.
@@ -1617,7 +1634,7 @@ async fn compute_owner_requests(state: AppState, session: String, days: f64, key
         let human = crate::api::history::HUMAN_TYPES.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(",");
         let mut st = c.prepare(&format!(
             "SELECT id, ts, COALESCE(text,'') FROM cmd_history WHERE session = ?1 AND ts >= ?2 \
-             AND COALESCE(type,'') IN ({human}) AND {} = 'owner' ORDER BY ts DESC",
+             AND COALESCE(type,'') IN ({human}) AND COALESCE(delivery,'') <> 'voided' AND {} = 'owner' ORDER BY ts DESC",
             crate::api::history::sender_sql()
         ))?;
         let rows = st.query_map(rusqlite::params![who, since_ms], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?
@@ -2227,7 +2244,9 @@ fn registry_fingerprint_at(dir: &std::path::Path) -> Option<u64> {
 ///
 /// Cheap by construction — it clears one string; the next reader pays the
 /// rebuild it would have paid 2s later anyway.
+#[track_caller]
 pub fn invalidate_sessions_cache() {
+    let caller = std::panic::Location::caller();
     // Epoch first: an in-flight builder checks it AFTER building, so bumping
     // before the clear means no interleaving lets a pre-bump build survive.
     SESSIONS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2237,7 +2256,12 @@ pub fn invalidate_sessions_cache() {
         c.stamp = 0.0;
         c.json.clear();
     }
-    tracing::debug!(target: "amux::sessions", "sessions list cache invalidated by a config write");
+    // At INFO and naming its caller: each of these makes the next reader wait
+    // for a full fleet build, and on 2026-12-18 finding which write did it took
+    // matching the request log against build windows by hand.
+    tracing::info!(target: "amux::sessions", by = %format_args!("{}:{}", caller.file(), caller.line()),
+        measured = true, n_considered = 1, verdict = "sessions_list_dropped",
+        "the cached worker list was dropped; the next reader waits for a full build");
 }
 
 /// Invalidate status/model/token evidence without erasing the last safe fleet
@@ -3345,7 +3369,7 @@ impl FleetSignals {
             claude_waiting_shells,
             background_jobs,
             panes: BTreeMap::new(),
-            subagent_activity: scan_subagent_activity(),
+            subagent_activity: subagent_activity_for_request(),
             now: chrono::Utc::now().timestamp() as f64,
         }
     }
@@ -3524,9 +3548,11 @@ impl FleetSignals {
     }
 
     /// An `active` report whose last hook edge is over 5 minutes old: the lane
-    /// may be frozen on a prompt that fires no hook.
+    /// may be frozen on a prompt that fires no hook. A prompt already seen is
+    /// looked at every pass until it is gone: it does not repaint, so between one
+    /// and five minutes nothing else captured it and the lane read active again.
     fn active_report_quiet(&self, name: &str) -> bool {
-        self.reports.get(name).is_some_and(|r| {
+        crate::api::prompt_block::current(name).is_some() || self.reports.get(name).is_some_and(|r| {
             r["state"].as_str() == Some("active") && self.now - r["ts"].as_f64().unwrap_or(self.now) > 300.0
         })
     }
@@ -3896,13 +3922,9 @@ impl FleetSignals {
 /// flight now returns the previous answer; [`subagent_cache_step`] decides.
 pub(crate) fn scan_subagent_activity() -> BTreeMap<String, f64> {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, OnceLock};
-    type Cache = (f64, BTreeMap<String, f64>);
-    static C: OnceLock<Mutex<Cache>> = OnceLock::new();
     static SCANNING: AtomicBool = AtomicBool::new(false);
     let now = chrono::Utc::now().timestamp() as f64;
-    let cache = C.get_or_init(|| Mutex::new((0.0, BTreeMap::new())));
-    let cached = cache.lock().map(|g| (g.0, g.1.clone())).unwrap_or((0.0, BTreeMap::new()));
+    let cached = SUBAGENT_CACHE.lock().map(|g| (g.0, g.1.clone())).unwrap_or((0.0, BTreeMap::new()));
     match subagent_cache_step(now, cached.0, SCANNING.load(Ordering::SeqCst)) {
         SubagentCacheStep::Fresh => return cached.1,
         SubagentCacheStep::InFlight => {
@@ -3932,10 +3954,35 @@ pub(crate) fn scan_subagent_activity() -> BTreeMap<String, f64> {
             verdict = "subagent_scan_slow", measured = true, n_considered = n_conv,
             "subagent activity scan was slow; callers in the meantime got the previous answer");
     }
-    if let Ok(mut g) = cache.lock() {
+    if let Ok(mut g) = SUBAGENT_CACHE.lock() {
         *g = (now, out.clone());
     }
     out
+}
+
+/// When the last scan started, and what it found.
+static SUBAGENT_CACHE: std::sync::Mutex<(f64, BTreeMap<String, f64>)> = std::sync::Mutex::new((0.0, BTreeMap::new()));
+
+/// [`scan_subagent_activity`] for a request: the last answer now, and a scan in
+/// the background when it is stale. The request that found it stale used to run
+/// the walk itself, so one worker list every 30 s waited for it: 72 walks over a
+/// second in two hours, median 4.8 s, one 104 s (2026-12-19).
+pub(crate) fn subagent_activity_for_request() -> BTreeMap<String, f64> {
+    let (at, last) = SUBAGENT_CACHE.lock().map(|g| (g.0, g.1.clone())).unwrap_or((0.0, BTreeMap::new()));
+    last_answer_and_refresh(chrono::Utc::now().timestamp() as f64, at, last, || {
+        // A second caller's scan returns at once: one runs at a time.
+        if let Err(e) = std::thread::Builder::new().name("subagent-scan".into()).spawn(scan_subagent_activity) {
+            tracing::warn!(error = %e, verdict = "subagent_scan_not_started", measured = false, n_considered = 0,
+                "could not start the subagent activity scan; the worker list keeps the previous answer");
+        }
+    })
+}
+
+fn last_answer_and_refresh<T>(now: f64, cached_at: f64, last: T, refresh: impl FnOnce()) -> T {
+    if subagent_cache_step(now, cached_at, false) == SubagentCacheStep::Scan {
+        refresh();
+    }
+    last
 }
 
 /// How long a subagent activity scan is reused (was 10s).
@@ -4772,6 +4819,23 @@ pub(crate) fn model_matches(active: &str, want: &str) -> bool {
     (alias(&w) && a.split('-').any(|p| p == w)) || (alias(&a) && w.split('-').any(|p| p == a))
 }
 
+/// Whether a reported model can be one `provider` runs. Only a name that says
+/// another vendor's is refused; an unknown one is kept.
+fn model_may_run_on(model: &str, provider: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    // OpenAI's reasoning models are o1, o3, o4-mini...: no "gpt-" in front.
+    let o_series = m.strip_prefix('o').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+    let vendor = [("claude", "claude"), ("gpt-", "codex"), ("gemini", "gemini"), ("grok", "grok")]
+        .iter().find(|(prefix, _)| m.starts_with(prefix)).map(|(_, p)| *p)
+        .or(o_series.then_some("codex"));
+    match (vendor, provider) {
+        (None, _) | (_, "ollama" | "opencode") => true,
+        (Some(v), "") => v == "claude",
+        (Some(v), p) => v == p,
+    }
+}
+
+
 /// True once per (worker, request): a sweep runs every poll, the log line once.
 fn model_change_first_sight(name: &str, at: i64) -> bool {
     static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, i64)>>> = std::sync::OnceLock::new();
@@ -5326,6 +5390,33 @@ pub fn overlay_session_fields(name: &str, fields: serde_json::Map<String, Value>
     }
 }
 
+/// A worker's message queue changed: lay the queue as it is now over the list
+/// being served. Returns false when the queue could not be read, and then the
+/// list is dropped instead, so a reader never sees the queue from before.
+pub async fn overlay_steering_queue(store: &crate::db::SharedStore, name: &str) -> bool {
+    // One at a time: two messages queued together must not publish the older
+    // reading last and hide the newer message until the next build.
+    static ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _order = ORDER.lock().await;
+    let lane = name.to_string();
+    match store.read_async(move |conn| Ok(steering_with_transport(conn)?.remove(&lane).unwrap_or_default())).await {
+        Ok(queue) => {
+            let mut f = serde_json::Map::new();
+            f.insert("steering".into(), json!(queue));
+            overlay_session_fields(name, f);
+            invalidate_sessions_runtime_cache();
+            true
+        }
+        Err(error) => {
+            tracing::warn!(target: "amux::sessions", session = name, %error, measured = false, n_considered = 0,
+                verdict = "sessions_queue_overlay_unread",
+                "the queue could not be read back; the worker list is rebuilt instead");
+            invalidate_sessions_cache();
+            false
+        }
+    }
+}
+
 /// Lay pending config writes over a snapshot built before them.
 fn apply_config_overlays(json: String) -> String {
     let built_at = build_array_cache().lock().map(|c| c.stamp).unwrap_or(0.0);
@@ -5366,7 +5457,29 @@ fn overlay_rows(json: &str, pending: &[(String, serde_json::Map<String, Value>)]
     serde_json::to_string(&rows).ok()
 }
 
+/// A build that raced a structural change is rebuilt once before the reader
+/// is refused: the change has already happened, so the rebuild includes it.
+/// Only a second race in a row answers 503. The dashboard got 198 of these
+/// 503s in a day, each after a ~12 s build, almost all of them the first and
+/// only race (GitHub #487).
 fn legacy_sessions_array_built(store: &crate::db::SharedStore) -> anyhow::Result<String> {
+    retry_once_on_race(|| legacy_sessions_array_built_once(store))
+}
+
+fn retry_once_on_race(mut build: impl FnMut() -> anyhow::Result<String>) -> anyhow::Result<String> {
+    match build() {
+        Err(e) if e.downcast_ref::<DiscoveryRaced>().is_some() => {
+            let again = build();
+            tracing::warn!(target: "amux::sessions", served = again.is_ok(), measured = true, n_considered = 2,
+                verdict = "sessions_build_race_retried",
+                "a session-list build raced a structural change; it was rebuilt once instead of refusing the reader");
+            again
+        }
+        other => other,
+    }
+}
+
+fn legacy_sessions_array_built_once(store: &crate::db::SharedStore) -> anyhow::Result<String> {
     let store_key = std::sync::Arc::downgrade(store);
     let ttl = env_secs("AMUX_SESSIONS_CACHE_TTL_S", 2.0);
     let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
@@ -5464,11 +5577,7 @@ fn legacy_sessions_array_built(store: &crate::db::SharedStore) -> anyhow::Result
     let stall_s = env_secs("AMUX_SESSIONS_BUILDER_STALL_S", 120.0);
     let served = || {
         let c = build_array_cache().lock().ok()?;
-        (c.store.ptr_eq(&store_key)
-            && !c.json.is_empty()
-            && c.epoch == epoch_now
-            && registry_fingerprint().is_some_and(|f| c.registry == f))
-        .then(|| c.json.clone())
+        c.answers(&store_key, epoch_now, registry_fingerprint).then(|| c.json.clone())
     };
     // THE CALLER THAT WOULD BUILD SERVES THE LAST SNAPSHOT TOO (AF-1011).
     // Waiters already got the previous snapshot; the one request that won
@@ -5550,10 +5659,7 @@ fn legacy_sessions_array_built(store: &crate::db::SharedStore) -> anyhow::Result
     // refreshed, and rebuilding immediately would waste its work.
     if let Ok(c) = build_array_cache().lock() {
         if snapshot_fresh(chrono::Utc::now().timestamp_millis() as f64 / 1000.0, c.published, c.build_s, ttl)
-            && c.store.ptr_eq(&store_key)
-            && !c.json.is_empty()
-            && c.epoch == epoch_now
-            && registry_fingerprint().is_some_and(|f| c.registry == f)
+            && c.answers(&store_key, epoch_now, registry_fingerprint)
         {
             return Ok(c.json.clone());
         }
@@ -8083,7 +8189,10 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
                     let older_than_switch = v["model_source"] == "confirmed-switch"
                         && (ts as i64) < v["model_confirmed_at"].as_i64().unwrap_or(0);
                     if report_current && !older_than_switch {
-                        if let Some(m) = rep["model"].as_str().filter(|m| !m.is_empty()) {
+                        // A report keeps its last model until a new one is sent, so a
+                        // worker back on Claude read "gpt-6.1-sol" (2026-12-17).
+                        let provider = v["provider"].as_str().unwrap_or("").to_string();
+                        if let Some(m) = rep["model"].as_str().filter(|m| !m.is_empty() && model_may_run_on(m, &provider)) {
                             v["active_model"] = json!(m);
                             v["model_source"] = json!("self-report");
                         }
@@ -10053,6 +10162,37 @@ pub(crate) mod tests {
         assert_ne!(s.derive_status_explain("pb-x", true).1["decided_by"], "pane_permission_prompt");
     }
 
+    /// The same prompt under a native report seconds old (mixpeek-security,
+    /// 2026-12-19): the report was applied after the prompt and hid it for 120 s.
+    #[test]
+    fn a_drawn_permission_prompt_outranks_a_fresh_native_report() {
+        let prompt = " This shell -c script runs rm and could not be checked\n\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n\n Esc to cancel";
+        for (lane, state) in [("pb-native-idle", "idle"), ("pb-native-active", "active")] {
+            let mut s = signals();
+            s.started.insert(lane.into(), s.now - 100.0);
+            s.reports = json!({lane: {"native_status": true, "state": state, "ts": s.now - 5.0, "event": "Stop"}});
+            // No prompt on screen: the native report decides.
+            let (status, ex) = s.derive_status_explain(lane, true);
+            assert_eq!((status.as_str(), &ex["decided_by"]), (state, &json!("native_hook")), "{ex}");
+            s.panes.insert(lane.into(), prompt.into());
+            let (status, ex) = s.derive_status_explain(lane, true);
+            assert_eq!(status, "waiting", "{ex}");
+            assert_eq!(ex["decided_by"], "pane_permission_prompt", "{ex}");
+            assert_eq!(ex["permission_prompt"]["outranked"], json!({"status": state, "decided_by": "native_hook"}));
+            assert!(s.active_report_quiet(lane), "a prompt on record keeps its pane captured");
+            // An interrupt from before this prompt does not hide it either.
+            s.reports[lane]["transcript_interrupt_ts"] = json!(s.now - 50.0);
+            assert_eq!(s.derive_status_explain(lane, true).0, "waiting");
+        }
+        // A native `blocked` already says the lane needs a person.
+        let lane = "pb-native-blocked";
+        let mut s = signals();
+        s.started.insert(lane.into(), s.now - 100.0);
+        s.reports = json!({lane: {"native_status": true, "state": "blocked", "ts": s.now - 5.0, "event": "PermissionRequest"}});
+        s.panes.insert(lane.into(), prompt.into());
+        assert_eq!(s.derive_status_explain(lane, true).0, "blocked");
+    }
+
     #[test]
     fn a_fresh_idle_report_outranks_the_subagent_window() {
         // gtm-engine, 2026-08-13 (owner: "says working but it appears done"):
@@ -10394,6 +10534,16 @@ Claude usage limit reached. Your limit will reset at 3pm.
         let (status, ex) = s.derive_status_explain("x", false);
         assert_eq!(status, "");
         assert_eq!(ex["decided_by"], json!("not_running"));
+    }
+
+    #[test]
+    fn a_model_reported_under_the_last_provider_is_not_shown_under_this_one() {
+        assert!(!model_may_run_on("gpt-6.1-sol", "claude") && !model_may_run_on("gpt-6.1-sol", ""));
+        assert!(!model_may_run_on("claude-sonnet-5-5", "codex") && !model_may_run_on("gemini-4-pro", "grok"));
+        assert!(!model_may_run_on("o3", "claude") && !model_may_run_on("o4-mini", "gemini") && model_may_run_on("o3-pro", "codex"));
+        assert!(model_may_run_on("opus", "claude"), "a Claude alias starting with o is not OpenAI's");
+        assert!(model_may_run_on("claude-opus-5-5", "claude") && model_may_run_on("opus", "claude"));
+        assert!(model_may_run_on("gpt-6.1-sol", "codex") && model_may_run_on("claude-opus-5-5", "opencode"));
     }
 
     #[test]
@@ -12473,6 +12623,36 @@ Checked, nothing of mine was at risk, no action needed from you.
         }
     }
 
+    /// GitHub #487: one race is rebuilt, not refused; two in a row still 503.
+    #[test]
+    fn a_list_newer_than_the_reader_answers_it_and_an_older_one_never_does() {
+        let none = std::sync::Weak::new();
+        let at = |epoch: u64, json: &str| ListSnapshot {
+            store: std::sync::Weak::new(), stamp: 0.0, json: json.into(), epoch, runtime_epoch: 0, registry: 5, published: 0.0, build_s: 0.0,
+        };
+        assert!(at(7, "[]").answers(&none, 7, || Some(5)));
+        assert!(at(8, "[]").answers(&none, 7, || Some(5)),
+            "a worker was created while this reader waited: the newer list holds all it asked for");
+        assert!(!at(6, "[]").answers(&none, 7, || Some(5)), "a list from before the reader's change is refused");
+        assert!(!at(8, "").answers(&none, 7, || Some(5)), "an invalidated list is refused");
+        assert!(!at(8, "[]").answers(&none, 7, || Some(6)), "the set of workers on disk must still match");
+        assert!(!at(8, "[]").answers(&none, 7, || None), "an unreadable registry confirms nothing");
+    }
+
+    #[test]
+    fn a_raced_build_is_rebuilt_once_before_the_reader_is_refused() {
+        let mut calls = 0;
+        let got = retry_once_on_race(|| { calls += 1; if calls == 1 { Err(DiscoveryRaced.into()) } else { Ok("[]".into()) } });
+        assert_eq!((got.unwrap(), calls), ("[]".to_string(), 2));
+        let mut calls = 0;
+        let got = retry_once_on_race(|| { calls += 1; Err(DiscoveryRaced.into()) });
+        assert!(got.unwrap_err().downcast_ref::<DiscoveryRaced>().is_some());
+        assert_eq!(calls, 2, "a second race is refused, never a loop");
+        let mut calls = 0;
+        let got = retry_once_on_race(|| { calls += 1; Err(BuilderBusy { waited_s: 30.0 }.into()) });
+        assert!(got.is_err() && calls == 1, "a busy builder is not retried: that would pile scans on it");
+    }
+
     #[test]
     fn last_human_ts_query_counts_a_typed_message_and_excludes_a_peer_relay() {
         // The REAL migration chain (AF-436/AMUX-3504's own lesson, walked into
@@ -12838,6 +13018,37 @@ mod config_overlay_tests {
         assert_eq!(v[0]["desc"], json!("d"));
         assert_eq!(v[1]["tags"], json!(["x"]));
     }
+
+    /// A queued message reaches the list being served without a fleet build,
+    /// and the last one gone leaves an empty queue, not the old one.
+    #[tokio::test]
+    async fn a_queue_change_is_laid_over_the_served_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::db::Store::open(&dir.path().join("t.db")).unwrap());
+        let lane = "overlay-queue-lane";
+        let served = format!(r#"[{{"name":"{lane}","steering":[],"desc":"d"}},{{"name":"other","steering":[]}}]"#);
+        let laid = || {
+            let f = config_overlays().lock().unwrap().get(lane).unwrap().1.clone();
+            let rows: Vec<Value> = serde_json::from_str(&overlay_rows(&served, &[(lane.into(), f)]).unwrap()).unwrap();
+            rows
+        };
+        let write = |sql: &'static str| {
+            let store = store.clone();
+            async move {
+                store.write_async(move |c| { c.execute_batch(sql)?; Ok(crate::db::WriteOutcome { applied: true, events: vec![] }) }).await.unwrap();
+            }
+        };
+        write("INSERT INTO steering_queue(id,session,text,queued_at,guard) VALUES('q1','overlay-queue-lane','first',1,''),('q2','overlay-queue-lane','second',2,''),('q3','other','not mine',3,'')").await;
+        assert!(overlay_steering_queue(&store, lane).await);
+        let rows = laid();
+        let texts: Vec<_> = rows[0]["steering"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["first", "second"]);
+        assert_eq!(rows[0]["desc"], json!("d"));
+        assert_eq!(rows[1]["steering"], json!([]), "another worker's row is untouched");
+        write("DELETE FROM steering_queue WHERE session='overlay-queue-lane'").await;
+        assert!(overlay_steering_queue(&store, lane).await);
+        assert_eq!(laid()[0]["steering"], json!([]));
+    }
 }
 
 #[cfg(test)]
@@ -12881,6 +13092,17 @@ mod subagent_scan_cache_tests {
     }
 
     use super::{subagent_cache_step, SubagentCacheStep, SUBAGENT_SCAN_TTL_S};
+
+    #[test]
+    fn a_request_gets_the_last_answer_and_a_stale_one_starts_a_scan() {
+        let t = 1_000_000.0;
+        let mut started = 0;
+        assert_eq!(super::last_answer_and_refresh(t, t - 1.0, "kept", || started += 1), "kept");
+        assert_eq!(started, 0, "a fresh answer starts nothing");
+        assert_eq!(super::last_answer_and_refresh(t, t - SUBAGENT_SCAN_TTL_S - 1.0, "old", || started += 1), "old");
+        assert_eq!(super::last_answer_and_refresh(t, 0.0, "", || started += 1), "", "the first request does not wait either");
+        assert_eq!(started, 2);
+    }
 
     /// Mac hog RCA 20261026-235522: callers that find the cache stale while a
     /// scan is already running reuse the old answer instead of starting a
