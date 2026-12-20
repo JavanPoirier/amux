@@ -1367,7 +1367,29 @@ fn record_owner_lifecycle(
 /// any) is ended as Killed. Stopping a stopped worker is an honest no-op.
 /// Stop types `/exit` and waits for the shell before it records the stop, so a
 /// dropped request must not end between the two (`run_to_completion`).
-pub async fn stop_worker(State(state): State<AppState>, Path(key): Path<String>) -> Response {
+pub async fn stop_worker(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    // Only the owner or the worker itself may stop a worker
+    // (`session_verbs::worker_stop_refusal`, Ethan 2026-12-10).
+    let display = state
+        .store
+        .read()
+        .ok()
+        .and_then(|conn| queries::get_worker(&conn, &key).ok().flatten())
+        .map(|row| row.display_name);
+    if let Some(refusal) =
+        super::session_verbs::worker_stop_refusal(&state, &headers, &key, display.as_deref())
+    {
+        return refusal;
+    }
+    stop_worker_ungated(state, key).await
+}
+
+/// The stop itself, for server-internal callers (pause) that already decided.
+async fn stop_worker_ungated(state: AppState, key: String) -> Response {
     let target = key.clone();
     crate::db::interactions::run_to_completion("stop", &target, stop_worker_inner(state, key)).await
 }
@@ -1604,7 +1626,30 @@ pub(crate) fn lifecycle_lock(name: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 // Pause stops the process tree and resume starts it; neither may end halfway
 // because the client left (`run_to_completion`).
-pub async fn pause_worker(State(state): State<AppState>, Path(key): Path<String>) -> Response {
+pub async fn pause_worker(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    // A pause stops the worker, so the same rule as stop: the owner or the
+    // worker itself (`session_verbs::worker_stop_refusal`, Ethan 2026-12-10).
+    let display = state
+        .store
+        .read()
+        .ok()
+        .and_then(|conn| queries::get_worker(&conn, &key).ok().flatten())
+        .map(|row| row.display_name);
+    if let Some(refusal) =
+        super::session_verbs::worker_stop_refusal(&state, &headers, &key, display.as_deref())
+    {
+        return refusal;
+    }
+    pause_worker_internal(state, key).await
+}
+
+/// The pause itself, for the server's own goal keeper (a timed backoff that
+/// resumes on its own). Never reachable by a worker's request.
+pub(crate) async fn pause_worker_internal(state: AppState, key: String) -> Response {
     let target = key.clone();
     crate::db::interactions::run_to_completion("pause", &target, change_pause(state, key, true, None)).await
 }
@@ -1751,7 +1796,7 @@ async fn change_pause(
         } else if paused {
             let row = row.as_ref().unwrap();
             // End the durable session first so bootstrap cannot re-adopt it.
-            let response = stop_worker(State(state.clone()), Path(row.id.clone())).await;
+            let response = stop_worker_ungated(state.clone(), row.id.clone()).await;
             anyhow::ensure!(
                 response.status().is_success(),
                 "could not end worker session"
@@ -2163,6 +2208,14 @@ async fn resolve_key(state: &AppState, key: String) -> Result<String, Response> 
     })
     .await;
     match joined {
+        Ok(Ok(Some(row))) if crate::api::worker_control::name_leaves_its_folder(&row.display_name) && {
+            tracing::warn!(key = ?row.display_name, verdict = "worker_name_is_a_path", measured = true, n_considered = 1,
+                "a stored worker name that is a path was refused");
+            true
+        } => Err(err(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid session name", "code": "invalid_worker_name", "why": "this worker's stored name is a path; rename it from the dashboard"}),
+        )),
         Ok(Ok(Some(row))) if !row.display_name.is_empty() => Ok(row.display_name),
         // A row with no display name has no env file to address either, so the
         // key the caller used is the best remaining handle; the verb's own
@@ -2224,7 +2277,7 @@ pub async fn memory_worker(
     if let Some(r) = crate::api::session_verbs::context_write_refused(&headers, "worker", &name, "memory (worker scope)") {
         return r;
     }
-    crate::api::session_verbs::memory_post_verb(&name, &body)
+    crate::api::session_verbs::memory_post_verb(&name, &body, &crate::api::session_verbs::memory_actor(&headers))
 }
 
 /// The read sub-verbs of the git group: `commits`, `commit-detail`, `diff`.
@@ -2364,7 +2417,8 @@ pub async fn config_worker(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
     };
-    if let Some(refusal) = crate::api::session_verbs::membership_patch_refusal(&headers, body.get("tags").is_some() || body.get("tag_expires").is_some()) { return refusal; }
+    if let Some(refusal) = crate::api::session_verbs::membership_patch_refusal(&headers, body.get("tags").is_some() || body.get("tag_expires").is_some())
+        .or_else(|| crate::api::session_verbs::reach_patch_refusal(&headers, &body)) { return refusal; }
     let body = crate::api::session_verbs::with_desc_writer(&body, &headers);
     crate::api::session_verbs::config_patch(&state, &name, &body).await
 }
@@ -2880,8 +2934,15 @@ mod tests {
         std::fs::create_dir_all(home.path().join("sessions")).unwrap();
         std::fs::write(home.path().join("escaped.env"), "CC_DIR=/tmp\n").unwrap();
         let _home = crate::api::settings::test_env::set_home(home.path());
-        let (app, _dir) = app();
-        let id = create(&app, "../escaped").await;
+        let (app, dir) = app();
+        // A new worker can no longer take such a name (worker_control.rs), so this is one
+        // stored before that rule.
+        let id = create(&app, "fine").await;
+        let changed = rusqlite::Connection::open(dir.path().join("amux-test.db"))
+            .unwrap()
+            .execute("UPDATE _amux_workers SET display_name='../escaped' WHERE id=?1", [&id])
+            .unwrap();
+        assert_eq!(changed, 1, "the old name is on record");
 
         let (st, _, v) = send(
             &app,
@@ -3618,7 +3679,7 @@ mod tests {
             ("linked", "ses-linked"),
             ("multiple", "ses-multiple"),
             ("sticky", "ses-sticky"),
-            ("tubescience", "ses-tubescience"),
+            ("tailspin", "ses-tailspin"),
             ("released", "ses-released"),
             ("conflict", "ses-conflict"),
             ("decomposed", "ses-decomposed"),
@@ -3642,7 +3703,7 @@ mod tests {
             ("MULTI-1", "multiple"),
             ("MULTI-2", "multiple"),
             ("STICKY-1", "sticky"),
-            ("TUBES-2459", "tubescience"),
+            ("TSPIN-2459", "tailspin"),
             ("CONFLICT-1", "conflict"),
             ("CONFLICT-2", "conflict"),
             ("DECOMP-1", "decomposed"),
@@ -3683,14 +3744,14 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO issues (id, title, status, session, creator, created, updated) \
-             VALUES ('TUBES-2496', 'renewed clearance', 'backlog', 'tubescience', 'test', ?1, ?1)",
+             VALUES ('TSPIN-2496', 'renewed clearance', 'backlog', 'tailspin', 'test', ?1, ?1)",
             rusqlite::params![now],
         )
         .unwrap();
         conn.execute(
-            "UPDATE issues SET depends_on='[\"TUBES-2496\"]', \
+            "UPDATE issues SET depends_on='[\"TSPIN-2496\"]', \
                     blocked_on='writer stopped at cursor 429000 pending renewed clearance' \
-             WHERE id='TUBES-2459'",
+             WHERE id='TSPIN-2459'",
             [],
         )
         .unwrap();
@@ -3698,7 +3759,7 @@ mod tests {
             ("linked", "LINKED-1"),
             ("multiple", "MULTI-1"),
             ("sticky", "STICKY-1"),
-            ("tubescience", "TUBES-2459"),
+            ("tailspin", "TSPIN-2459"),
             ("released", "RELEASED-1"),
             ("conflict", "CONFLICT-1"),
             ("conflict", "CONFLICT-2"),
@@ -3721,7 +3782,7 @@ mod tests {
             ("sticky", "control-prompt"),
             // The historical transport-only marker from the live specimen is
             // deliberately invalid. It cannot make substantive work cardless.
-            ("tubescience", "explicit-no-board"),
+            ("tailspin", "explicit-no-board"),
             ("released", "informational-query"),
         ] {
             conn.execute(
@@ -3810,45 +3871,45 @@ mod tests {
         );
         assert_eq!(sticky["task_board_id"], json!("STICKY-1"), "{sticky}");
 
-        let tubescience = rows
+        let tailspin = rows
             .iter()
-            .find(|row| row["name"] == "tubescience")
-            .expect("active TubeScience row");
+            .find(|row| row["name"] == "tailspin")
+            .expect("active Tailspin row");
         assert_eq!(
-            tubescience["status"],
+            tailspin["status"],
             json!("unattributed"),
-            "{tubescience}"
+            "{tailspin}"
         );
         assert_eq!(
-            tubescience["runtime_board"]["status"],
+            tailspin["runtime_board"]["status"],
             json!("active-card-invalid"),
-            "{tubescience}"
+            "{tailspin}"
         );
         assert_eq!(
-            tubescience["runtime_board"]["blocked_doing_count"],
+            tailspin["runtime_board"]["blocked_doing_count"],
             json!(1),
-            "{tubescience}"
+            "{tailspin}"
         );
         assert_eq!(
-            tubescience["runtime_board"]["card_count"],
+            tailspin["runtime_board"]["card_count"],
             json!(0),
-            "{tubescience}"
+            "{tailspin}"
         );
         assert!(
-            tubescience["runtime_board"]["card_id"].is_null(),
-            "{tubescience}"
+            tailspin["runtime_board"]["card_id"].is_null(),
+            "{tailspin}"
         );
         assert!(
-            tubescience["task_board_id"]
+            tailspin["task_board_id"]
                 .as_str()
                 .unwrap_or_default()
                 .is_empty(),
-            "{tubescience}"
+            "{tailspin}"
         );
         assert_eq!(
-            tubescience["runtime_board"]["observed_card_id"],
-            json!("TUBES-2459"),
-            "the rejected stale claim remains diagnostic evidence, never current truth: {tubescience}"
+            tailspin["runtime_board"]["observed_card_id"],
+            json!("TSPIN-2459"),
+            "the rejected stale claim remains diagnostic evidence, never current truth: {tailspin}"
         );
 
         let released = rows
@@ -3922,7 +3983,7 @@ mod tests {
 
         let conn = rusqlite::Connection::open(dir.path().join("amux-test.db")).unwrap();
         conn.execute(
-            "UPDATE _amux_workers SET state = '{\"state\":\"idle\"}' WHERE display_name = 'tubescience'",
+            "UPDATE _amux_workers SET state = '{\"state\":\"idle\"}' WHERE display_name = 'tailspin'",
             [],
         )
         .unwrap();
@@ -3936,35 +3997,35 @@ mod tests {
             "idle discovery-race control must execute"
         );
         assert_eq!(status, StatusCode::OK, "{idle_payload}");
-        let idle_tubescience = idle_payload
+        let idle_tailspin = idle_payload
             .as_array()
-            .and_then(|rows| rows.iter().find(|row| row["name"] == "tubescience"))
-            .expect("idle TubeScience row");
+            .and_then(|rows| rows.iter().find(|row| row["name"] == "tailspin"))
+            .expect("idle Tailspin row");
         assert_eq!(
-            idle_tubescience["status"],
+            idle_tailspin["status"],
             json!("idle"),
-            "{idle_tubescience}"
+            "{idle_tailspin}"
         );
         assert_eq!(
-            idle_tubescience["runtime_board"]["status"],
+            idle_tailspin["runtime_board"]["status"],
             json!("runtime-not-active"),
-            "{idle_tubescience}"
+            "{idle_tailspin}"
         );
         assert!(
-            idle_tubescience["runtime_board"]["card_id"].is_null(),
-            "{idle_tubescience}"
+            idle_tailspin["runtime_board"]["card_id"].is_null(),
+            "{idle_tailspin}"
         );
         assert!(
-            idle_tubescience["task_board_id"]
+            idle_tailspin["task_board_id"]
                 .as_str()
                 .unwrap_or_default()
                 .is_empty(),
-            "{idle_tubescience}"
+            "{idle_tailspin}"
         );
         assert_eq!(
-            idle_tubescience["runtime_board"]["blocked_doing_count"],
+            idle_tailspin["runtime_board"]["blocked_doing_count"],
             json!(1),
-            "{idle_tubescience}"
+            "{idle_tailspin}"
         );
     }
 

@@ -66,8 +66,24 @@ if [[ -z "$KVID" ]]; then
   [[ -n "$KVID" ]] && log "created KV namespace $KVT"
 fi
 [[ -n "$KVID" ]] || log "WARN no KV namespace $KVT (does AMUX_CLOUD_WORKER_TOKEN have Workers KV Storage edit?): rate limits count per isolate only"
-META=$(mktemp); trap 'rm -f "$META"' EXIT; chmod 600 "$META"
-RATE_KV_ID="$KVID" APPLE_BUNDLE_ID="$(envv APPLE_BUNDLE_ID)" POSTHOG_KEY="$(envv POSTHOG_PERSONAL_API_KEY)" python3 - "$META" "$MODE" "$URL" "$KEY" "$(cat "$WF")" "$HC" "$CF" "$ZID" "$GOLDEN" "$HERE/../control/plans.json" "$S" "$(cat "$PF")" <<'EOF'
+# The admin page's one-time sign-in links are spent in a Durable Object (once.mjs). Its class needs a
+# migration the first time; the test Worker also carries the retired Ledger class (prepaid AI credits,
+# removed 2026-12-19: customers bring their own AI), which that migration deletes.
+DO_CLASSES=$(cfapi "https://api.cloudflare.com/client/v4/accounts/$ACCT/workers/durable_objects/namespaces?per_page=100" |
+  python3 -c 'import json,sys;print(" ".join(sorted(n.get("class","") for n in json.load(sys.stdin)["result"] if n.get("script")==sys.argv[1])))' "$NAME")
+META=$(mktemp); SCRYPT=$(mktemp); trap 'rm -f "$META" "$SCRYPT"' EXIT; chmod 600 "$META"
+# The admin page hashes a new server's password in the browser with the signup page's own code.
+python3 - "$HERE/../../site/start/scrypt.js" > "$SCRYPT" <<'EOF'
+import json, sys
+js = open(sys.argv[1]).read() + """
+;window.amuxPwHash = async pw => {
+  const b64 = u => btoa(String.fromCharCode(...u)), salt = crypto.getRandomValues(new Uint8Array(16));
+  return 'scrypt$' + b64(salt) + '$' + b64(await scrypt.scrypt(new TextEncoder().encode(pw.normalize('NFKC')), salt, 16384, 8, 1, 32));
+};
+"""
+print("export default " + json.dumps(js) + ";")
+EOF
+ADMIN_EMAILS="$(envv AMUX_CLOUD_ADMIN_EMAILS)" DO_CLASSES="$DO_CLASSES" RATE_KV_ID="$KVID" APPLE_BUNDLE_ID="$(envv APPLE_BUNDLE_ID)" POSTHOG_KEY="$(envv POSTHOG_PERSONAL_API_KEY)" python3 - "$META" "$MODE" "$URL" "$KEY" "$(cat "$WF")" "$HC" "$CF" "$ZID" "$GOLDEN" "$HERE/../control/plans.json" "$S" "$(cat "$PF")" <<'EOF'
 import base64, json, os, sys
 meta, mode, url, key, whs, hc, cf, zid, golden, plans, s, portal = sys.argv[1:]
 gt = os.path.expanduser("~/.amux/gmail-tokens/hello@amux.io.json")
@@ -122,13 +138,26 @@ if os.environ.get("POSTHOG_KEY"):
 if os.environ.get("RATE_KV_ID"):
     b.append({"type": "kv_namespace", "name": "RATE_KV", "namespace_id": os.environ["RATE_KV_ID"]})
 b.append({"type": "plain_text", "name": "NUDGES", "text": "on" if os.environ.get("NUDGES") == "on" else "off"})
+b += [{"type": "plain_text", "name": "ADMIN_EMAILS", "text": os.environ.get("ADMIN_EMAILS") or "hello@amux.io"},
+      {"type": "plain_text", "name": "PROMO_CODES", "text": "on" if os.environ.get("PROMO_CODES") == "on" else "off"},
+      {"type": "durable_object_namespace", "name": "ONCE", "class_name": "Once"}]
+have = set(os.environ.get("DO_CLASSES", "").split())
+migration = None
+if "Once" not in have:
+    migration = {"new_tag": "once1", "new_sqlite_classes": ["Once"]}
+    if "Ledger" in have:
+        migration.update(old_tag="ledger1", deleted_classes=["Ledger"])
 if mode == "test":
     b.append({"type": "secret_text", "name": "TEST_KEY", "text": open(os.path.join(s, "start-test-key")).read().strip()})
 json.dump({"main_module": "worker.mjs", "compatibility_date": "2026-10-01", "bindings": b,
+           **({"migrations": migration} if migration else {}),
            "observability": {"enabled": True}}, open(meta, "w"))
 EOF
 A="https://api.cloudflare.com/client/v4/accounts/$ACCT/workers/scripts/$NAME"
-cfapi -X PUT "$A" -F "metadata=@$META;type=application/json" -F "worker.mjs=@$HERE/worker.mjs;type=application/javascript+module" >/dev/null
+cfapi -X PUT "$A" -F "metadata=@$META;type=application/json" -F "worker.mjs=@$HERE/worker.mjs;type=application/javascript+module" \
+  -F "once.mjs=@$HERE/once.mjs;type=application/javascript+module" \
+  -F "admin.mjs=@$HERE/admin.mjs;type=application/javascript+module" \
+  -F "scrypt-text.mjs=@$SCRYPT;type=application/javascript+module;filename=scrypt-text.mjs" >/dev/null
 log "uploaded $NAME (golden image $GOLDEN)"
 cfapi -X PUT -H 'Content-Type: application/json' "$A/schedules" -d '[{"cron":"* * * * *"}]' >/dev/null
 cfapi -X POST -H 'Content-Type: application/json' "$A/subdomain" -d '{"enabled":true}' >/dev/null

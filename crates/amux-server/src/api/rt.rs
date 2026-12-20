@@ -643,7 +643,7 @@ impl Hub {
                 let peers = r.members.len() - 1;
                 g.clients[&cid].out.reset_chain(&room, seq);
                 let you = from_of(cid, &g.clients[&cid]);
-                g.send(cid, Item::state(Some(&room), None, json!({"type": "joined", "room": room, "asked": raw_room, "seq": seq,
+                g.send(cid, Item::state(Some(&room), None, json!({"type": "joined", "room": room, "asked": raw_room, "n": msg.get("n"), "seq": seq,
                     "you": you, "can_write": access == Access::Write, "peers": peers})));
                 g.broadcast_members(&room);
                 let fresh = msg.get("v").and_then(Value::as_u64).unwrap_or(0) >= Y_FRESH_JOIN;
@@ -703,13 +703,14 @@ impl Hub {
                             g.error(cid, Some(&room), "bad_update", "y needs `u`, a base64 Yjs update");
                             return;
                         };
+                        let who = g.clients.get(&cid).map(|c| c.ident.actor.clone()).unwrap_or_default();
                         let applied = {
                             let mut docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
                             let home = crate::config::amux_home();
                             let d = docs.entry(room.clone()).or_insert_with(|| {
                                 super::rt_y::YRoom::open(super::rt_y::backing_for(&home, &room).unwrap_or(super::rt_y::Backing::Memory))
                             });
-                            d.apply(&bytes)
+                            d.apply_from(&bytes, &who)
                         };
                         ensure_y_saver();
                         if let Err(e) = applied {
@@ -895,16 +896,16 @@ fn refuse_cross_origin(headers: &HeaderMap, path: &str) -> Response {
     (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "cross-origin realtime request refused"}))).into_response()
 }
 
-async fn ws_upgrade(ws: WebSocketUpgrade, uri: axum::http::Uri, headers: HeaderMap) -> Response {
+async fn ws_upgrade(ws: WebSocketUpgrade, uri: axum::http::Uri, headers: HeaderMap, member: Option<axum::Extension<super::org::MemberWatch>>) -> Response {
     if cross_origin(&headers, &uri) {
         return refuse_cross_origin(&headers, "/api/rt");
     }
     let ident = Ident::from_headers(&headers);
     ws.max_message_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| run_ws(socket, ident))
+        .on_upgrade(move |socket| run_ws(socket, ident, member.map(|m| m.0)))
 }
 
-async fn run_ws(socket: WebSocket, ident: Ident) {
+async fn run_ws(socket: WebSocket, ident: Ident, member: Option<super::org::MemberWatch>) {
     let (cid, out) = hub().connect(ident, "ws");
     let (mut sink, mut stream) = socket.split();
     let writer_out = out.clone();
@@ -930,6 +931,8 @@ async fn run_ws(socket: WebSocket, ident: Ident) {
     tokio::select! {
         _ = writer => {}
         _ = reader => {}
+        // Opened by a member: closed when their access ends or changes (org::MemberWatch).
+        _ = async { match member { Some(m) => m.ended().await, None => std::future::pending().await } } => {}
     }
     hub().disconnect(cid);
 }

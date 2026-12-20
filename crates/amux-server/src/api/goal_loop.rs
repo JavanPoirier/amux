@@ -3,14 +3,14 @@
 //!
 //! # The incident
 //!
-//! 2026-09-27, tubescience-parity, under `/goal keep going until you can switch
+//! 2026-09-27, tailspin-parity, under `/goal keep going until you can switch
 //! between mixpeek and their current apis and the results are the same`. The
 //! last step needed the owner to sign in at a URL (card TP-37, needsyou).
 //! Claude Code's goal check runs as a Stop hook: it evaluated "not met" after
 //! every turn and sent the agent back, and every turn ended on the same text:
 //! "The results still don't match production. The only thing left is TP-37:
 //! sign in once at https://semantic-search-tawny.vercel.app in the
-//! `ethan-tubescience` Chrome profile." The transcript holds 2,271 `goal_status`
+//! `ethan-tailspin` Chrome profile." The transcript holds 2,271 `goal_status`
 //! records with `met: false`; one run lasted 27 minutes and 61.6k tokens, and
 //! one turn (by its `turn_duration` record) lasted 83 minutes. amux showed the
 //! lane `active` with no waiting reason, which is what the owner asked about:
@@ -177,7 +177,7 @@ fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
 /// How alike two turn-ending texts are: the best of the whole text, the final
 /// paragraph and the final sentence, the last two counted only when they say
 /// something (six tokens or more). The narrower arms exist because the loop
-/// varies its preamble: tubescience-parity alternated "I checked again and the
+/// varies its preamble: tailspin-parity alternated "I checked again and the
 /// semantic-search token still returns 401." with no preamble at all, while
 /// the sentence it ENDED on never changed (whole-text Jaccard 0.7).
 pub(crate) fn similarity(a: &str, b: &str) -> f64 {
@@ -394,7 +394,7 @@ fn clear_park(name: &str) {
 /// Run at every Claude turn end, isolated or not. Returns true while the lane
 /// is goal-looping on the owner, so the caller does not steer it: an
 /// owner-ask steer into this loop only buys it another turn (it steered
-/// tubescience-parity "proceed" twice on a sign-in only the owner could do).
+/// tailspin-parity "proceed" twice on a sign-in only the owner could do).
 pub(crate) async fn on_turn_end(state: &AppState, name: &str, isolated: bool, records: &[Value], turn: &TurnTail) -> bool {
     let meta = sv::load_meta(name);
     let stamped = sv::meta_i64(&meta, M_SINCE) > 0;
@@ -645,13 +645,13 @@ async fn generating(name: &str) -> bool {
 /// WHY AN ESCAPE FIRST. Text pasted into a busy Claude Code composer is queued
 /// (`queue-operation: enqueue`). Prose in the queue is folded into the running
 /// turn (`remove` plus a `queued_command` attachment: the owner-ask steer
-/// reached tubescience-parity 15 seconds after it was queued, mid-loop). A
+/// reached tailspin-parity 15 seconds after it was queued, mid-loop). A
 /// SLASH COMMAND is not: it waits for the turn to end (`dequeue` beside a
 /// `turn_duration` record). Measured on mixpeek-studio 2026-07-05: `/compact`
 /// queued at 03:58:38 ran at 04:09:51, the turn's end, while three prose
 /// messages queued after it were folded in at 04:04:47. A Stop hook that
 /// blocks is not a turn end, so under a looping goal a queued `/goal clear`
-/// waits for as long as the loop runs: tubescience-parity's turns lasted 83 and
+/// waits for as long as the loop runs: tailspin-parity's turns lasted 83 and
 /// 27 minutes. Delivering at the Stop edge does not help either, because the
 /// goal check is itself a Stop hook and the lane is busy while it runs.
 ///
@@ -715,6 +715,23 @@ pub(crate) async fn deliver_goal_command(state: &AppState, name: &str, cmd: &str
 pub(crate) fn sets_goal(text: &str) -> bool {
     let mut parts = text.trim_start().splitn(2, char::is_whitespace);
     parts.next() == Some("/goal") && parts.next().is_some_and(|a| !a.trim().is_empty() && !a.trim().eq_ignore_ascii_case("clear"))
+}
+
+/// The longest condition Claude Code takes: over it, it answers "Goal condition
+/// is limited to 4000 characters (got N)" and sets nothing.
+pub(crate) const GOAL_MAX_CHARS: usize = 4000;
+
+/// The length of a `/goal` condition Claude Code would refuse, or None. The
+/// keys land and the command record is written either way, so such a send read
+/// "confirmed" and the goal watcher called it registered; the owner sent one
+/// goal four times before shortening it (velocity audit 2026-12-18, B4).
+/// Counted in UTF-16 units, as Claude Code counts.
+pub(crate) fn goal_over_limit(text: &str) -> Option<usize> {
+    if !sets_goal(text) {
+        return None;
+    }
+    let n = text.trim_start().split_once(char::is_whitespace)?.1.trim().encode_utf16().count();
+    (n > GOAL_MAX_CHARS).then_some(n)
 }
 
 /// A `/goal` that went in as plain text is delivered, confirmed and inert, so
@@ -841,10 +858,19 @@ mod tests {
         assert!(!super::sets_goal("/goals ship it"));
     }
 
+    #[test]
+    fn a_goal_over_the_provider_limit_is_measured() {
+        let goal = |n: usize| format!("/goal {}", "x".repeat(n));
+        assert_eq!(super::goal_over_limit(&goal(4000)), None, "the limit itself is accepted");
+        assert_eq!(super::goal_over_limit(&goal(4026)), Some(4026), "the owner's goal of 12-18");
+        assert_eq!(super::goal_over_limit(&"x".repeat(5000)), None, "a long message is not a goal");
+        assert_eq!(super::goal_over_limit("/goal clear"), None);
+    }
+
     use super::*;
 
-    const TP37: &str = "The results still don't match production. The only thing left is TP-37: sign in once at https://semantic-search-tawny.vercel.app in the `owner-tubescience` Chrome profile.";
-    const TP37_LONG: &str = "The results still don't match production. I checked again and the semantic-search token still returns 401.\n\nThe only thing left is TP-37: sign in once at https://semantic-search-tawny.vercel.app in the `owner-tubescience` Chrome profile.";
+    const TP37: &str = "The results still don't match production. The only thing left is TP-37: sign in once at https://semantic-search-tawny.vercel.app in the `owner-tailspin` Chrome profile.";
+    const TP37_LONG: &str = "The results still don't match production. I checked again and the semantic-search token still returns 401.\n\nThe only thing left is TP-37: sign in once at https://semantic-search-tawny.vercel.app in the `owner-tailspin` Chrome profile.";
 
     fn asst(ts: &str, mid: &str, text: &str) -> Value {
         json!({"type":"assistant","timestamp":ts,"uuid":format!("u-{mid}"),"message":{"id":mid,"content":[{"type":"text","text":text}]}})
@@ -970,7 +996,7 @@ mod tests {
         assert!(goal_command_since(std::slice::from_ref(&ran), since, |a| a == "clear"));
         assert!(!goal_command_since(&[prose], since, |a| a == "clear"));
         assert!(!goal_command_since(&[ran], since + 3600.0, |a| a == "clear"), "an older record does not verify a newer send");
-        let note = park_note("tubescience-parity", "keep going until the results are the same", TP37, "2026-09-27 10:41");
+        let note = park_note("tailspin-parity", "keep going until the results are the same", TP37, "2026-09-27 10:41");
         assert!(note.ends_with("/goal keep going until the results are the same"));
         assert!(!note.contains('\u{2014}'));
     }

@@ -228,7 +228,81 @@ def main():
         check("a new failing case in an already-red test is refused", r.returncode != 0, True)
         check("the refusal names the new case", "test_gadget_says_good" in tail, True)
         check("and not the case the remote shares", "test_always_red_here" in tail, False)
+
+        # A changed source file runs the script test that names its full path,
+        # and a `node scripts/test-x.mjs` step is wired (velocity audit 12-18:
+        # a service worker change reddened main's checks for three commits).
+        git(work, "checkout", "--", ".")
+        write(work, "scripts/gadget.sh", "#!/usr/bin/env bash\necho GOOD\n")
+        write(work, "app/static/sw.js", "// exit: leave it to the browser\n")
+        write(work, "lib/static/sw.js", "// another file of the same name\n")
+        write(work, "scripts/test-contract.mjs",
+              "import { readFileSync } from 'node:fs';\n"
+              "if (!readFileSync('app/static/sw.js', 'utf8').includes('exit:')) { console.error('FAIL: the contract'); process.exit(1); }\n")
+        write(work, ".github/workflows/checks.yml", CHECKS + "      - run: node scripts/test-contract.mjs\n")
+        commit(work, "adds a contract test", ".")
+        check("adding the contract test is allowed", git(work, "push", "origin", "main").returncode, 0)
+        write(work, "lib/static/sw.js", "// changed\n")
+        commit(work, "changes a same-named file", "lib")
+        r = git(work, "push", "origin", "main")
+        check("a same-named file elsewhere selects nothing", "script tests on" in r.stderr, False)
+        write(work, "app/static/sw.js", "// answered from the cache\n")
+        commit(work, "breaks the contract", "app")
+        r = git(work, "push", "origin", "main")
+        check("a source change its script test rejects is refused", r.returncode != 0, True)
+        check("the refusal names that test", "scripts/test-contract.mjs" in r.stderr.split("BLOCKED")[-1], True)
+
+        # A one-line wrapper that only names the file it runs is selected by what
+        # that file names (797ea13a1: test-cli-install.sh over tests/cli_install.py).
+        git(work, "checkout", "--", ".")
+        write(work, "app/static/sw.js", "// exit: leave it to the browser\n")
+        write(work, "scripts/installer.sh", WIDGET)
+        write(work, "scripts/test-wrapper.sh", "#!/usr/bin/env bash\npython3 tests/wrapped.py\n")
+        write(work, "tests/wrapped.py",
+              "import sys\nsys.exit('BAD' in open('scripts/installer.sh').read())\n")
+        write(work, ".github/workflows/checks.yml", CHECKS + "      - run: ./scripts/test-wrapper.sh\n")
+        commit(work, "adds a wrapped test", ".")
+        check("adding the wrapped test is allowed", git(work, "push", "origin", "main").returncode, 0)
+        write(work, "scripts/installer.sh", "#!/usr/bin/env bash\necho BAD\n")
+        commit(work, "breaks the installer", "scripts")
+        r = git(work, "push", "origin", "main")
+        check("a change the wrapped test rejects is refused", r.returncode != 0, True)
+        check("the refusal names the wrapper", "scripts/test-wrapper.sh" in r.stderr.split("BLOCKED")[-1], True)
     finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # Several tests run at once, each on its own copy of the tree. The two meet:
+    # each leaves its name and waits for the other's, so one after the other the
+    # first gives up. Each also refuses a tree the other has written in.
+    tmp = tempfile.mkdtemp(prefix="amux-script-tests-meet-")
+    before = os.getcwd()
+    try:
+        meet = os.path.join(tmp, "meet")
+        repo = os.path.join(tmp, "repo")
+        os.makedirs(meet)
+        os.makedirs(os.path.join(repo, "scripts"))
+        for me, other in (("a", "b"), ("b", "a")):
+            with open(os.path.join(repo, "scripts", "test-%s.sh" % me), "w") as fh:
+                fh.write("set -eu\n[ ! -e used ] || { echo 'FAIL: shared tree'; exit 1; }\ntouch used '%s/%s'\n"
+                         "for _ in $(seq 100); do [ -e '%s/%s' ] && exit 0; sleep 0.1; done\n"
+                         "echo 'FAIL: ran alone'; exit 1\n" % (meet, me, meet, other))
+        git(repo, "init", "-q")
+        git(repo, "add", ".")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "two")
+        os.chdir(repo)
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("pre_push_under_test", HOOK)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pre_push_under_test", loader))
+        loader.exec_module(mod)
+        secs = {}
+        check("two script tests run at once, each on its own tree",
+              mod._script_test_failures("HEAD", ["scripts/test-a.sh", "scripts/test-b.sh"], secs), [])
+        check("and each one's time is kept", sorted(secs), ["scripts/test-a.sh", "scripts/test-b.sh"])
+        check("a tree that cannot be read is not a pass",
+              mod._script_test_failures("no-such-commit", ["scripts/test-a.sh"]), None)
+    finally:
+        os.chdir(before)
         shutil.rmtree(tmp, ignore_errors=True)
 
     print("\npre-push script tests: %d passed, %d failed" % (passed, failed))

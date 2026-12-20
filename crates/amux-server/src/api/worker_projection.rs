@@ -639,16 +639,13 @@ impl FleetSignals {
         // The raw capture, not pane_of: a frozen prompt does not repaint, and the
         // detector only accepts a prompt drawn at the bottom with no status bar
         // below it. No capture this pass leaves the record as it was.
+        // The status itself is decided below, after every hook, rollout and
+        // transcript edge: set here, a fresh native report overwrote it.
+        let mut prompt_drawn = false;
         if let Some(raw) = self.panes.get(name).map(String::as_str).filter(|r| !r.trim().is_empty()) {
             if let Some((line, since)) = crate::api::prompt_block::observe(name, Some(raw), self.now) {
                 ex.insert("permission_prompt".into(), json!({"line": line, "since": since}));
-                // `idle` too: once the edge ages past the heartbeat it is
-                // demoted to idle, which would invite dispatch into a lane that
-                // cannot take a prompt.
-                if matches!(status.as_str(), "active" | "idle") {
-                    decided = "pane_permission_prompt";
-                    status = "waiting".into();
-                }
+                prompt_drawn = true;
             }
         }
         // CONTRADICTION (AMUX-2646). `idle` survives silence, never
@@ -672,7 +669,7 @@ impl FleetSignals {
         // (stop-hook -> idle) and immediately starts another (auto-continue,
         // standing orders, input queued at the boundary), then reads IDLE until
         // 60s pass or its first tool call fires a tool-hook. The owner, 22:54
-        // 2026-08-29: "tubescience worker says idle but its not". The specimen
+        // 2026-08-29: "tailspin worker says idle but its not". The specimen
         // is in that lane's own status-explain history — status=idle,
         // decided_by=report, report age 8.8s, over pane detect=active with 20
         // distinct content frames. It sat that way for 49s. Sampling every
@@ -780,7 +777,7 @@ impl FleetSignals {
         // A PICKER CONTRADICTS IDLE TOO (AMUX-2952's status half). The rule
         // above only ever flips idle -> active on a GENERATING pane, so a lane
         // sitting at an input-required selector kept reading `idle` — measured
-        // live on tubescience 2026-08-11: the pane showed AskUserQuestion's
+        // live on tailspin 2026-08-11: the pane showed AskUserQuestion's
         // "Ready to submit your answers?" while the header said IDLE, and
         // The owner pressed Enter into a lane nothing had flagged as waiting.
         // `waiting` is the one state whose whole purpose is to summon a human;
@@ -827,7 +824,7 @@ impl FleetSignals {
         // hook fires, the report is fresh, and the gate holds the correction
         // shut for a full minute while the lane sits there working.
         //
-        // The owner, 2026-08-30, tubescience: header IDLE over a pane reading
+        // The owner, 2026-08-30, tailspin: header IDLE over a pane reading
         // "Waiting for 1 background agent to finish". Its status-explain history
         // flapped idle -> active -> idle on a ~30s cycle, every idle row
         // `decided_by: report`, because each new report restarted the window.
@@ -973,6 +970,14 @@ impl FleetSignals {
         {
             status = "active".into();
             decided = "structured_live_children";
+        }
+        // The prompt drawn now (observed above) outranks every edge so far, a
+        // seconds-old native one too. `idle` would invite dispatch into a lane
+        // that cannot take a prompt.
+        if prompt_drawn && matches!(status.as_str(), "active" | "idle") {
+            ex["permission_prompt"]["outranked"] = json!({"status": status, "decided_by": decided});
+            status = "waiting".into();
+            decided = "pane_permission_prompt";
         }
         // CLI-owned menus (/hooks, /model, approval) can open without a model
         // turn and therefore without UserPromptSubmit. A current structural

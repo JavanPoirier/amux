@@ -266,7 +266,7 @@ pub(crate) async fn companion_route(
     // A PERSON IS NOT A LANE (sandbox, 2026-10-25). On a cloud server every
     // request from the signed-in owner carries `x-amux-session:
     // member:<email>`, so the rule above read the owner as automation, and
-    // automation may not start a stopped Chat tab: every message to mtp-demo's
+    // automation may not start a stopped Chat tab: every message to lakeshore-demo's
     // Chat tab was refused with "chat worker is not running". `person` is the
     // server-verified member actor, which no lane can forge.
     let from_owner = person || caller.trim().is_empty();
@@ -287,6 +287,10 @@ pub(crate) async fn companion_route(
             "error": format!("{key} is {worker}'s Chat tab and takes only its owner's messages; send to {worker} instead"),
             "code": "chat_tab_owner_only",
         }))).into_response();
+    }
+    if converse {
+        // The conversation's first question opens its sidecar (converse_session.rs).
+        super::converse_session::used(worker, body.get("conversation_id").and_then(Value::as_str).filter(|c| super::converse::valid_id(c)));
     }
     let id_for_turn = (!msg_id.is_empty()).then(|| msg_id.clone());
     let Dispatch::Handled((ok, message)) = ChatAdapter.deliver_with_id(state, &key, &text, origin, id_for_turn).await else {
@@ -1194,7 +1198,7 @@ async fn finish_turn(
             limited, measured = true, n_considered = 1, verdict = "chat_turn_failed", "chat turn failed"),
     }
     // A companion that ran no tool and SAYS it did not check skipped the
-    // escalation ladder (primis@chat, 2026-10-06: asked why a mention had no
+    // escalation ladder (wingtip@chat, 2026-10-06: asked why a mention had no
     // Wikidata item, it answered from general knowledge with tools=0 and
     // "I haven't checked the worker's output"). Counted so a sweep can see it.
     if error.is_none() && !interrupted && a.tools.is_empty() && reply_admits_unchecked(&a.text) {
@@ -1215,7 +1219,12 @@ async fn finish_turn(
         extra["limit"] = a.limit.clone();
     }
     report_state_with(state, name, st, ev, &turn_id, extra).await;
-    crate::api::sessions_legacy::invalidate_sessions_cache();
+    // Status only, so the last fleet list stays served. Dropping it here made
+    // every reader wait for a full fleet build after each Chat tab answer: four
+    // of five list races on 2026-12-18 followed one, and one became a 30 s 503
+    // for every dashboard. A Chat tab has no row in the list, and a chat
+    // worker's report above is already laid over the list being served.
+    crate::api::sessions_legacy::invalidate_sessions_runtime_cache();
 }
 
 /// What a companion is told before the owner's message (AMUX-5350, the owner
@@ -1753,7 +1762,7 @@ mod unchecked_reply_tests {
 
     #[test]
     fn an_admission_of_not_checking_is_detected() {
-        // The 2026-10-06 primis@chat reply, verbatim fragment.
+        // The 2026-10-06 wingtip@chat reply, verbatim fragment.
         assert!(reply_admits_unchecked(
             "I haven't checked the worker's output or searched Wikidata, so I can't tell you which parents exist."
         ));
@@ -1856,6 +1865,8 @@ async fn execute(
             measured = true, n_considered = 1, verdict = "chat_model_terminal_default",
             "Codex chat uses the terminal provider default instead of global desktop configuration");
     }
+    let flags = follow_running_model(state, name, provider, flags);
+    let asked_model = model_flag(&flags);
     let mut args = turn_args(provider, &flags, &cc_model, &conv, fresh);
     // Binding rules, composed at every turn (AH-233). A Chat tab is part of its
     // worker, so it runs under the worker's rules.
@@ -1916,7 +1927,46 @@ async fn execute(
             ("chat_inflight_provider", json!(provider)),
         ],
     );
-    follow_turn(state, name, provider, lane, turn_id, &files, pgid).await
+    let mut out = follow_turn(state, name, provider, lane, turn_id, &files, pgid).await;
+    // Codex's stream does not name its model: record the one it was asked to
+    // run, so every Chat reply says which model wrote it.
+    if out.model.is_empty() {
+        out.model = asked_model.unwrap_or_default();
+    }
+    out
+}
+
+/// A Chat tab answers on the model its worker is running NOW (owner,
+/// 2026-12-19: "make sure amux chat uses the workers' model"). The launch flags
+/// say what the worker was started on; a `/model` typed in its terminal, or a
+/// switch, changes what it runs, and the card shows that. So the running model
+/// wins, decided as the card decides it (`sessions_legacy::running_model`).
+/// An owner-set AMUX_CHAT_MODEL still wins over both. Logs
+/// `chat_model_follows_running_worker` when it differs from the flags.
+fn follow_running_model(state: &AppState, name: &str, provider: &str, flags: String) -> String {
+    let Some(worker) = companion_parent(name) else { return flags };
+    if super::session_verbs::scoped_setting_in(&home(), worker, "AMUX_CHAT_MODEL").is_some_and(|m| !m.trim().is_empty()) {
+        return flags;
+    }
+    let running = state.store.read().ok().and_then(|c| super::sessions_legacy::running_model(&c, worker, provider));
+    let out = flags_for_running(&flags, running.as_ref().map(|(m, _)| m.as_str()));
+    if out != flags {
+        tracing::info!(session = %name, worker, model = %running.as_ref().map(|r| r.0.as_str()).unwrap_or(""),
+            source = running.as_ref().map(|r| r.1).unwrap_or(""), configured = %model_flag(&flags).unwrap_or_default(),
+            measured = true, n_considered = 1, verdict = "chat_model_follows_running_worker",
+            "the Chat tab answers on the model its worker is running, not the one it was launched with");
+    }
+    out
+}
+
+/// The worker's flags with its running model in place of the launch one.
+fn flags_for_running(flags: &str, running: Option<&str>) -> String {
+    match running.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) if model_flag(flags).as_deref() != Some(m) => {
+            format!("{} --model {m}", without_model(flags)).trim().to_string()
+        }
+        _ => flags.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2738,6 +2788,7 @@ pub(crate) async fn terminal_start(state: &AppState, name: &str) -> (StatusCode,
             (owned, r)
         }
     };
+    let flags = follow_running_model(state, name, &provider, flags);
     let mut args = terminal_args(&provider, &flags, &cc_model, &conv, resumable);
     let isolated = super::session_verbs::env_flag_on(cfg.get("CC_ISOLATED"));
     let rules = super::session_verbs::worker_rules_args(name, &provider, isolated);
@@ -3075,6 +3126,40 @@ pub(crate) async fn interrupt_route(AxumPath(name): AxumPath<String>) -> Respons
     Json(json!({"ok": true, "interrupted": interrupted, "detail": detail})).into_response()
 }
 
+/// Is a turn running or queued on this chat lane?
+pub(crate) fn lane_busy(name: &str) -> bool {
+    let lane = lane(name);
+    lane.busy.load(Ordering::SeqCst) || !lane.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Stop a lane with nobody left to read it (a Converse conversation ended): drop what is queued,
+/// interrupt the running turn. True when there was one.
+pub(crate) fn stop_lane(name: &str) -> bool {
+    let dropped = std::mem::take(&mut *lane(name).queue.lock().unwrap_or_else(|e| e.into_inner())).len();
+    let (stopped, _) = interrupt_turn(name);
+    if dropped > 0 {
+        tracing::info!(session = %name, dropped, measured = true, n_considered = dropped, verdict = "chat_lane_queue_dropped",
+            "questions still queued when their conversation ended were dropped");
+    }
+    stopped
+}
+
+/// The lane's next turn starts a new provider conversation; its transcript stays.
+pub(crate) fn fresh_conversation(name: &str) {
+    update_meta(name, &[("chat_conversation_id", json!("")), ("cc_conversation_id", json!("")), ("chat_codex_thread", json!(""))]);
+}
+
+/// What converse_session.rs keeps on the Converse sidecar's own meta.
+pub(crate) fn converse_meta(worker: &str, updates: &[(&str, Value)]) {
+    update_meta(&converse_key(worker), updates);
+}
+
+/// Every worker whose Converse sidecar has been used.
+pub(crate) fn converse_workers() -> Vec<String> {
+    std::fs::read_dir(companions_dir()).into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".converse.meta.json")).map(str::to_string)).collect()
+}
+
 /// Signal the running turn's provider; the turn ends as `interrupted`.
 fn interrupt_turn(name: &str) -> (bool, String) {
     let lane = lane(name);
@@ -3143,6 +3228,38 @@ mod tests {
 
     /// The owner, 2026-10-08: "make sure a chat in a worker uses the same model
     /// that the worker has".
+    #[test]
+    fn a_chat_tab_follows_the_model_its_worker_runs_now() {
+        let home = tempfile::tempdir().unwrap();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        std::fs::write(home.path().join("sessions/w.env"), "CC_FLAGS=\"--dangerously-skip-permissions --model claude-opus-5-5\"\n").unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE session_events (id INTEGER PRIMARY KEY, ts REAL, session TEXT, type TEXT, data TEXT);").unwrap();
+        let report = |model: &str, ts: f64| {
+            let v = json!({"w": {"state": "idle", "ts": ts, "model": model}}).to_string();
+            conn.execute("INSERT OR REPLACE INTO prefs (key, value) VALUES ('session_reports', ?1)", [v]).unwrap();
+        };
+        let now = crate::config::now_f64();
+        let running = |c: &rusqlite::Connection| crate::api::sessions_legacy::running_model(c, "w", "claude");
+        // The owner typed /model in the terminal: the worker reports Fable.
+        report("claude-fable-5-2", now);
+        assert_eq!(running(&conn), Some(("claude-fable-5-2".into(), "self-report")));
+        let flags = parse_env(&companion_key("w")).get_or("CC_FLAGS", "").to_string();
+        assert_eq!(flags_for_running(&flags, Some("claude-fable-5-2")),
+            "--dangerously-skip-permissions --model claude-fable-5-2", "the Chat tab runs what the worker runs");
+        assert_eq!(flags_for_running(&flags, None), flags, "nothing reported: the launch model");
+        assert_eq!(flags_for_running(&flags, Some("claude-opus-5-5")), flags);
+        // Another vendor's model is never taken for this provider.
+        report("gpt-6.3-astra", now);
+        assert_eq!(running(&conn), None);
+        // A report from before the worker last started describes its previous life.
+        report("claude-fable-5-2", now - 600.0);
+        conn.execute("INSERT INTO session_events (ts, session, type) VALUES (?1, 'w', 'session.started')", [now - 60.0]).unwrap();
+        assert_eq!(running(&conn), None);
+    }
+
     #[test]
     fn a_chat_tab_runs_its_workers_model() {
         let home = tempfile::tempdir().unwrap();
@@ -3480,7 +3597,7 @@ mod companion_tests {
     }
 
     // Sandbox, 2026-10-25: every Chat tab message the signed-in owner sent to
-    // mtp-demo was refused with "chat worker is not running", because the
+    // lakeshore-demo was refused with "chat worker is not running", because the
     // member's session header made the send look like a lane's.
     #[tokio::test]
     async fn a_signed_in_member_starts_a_stopped_chat_tab_and_a_lane_does_not() {

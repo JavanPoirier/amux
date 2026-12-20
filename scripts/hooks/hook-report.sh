@@ -248,7 +248,8 @@ fi
 # A Chat tab runs its own Claude with AMUX_SESSION=<worker>@chat. It is not a
 # worker and has no status the server tracks, so its reports were 404 "is
 # <worker>'s Chat tab, not a worker", about 460 a day from 16 tabs (AF-1101).
-case "$AMUX_SESSION" in *@chat) exit 0 ;; esac
+# Converse's sidecar and the named ones (@converse, @sc-<id>) are the same.
+case "$AMUX_SESSION" in *@*) exit 0 ;; esac
 # ISOLATED WORKERS (AMUX-3232). An isolated worker has AMUX_SESSION stripped at
 # spawn, so DERIVED=1 is the discriminator. But "derived" also covers a real lane
 # that lost its env var mid-run (the original MR-43 case). The two are separated
@@ -285,7 +286,7 @@ REPORT_URL="$U/api/sessions/$AMUX_SESSION/report"
 # That is also why the count could not simply be switched on: an mtime cannot
 # tell "thinking, will write in 90s" from "finished 30s ago", and with no
 # events there was nothing better to prefer. Two live specimens, one in each
-# direction, on the same afternoon: tubescience read IDLE while blocked on a
+# direction, on the same afternoon: tailspin read IDLE while blocked on a
 # background agent, and mvs-pitr read WORKING with an AGENTS badge over an
 # empty composer, its subagents long finished and their transcripts still
 # inside the 240s window.
@@ -585,7 +586,7 @@ if [ -s "$QF" ]; then
   nohup bash "$0" --drain-subagents "$QF" "$REPORT_URL" "$AMUX_SESSION" \
     </dev/null >/dev/null 2>&1 &
 fi
-# Main-turn state has the same outage problem as lifecycle. Primis returned to
+# Main-turn state has the same outage problem as lifecycle. Wingtip returned to
 # a prompt at 15:22, but its Stop hook received http=000 during a rebuild; the
 # preceding active report remained authoritative for another 139 seconds. A
 # one-row atomic queue preserves the newest state through that outage. The

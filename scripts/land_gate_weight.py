@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Does this land's gate compile anything? Prints `light` or `build`.
+
+`amux land` queues the two kinds apart. Measured 2026-12-19: 13 of 43 gates that
+waited for a slot compiled nothing (a test, a doc, a script). They waited 20.3 h
+in all, 91 min at the median, to run browser tests that took 42 s.
+
+The answer comes from the gate's own rules, imported, so it cannot drift from
+them: land_gate.rust_filter picks the Rust tests and land_gate.SERVER_INPUT says
+when the e2e server is built. Anything unsure, an error included, is `build`:
+a light gate that compiled would be a third compile beside the two allowed.
+
+    land_gate_weight.py [--files F...]   (default: HEAD against origin/main)
+"""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+def weight(files, repo):
+    import land_gate as g
+    if not files or not os.access(g.PREBUILT_SERVER, os.X_OK):
+        return "build"   # nothing to judge, or no built server for the e2e leg to borrow
+    pkgs = g.crate_pkgs(repo)
+    if not pkgs and any(f.startswith("crates/") for f in files):
+        return "build"   # no crate list to judge a crate's files by
+    if g.rust_filter(files, pkgs)[0]:
+        return "build"
+    if any(g.SERVER_INPUT.match(f) for f in files):
+        return "build"
+    return "light"
+
+
+def main(argv):
+    try:
+        import land_gate as g
+        if argv[:1] == ["--files"]:
+            # Also outside a git checkout: the push hook runs tests in a `git archive` copy.
+            top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+            repo = top.stdout.strip() if top.returncode == 0 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            files = argv[1:]
+        else:
+            repo = g.git(".", "rev-parse", "--show-toplevel").strip()
+            base = g.git(repo, "merge-base", os.environ.get("AMUX_LAND_GATE_MAIN", "origin/main"), "HEAD").strip()
+            files = [f for f in g.git(repo, "diff", "--name-only", base, "HEAD").splitlines() if f]
+        print(weight(files, repo))
+    except Exception as e:
+        sys.stderr.write("amux land: could not tell whether this gate compiles, so it queues as one that does: "
+                         "%s (verdict=land_gate_weight_unmeasured)\n" % e)
+        print("build")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

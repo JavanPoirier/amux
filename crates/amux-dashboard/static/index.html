@@ -111,9 +111,11 @@
 <script>
 // The intent Home decides a new person's first screen; until it answers, the
 // fleet is hidden so it never flashes first (docs/design/intent-first.md).
+// The Mac app's Settings window shows no first screen, and its Settings sits in
+// the header this hides: it was blank until a busy server answered.
 (function(){try{var v=JSON.parse(localStorage.getItem('amux_ui_view')||'null');
 var fresh=v&&v.v&&(Date.now()-(v.ts||0)<86400000);
-var dl=/^#(?:peek|issue|menu|view|path|edit|browser|bq|task|reconnect)=/.test(location.hash)||/[?&]view=/.test(location.search);
+var dl=/^#(?:peek|issue|menu|view|path|edit|browser|bq|task|reconnect)=/.test(location.hash)||/[?&](?:view|settings_window)=/.test(location.search);
 if(!fresh&&!dl&&localStorage.getItem('amux_home_choice')!=='fleet'){document.documentElement.classList.add('boot-home-pending');
 setTimeout(function(){document.documentElement.classList.remove('boot-home-pending');},12000);}}catch(e){}})();
 // A #peek= address (a tab returned to from a link, a copied worker link) opens
@@ -202,7 +204,7 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
       <span style="font-size:var(--fs-sm);color:color-mix(in srgb, var(--dim) 76%, var(--term-text));">or use an API key</span>
       <div style="flex:1;height:1px;background:color-mix(in srgb, var(--shade) 80%, var(--on-solid));"></div>
     </div>
-    <input id="apikey-setup-input" type="password" placeholder="sk-ant-api03-..." autocomplete="off" spellcheck="false"
+    <input id="apikey-setup-input" type="password" placeholder="sk-ant-…, sk-… or AIza…" aria-label="Anthropic, OpenAI or Gemini API key" autocomplete="off" spellcheck="false"
       style="width:100%;box-sizing:border-box;padding:var(--space-2-5) var(--space-3);border-radius:var(--radius-lg);border:1px solid color-mix(in srgb, var(--shade) 67%, var(--on-solid));background:color-mix(in srgb, var(--text) 7%, var(--shade));color:var(--dim);font-size:var(--fs-xl);font-family:var(--font-mono);margin-bottom:var(--space-2);"
       onkeydown="if(event.key==='Enter')apikeySetupSave()">
     <div id="apikey-setup-err" style="color:color-mix(in srgb, var(--red) 80%, var(--on-solid));font-size:var(--fs-md);min-height:18px;margin-bottom:var(--space-3);"></div>
@@ -827,7 +829,7 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
   <button id="tab-dictation" title="Dictation: the dictionary and settings every worker, the Mac app and the phone dictate with" onclick="switchView('dictation')"><span class="tab-ico">🎤</span><span class="tab-lbl">Dictation</span></button>
   <button id="tab-mdai" onclick="switchView('mdai')"><span class="tab-ico">&#x2726;</span><span class="tab-lbl">MDAI</span></button>
   <button id="tab-pages" title="Apps: apps with a backend, and files shared outside amux" onclick="switchView('pages')"><span class="tab-ico">&#x25A4;</span><span class="tab-lbl">Apps</span></button>
-  <button id="tab-craft" title="Craft: every app from the storytold repos (FigCraft, DeckCraft, PdfCraft...), built and kept current by amux" onclick="switchView('craft')"><span class="tab-ico">&#x2756;</span><span class="tab-lbl">Craft</span></button>
+  <button id="tab-craft" title="Craft: make documents, slides, designs, images, video and sound" onclick="switchView('craft')"><span class="tab-ico">&#x2756;</span><span class="tab-lbl">Craft</span></button>
   <button id="tab-artifacts" title="Artifacts: the decks, PDFs, pages and images your workers made" onclick="switchView('artifacts')"><span class="tab-ico">&#x1F4C4;</span><span class="tab-lbl">Artifacts</span></button>
   <button id="tab-photos" onclick="switchView('photos')"><span class="tab-ico">&#x1F5BC;</span><span class="tab-lbl">Photos</span></button>
   <button id="tab-email" onclick="switchView('email')"><span class="tab-ico">📥</span><span class="tab-lbl">Email</span></button>
@@ -986,8 +988,20 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
      workers page"). -->
 <div id="dictation-view" class="hk-all" style="display:none;">
   <div class="hk-head">
-    <div><h2>Dictation</h2><p class="ui-help">The words and settings dictation uses for every worker, in the Mac app and on the phone.</p></div>
+    <div><h2>Dictation</h2><p class="ui-help">Every take, global and per worker, and the words and settings dictation uses everywhere: here, in the Mac app and on the phone.</p></div>
   </div>
+  <!-- History, global and per worker (owner, 2026-12-19: "if it's not scoped to a
+       worker, it should be global and it should be explicitly indicated in the
+       dictation tab for both global and worker"). -->
+  <section class="settings-section" id="dictation-history-section">
+    <div class="settings-section-label">History</div>
+    <div class="dict-subtabs">
+      <select id="dict-g-scope" class="input dict-scope-sel" aria-label="Which dictations" onchange="_dictGScope=this.value;_dictRenderGHistory()"></select>
+      <input type="search" id="dict-g-search" class="dict-search" placeholder="Search&hellip;" aria-label="Search dictations" oninput="_dictRenderGHistory()">
+    </div>
+    <div id="dict-g-outbox"></div>
+    <div id="dict-g-body" class="dict-body"></div>
+  </section>
   <section class="settings-section" id="settings-dictionary-section">
     <div class="settings-section-label">Dictionary</div>
     <div id="dict-dict-body"></div>
@@ -1736,14 +1750,11 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
   </div>
   <div id="policies-body" class="pol-body"></div>
 </div>
-<!-- Craft (docs/design/external-tools.md): one sub-tab per app in
-     tools/registry.json. The bar is the view's one row of controls (title and
-     sub-tabs, scrolling sideways on a phone). -->
+<!-- Craft (docs/design/external-tools.md): one tile per kind of asset, and each
+     kind's folder. The bar is the view's one row of controls (app.js _craftBar);
+     it scrolls sideways on a phone. -->
 <div id="craft-view" style="display:none;flex-direction:column;flex:1;min-height:0;">
-  <div class="craft-bar" id="craft-bar">
-    <span class="craft-title">Craft</span>
-    <div class="craft-tabs" id="craft-tabs" role="tablist" aria-label="Craft apps"></div>
-  </div>
+  <div class="craft-bar" id="craft-bar"></div>
   <div id="craft-body" class="craft-body"></div>
 </div>
 <div id="boxes-view" style="display:none;flex-direction:column;flex:1;min-height:0;">
@@ -2595,7 +2606,6 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
       <option value="">From anyone</option>
     </select>
     <input type="date" id="msgs-date-jump" class="amux-dp" onchange="_msgsJumpToDate(this.value)" title="Jump to a date" style="font-size:var(--fs-md);padding:var(--space-1) var(--space-2);background:var(--bg);border:1px solid var(--border);border-radius:var(--radius-md);color:var(--text);color-scheme:dark;">
-    <span id="msgs-count" style="font-size:var(--fs-sm);color:var(--dim);white-space:nowrap;"></span>
   </div>
   <div id="msgs-kind-filter" style="display:flex;gap:var(--space-1-5);flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;margin-bottom:var(--space-2-5);flex-shrink:0;align-items:center;">
     <button class="btn" onclick="_msgsAllSessions=null;_messagesLoad(true)" title="Refresh" style="font-size:var(--fs-base);padding:var(--space-1) var(--space-2-5);min-height:44px;flex:0 0 auto;">&#x21BB;</button>
@@ -3599,7 +3609,7 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
            min-width:0 is what makes the ellipsis fire at all: a flex item will
            not shrink below its content width without it, so the name did not
            truncate, the ROW overflowed, and on a 375px phone that clipped
-           "tubescience" to "escience" and pushed the model chip off the right
+           "tailspin" to "escience" and pushed the model chip off the right
            edge.
            But the first fix used `flex: 1 1 auto`, which also lets the name
            GROW — so on a wide desktop it expanded to fill and shoved the
@@ -4046,6 +4056,7 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
     </div>
     <div class="dict-subtabs">
       <span class="dict-subtab active" id="dict-subtab-history">History</span>
+      <span class="dict-scope" id="dict-scope-lbl" title="Takes you dictate in this worker's view are saved to this worker. Takes from anywhere else are global, in the Dictation tab."></span>
       <input type="search" id="dict-search" class="dict-search" placeholder="Search&hellip;" oninput="_dictRenderHistory()">
       <button type="button" class="btn" id="dict-open-settings" onclick="event.stopPropagation();_dictOpenSettings()" title="The dictionary and dictation settings, shared by every worker">Dictionary &amp; settings</button>
     </div>

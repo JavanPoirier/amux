@@ -11,8 +11,8 @@
 // these by name rather than reporting a missing encoder as a product failure.
 import { test, expect, Page } from './fixtures';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { useRecordingsDir } from './recordings-dir';
 
 declare const _recorderLive: { id: string } | null;
 declare function _recorderChunks(id: string): Promise<unknown[]>;
@@ -39,21 +39,11 @@ test.beforeEach(async ({ context }) => {
 
 const AUDIO = /\.(m4a|mp4|webm|ogg|aac|wav)$/;
 
-// Every test points the server at its own temp folder FIRST: the e2e server
-// runs with the real $HOME, so the default folder would be a real one.
-// The page's own fetch carries the owner token; a direct API call must pass it
-// itself, the way card-details.spec.ts does, or the server answers 401.
+// Every test points the server at the shared temp folder FIRST (recordings-dir.ts).
 async function useTempFolder(page: Page): Promise<string> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amux-e2e-recordings-'));
   await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
   await page.goto('/');
-  const token = await page.evaluate(() => (window as any)._AMUX_AUTH_TOKEN as string);
-  const saved = await page.request.post('/api/recordings/config', {
-    headers: { Authorization: `Bearer ${token}` },
-    data: { dir },
-  });
-  expect(saved.status(), await saved.text()).toBe(200);
-  return dir;
+  return (await useRecordingsDir(page)).dir;
 }
 
 async function openRecord(page: Page) {
@@ -70,13 +60,16 @@ async function liveChunks(page: Page): Promise<number> {
   return page.evaluate(async () => (_recorderLive ? (await _recorderChunks(_recorderLive.id)).length : 0));
 }
 
-async function record(page: Page, seconds: number) {
+/** Record for a few seconds; the id of the recording made. */
+async function record(page: Page, seconds: number): Promise<string> {
   await page.locator('#recorder-btn').click();
   await expect(page.locator('#recorder-btn')).toHaveAttribute('aria-pressed', 'true');
   // Chunks reach IndexedDB WHILE recording, before any stop.
   await expect.poll(() => liveChunks(page), { timeout: 10_000 }).toBeGreaterThanOrEqual(Math.max(1, seconds - 1));
+  const id = await page.evaluate(() => _recorderLive!.id);
   await page.locator('#recorder-btn').click();
   await expect(page.locator('#recorder-btn')).toHaveAttribute('aria-pressed', 'false');
+  return id;
 }
 
 function audioFilesFor(dir: string, id: string): string[] {
@@ -86,10 +79,9 @@ function audioFilesFor(dir: string, id: string): string[] {
 test('a recording is saved on the device while it records and syncs to the folder', async ({ page }) => {
   const dir = await useTempFolder(page);
   await openRecord(page);
-  await record(page, 3);
-  const row = page.locator('.recorder-item').first();
+  const id = await record(page, 3);
+  const row = page.locator(`.recorder-item[data-rec-id="${id}"]`);
   await expect(row).toBeVisible();
-  const id = (await row.getAttribute('data-rec-id'))!;
   expect(id).toMatch(/^r[a-z0-9]+$/);
   await expect(row).toHaveAttribute('data-sync-state', 'synced', { timeout: 30_000 });
   // The device copy is dropped only because the folder holds identical bytes.
@@ -103,10 +95,9 @@ test('a recording made offline stays on the device and syncs exactly once when a
   const dir = await useTempFolder(page);
   await openRecord(page);
   await context.setOffline(true);
-  await record(page, 3);
-  const row = page.locator('.recorder-item').first();
+  const id = await record(page, 3);
+  const row = page.locator(`.recorder-item[data-rec-id="${id}"]`);
   await expect(row).toHaveAttribute('data-sync-state', 'local');
-  const id = (await row.getAttribute('data-rec-id'))!;
   expect(await page.evaluate(async (rid) => (await _recorderChunks(rid)).length, id)).toBeGreaterThan(0);
   expect(audioFilesFor(dir, id)).toHaveLength(0);
   await context.setOffline(false);
@@ -184,9 +175,8 @@ test('a second the device lost is filed as a declared gap, never closed up silen
   const dir = await useTempFolder(page);
   await openRecord(page);
   await context.setOffline(true);
-  await record(page, 4);
-  const row = page.locator('.recorder-item').first();
-  const id = (await row.getAttribute('data-rec-id'))!;
+  const id = await record(page, 4);
+  const row = page.locator(`.recorder-item[data-rec-id="${id}"]`);
   // Lose second 1 on the device, the way a failed IndexedDB write would.
   await page.evaluate((rid) => new Promise<void>((res, rej) => {
     const open = indexedDB.open('amux-recorder');
@@ -229,4 +219,20 @@ test('a second window never takes over a recording another window is still makin
     return (await other.evaluate(async (rid) => _recorderGet(rid), id))!.state;
   }, { timeout: 45_000, intervals: [3000] }).toBe('synced');
   expect((await other.evaluate(async (rid) => _recorderGet(rid), id))!.recovered).toBe(true);
+});
+
+test('a recording another window has just filed stays synced here, not "Nothing was captured"', async ({ page }) => {
+  await useTempFolder(page);
+  await openRecord(page);
+  const id = await record(page, 2);
+  await expect(page.locator(`.recorder-item[data-rec-id="${id}"]`)).toHaveAttribute('data-sync-state', 'synced', { timeout: 30_000 });
+  // This window read the list while the recording was still waiting; by the time it looks for
+  // the audio, the other window has filed it and removed the device copy.
+  const state = await page.evaluate(async (rid) => {
+    const w = window as any, stale = Object.assign({}, await _recorderGet(rid), { state: 'local' });
+    const left = (await _recorderChunks(rid)).length;
+    await w._recorderUpload(stale);
+    return { left, state: (await _recorderGet(rid))!.state };
+  }, id);
+  expect(state).toEqual({ left: 0, state: 'synced' });
 });

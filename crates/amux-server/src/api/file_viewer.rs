@@ -318,7 +318,7 @@ const PDF_MIME: &[(&str, &str)] = &[(".pdf", "application/pdf")];
 /// (py:68082-68093) had ONLY media + pdf and fell straight to octet-stream for
 /// these, so navigating the dashboard's file viewer to an HTML report (or .svg,
 /// .json, .csv) DOWNLOADED it and the page stayed about:blank instead of
-/// rendering (amax-gtm, 2026-08-13, Wexus deliverable). This is a native
+/// rendering (amax-gtm, 2026-08-13, Contoso deliverable). This is a native
 /// improvement over the deleted python contract, not a parity port. Code/markdown
 /// go out as text/plain so a direct navigation shows the SOURCE rather than
 /// letting a browser try to execute or reflow it; .html/.json/.csv get their
@@ -940,6 +940,7 @@ fn existing_is_text(p: &std::path::Path) -> bool {
 }
 
 async fn put_file(req: Request) -> Response {
+    let who = super::versions::actor(req.headers());
     let bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
         Ok(b) => b,
         Err(e) => return j(500, json!({"error": e.to_string()})),
@@ -1018,6 +1019,8 @@ async fn put_file(req: Request) -> Response {
             }
         }
     }
+    // Keep what is on disk before replacing it (docs/design/universal-versioning.md).
+    super::versions::record_pre_image(&p);
     let written = match binary {
         Some(b64) => match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
             Ok(bytes) => write_atomic(&p, &bytes),
@@ -1032,10 +1035,15 @@ async fn put_file(req: Request) -> Response {
         }
     };
     match written {
-        Ok(()) => j(
-            200,
-            json!({"ok": true, "path": pystr(&p), "etag": current_etag(&p).unwrap_or_default()}),
-        ),
+        Ok(()) => {
+            let version = super::versions::record_file(&p, &who, "viewer", None);
+            j(
+                200,
+                json!({"ok": true, "path": pystr(&p), "etag": current_etag(&p).unwrap_or_default(),
+                       "version_id": version.as_ref().map(|v| v.id), "version_seq": version.as_ref().map(|v| v.seq),
+                       "version_new": version.as_ref().map(|v| v.new)}),
+            )
+        }
         Err(e) => io_fail(&e),
     }
 }
@@ -1264,7 +1272,7 @@ pub(crate) fn stream_file(path: PathBuf, start: u64, length: u64) -> Body {
 /// `<base href="/api/file/raw-path/<its dir>/">`. Without a path-shaped URL a
 /// relative link ("page2.html", "img/x.png") resolved against the DASHBOARD's
 /// URL instead: on sandbox.amux.io it landed on the sign-in page, locally on
-/// the SPA (owner, /home/amux/mtp/index.html, 2026-10-07). Everything `raw`
+/// the SPA (owner, /home/amux/lakeshore/index.html, 2026-10-07). Everything `raw`
 /// enforces still applies: this rewrites the request and calls it.
 ///
 /// HTML answers carry `Content-Security-Policy: sandbox ...`, so a page opened
@@ -2652,7 +2660,7 @@ pub(crate) mod tests {
     #[test]
     fn raw_path_round_trips_paths_through_the_query() {
         use super::{pct_decode_path, pct_encode_query};
-        for p in ["/home/amux/mtp/index.html", "/a b/c+d%/\u{e9}.html", "/x/?#&=.html"] {
+        for p in ["/home/amux/lakeshore/index.html", "/a b/c+d%/\u{e9}.html", "/x/?#&=.html"] {
             let enc = pct_encode_query(p);
             let qs = crate::api::fs::parse_qs(&format!("path={enc}"));
             assert_eq!(qs.first().map(|(_, v)| v.as_str()), Some(p), "{enc}");

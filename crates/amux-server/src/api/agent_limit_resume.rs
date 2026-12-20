@@ -230,8 +230,27 @@ pub(crate) const TAIL_BYTES: u64 = 4 * 1024 * 1024;
 /// One account per machine, so the plan window is shared by every worker; the
 /// per-worker half is this worker's limit state and its dead agents. Reads
 /// only: no send, no prompt, so it is safe for an isolated worker to call.
-pub async fn worker_quota(Path(name): Path<String>) -> Response {
+pub async fn worker_quota(headers: axum::http::HeaderMap, Path(name): Path<String>) -> Response {
     use crate::api::session_verbs as sv;
+    // A worker reads its own quota: the answer is read from that worker's
+    // transcript (subagent ids and descriptions), which is not a peer's to see.
+    // Allowed on proof, never on absence: the worker itself, a proven admin
+    // worker, or the owner. A caller that sends no worker header is not let in
+    // for that alone; it must be the owner (standing_approvals::is_owner_request).
+    let caller = sv::hdr_worker(&headers);
+    let allowed = (!caller.is_empty() && caller == name)
+        || sv::admin_origin(&headers, "worker_quota").is_some()
+        || (caller.is_empty() && crate::api::standing_approvals::is_owner_request(&headers));
+    if !allowed {
+        tracing::warn!(target: "amux::auth", measured = true, n_considered = 1, verdict = "quota_read_refused",
+            caller = %caller, target_worker = %name, route = "GET /api/sessions/{name}/quota",
+            "a caller asked for a worker's quota without being that worker, an admin worker or the owner; refused");
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(json!({"error": "a worker reads only its own quota", "code": "own_quota_only"})),
+        )
+            .into_response();
+    }
     if !sv::session_is_registered(&name) {
         return (
             axum::http::StatusCode::NOT_FOUND,

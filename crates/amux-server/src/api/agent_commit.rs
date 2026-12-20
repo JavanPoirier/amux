@@ -117,7 +117,14 @@ pub fn launch_env(home: &Path, worker: &str, mode: Mode, explicit_author: Option
 pub fn on_behalf_of(kind: Option<&str>, reference: Option<&str>, sponsor: impl FnOnce() -> String) -> String {
     match (kind, reference) {
         (Some("owner"), _) => "owner".into(),
-        (Some("member"), Some(email)) if !email.trim().is_empty() => format!("member:{}", email.trim()),
+        (Some("member"), Some(email)) if !email.trim().is_empty() && !email.trim().chars().any(char::is_control) => format!("member:{}", email.trim()),
+        (Some("member"), Some(email)) if email.chars().any(char::is_control) => {
+            // A line break here would have added a commit trailer of the caller's
+            // choosing; the sponsor is credited instead, and the attempt is logged (A4).
+            tracing::warn!(verdict = "member_reference_refused", measured = true, n_considered = 1,
+                "a member reference with a control character was refused; the commit is attributed to the sponsor");
+            sponsor()
+        }
         _ => sponsor(),
     }
 }
@@ -204,6 +211,7 @@ mod tests {
     fn on_behalf_of_comes_from_the_proven_sender_else_the_sponsor() {
         assert_eq!(on_behalf_of(Some("owner"), Some("owner"), || "member:s@x".into()), "owner");
         assert_eq!(on_behalf_of(Some("member"), Some("doron@x.com"), || "owner".into()), "member:doron@x.com");
+        assert_eq!(on_behalf_of(Some("member"), Some("a@b\nApproved-By: owner"), || "owner".into()), "owner", "no extra trailer");
         assert_eq!(on_behalf_of(Some("worker"), Some("gtm"), || "member:s@x".into()), "member:s@x");
         assert_eq!(on_behalf_of(Some("email"), Some("email:a@b"), || "owner".into()), "owner");
         assert_eq!(on_behalf_of(None, None, || "owner".into()), "owner");

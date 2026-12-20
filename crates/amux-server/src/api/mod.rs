@@ -27,6 +27,7 @@ pub mod land_approvals;
 pub mod calls;
 pub mod land_queue;
 pub mod land_red;
+pub mod worker_control;
 pub mod worker_identity;
 pub mod app_identity;
 pub mod capabilities;
@@ -70,6 +71,7 @@ pub mod chat_stream;
 pub mod chat_delegate;
 pub mod chat_context;
 pub mod chat_worker;
+pub mod sidecar_scope;
 pub mod sidecars;
 pub mod commit_mentions;
 pub mod computer;
@@ -119,6 +121,7 @@ pub mod gmail_auth;
 pub mod google_sa;
 pub mod grants;
 pub mod vault;
+pub mod versions;
 pub mod vault_secrets;
 pub mod vault_spend;
 pub mod chatgpt_app;
@@ -219,6 +222,8 @@ pub mod self_update;
 pub(crate) mod repeat_ask;
 pub(crate) mod send_probe;
 pub mod session_verbs;
+#[cfg(test)]
+mod shell_owner_proof_independent;
 pub mod sessions_git;
 pub mod worker_worktrees;
 pub(crate) mod owner_sessions;
@@ -247,6 +252,11 @@ pub mod conversations;
 pub(crate) mod steering_store;
 pub(crate) mod conversation_carry;
 pub mod converse;
+mod converse_live;
+pub mod converse_session;
+mod converse_log;
+mod converse_sideband;
+mod converse_sidecar;
 pub mod converse_tools;
 pub mod static_files;
 pub mod stats;
@@ -269,6 +279,7 @@ pub mod usage_accounts;
 pub mod verify;
 pub mod why;
 pub mod worker_create;
+pub(crate) mod worktree_profiles;
 pub mod outcome_plan;
 pub mod intent;
 pub mod intent_store;
@@ -330,6 +341,7 @@ pub fn router_with_connector_transport(
     crm_email::install_store(state.store.clone());
     schedule_authority::install_store(state.store.clone());
     let state_for_member_identity = state.clone();
+    let state_for_sidecars = state.clone();
     let protected = Router::new()
         .route("/api/sync", axum::routing::get(sync::delta_sync))
         .route("/api/events", axum::routing::get(sse::events))
@@ -494,6 +506,7 @@ pub fn router_with_connector_transport(
         // paths), the one browse API. NATIVE port of the python handlers
         // (api/fs.rs), same wire shapes.
         .nest("/api/fs", fs::routes().layer(axum::middleware::from_fn(capabilities::fs_gate)))
+        .nest("/api/versions", versions::routes().layer(axum::middleware::from_fn(capabilities::fs_gate)))
         .route("/api/workers/{name}/capabilities", axum::routing::get(capabilities::view))
         .route("/api/workers/{name}/sandbox", axum::routing::get(cli_sandbox::view))
         .route("/api/workers/{name}/isolation", axum::routing::get(customer_isolation::view))
@@ -816,6 +829,11 @@ pub fn router_with_connector_transport(
         )
         // The address copied links are built on (deep_links.rs).
         .merge(deep_links::routes())
+        // Who may act on a worker, and which names may address one.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            worker_control::guard,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             policy::enforce,
@@ -995,6 +1013,8 @@ pub fn router_with_connector_transport(
     let app = app.layer(axum::middleware::from_fn(cross_site::guard));
     // A chat delegate may only read (AMUX-5432): refused before any handler.
     let app = app.layer(axum::middleware::from_fn(chat_delegate::delegate_read_only));
+    // A sidecar reads only its own worker (sidecar_scope.rs; owner, 2026-12-18).
+    let app = app.layer(axum::middleware::from_fn_with_state(state_for_sidecars, sidecar_scope::enforce));
     let app = app.layer(axum::middleware::from_fn_with_state(
         store_for_reqlog.clone(),
         interactions::middleware,
@@ -1382,6 +1402,24 @@ pub(crate) fn client_debug_of_kind(kind: &str) -> Option<Vec<serde_json::Value>>
     )
 }
 
+/// Beacon kinds that mean the device app itself went down.
+fn is_device_crash_kind(kind: &str) -> bool {
+    matches!(kind, "ios-crash" | "ios-hang" | "ios-exits" | "ios-webcontent-terminated")
+}
+
+#[cfg(test)]
+mod device_crash_kind_tests {
+    #[test]
+    fn crash_kinds_are_warned_and_others_are_not() {
+        for k in ["ios-crash", "ios-hang", "ios-exits", "ios-webcontent-terminated"] {
+            assert!(super::is_device_crash_kind(k), "{k}");
+        }
+        for k in ["peek-poll", "nav", "ios", ""] {
+            assert!(!super::is_device_crash_kind(k), "{k}");
+        }
+    }
+}
+
 async fn client_debug_post(
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<serde_json::Value>,
@@ -1409,6 +1447,14 @@ async fn client_debug_post(
         .map(|v| v.chars().take(160).collect::<String>())
         .unwrap_or_default();
     tracing::info!(kind = %kind, ua = %ua, client = %client, payload = %body, "client-debug beacon");
+    // The iPhone app crashed, hung or was killed (ios/AmuxApp/Sources/
+    // CrashReports.swift), or its page process was: at WARN, so the log sweep
+    // and /api/logs/analyze count it. The full report is in the INFO line above.
+    if is_device_crash_kind(&kind) {
+        let verdict = body.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
+        tracing::warn!(kind = %kind, verdict, client = %client, measured = true, n_considered = 1,
+            "device app crashed or was killed");
+    }
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

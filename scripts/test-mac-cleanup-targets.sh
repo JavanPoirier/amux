@@ -26,6 +26,7 @@ yn() { if "$@"; then echo yes; else echo no; fi; }
 export AMUX_CLEANUP_SCOPE_FILE=/dev/null   # the live global scope must not configure a test (DESKT-72)
 export AMUX_CLEANUP_SESSIONS_CMD=false        # the VM-reference report must not read the live fleet (AMUX-5491)
 AMUX_CLEANUP_LIB_ONLY=1 . "$TICK"
+TARGET_KNOWN_FILE=""   # no remembered targets across cells; 10b turns it on
 export AMUX_CLEANUP_STATE_DIR="$FIX/assess-state" AMUX_CLEANUP_RECLAIM_TRIGGER_CMD="${RECLAIM_TRIGGER_STUB:-echo 204}" AMUX_CLEANUP_DEMOTE_PS_CMD=true AMUX_CLEANUP_ESCALATE_CMD="true" AMUX_CLEANUP_HISTORY_CMD="true" AMUX_CLEANUP_CARD_CMD="true" AMUX_CLEANUP_VM_LIST_CMD="true"   # never page a real lane from a test (DESKT-57)
 DEFAULT_KEEP=$TARGET_KEEP; DEFAULT_ROOTS=$TARGET_ROOTS; DEFAULT_VM_PRUNE=$VM_PRUNE_CMD; DEFAULT_VM_CAP=$VM_PRUNE_CAP_CMD; DEFAULT_VM_IMAGE=$VM_IMAGE_PRUNE_CMD; DEFAULT_VM_MAX_USED=$VM_PRUNE_MAX_USED; DEFAULT_VM_STOP=$VM_STOP_CMD      # what the scheduler actually runs with, before this file overrides the knobs
 DEFAULT_VM_GUEST_DF=$VM_GUEST_DF_CMD
@@ -55,18 +56,21 @@ fresh_root() { R="$FIX/root.$1"; rm -rf -- "${R:?}"; mkdir -p "$R"; }
 run() { reap_idle_cargo_targets "$R" 24 "${1:-0}" > "$FIX/out.txt"; }
 summary() { grep 'cargo targets:' "$FIX/out.txt" | tail -1; }
 
-echo "1. discovery: only a tagged target root with .rustc_info.json qualifies"
+echo "1. discovery: a target root is .rustc_info.json with the tag, or with cargo's output beside it"
 fresh_root disc
 mk_target "$R/proj/target" old
 mkdir -p "$R/py/uvcache"; printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$R/py/uvcache/CACHEDIR.TAG"    # tag, no .rustc_info.json (a name find does NOT prune)
-mkdir -p "$R/plain/target/debug"; echo '{}' > "$R/plain/target/.rustc_info.json"                                # .rustc_info.json, no tag
+mkdir -p "$R/plain/target/debug"; echo '{}' > "$R/plain/target/.rustc_info.json"                                # .rustc_info.json, no tag, no build output
+mk_target "$R/copy-target" old; rm "$R/copy-target/CACHEDIR.TAG"                                                 # a copied target: build output, no tag (RCA 20261219-191352)
 mk_target "$R/web/node_modules/pkg/target" old                                                                   # under a pruned name
 find_cargo_targets "$R" 8 30 > "$FIX/found.txt"
 check "the tagged cargo root is found"                 "yes" "$(yn grep -qx "$R/proj/target" "$FIX/found.txt")"
 check "a tag without .rustc_info.json is NOT found"    "no"  "$(yn grep -q uvcache "$FIX/found.txt")"
-check "a .rustc_info.json without the tag is NOT found" "no" "$(yn grep -q 'plain' "$FIX/found.txt")"
+check "a .rustc_info.json with no tag and no build output is NOT found" "no" "$(yn grep -q 'plain' "$FIX/found.txt")"
+check "an untagged copy with build output IS found"   "yes" "$(yn grep -qx "$R/copy-target" "$FIX/found.txt")"
+check "and it is counted as untagged"                  "1"   "$TARGETS_UNTAGGED"
 check "a target under node_modules is pruned, not found" "no" "$(yn grep -q node_modules "$FIX/found.txt")"
-check "exactly one target was found"                   "1"   "$(grep -c . "$FIX/found.txt" | tr -d ' ')"
+check "exactly two targets were found"                 "2"   "$(grep -c . "$FIX/found.txt" | tr -d ' ')"
 check "a finished scan says complete"                  "yes" "$TARGET_SCAN_COMPLETE"
 
 echo "2. an idle target is reaped, and only the target"
@@ -223,6 +227,28 @@ check "an interrupted scan reports complete=no"        "no"  "$TARGET_SCAN_COMPL
 find_cargo_targets "$R" 8 30 > "$FIX/found.txt"
 check "control: an uninterrupted scan reports complete=yes" "yes" "$TARGET_SCAN_COMPLETE"
 check "control: and it finds the target"               "1"   "$(grep -c . "$FIX/found.txt" | tr -d ' ')"
+
+echo "10b. a target an earlier scan found is still found when the budget cuts the next scan to nothing"
+fresh_root known
+mk_target "$R/lane/proj/target" old
+TARGET_KNOWN_FILE="$FIX/known.txt"; rm -f -- "${TARGET_KNOWN_FILE:?}"
+find_cargo_targets "$R" 8 30 > "$FIX/found.txt"
+check "a full scan records the target it found"         "yes" "$(yn grep -qx "$R/lane/proj/target" "$TARGET_KNOWN_FILE")"
+find_cargo_targets "$R" 8 0 > "$FIX/found.txt"
+check "a scan with no time left still lists it"         "yes" "$(yn grep -qx "$R/lane/proj/target" "$FIX/found.txt")"
+check "and says it did not finish"                      "no"  "$TARGET_SCAN_COMPLETE"
+find_cargo_targets "$FIX/elsewhere" 8 0 > "$FIX/found.txt"
+check "it is not listed for a call whose roots do not hold it" "0" "$(grep -c . "$FIX/found.txt" | tr -d ' ')"
+check "and that call keeps it in the record"            "yes" "$(yn grep -qx "$R/lane/proj/target" "$TARGET_KNOWN_FILE")"
+rm -rf -- "${R:?}/lane"
+find_cargo_targets "$R" 8 0 > "$FIX/found.txt"
+check "a remembered target that is gone is not listed"  "0"   "$(grep -c . "$FIX/found.txt" | tr -d ' ')"
+check "and is dropped from the record"                  "no"  "$(yn grep -q lane "$TARGET_KNOWN_FILE")"
+mk_target "$R/copy/target" old; rm "$R/copy/target/CACHEDIR.TAG"     # untagged copy (RCA 20261219-191352)
+find_cargo_targets "$R" 8 30 > "$FIX/found.txt"
+find_cargo_targets "$R" 8 0 > "$FIX/found.txt"
+check "a remembered UNTAGGED target is still listed when the scan is cut short" "yes" "$(yn grep -qx "$R/copy/target" "$FIX/found.txt")"
+TARGET_KNOWN_FILE=""
 
 echo "11. a delete that leaves the directory behind is reported FAILED, not counted"
 fresh_root fail
@@ -473,6 +499,8 @@ check "keys outside AMUX_CLEANUP_ are not imported" "unset" "$got"
 
 echo "13. the defaults the scheduler runs with"
 check "the amux shared target is protected by default"  "yes" "$(printf '%s' "$DEFAULT_KEEP" | grep -Eq "\.amux/rust-build-target(:|\$)" && echo yes || echo no)"
+check "the land gate's clone of it is protected by default (untagged, so now found)"  "yes" "$(printf '%s' "$DEFAULT_KEEP" | grep -Eq "\.amux/land-gate-target(:|\$)" && echo yes || echo no)"
+check "the e2e head target is protected by default (untagged, so now found)"  "yes" "$(printf '%s' "$DEFAULT_KEEP" | grep -Eq "\.amux/rust-build-target-e2e-head(:|\$)" && echo yes || echo no)"
 check "the ao shared target is protected by default"    "yes" "$(printf '%s' "$DEFAULT_KEEP" | grep -Eq "\.ao/data/cargo-target-shared(:|\$)" && echo yes || echo no)"
 check "the per-session scratchpads are scanned by default" "yes" "$(printf '%s' "$DEFAULT_ROOTS" | grep -q "/private/tmp/claude-$(id -u)@" && echo yes || echo no)"
 # Disk RCA 20261011-174748: the amux home's side targets (~/.amux/rust-build-target-*)

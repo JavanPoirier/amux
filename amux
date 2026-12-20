@@ -259,6 +259,30 @@ warn_if_worktree_dirty() {
 # whole transfer, and `peek --live` or `send` may legitimately be slow. The eight
 # sites that already had `-m` still hung for their full budget on a dropped
 # connect, which is why adding more of it was never the fix.
+# Header names whose values are credentials. Matched case-insensitively.
+_curl_secret_header() {
+  case "$1" in
+    [Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]:*|[Cc][Oo][Oo][Kk][Ii][Ee]:*) return 0 ;;
+    [Xx]-[Aa][Mm][Uu][Xx]-*[Tt][Oo][Kk][Ee][Nn]*:*|[Xx]-[Aa][Mm][Uu][Xx]-*[Ss][Tt][Ee][Pp]-[Uu][Pp]*:*) return 0 ;;
+    [Xx]-[Aa][Mm][Uu][Xx]-*[Ff][Rr][Oo][Nn][Tt]-[Dd][Oo][Oo][Rr]*:*|[Xx]-[Aa][Mm][Uu][Xx]-*[Ss][Ee][Cc][Rr][Ee][Tt]*:*) return 0 ;;
+  esac
+  return 1
+}
+
+# curl with the first <n> arguments sent as header lines through a pipe. The
+# connect timeout is set here, on the line that runs curl, so no path through
+# the wrapper can hang on an unreachable server (cli_curl_timeout_guard).
+_curl_exec() { # <n> <n header lines> <curl args...>
+  local n="$1"; shift
+  local ct="${AMUX_CURL_CONNECT_TIMEOUT:-10}"
+  if (( n > 0 )); then
+    local sec=("${@:1:n}"); shift "$n"
+    command curl -H @<(printf '%s\n' "${sec[@]}") --connect-timeout "$ct" "$@"
+  else
+    command curl --connect-timeout "$ct" "$@"
+  fi
+}
+
 _curl() {
   local rc=0
   # AF-723: 5s was tuned against AEAB-46's dropped-SYN hang (a genuinely dead
@@ -273,14 +297,28 @@ _curl() {
   # short of the multi-minute hang AEAB-46 exists to prevent) while giving
   # real headroom for connection setup delayed by local CPU/scheduling
   # contention rather than a genuinely unreachable server.
+  # A SECRET HEADER NEVER GOES ON CURL'S COMMAND LINE (mixpeek-funnel, 2026-12-19:
+  # an interrupted `amux subscribe --dry-run` printed the worker token, because
+  # anything that lists a stalled process prints its argv, and so does `ps` for
+  # every process on the Mac). Secret headers, this function's own and any a
+  # caller passes with -H, go to curl through a pipe (-H @/dev/fd/N): argv shows
+  # the fd, nothing is written to disk, and each retry gets a fresh pipe.
+  local _sec=() _in=("$@") _keep=() _k=0
+  while (( _k < ${#_in[@]} )); do
+    if [[ "${_in[_k]}" == -H || "${_in[_k]}" == --header ]] && _curl_secret_header "${_in[_k+1]:-}"; then
+      _sec+=("${_in[_k+1]}"); _k=$((_k + 2)); continue
+    fi
+    _keep+=("${_in[_k]}"); _k=$((_k + 1))
+  done
+  set -- ${_keep[@]+"${_keep[@]}"}
   # Contract rule 10 (AH-387): a lane's minted identity rides every request.
   # Kept out of "$@" so the transport breadcrumb below never writes it to disk.
   local _id=()
-  [[ -n "${AMUX_WORKER_TOKEN:-}" ]] && _id=(-H "X-Amux-Worker-Token: ${AMUX_WORKER_TOKEN}")
+  [[ -n "${AMUX_WORKER_TOKEN:-}" ]] && _sec+=("X-Amux-Worker-Token: ${AMUX_WORKER_TOKEN}")
   # Governance PR 20: an owner's step-up token (amux mfa step-up <code>) rides
   # every request while it is exported; the server reads it only on the owner's
   # governance powers.
-  [[ -n "${AMUX_STEP_UP:-}" ]] && _id+=(-H "X-Amux-Step-Up: ${AMUX_STEP_UP}")
+  [[ -n "${AMUX_STEP_UP:-}" ]] && _sec+=("X-Amux-Step-Up: ${AMUX_STEP_UP}")
   # RIDE OUT A RESTART (NetSuite worker, 2026-10-26: while the server
   # restarted, the CLI handed back empty output and the caller's JSON parse
   # failed with nothing saying why). A refused connection (exit 7) never sent
@@ -316,16 +354,16 @@ _curl() {
   # server (a remote one has its own token), and never inside a lane, which
   # names itself with its minted token instead.
   if [[ "$own" == 1 && -z "${AMUX_SESSION:-}${AMUX_WORKER:-}${AMUX_WORKER_TOKEN:-}" && -s "${CC_HOME:-$HOME/.amux}/auth_token" ]] \
-    && ! printf '%s\n' "$@" | _grep_all -qi '^Authorization:'; then
+    && ! printf '%s\n' ${_sec[@]+"${_sec[@]}"} | _grep_all -qi '^Authorization:'; then
     local _owner_tok; _owner_tok="$(tr -d '\r\n' < "${CC_HOME:-$HOME/.amux}/auth_token" 2>/dev/null)"
-    [[ -n "$_owner_tok" ]] && _id+=(-H "Authorization: Bearer $_owner_tok")
+    [[ -n "$_owner_tok" ]] && _sec+=("Authorization: Bearer $_owner_tok")
   elif [[ "$own" == 1 && -z "${AMUX_SESSION:-}${AMUX_WORKER:-}${AMUX_WORKER_TOKEN:-}" && -s "${CC_HOME:-$HOME/.amux}/front-door-owner" ]]; then
     # A HOST BEHIND A SIGN-IN DOOR has no owner token (AMUX_AUTH_TOKEN=none);
     # there the owner's credential is the secret the door returns for them
     # (governance PR 3, api/loopback_trust.rs), and the owner's own terminal
     # presents the same one. Again only to this machine's own server.
     local _door_tok; _door_tok="$(tr -d '\r\n' < "${CC_HOME:-$HOME/.amux}/front-door-owner" 2>/dev/null)"
-    [[ -n "$_door_tok" ]] && _id+=(-H "X-Amux-Front-Door-Owner: $_door_tok")
+    [[ -n "$_door_tok" ]] && _sec+=("X-Amux-Front-Door-Owner: $_door_tok")
   fi
   # ONE TRACE PER UNIT OF WORK (governance PR 8, api/trace.rs). A caller that
   # names its trace ($TRACEPARENT, or $AMUX_TRACE_ID with a fresh span) keeps
@@ -351,9 +389,9 @@ _curl() {
   while :; do
     rc=0
     if [[ -n "$out" ]]; then
-      command curl --connect-timeout "${AMUX_CURL_CONNECT_TIMEOUT:-10}" ${_id[@]+"${_id[@]}"} "$@" >"$out" || rc=$?
+      _curl_exec "${#_sec[@]}" ${_sec[@]+"${_sec[@]}"} ${_id[@]+"${_id[@]}"} "$@" >"$out" || rc=$?
     else
-      command curl --connect-timeout "${AMUX_CURL_CONNECT_TIMEOUT:-10}" ${_id[@]+"${_id[@]}"} "$@" || rc=$?
+      _curl_exec "${#_sec[@]}" ${_sec[@]+"${_sec[@]}"} ${_id[@]+"${_id[@]}"} "$@" || rc=$?
       break
     fi
     case "$rc" in
@@ -708,7 +746,7 @@ _stop_via_api() {
   local name="$1"
   local AMUX_API="${AMUX_API:-https://localhost:8824}"
   local resp
-  resp=$(_curl -sk -m 15 -X POST -H "X-Amux-Session: ${AMUX_SESSION:-}" \
+  resp=$(_curl -sk -m 15 -X POST -H "X-Amux-Session: ${AMUX_SESSION:-}" -H "X-Amux-Owner-Request: ${AMUX_OWNER_REQUEST:-}" \
     "$AMUX_API/api/sessions/$name/stop" 2>/dev/null) || resp=""
   if [[ -z "$resp" ]]; then
     return 1
@@ -716,17 +754,23 @@ _stop_via_api() {
   # A non-empty body is NOT proof of success: an error JSON or a proxy's
   # HTML page must fall through to the direct pane-close fallback, not
   # masquerade as a graceful stop.
-  if ! RESP="$resp" python3 - <<'PYEOF'
+  local rc=0
+  RESP="$resp" python3 - <<'PYEOF' || rc=$?
 import json, os, sys
 try:
     d = json.loads(os.environ["RESP"])
 except Exception:
     sys.exit(1)
+if isinstance(d, dict) and d.get("code") == "worker_stop_owner_only":
+    # The server REFUSED this stop on purpose. Never fall back to a direct
+    # kill: that fallback is for a server that cannot be reached.
+    print(d.get("error", "stop refused"), file=sys.stderr)
+    sys.exit(2)
 if not isinstance(d, dict) or d.get("error") or d.get("ok") is False:
     sys.exit(1)
 PYEOF
-  then
-    return 1
+  if (( rc != 0 )); then
+    return "$rc"
   fi
   echo "${RED}stopping${RESET} $name (graceful, via server)"
   return 0
@@ -1805,6 +1849,11 @@ cmd_peek() {
   local name
   name=$(resolve_session "${1:-}" follow)
   local lines="${2:-30}"
+  # This reads tmux directly, past the server's own check (sidecar_scope.rs).
+  case "${AMUX_SESSION:-}" in
+    *@converse|*@sc-*) [[ "$name" == "${AMUX_SESSION%%@*}" ]] \
+      || die "a sidecar of ${AMUX_SESSION%%@*} reads only its own worker; it may message '$name' with: amux send $name --stdin" ;;
+  esac
 
   if [[ "$(session_backend "$name")" == "herdr" ]]; then
     need_herdr
@@ -2671,7 +2720,7 @@ cmd_send() {
     # Reported by mixpeek-frustrations, 2026-09-06, reproduced on themselves: a
     # heredoc write to a scratchpad path failed ("Permission denied" — a 0400
     # file left on that exact name by a session two days earlier), and the send
-    # that followed read the STALE file and reported "sent". tubescience received
+    # that followed read the STALE file and reported "sent". tailspin received
     # a two-day-old commit message instead of the review finding meant for them.
     #
     # Two independent steps: the first fails loudly to stderr, the second
@@ -2724,7 +2773,7 @@ cmd_send() {
 # provenance, no record, could interrupt an in-flight turn — which is how the
 # 2026-07-22 ts-gke→mvs-infra→gtm-engine misroute happened (AMUX-1818). Raw
 # Unacknowledged requests remain unknown; direct terminal pasting was removed
-# after the TubeScience stacked-draft incident (AMUX-4359).
+# after the Tailspin stacked-draft incident (AMUX-4359).
 # ── Unstamped-send ledger (AMUX-2670) ───────────────────────────────────────
 #
 # A raw-tmux fallback happens precisely when the server cannot be told about it,
@@ -2814,7 +2863,7 @@ print(json.dumps({
 # all one mechanism — ONE second-person file sent to more than one recipient.
 # "your 01:00-03:00 peak is confirmed" reaches a lane that never ran the scan and
 # reads as theirs. The failure is not confusion, it is MISATTRIBUTION OF WORK, and
-# it lands on durable artifacts: one instance put tubescience's analysis onto
+# it lands on durable artifacts: one instance put tailspin's analysis onto
 # mvs-infra's record and into a board card, another nearly credited five of
 # ts-gke's findings to mixpeek-cicd and ran FOUR messages before anyone objected.
 #
@@ -3112,7 +3161,7 @@ PYEOF
   # A missing response is not proof that the request failed. The server may
   # already have queued it. Retrying with the same msg_id is safe; typing an
   # extra copy directly into the terminal bypasses dedupe and can splice it
-  # into an existing draft (TubeScience's stacked collapsed-paste incident).
+  # into an existing draft (Tailspin's stacked collapsed-paste incident).
   # Keep the terminal untouched and leave a local diagnostic when the server
   # cannot acknowledge any attempt. Historical fallback ledgers still flush.
   TARGET="$name" BODY="$body" SEND_HOME="$CC_HOME" SEND_ATTEMPTS="$((_retry + 1))" SEND_WAITED="$_waited" python3 - <<'PYEOF'
@@ -3138,6 +3187,15 @@ PYEOF
 cmd_stop() {
   local name
   name=$(resolve_session "${1:-}")
+  # Who may stop a worker is the server's decision alone (worker_stop_refusal,
+  # A14): it checks the owner's message behind X-Amux-Owner-Request, which a
+  # shell test of a non-empty variable cannot. The direct kill below, used only
+  # when the server cannot be asked, is refused for any worker but the caller.
+  local _me="${AMUX_WORKER:-${AMUX_SESSION:-}}"
+  _direct_stop_ok() {
+    [[ -z "$_me" || "$_me" == "$name" ]] && return 0
+    die "server unreachable: $_me may not stop $name directly. Only the server decides a stop of another worker; try again when it answers."
+  }
   if [[ "$(session_backend "$name")" == "herdr" ]]; then
     if ! is_running "$name"; then
       echo "${DIM}$name is not running${RESET}"
@@ -3145,9 +3203,11 @@ cmd_stop() {
     fi
     # Prefer the server's graceful stop (transcript snapshot + /exit); if the
     # server is down, close the pane directly — loud, like the tmux kill below.
-    if _stop_via_api "$name"; then
-      return
-    fi
+    local _rc=0
+    _stop_via_api "$name" || _rc=$?
+    (( _rc == 0 )) && return
+    (( _rc == 2 )) && die "stop of $name refused by the server"
+    _direct_stop_ok
     need_herdr
     local pane
     pane=$(sed -n 's/^CC_HERDR_PANE_ID=//p' "$CC_SESSIONS/$name.env" | tail -1 | tr -d '"')
@@ -3168,7 +3228,10 @@ cmd_stop() {
     # A bare tmux kill left no record, so board-drive read the dead lane as
     # idle with eligible work and restarted it 13s later (SCHED-776, MF-4369).
     # Kill tmux directly only when the server cannot be reached.
-    if _stop_via_api "$name"; then
+    local _rc=0
+    _stop_via_api "$name" || _rc=$?
+    (( _rc == 2 )) && die "stop of $name refused by the server"
+    if (( _rc == 0 )); then
       local waited=0
       # The server keeps the pane after a stop, so wait for the agent to
       # leave it, not for the session to disappear (it never does).
@@ -3176,6 +3239,7 @@ cmd_stop() {
         sleep 1; waited=$((waited + 1))
       done
     else
+      _direct_stop_ok
       tmux kill-session -t "=$tname"
       echo "${RED}stopped${RESET} $name (tmux killed: server unreachable, the stop is not recorded and board automation may restart it)" >&2
     fi
@@ -3208,7 +3272,7 @@ cmd_pause() {
   name=$(resolve_session "${1:-}")
   local AMUX_API="${AMUX_API:-https://localhost:8824}"
   local resp
-  resp=$(_curl -sk -m 90 -X POST -H "X-Amux-Session: ${AMUX_SESSION:-}" \
+  resp=$(_curl -sk -m 90 -X POST -H "X-Amux-Session: ${AMUX_SESSION:-}" -H "X-Amux-Owner-Request: ${AMUX_OWNER_REQUEST:-}" \
     "$AMUX_API/api/workers/$name/pause" 2>/dev/null) || resp=""
   if [[ -z "$resp" ]]; then
     die "could not reach server to pause $name"
@@ -3522,7 +3586,7 @@ for s in data:
   while IFS= read -r name; do
     [[ -z "$name" ]] && continue
     local resp
-    resp=$(_curl -sk -m 90 -X POST -H "X-Amux-Session: ${AMUX_SESSION:-}" \
+    resp=$(_curl -sk -m 90 -X POST -H "X-Amux-Session: ${AMUX_SESSION:-}" -H "X-Amux-Owner-Request: ${AMUX_OWNER_REQUEST:-}" \
       "$AMUX_API/api/workers/$name/pause" 2>/dev/null) || resp=""
     local lc
     lc=$(echo "$resp" | python3 -c "import json,sys; print(json.load(sys.stdin).get('lifecycle',''))" 2>/dev/null) || lc=""
@@ -8436,6 +8500,8 @@ ${BOLD}Dashboard:${RESET}
                                  Float a file as an always-on-top macOS overlay window
   amux files pin <path> [--group G | --global | --worker W]
                                  Pin a file or folder to the file viewer (saved on the server); unpin, pins
+  amux history PATH [--show ID]  Versions amux kept of a file, newest first; --stats
+  amux restore PATH ID           Write a version back (the current content is kept first)
 
 ${BOLD}Web Dashboard:${RESET}
   amux serve [port]              Start the Rust server (normally launchd's job;
@@ -9022,6 +9088,63 @@ cmd_tunnel() {
   echo "  amux publish --internal PORT [TITLE]   inside amux only" >&2
   echo "  amux publish PORT [TITLE]              anyone with the link" >&2
   return 2
+}
+
+cmd_history() {
+  # Versions amux kept of a file (docs/design/universal-versioning.md):
+  # every save, upload, delete and restore made through amux keeps the
+  # content it replaced. GET /api/versions.
+  local AMUX_API="${AMUX_API:-$(cmd_url)}"
+  case "${1:-}" in
+    ""|-h|--help|help)
+      cat <<EOF
+${BOLD}amux history${RESET}: versions amux kept of a file
+
+  amux history PATH                 List versions, newest first
+  amux history PATH --show ID       Print the content of version ID
+  amux history --stats              Size of the version store
+  amux restore PATH ID              Write version ID back (the current content is kept first)
+EOF
+      return 0 ;;
+    --stats)
+      _curl -sk -m 30 "$AMUX_API/api/versions/stats"; echo; return ;;
+  esac
+  local path; path=$(python3 -c 'import os,sys;print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$1")
+  local q; q=$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$path")
+  if [[ "${2:-}" == --show ]]; then
+    [[ -n "${3:-}" ]] || die "usage: amux history PATH --show ID"
+    _curl -skf -m 30 -H "X-Amux-Session: ${AMUX_SESSION:-}" "$AMUX_API/api/versions/content?path=$q&id=$3" \
+      || die "version $3 of $path could not be read"
+    return
+  fi
+  _curl -sk -m 30 -H "X-Amux-Session: ${AMUX_SESSION:-}" "$AMUX_API/api/versions?path=$q" | python3 -c '
+import json, sys, time
+d = json.load(sys.stdin)
+if d.get("measured") is False or "error" in d:
+    sys.exit("history could not be read: %s" % (d.get("error") or d.get("why_unmeasured")))
+vs = d.get("versions") or []
+print("%d version(s) kept of %s" % (len(vs), d.get("path")))
+for v in vs:
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(v["at"]))
+    what = "deleted" if v["deleted"] else ("%d bytes" % v["size"]) + ("" if v["stored"] else " (content not kept: %s)" % v["reason"])
+    print("  id %-6s v%-3s %s  %-9s %-20s %s" % (v["id"], v["seq"], when, v["source"], v["actor"], what))
+'
+}
+
+cmd_restore() {
+  local AMUX_API="${AMUX_API:-$(cmd_url)}"
+  [[ -n "${1:-}" && -n "${2:-}" ]] || die "usage: amux restore PATH ID   (ids from: amux history PATH)"
+  local path; path=$(python3 -c 'import os,sys;print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$1")
+  local body; body=$(python3 -c 'import json,sys;print(json.dumps({"path":sys.argv[1],"id":int(sys.argv[2])}))' "$path" "$2") \
+    || die "ID must be a number"
+  _curl -sk -m 60 -X POST -H 'Content-Type: application/json' -H "X-Amux-Session: ${AMUX_SESSION:-}" \
+    -d "$body" "$AMUX_API/api/versions/restore" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if not d.get("ok"):
+    sys.exit("restore refused: %s" % d.get("error"))
+print("restored %s from version id %s (now v%s)" % (d["path"], d["restored_id"], d["seq"]))
+'
 }
 
 cmd_publish() {
@@ -9748,8 +9871,11 @@ cmd_grid() {
 # A cloud machine for one goal that expires (TTL enforced by the cloud, goal
 # check, idle). The implementation is scripts/amux-box.py beside this CLI, found
 # the same way as grid's helper; `amux box --help` lists the verbs.
-cmd_box() {
-  local src="${BASH_SOURCE[0]}" dir
+# The installed CLI's real path (symlinks followed) and its folder, where
+# make install-cli puts the helpers it ships (scripts/amux-box.py,
+# scripts/vision_review.py). Prints "<cli path>\n<folder>".
+_amux_cli_dir() {
+  local src="${BASH_SOURCE[0]}"
   while [ -L "$src" ]; do
     local target; target="$(readlink "$src")"
     case "$target" in
@@ -9757,7 +9883,11 @@ cmd_box() {
       *)  src="$(dirname -- "$src")/$target" ;;
     esac
   done
-  dir="$(cd -- "$(dirname -- "$src")" && pwd)"
+  printf '%s\n%s\n' "$src" "$(cd -- "$(dirname -- "$src")" && pwd)"
+}
+cmd_box() {
+  local src dir
+  { IFS= read -r src; IFS= read -r dir; } < <(_amux_cli_dir)
   # The helper's own amux API calls come back through here, so they carry the
   # same identity every CLI request does (_curl: worker token, owner bearer or
   # door secret). Body on stdin; prints the reply, a newline and the status.
@@ -10289,6 +10419,62 @@ _land_precheck_release() {
   _LAND_PC_SLOT=""
 }
 
+# VISION TRAILER AND REVIEW (owner, 2026-12-19, through mixpeek-vision: "build
+# vision-adherence review into amux land"). A repository opts in by having
+# ci/vision-review/ on its main. Then:
+#   - every commit a land carries names the VISION.md invariants it serves in a
+#     `Vision:` line, or the land is refused before anything runs. One local git
+#     call, no network: it is on the hot path.
+#   - once a land has pushed, scripts/vision_review.py reviews each new commit on
+#     main against VISION.md, detached; it starts after this land exits, so it
+#     adds nothing to the land, and one review runs per repo at a time.
+# AMUX_VISION_REVIEW=0 turns the review off for a process; the trailer check has
+# no switch, because the repository asked for it by having ci/vision-review/.
+_land_vision_trailers() { # <remote> <branch> <head>: 0 when every commit names its invariants
+  # One git call when every commit complies: a process start is most of the cost
+  # (40-70 ms each on this Mac under load). A line anywhere in the body counts,
+  # because a hook that appends its own block leaves `Vision:` outside what git
+  # calls the trailers.
+  local all rec body missing="" n=0 re=$'\n''Vision:[[:blank:]]*[^[:space:]]'
+  all="$(git log --no-merges --format='%x1e%h %s%x1f%B' "$1/$2..$3" 2>/dev/null)" || return 0
+  while IFS= read -r -d $'\x1e' rec || [ -n "$rec" ]; do
+    [ -n "$rec" ] || continue
+    body=$'\n'"${rec#*$'\x1f'}"
+    [[ "$body" =~ $re ]] || { missing="$missing  ${rec%%$'\x1f'*}"$'\n'; n=$((n + 1)); }
+  done <<< "$all"
+  [ -n "${missing//[[:space:]]/}" ] || return 0
+  git cat-file -e "$1/$2:ci/vision-review/prompt.md" 2>/dev/null || return 0
+  {
+    echo "amux land: refused: this repository has ci/vision-review/, so every commit names the VISION.md invariants it serves in a \`Vision:\` line, and these do not (verdict=land_vision_trailer_missing commits=$n):"
+    printf '%s' "$missing"
+    echo "The invariants, from $1/$2:VISION.md:"
+    git show "$1/$2:VISION.md" 2>/dev/null | sed -nE 's/^### ([A-Z][0-9]+)\. /  \1 /p'
+    if [ "$n" = 1 ] && [ "$(git log -1 --no-merges --format=%h "$3")" = "$(printf '%s' "$missing" | awk 'NR==1{print $1}')" ]; then
+      echo "Add it: AMUX_AMEND_EXPECT=$(git rev-parse "$3") git commit --amend --no-edit --trailer 'Vision: <ids>'"
+    else
+      echo "Add it to every commit of this land: git rebase --exec \"git commit --amend --no-edit --trailer 'Vision: <ids>'\" $1/$2"
+    fi
+    echo "A commit that touches no invariant says so: Vision: none (<why>)."
+  } >&2
+  mkdir -p "$HOME/.amux/logs" && printf '%s WARN verdict=land_vision_trailer_missing lane=%s commits=%s repo=%s\n' \
+    "$(date '+%Y-%m-%dT%H:%M:%S')" "${AMUX_SESSION:-$(whoami)}" "$n" "$PWD" >> "$HOME/.amux/logs/land.log" 2>/dev/null
+  return 3
+}
+_land_vision_review() { # <landed tip> <main before the push>
+  [ "${AMUX_VISION_REVIEW:-1}" != 0 ] || return 0
+  git cat-file -e "$1:ci/vision-review/prompt.md" 2>/dev/null || return 0
+  local py; py="$(_amux_cli_dir | sed -n 2p)/scripts/vision_review.py"
+  if [ ! -f "$py" ]; then
+    _land_log "WARN verdict=vision_review_missing: $py is not installed (make install-cli ships it), so $(git rev-parse --short "$1") was not reviewed"
+    return 0
+  fi
+  if python3 "$py" enqueue --repo . --tip "$1" ${2:+--from "$2"} --after-pid $$ --detach >/dev/null 2>&1; then
+    _land_log "verdict=vision_review_enqueued: $(git rev-parse --short "$1") is reviewed against VISION.md once this land exits"
+  else
+    _land_log "WARN verdict=vision_review_not_started rc=$?: $(git rev-parse --short "$1") was not queued for review"
+  fi
+  return 0
+}
 _land_precheck() {
   local remote="$1" branch="$2" tip="$3" me="$4" log="$5" phase="${6:-enqueue}" chk top out rc t0 full budget="${AMUX_LAND_PRECHECK_TIMEOUT_S:-900}"
   top="$(git rev-parse --show-toplevel 2>/dev/null)" || return 0
@@ -11393,7 +11579,7 @@ _land_cancel_for() {
     else
       kill -TERM "$want" 2>/dev/null || true
     fi
-    sleep 2; kill -0 "$want" 2>/dev/null && { kill -KILL -- "-${pg:-$want}" 2>/dev/null || kill -KILL "$want" 2>/dev/null || true; }
+    _land_await_exit "$want" "${pg:-$want}"
     rm -f -- "${tk:?}"
     [ -n "$pg" ] && rm -f -- "$HOME/.amux/locks/detached/$pg"
     printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "cancelled $lane's queued land (waiter pid $want, pgid ${pg:-?}, ticket ${tk##*/}); reason: $reason" >> "$HOME/.amux/logs/land.log"
@@ -11429,8 +11615,7 @@ _land_cancel_for() {
     for k in $(printf '%s\n' $kids | awk 'NF' | tail -r 2>/dev/null || printf '%s\n' $kids | awk 'NF' | tac); do
       [ "$k" = "$$" ] || kill -TERM "$k" 2>/dev/null || true
     done
-    sleep 3
-    kill -0 "$want" 2>/dev/null && kill -KILL "$want" 2>/dev/null
+    _land_await_exit "$want"
     [ "$(cat "$lk/pid" 2>/dev/null)" = "$want" ] && rm -rf -- "${lk:?}"
     printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "cancelled $lane's HOLD on ${lk##*/} (holder pid $want and its children); the queue moves on; reason: $reason" >> "$HOME/.amux/logs/land.log"
     echo "amux land: cancelled $lane's hold (holder pid $want); the lock is released and queued waiters keep their place; $lane is told"
@@ -11600,6 +11785,25 @@ _land_cancel_in_batch() {
   return 0
 }
 
+# _land_await_exit <pid> [pgid of its own]: after a TERM, wait for the land to finish its
+# own cleanup, then KILL what is left. Its cleanup releases the remote lease
+# over the network; killed after 3 s on a busy CI machine it left the lease to
+# expire, and every other machine waited for that (2026-12-19).
+_land_await_exit() {
+  local pid="$1" pg="${2:-}" max="${AMUX_LAND_CANCEL_GRACE_S:-30}" t0; t0="$(date +%s)"
+  # Never our own group: a land started from this shell shares it.
+  [ "$pg" = "$(ps -o pgid= -p $$ | tr -d ' ')" ] && pg=""
+  while { [ -n "$pg" ] && kill -0 -- "-$pg" 2>/dev/null; } || kill -0 "$pid" 2>/dev/null; do
+    if [ $(( $(date +%s) - t0 )) -ge "$max" ]; then
+      { [ -n "$pg" ] && kill -KILL -- "-$pg" 2>/dev/null; } || kill -KILL "$pid" 2>/dev/null || true
+      echo "amux land: WARN verdict=land_cancel_killed: land pid $pid was still cleaning up after ${max}s and was killed; a lease it held on the remote stays until it expires" >&2
+      printf '%s %s %s\n' "$(date -u +%FT%TZ)" "${AMUX_WORKER:-${AMUX_SESSION:-$(whoami)}}" "WARN verdict=land_cancel_killed pid=$pid waited=${max}s" >> "$HOME/.amux/logs/land.log"
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
 _land_cancel() {
   local want="${1:-}" me="${AMUX_WORKER:-${AMUX_SESSION:-$(whoami)}}" d="$HOME/.amux/locks/detached" f pid who where here n=0 all=0
   # --all: every detached land of this session, whatever checkout it came from
@@ -11632,6 +11836,8 @@ _land_cancel() {
       echo "amux land: cancelled detached land pid $pid (process group) for $me in ${where:-unknown checkout}"
       printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "cancelled detached land (pid $pid, ${where:-unknown checkout})" >> "$HOME/.amux/logs/land.log"
       _land_cancel_in_batch "$pid" "$me" "$_ib"
+      # Gone before the search below: it found this same land mid-cleanup.
+      _land_await_exit "$pid" "$pid"
       n=$((n + 1))
     fi
     rm -f -- "${f:?}"
@@ -11669,8 +11875,7 @@ _land_cancel() {
       local _ibu; _ibu="$(_land_inbatch "$pgid")"
       kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
       _land_cancel_in_batch "$pid" "$me" "$_ibu"
-      sleep 3
-      kill -0 "$pid" 2>/dev/null && { kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; }
+      _land_await_exit "$pid" "$pgid"
       echo "amux land: cancelled unrecorded land pid $pid (process group $pgid) in $here"
       printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$me" "cancelled unrecorded land (pid $pid, pgid $pgid, $here)" >> "$HOME/.amux/logs/land.log"
       n=$((n + 1))
@@ -11691,7 +11896,7 @@ _land_cancel() {
         local _ibw; _ibw="$(_land_inbatch "$want")"
         kill -TERM -- "-${_pg:-$want}" 2>/dev/null || kill -TERM "$want" 2>/dev/null || true
         _land_cancel_in_batch "$want" "$me" "$_ibw"
-        sleep 2; kill -0 "$want" 2>/dev/null && { kill -KILL -- "-${_pg:-$want}" 2>/dev/null || kill -KILL "$want" 2>/dev/null || true; }
+        _land_await_exit "$want" "${_pg:-$want}"
         rm -f -- "${_t:?}"
         [ -n "$_pg" ] && rm -f -- "$d/$_pg"
         echo "amux land: cancelled the queued land of $me with waiter pid $want (process group ${_pg:-?}); ticket ${_t##*/} removed"
@@ -12178,6 +12383,8 @@ for w in workers:
             continue  # listed once, under the worker that received it
         if now - h.get("ts", 0) > days * 86400000:
             continue
+        if h.get("delivery") == "voided":
+            continue  # removed from the queue before the worker got it: nothing was asked
         text = (h.get("text") or "").strip()
         if len(text) < 4 or ACK.match(text):
             dropped += 1
@@ -13357,8 +13564,13 @@ Plain markdown with headings, short paragraphs, no filler. Say plainly when some
 # waiting for. A waiting gate now leaves a ticket, wait-<start>-<pid>, and
 # takes a free slot only while its place among the live tickets is within the
 # free slots. A gone waiter's ticket is dropped by whoever finds it.
-land_gate_slot_take() { # <slots> <dir> <holder pid> -> prints the slot dir taken
-  local slots=$1 dir=$2 me=$3 i s pid waited=0 said=0 m w free place live_w ticket="" eff swp busy narrowed=0
+#
+# LIGHT GATES QUEUE APART (12-19). The slots exist to hold compiles to two, and
+# a gate that compiles nothing (scripts/land_gate_weight.py) stood in the same
+# line: 13 of 43 waits in one day, 20.3 h, for browser tests of 42 s. Those have
+# AMUX_LAND_GATE_LIGHT_SLOTS (default 1; 0 puts them back in the one line).
+land_gate_slot_take() { # <slots> <dir> <holder pid> [kind] -> prints the slot dir taken
+  local slots=$1 dir=$2 me=$3 kind=${4:+$4 } i s pid waited=0 said=0 m w free place live_w ticket="" eff swp busy narrowed=0
   mkdir -p "$dir"
   while :; do
     # ONE GATE AT A TIME WHILE SWAP IS HIGH (Mac cpu RCA 20261209-083459). Two
@@ -13427,7 +13639,7 @@ land_gate_slot_take() { # <slots> <dir> <holder pid> -> prints the slot dir take
       place=$((live_w + 1)); live_w=$place
     fi
     if [ "$said" = 0 ] || [ $(( waited % 300 )) -lt "${AMUX_LAND_GATE_SLOT_POLL_S:-10}" ]; then
-      echo "amux land: $free of $slots land gate slots on this machine are free and this gate is at place $place of $live_w in line; held by $(cat "$dir"/slot-*/owner 2>/dev/null | awk '{printf "%s%s (pid %s)", sep, $2, $1; sep=", "}'); waiting ${waited}s so far (verdict=land_gate_slot_wait)" >&2
+      echo "amux land: $free of $slots ${kind}land gate slots on this machine are free and this gate is at place $place of $live_w in line; held by $(cat "$dir"/slot-*/owner 2>/dev/null | awk '{printf "%s%s (pid %s)", sep, $2, $1; sep=", "}'); waiting ${waited}s so far (verdict=land_gate_slot_wait)" >&2
       said=1
     fi
     sleep "${AMUX_LAND_GATE_SLOT_POLL_S:-10}"; waited=$(( waited + ${AMUX_LAND_GATE_SLOT_POLL_S:-10} ))
@@ -13435,13 +13647,18 @@ land_gate_slot_take() { # <slots> <dir> <holder pid> -> prints the slot dir take
 }
 land_gate_run() {
   local jobs=${AMUX_LAND_BUILD_JOBS:-12} threads=${AMUX_LAND_TEST_THREADS:-8} slots=${AMUX_LAND_GATE_SLOTS:-2}
+  local dir="$HOME/.amux/locks/land-gate" kind=""
+  if [ "${AMUX_LAND_GATE_WEIGHT:-}" = light ] && [ "$slots" -gt 0 ] 2>/dev/null && [ "${AMUX_LAND_GATE_LIGHT_SLOTS:-1}" -gt 0 ] 2>/dev/null; then
+    slots=${AMUX_LAND_GATE_LIGHT_SLOTS:-1} dir="$dir-light" kind=light
+    echo "amux land: this change compiles nothing, so its gate waits only for other light gates (verdict=land_gate_light)" >&2
+  fi
   (
     slot="" me=""
     if [ "$slots" -gt 0 ] 2>/dev/null; then
       # The holder is this subshell, which lives as long as the gate does. bash
       # 3.2 (macOS's /bin/bash) has no BASHPID; an exec'd sh's parent is us.
       me=${BASHPID:-$(exec sh -c 'echo $PPID')}
-      slot=$(land_gate_slot_take "$slots" "$HOME/.amux/locks/land-gate" "$me") || exit 1
+      slot=$(land_gate_slot_take "$slots" "$dir" "$me" "$kind") || exit 1
       trap 'rm -rf "$slot"' EXIT
       trap 'rm -rf "$slot"; exit 143' TERM INT HUP
     fi
@@ -14784,6 +15001,11 @@ cmd_land() {
   # AMUX_LAND_UNJUDGED comes from this land's own precheck (or an adopted
   # ticket); one inherited from a shell says nothing about these commits.
   [ "${AMUX_LAND_PRECHECKED:-}" = 1 ] || [ -n "${AMUX_LAND_ADOPT:-}" ] || unset AMUX_LAND_UNJUDGED
+  # The Vision: trailer check: milliseconds, so before the precheck and the gate.
+  if [ "${AMUX_LAND_GUARDED:-0}" != 1 ] && [ "${AMUX_LAND_VISION_CHECKED:-}" != 1 ]; then
+    _land_vision_trailers "$remote" "$branch" "${land_sha:-HEAD}" || return 3
+    export AMUX_LAND_VISION_CHECKED=1
+  fi
   # PRECHECK FIRST: the repository's land precheck takes seconds and the gate
   # takes minutes, so a range the precheck refuses comes back before the gate
   # builds anything. On 2026-11-12 PR #448 passed a full gate and was then
@@ -14843,8 +15065,10 @@ cmd_land() {
        && [ -f "$_lg_dir/scripts/land_gate.py" ]; then
       [ -x "$_lg_dir/scripts/safe-cargo.sh" ] \
         || echo "amux land: WARN origin/main has no executable scripts/safe-cargo.sh; the gate's cargo runs bare (verdict=land_gate_bare_cargo)" >&2
-      local _lg_t0; _lg_t0="$(date +%s)"
-      land_gate_run python3 "$_lg_dir/scripts/land_gate.py" || _lg_rc=$?
+      local _lg_t0 _lg_w=build; _lg_t0="$(date +%s)"
+      [ ! -f "$_lg_dir/scripts/land_gate_weight.py" ] \
+        || _lg_w="$(AMUX_LAND_GATE_MAIN="$remote/$branch" python3 "$_lg_dir/scripts/land_gate_weight.py")" || _lg_w=build
+      AMUX_LAND_GATE_WEIGHT="$_lg_w" land_gate_run python3 "$_lg_dir/scripts/land_gate.py" || _lg_rc=$?
       AMUX_LAND_GATE_S=$(( $(date +%s) - _lg_t0 )); export AMUX_LAND_GATE_S
     else
       _lg_rc=5
@@ -17457,6 +17681,7 @@ $f"
     # Inside the retry loop: a network retry must not push on a lease the
     # heartbeat declared lost while this loop slept (land gate review, F1/F2).
     _land_rl_check || return 7
+    _vr_from="$(git rev-parse -q --verify "$remote/$branch^{commit}" 2>/dev/null || true)"
     # The push runs in the background with its pid on file, so a heartbeat
     # that loses the lease can stop it before it updates the branch. Its gate
     # hook runs for minutes, which is progress: a beat keeps the stamp fresh.
@@ -17526,6 +17751,7 @@ $f"
         _land_timeline landed "$stack_tip"
       fi
       printf '%s\n' "$out" | tail -3
+      _land_vision_review "$stack_tip" "${_vr_from:-}"
       date +%s > "$lock.lastpush" 2>/dev/null || true
       _AHEAD_START=""; _AHEAD_MINE=""
       # The push has landed; what follows is bookkeeping and must not turn a
@@ -17956,7 +18182,7 @@ if os.environ["A"]:
     b["action"], b["action_target"] = os.environ["A"], os.environ["T"]
 print(json.dumps(b))')
   [[ -n "$me" ]] && hdr=(-H "X-Amux-Session: $me")
-  printf '%s' "$body" | _curl -sk -X POST -H 'Content-Type: application/json' "${hdr[@]}" -d @- "$AMUX_API/api/subscriptions" | python3 -c '
+  printf '%s' "$body" | _curl -sk -X POST -H 'Content-Type: application/json' ${hdr[@]+"${hdr[@]}"} -d @- "$AMUX_API/api/subscriptions" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 if d.get("error"):
@@ -18152,6 +18378,8 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
     cal)              shift; cmd_cal "$@" ;;
     sync-checkout)    shift; cmd_sync_checkout "$@" ;;
     publish)          shift; cmd_publish "$@" ;;
+    history)          shift; cmd_history "$@" ;;
+    restore)          shift; cmd_restore "$@" ;;
     contribute)       shift; cmd_contribute "$@" ;;
     github)           shift; cmd_github "$@" ;;
     directive)        shift; cmd_directive "$@" ;;

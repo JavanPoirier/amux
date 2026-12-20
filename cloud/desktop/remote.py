@@ -13,7 +13,7 @@ X-Amux-User-Email. This script is the "from here" half.
                               PASS/FAIL line per check
 
 Connection, from the environment:
-  AMUX_REMOTE        https://wexus.amux.io
+  AMUX_REMOTE        https://contoso.amux.io
   AMUX_REMOTE_USER   basic-auth user (becomes the identity amux records)
   AMUX_REMOTE_PASS   its password
   AMUX_SESSION       this machine's lane, sent as X-Amux-Session so the remote
@@ -49,9 +49,12 @@ def check(ok, what, detail=""):
 
 
 def req(method, path, body=None, raw=None, ctype="application/json", auth=True,
-        user=None, pw=None, extra=None, timeout=60):
-    """Returns (status, text). Never raises on HTTP errors: a status is data."""
-    h = {"X-Amux-Session": LANE}
+        user=None, pw=None, extra=None, timeout=60, lane=True):
+    """Returns (status, text). Never raises on HTTP errors: a status is data.
+
+    lane=False leaves this lane's name off, for a call that is the owner's alone:
+    the sign-in above is then the proof of who is asking."""
+    h = {"X-Amux-Session": LANE} if lane else {}
     if auth:
         tok = base64.b64encode(f"{user or USER}:{pw if pw is not None else PASS}".encode()).decode()
         h["Authorization"] = f"Basic {tok}"
@@ -120,10 +123,10 @@ def cmd_load(env_path):
     uploads = spec.pop("x-uploads", []) or []
     body = json.dumps({k: v for k, v in spec.items() if not k.startswith(("x-", "_"))}).encode()
 
-    code, txt = req("POST", "/api/env/apply?dry_run=1", body=body, timeout=180)
+    code, txt = req("POST", "/api/env/apply?dry_run=1", body=body, timeout=180, lane=False)
     if not check(code == 200, "dry-run apply accepted", f"HTTP {code} {txt[:200] if code != 200 else ''}"):
         return
-    code, txt = req("POST", "/api/env/apply", body=body, timeout=180)
+    code, txt = req("POST", "/api/env/apply", body=body, timeout=180, lane=False)
     try:
         resp = json.loads(txt)
     except Exception:

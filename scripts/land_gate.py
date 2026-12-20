@@ -38,7 +38,7 @@ an agent's push of commits no passing receipt covers (AMUX_LAND_GATE_REQUIRED=0
 turns that off; AMUX_SKIP_LAND_GATE=1 with AMUX_SKIP_LAND_GATE_REASON skips it
 once, logged). Log: ~/.amux/logs/land-gate.log.
 """
-import argparse, glob, hashlib, json, os, random, re, shutil, ssl, subprocess, sys, tempfile, time
+import argparse, fcntl, glob, hashlib, json, os, random, re, shutil, socket, ssl, subprocess, sys, tempfile, time
 import urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -303,6 +303,33 @@ def gate_tree(name, suffix=""):
     return os.path.join(os.path.expanduser("~/.amux/tmp/land-gate"), re.sub(r"[^\w.-]", "_", name or "human") + suffix)
 
 
+_held = []  # open lock files: a gate holds its checkout until its process ends
+
+
+def claim_tree(name):
+    """The checkout name this gate alone uses: the lane's own, or a numbered one
+    while another gate of the lane is running. Two gates of one lane shared a
+    checkout, and the second reset it under the first: on 2026-12-18 a TLS
+    change's tests ran in a tree that held a gateway change instead. That read
+    rust_unmeasured; a filter both trees could run would have passed untested
+    code. A numbered checkout builds cold, which costs time and no more."""
+    for n in range(1, 10):
+        claimed = name if n == 1 else "%s-%d" % (name or "human", n)
+        path = gate_tree(claimed) + ".lock"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        f = open(path, "w")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            f.close()
+            continue
+        _held.append(f)
+        if n > 1:
+            log("verdict=land_gate_second_tree tree=%s" % claimed)
+        return claimed
+    raise RuntimeError("nine gates of %s are running; wait for one to end" % (name or "human"))
+
+
 def checkout(repo, tree, ref):
     if not os.path.isdir(os.path.join(tree, ".git")) and not os.path.isfile(os.path.join(tree, ".git")):
         os.makedirs(os.path.dirname(tree), exist_ok=True)
@@ -551,6 +578,99 @@ SAFE_CARGO = os.path.join(HERE, "safe-cargo.sh")
 # `cp -c -R ~/.amux/rust-build-target ~/.amux/land-gate-target` (an APFS clone).
 LAND_GATE_TARGET = "~/.amux/land-gate-target"
 
+# A change that edits a Cargo manifest builds in its own copy of that target,
+# dropped when the gate ends (Mac disk RCA 20261220-011357). A new dependency or
+# feature changes the hash of every crate above it, so such a change built a
+# second complete set of test binaries (31 GB: 147 stems at about 390 MB) beside
+# main's in the shared target, and the set stayed while the change was gated,
+# retried and for the cleanup tick's hour after. One change (tokio-tungstenite
+# with rustls, f68524897) took free space from 115 GB to 65 GB; main's
+# Cargo.lock changed ten times in the 30 days before. An APFS clone of the
+# shared target took 4 s and 59 MB, so the copy starts warm and only the
+# change's own builds take space.
+DEP_MANIFEST = re.compile(r"(^|/)Cargo\.(toml|lock)$")
+_variant = {}
+
+
+def target_dir():
+    return os.path.expanduser(os.environ.get("AMUX_LAND_GATE_TARGET", LAND_GATE_TARGET))
+
+
+def dep_variant_target(tree_name, files, lock_wait_s=900):
+    """Point this gate's builds at a clone of the shared target when `files`
+    edit a Cargo manifest. Returns the clone's path, or None when the change
+    keeps the dependency graph or no clone was made (logged)."""
+    manifests = sorted(f for f in files if DEP_MANIFEST.search(f))
+    if not manifests:
+        return None
+    shared = target_dir()
+    dst = gate_tree(tree_name, "-target")
+    shutil.rmtree(dst, ignore_errors=True)  # left by a gate killed before its cleanup
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if sys.platform != "darwin":
+        log("verdict=land_gate_dep_variant_shared reason=no_clonefile manifests=%s" % ",".join(manifests))
+        return None
+    lock = None
+    if os.path.isdir(os.path.join(shared, "debug")):
+        # Cargo holds this lock while it writes the target, so the clone never
+        # copies an artifact half written.
+        lock = open(os.path.join(shared, "debug", ".cargo-lock"), "a")
+        deadline = time.time() + lock_wait_s
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    lock.close()
+                    log("verdict=land_gate_dep_variant_shared reason=lock_busy waited_s=%d manifests=%s"
+                        % (lock_wait_s, ",".join(manifests)))
+                    return None
+                time.sleep(min(5, max(0.1, deadline - time.time())))
+    t = time.time()
+    try:
+        if os.path.isdir(shared):
+            r = sh(["cp", "-c", "-R", shared, dst], timeout=600)
+            ok = r.returncode == 0
+        else:
+            os.makedirs(dst)
+            ok, r = True, None
+    except subprocess.TimeoutExpired:
+        ok, r = False, None
+    finally:
+        if lock:
+            lock.close()
+    if not ok:
+        shutil.rmtree(dst, ignore_errors=True)
+        log("verdict=land_gate_dep_variant_shared reason=clone_failed detail=%s"
+            % ((r.stderr if r else "timeout").strip()[-200:].replace("\n", " ")))
+        return None
+    _variant.update(path=dst, prev=os.environ.get("AMUX_LAND_GATE_TARGET"))
+    os.environ["AMUX_LAND_GATE_TARGET"] = dst
+    import atexit
+    atexit.register(drop_variant_target)
+    log("verdict=land_gate_dep_variant_target target=%s clone_s=%.1f manifests=%s"
+        % (dst, time.time() - t, ",".join(manifests)))
+    return dst
+
+
+def drop_variant_target():
+    """Delete the clone dep_variant_target made and point builds back at the
+    shared target. Runs after the legs and again at exit; the second is a no-op."""
+    path = _variant.pop("path", None)
+    if not path:
+        return
+    prev = _variant.pop("prev", None)
+    if prev is None:
+        os.environ.pop("AMUX_LAND_GATE_TARGET", None)
+    else:
+        os.environ["AMUX_LAND_GATE_TARGET"] = prev
+    before = shutil.disk_usage(os.path.dirname(path)).free
+    shutil.rmtree(path, ignore_errors=True)
+    freed = shutil.disk_usage(os.path.dirname(path)).free - before
+    log("verdict=land_gate_dep_variant_dropped target=%s removed=%s free_delta_mb=%d (other writers move this too)"
+        % (path, not os.path.exists(path), freed // 2**20))
+
 
 BINARY_ID = re.compile(r"\(binary_id\(=([^)]+)\) & test\(=[^)]*\)\)")
 
@@ -681,8 +801,7 @@ def prebuild_lib_harnesses(cargo, tree, env, expr, timeout):
 
 
 def nextest(tree, expr, extra=(), timeout=RUST_TIMEOUT_S):
-    env = dict(os.environ, CARGO_TARGET_DIR=os.path.expanduser(
-        os.environ.get("AMUX_LAND_GATE_TARGET", LAND_GATE_TARGET)))
+    env = dict(os.environ, CARGO_TARGET_DIR=target_dir())
     cargo = [SAFE_CARGO] if os.path.isfile(SAFE_CARGO) else ["cargo"]
     # t0 starts BEFORE the prebuild: the leg's secs used to start after it, so a
     # land whose lib-harness prebuild took 20 minutes reported a 5-minute rust leg
@@ -835,7 +954,7 @@ def e2e_server(tree, base):
                  "AMUX_DASHBOARD_DIR": os.path.join(tree, "crates", "amux-dashboard", "static")}, "prebuilt")
     # Built once, in the composed tree with the Rust leg's target dir, so the
     # library the Rust leg compiles is reused (same paths, same fingerprints).
-    target = os.path.expanduser(os.environ.get("AMUX_LAND_GATE_TARGET", LAND_GATE_TARGET))
+    target = target_dir()
     cargo = [SAFE_CARGO] if os.path.isfile(SAFE_CARGO) else ["cargo"]
     t0 = time.time()
     try:
@@ -851,13 +970,50 @@ def e2e_server(tree, base):
     return {"AMUX_E2E_SERVER_BIN": binp}, "built"
 
 
+# One e2e run takes a server port every 10 from 18823 (e2e/playwright.config.ts
+# TARGETS), each with its apps on the nine above it and a stub 5000 higher.
+E2E_BASE_PORT, E2E_TARGET_PORTS = 18823, 3
+
+
+def port_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) != 0
+
+
+def e2e_port_offset():
+    """An offset whose whole block is free. Blocks do not overlap: offsets 10
+    apart shared two of their three ports, and a run that met another's server
+    ran no tests and cost the land its whole gate (twice on 2026-12-18)."""
+    blocks = [n * 10 for n in range(30, 90, E2E_TARGET_PORTS)]
+    random.shuffle(blocks)
+    for off in blocks:
+        ports = [E2E_BASE_PORT + off + 10 * t for t in range(E2E_TARGET_PORTS)]
+        if all(port_free(p) and port_free(p + 5000) for p in ports):
+            return off
+    log("verdict=e2e_ports_all_taken blocks=%d" % len(blocks))
+    return blocks[0]
+
+
 def playwright(tree, specs, timeout=E2E_TIMEOUT_S, server_env=None):
+    """Run the specs; again on other ports when another run took these first,
+    which is before any test has run."""
+    out = None
+    for attempt in range(3):
+        out = playwright_once(tree, specs, timeout, server_env)
+        if out[0] is not None or "is already used" not in str(out[1]):
+            return out
+        log("verdict=e2e_port_taken attempt=%d" % (attempt + 1))
+    return out
+
+
+def playwright_once(tree, specs, timeout, server_env):
     nm = os.path.join(tree, "node_modules")
     if not os.path.isdir(nm):
         return None, "no node_modules for the composed tree", 0
     rep = tempfile.mktemp(prefix="land-gate-pw-", suffix=".json")
     env = dict(os.environ, AMUX_E2E_SPECS=json.dumps(specs), PLAYWRIGHT_JSON_OUTPUT_NAME=rep,
-               AMUX_E2E_PORT_OFFSET=str(random.randrange(30, 90) * 10))
+               AMUX_E2E_PORT_OFFSET=str(e2e_port_offset()))
     for k in ("AMUX_SESSION", "AMUX_WORKER", "TMUX", "TMUX_PANE"):
         env.pop(k, None)
     # A worker pane inherits AMUX_DASHBOARD_DIR from server.env and the shared
@@ -1260,8 +1416,10 @@ def gate(a):
     if skip:
         a.no_rust = a.no_e2e = a.no_review = skip
         log("verdict=land_gate_revert_first head=%s lane=%s: %s" % (head[:12], lane() or "human", skip))
-    tree = gate_tree(lane())
+    tree_name = claim_tree(lane())
+    tree = gate_tree(tree_name)
     composed = compose(repo, tree, base, head, main)
+    dep_variant_target(tree_name, files)
     base_cache = {}
 
     import threading
@@ -1271,7 +1429,7 @@ def gate(a):
         # The Rust leg and the e2e leg run at once and may both ask.
         with base_lock:
             if "t" not in base_cache:
-                bt = gate_tree(lane(), "-base")
+                bt = gate_tree(tree_name, "-base")
                 checkout(repo, bt, main)
                 base_cache["t"] = bt
             return base_cache["t"]
@@ -1318,6 +1476,7 @@ def gate(a):
     legs["checks"] = side.get("checks") or {"verdict": "checks_unmeasured"}
     legs["push_hooks"] = side.get("push_hooks") or {"verdict": "push_hooks_unmeasured"}
     th.join()
+    drop_variant_target()
     log("verdict=land_gate_legs_wall legs_wall_s=%d rust_s=%s e2e_s=%s review_s=%s" % (
         time.time() - t_legs, legs["rust"].get("secs", "-"), legs["e2e"].get("secs", "-"),
         (review_out.get("r") or {}).get("secs", "-")))

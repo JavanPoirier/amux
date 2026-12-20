@@ -39,7 +39,7 @@ use super::AppState;
 use crate::db::{PendingEvent, WriteOutcome};
 use amux_core::revision::{EntityType, MutationKind};
 use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -617,6 +617,8 @@ async fn get_history_item(
                 // A row the restart reconciler resolved as INTERRUPTED carries a
                 // stamp but no delivery (MSG-69352 read "delivered" this way).
                 let interrupted = hist_row.as_ref().and_then(|(_, o)| o.as_deref()).is_some_and(|o| o.starts_with("interrupted"));
+                // Removed, or dropped as out of date: stamped, never delivered.
+                let voided = hist_row.as_ref().and_then(|(_, o)| o.clone()).filter(|o| o.starts_with("void:"));
                 let hist: Option<Option<f64>> = hist_row.map(|(t, _)| t);
                 if waiting {
                     d["delivered"] = json!("waiting in queue");
@@ -625,6 +627,10 @@ async fn get_history_item(
                 } else if interrupted {
                     d["delivered"] = json!("interrupted");
                     d["delivered_source"] = json!(format!("steering_history row {qid} — the server restarted mid-delivery and could not confirm it landed"));
+                    d["queued"] = json!(false);
+                } else if let Some(why) = voided {
+                    d["delivered"] = json!("removed");
+                    d["delivered_source"] = json!(format!("steering_history row {qid}: {why}; it never reached the worker"));
                     d["queued"] = json!(false);
                 } else if let Some(Some(t)) = hist {
                     d["delivered"] = json!("delivered");
@@ -1727,7 +1733,7 @@ fn ts_or_now(v: Option<&Value>) -> i64 {
     js_int(v).unwrap_or_else(now_ms)
 }
 
-async fn append_history(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn append_history(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let text = body
         .get("text")
         .and_then(Value::as_str)
@@ -1757,6 +1763,34 @@ async fn append_history(State(state): State<AppState>, Json(body): Json<Value>) 
         .collect();
     // Pushed by an MCP client through this server's hop: its row, not the owner's.
     let (htype, origin) = super::mcp_lineage::history_stamp(&htype, origin);
+    // A row of type `user` with no origin is how the owner's own messages are
+    // stored, and readers (the accountability sweep among them) act on it as
+    // the owner's word. Only the owner writes one; a worker's row carries the
+    // worker as its origin, whatever the body says.
+    let (htype, origin) = if super::standing_approvals::is_owner_request(&headers) {
+        (htype, origin)
+    } else {
+        if htype == "user" {
+            tracing::warn!(target: "amux::auth", measured = true, n_considered = 1, verdict = "history_user_row_refused",
+                caller = %super::session_verbs::hdr_worker(&headers), session = %session,
+                "a caller that is not the owner tried to add a history row of type user; refused");
+            return err(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "only the owner adds a row of type user", "code": "owner_only" }),
+            );
+        }
+        let worker = super::session_verbs::hdr_worker(&headers);
+        let origin = if !worker.is_empty() {
+            worker
+        } else if origin.trim().is_empty() {
+            "unproven-caller".to_string()
+        } else {
+            // Kept for the reader, marked so it never passes for a worker's
+            // verified name.
+            format!("unproven-caller: {origin}").chars().take(80).collect()
+        };
+        (htype, origin)
+    };
     let (text, hits) = redact_secrets(&text);
     if hits > 0 {
         tracing::info!(

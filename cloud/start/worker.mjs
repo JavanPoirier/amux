@@ -16,6 +16,11 @@
 //                            snapshot owner's address (?peek=1 describes it without acting)
 //   POST /webhooks/stripe    checkout.session.completed: create the server and its DNS record
 //                            customer.subscription.deleted: snapshot it, then (cron) delete it
+//                            charge.dispute.created on a server payment: end that subscription
+//   GET  /admin              the operator's page: create and delete concierge servers (admin.mjs)
+//
+// Customers bring their own AI: each signs in to Claude, ChatGPT or Gemini, or adds an API key, on
+// their own server. Nothing here pays for or relays AI calls.
 //   GET  /api/ops            (x-ops-key) the operator audit: books against servers, margin, funnel
 //   cron 13:00 UTC daily     the operator audit; emails hello@amux.io only when something is wrong (and Mondays)
 //                            A new subscription from the same email within those 30 days gets a
@@ -32,6 +37,9 @@
 // APPLE_BUNDLE_ID, DOOR_ENTRY_SECRET, CF_TOKEN, CF_ZONE_ID, GMAIL_OAUTH, GOLDEN_IMAGE, PLANS (JSON), MODE (live|test), TEST_KEY,
 // OPS_KEY, POSTHOG_KEY and POSTHOG_PROJECT (the operator audit), NUDGES (on = send activation emails to customers; default off),
 // RATE_KV (a KV namespace for the mail endpoints' rate limits; without it they count per isolate).
+
+import { adminRoute, isConcierge } from './admin.mjs';
+export { Once } from './once.mjs';
 
 const SITE = 'https://amux.io';
 const DOMAIN = 'amux.io';
@@ -64,11 +72,11 @@ function form(obj, prefix = '', out = []) {
   return out;
 }
 
-async function stripe(env, method, path, params) {
+async function stripe(env, method, path, params, idem) {
   const q = params ? new URLSearchParams(form(params)).toString() : '';
   const url = 'https://api.stripe.com/v1' + path + (method === 'GET' && q ? '?' + q : '');
   const r = await fetch(url, { method, headers: { authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
-    'content-type': 'application/x-www-form-urlencoded' }, body: method === 'GET' ? undefined : q });
+    'content-type': 'application/x-www-form-urlencoded', ...(idem ? { 'idempotency-key': idem } : {}) }, body: method === 'GET' ? undefined : q });
   const d = await r.json();
   if (!r.ok) throw new Error(`stripe ${r.status}: ${d.error?.message || JSON.stringify(d)}`);
   return d;
@@ -264,14 +272,17 @@ async function sendMail(env, to, subject, text) {
 }
 
 // ------------------------------------------------------------------ provisioning
-// First boot runs the bootstrap from main, fetched over the image's own checkout, so a server
-// created from an older golden image still gets today's setup. The image's copy is the fallback.
+// First boot runs the bootstrap from main, out of a clone only root can write (bootstrap.sh refuses
+// one a worker could edit), so a server created from an older golden image still gets today's setup.
+// The image's copy is the fallback. No quotes of either kind in these lines: both callers quote them.
 const BOOT = [
   'set -a; . /etc/amux/standalone.env; set +a',
-  'H=$(getent passwd amux | cut -d: -f6); B=$H/Dev/amux/cloud/desktop/bootstrap.sh',
-  'runuser -u amux -- git -C $H/Dev/amux pull -q --ff-only >/var/log/amux-standalone.log 2>&1 || echo CHECKOUT_PULL_FAILED >>/var/log/amux-standalone.log',
+  'H=$(getent passwd amux | cut -d: -f6); S=/opt/amux/src; B=$S/cloud/desktop/bootstrap.sh; L=/var/log/amux-standalone.log',
+  'runuser -u amux -- git -C $H/Dev/amux pull -q --ff-only >$L 2>&1 || echo CHECKOUT_PULL_FAILED >>$L',
+  '[ ! -d $H/Dev/amux ] || [ -d $S/.git ] || { install -d -m 755 /opt/amux; rm -rf $S; git clone -q --depth 1 --branch main https://github.com/mixpeek/amux.git $S >>$L 2>&1; }',
+  '[ ! -d $S/.git ] || { git -C $S fetch -q --depth 1 origin main && git -C $S reset -q --hard FETCH_HEAD; } >>$L 2>&1 || echo ROOT_CHECKOUT_STALE >>$L',
   '[ -f $B ] || B=/opt/amux/bootstrap.sh',
-  'bash $B >>/var/log/amux-standalone.log 2>&1 || echo BOOTSTRAP_FAILED >>/var/log/amux-standalone.log',
+  'bash $B >>$L 2>&1 || echo BOOTSTRAP_FAILED >>$L',
 ].join('; ');
 // The page where a server's owner manages billing or deletes the account, linked from the
 // server's Settings. A test-mode server's link carries the test function's address.
@@ -419,7 +430,7 @@ async function provision(env, { sub, meta, email }) {
     const srv = existing.servers[0];
     if (!live.restore_image || srv.labels['amux-restored-from'] === String(live.restore_image)) {
       log('provision.resume', { sub, server: srv.id });   // a redelivery, or a retry after a partial failure
-      const done = await finish(env, sub, srv.labels['amux-slug'], srv);
+      const done = await finish(env, sub, srv.labels['amux-slug'], srv, email);
       if (!live.restore_image) await offerRestore(env, sub, srv.labels['amux-slug'], email, live)
         .catch(e => log('restore.offer_failed', { sub, error: String(e).slice(0, 200) }));
       return done;
@@ -476,13 +487,13 @@ async function provision(env, { sub, meta, email }) {
   if (!srv) { log('provision.no_capacity', { sub, slug, type: plan.server_type, error: String(lastErr).slice(0, 200) }); throw lastErr; }
   log('provision.created', { sub, slug, server: srv.id, plan: plan.id, mode: env.MODE, restored_from: labels['amux-restored-from'] || null });
   if (labels['amux-restored-from']) log('restore.done', { sub, slug, server: srv.id, image: labels['amux-restored-from'] });
-  const done = await finish(env, sub, slug, srv);
+  const done = await finish(env, sub, slug, srv, email);
   if (!live.restore_image) await offerRestore(env, sub, slug, email, live)
     .catch(e => log('restore.offer_failed', { sub, error: String(e).slice(0, 200) }));
   return done;
 }
 
-async function finish(env, sub, slug, srv) {
+async function finish(env, sub, slug, srv, email) {
   // Hetzner's daily backups (7 kept, +20% of the server price): a restorable copy of the whole disk
   // without anything on the server to maintain. The monitor re-enables them if this fails.
   if (!srv.backup_window)
@@ -525,10 +536,11 @@ async function ensureDns(env, sub, slug, srv) {
 async function reconcile(env) {
   const since = Math.floor(Date.now() / 1000) - 7 * 86400;
   const subs = (await stripe(env, 'GET', '/subscriptions', { status: 'active', 'created[gte]': since, limit: 100,
-                                                              expand: ['data.customer'] })).data;
+                                                              expand: ['data.customer', 'data.latest_invoice'] })).data;
   for (const s of subs) {
     const m = s.metadata || {};
     if (!m.slug || !m.pw_hash) continue;
+    if (s.latest_invoice?.amount_paid === 0 && env.PROMO_CODES !== 'on') { log('reconcile.unpaid', { sub: s.id, slug: m.slug }); continue; }
     const age = Date.now() / 1000 - s.created;
     if (age < 90) continue;
     try {
@@ -596,7 +608,10 @@ async function status(env, sessionId) {
   if (!d.servers.length) return { state: 'creating', waited_s };
   const srv = d.servers[0], slug = srv.labels['amux-slug'], url = `https://${host(slug)}`;
   if (srv.labels['amux-ready'] === '1') return { state: 'ready', url, email: s.customer_details?.email };
-  return { state: (await isUp(slug)) ? 'ready' : 'booting', url, email: s.customer_details?.email, waited_s };
+  // From the server's own start: the checkout session's clock also runs while the card form is open,
+  // so a slow typist was told at once that setup was taking longer than usual (2026-12-19).
+  const building_s = Math.max(0, Math.round((Date.now() - Date.parse(srv.created || '')) / 1000));
+  return { state: (await isUp(slug)) ? 'ready' : 'booting', url, email: s.customer_details?.email, waited_s: Number.isFinite(building_s) ? building_s : waited_s };
 }
 
 // Ready means usable: the door answers, amux-server answers behind it, its dashboard loads, and the
@@ -625,7 +640,12 @@ async function tick(env) {
       }
       continue;
     }
-    if (s.labels['amux-ready'] !== '1' && await isUp(slug)) {
+    if (s.labels['amux-ready'] !== '1' && isConcierge(s.labels['amux-sub'])) {
+      if (!(await isUp(slug))) continue;
+      await hetzner(env, 'PUT', `/servers/${s.id}`, { labels: { ...s.labels, 'amux-ready': '1' } });
+      await sendMail(env, OPERATOR, `[amux cloud ${env.MODE}] ${slug} is ready`, `Concierge server https://${host(slug)} is ready. The customer has not been emailed.`);
+      log('provision.ready', { slug, concierge: true, ms_since_create: Date.now() - Date.parse(s.created) });
+    } else if (s.labels['amux-ready'] !== '1' && await isUp(slug)) {
       const sub = await stripe(env, 'GET', `/subscriptions/${s.labels['amux-sub']}`, { expand: ['customer'] });
       const email = sub.customer?.email;
       if (email && !email.startsWith('synthetic+')) {
@@ -646,6 +666,8 @@ async function tick(env) {
   }
   await monitor(env, d.servers);
   await reconcile(env);
+  const minute = new Date().getUTCMinutes();
+  if (minute === 30) await overdue(env).catch(e => log('overdue.failed', { error: String(e).slice(0, 200) }));
   const imgs = await hetzner(env, 'GET', '/images?type=snapshot&label_selector=amux-cloud-final=1');
   for (const i of imgs.images) {
     if (Number(i.labels['amux-expires'] || 0) * 1000 < Date.now()) {
@@ -655,6 +677,45 @@ async function tick(env) {
   }
 }
 
+// ------------------------------------------------------------------ disputes
+// A dispute of the server's monthly payment ends the subscription (its snapshot is kept 30 days, as
+// with any cancellation), so a charged-back card does not keep a server running.
+async function paymentDisputed(env, o) {
+  const pay = typeof o.payment_intent === 'string' ? o.payment_intent : o.payment_intent?.id;
+  if (!pay) return;
+  const pi = await stripe(env, 'GET', `/payment_intents/${pay}`);
+  if (!pi.customer) return;
+  for (const s of (await stripe(env, 'GET', '/subscriptions', { customer: pi.customer, status: 'all', limit: 20 })).data) {
+    if (!s.metadata?.slug || !LIVE.includes(s.status)) continue;
+    await stripe(env, 'DELETE', `/subscriptions/${s.id}`);
+    log('dispute.server_ended', { sub: s.id, slug: s.metadata.slug });
+    await sendMail(env, OPERATOR, `[amux cloud ${env.MODE}] ${s.metadata.slug}: payment disputed, subscription ended`,
+      `The customer disputed a server payment (${pay}).\r\n\r\nThe subscription is canceled and the server is being snapshotted; the snapshot is kept for 30 days.`);
+  }
+}
+// A server whose monthly payment fails keeps running for a week, with an email on the first day, and
+// then ends like any cancellation. Without this it ran for as long as Stripe kept the subscription.
+const OVERDUE_DAYS = 7;
+async function overdue(env) {
+  const now = Math.floor(Date.now() / 1000);
+  for (const status of ['past_due', 'unpaid'])
+    for (const s of (await stripe(env, 'GET', '/subscriptions', { status, limit: 100, expand: ['data.customer', 'data.latest_invoice'] })).data) {
+      const m = s.metadata || {};
+      if (!m.slug || m.overdue_ok) continue;                      // overdue_ok: an arrangement the operator made
+      const since = Number(m.overdue_at || 0);
+      if (!since || since < (s.latest_invoice?.created || 0)) {
+        const ends = new Date((now + OVERDUE_DAYS * 86400) * 1000).toISOString().slice(0, 10);
+        if (!(await sendMail(env, (m.email || s.customer?.email || '').toLowerCase(), 'Your amux Cloud payment did not go through',
+          `We could not charge your card for https://${host(m.slug)}.\r\n\r\nUpdate your card here: ${SITE}/start/billing/\r\n\r\n` +
+          `If it is not paid by ${ends}, the server stops. We then keep a snapshot of it for 30 days, so nothing is lost straight away.`))) continue;
+        await stripe(env, 'POST', `/subscriptions/${s.id}`, { metadata: { overdue_at: String(now) } });
+        log('overdue.told', { sub: s.id, slug: m.slug });
+      } else if (now - since > OVERDUE_DAYS * 86400) {
+        await stripe(env, 'DELETE', `/subscriptions/${s.id}`);     // the webhook snapshots and deletes the server
+        log('overdue.ended', { sub: s.id, slug: m.slug, days: Math.round((now - since) / 86400) });
+      }
+    }
+}
 // ------------------------------------------------------------------ monitor
 // Each ready server is checked every 10 minutes (staggered by id) through its public, secret-free
 // /_door/status: is it reachable, did its last self-update succeed, is the updater still running,
@@ -804,6 +865,7 @@ function nudgeText(kind, slug) {
     `To stop these setup emails, reply "stop".`];
 }
 async function nudge(env, s, rep, labels) {
+  if (isConcierge(s.labels['amux-sub'])) return;      // we talk to a concierge customer ourselves
   const slug = s.labels['amux-slug'], ageH = ageHours(s), now = Math.floor(Date.now() / 1000);
   const sent = new Set((labels['amux-nudged'] || '').split('-').filter(Boolean));
   let due = '';
@@ -869,6 +931,11 @@ async function audit(env) {
     const price = (s.server_type?.prices || []).find(x => x.location === s.datacenter?.location?.name) || (s.server_type?.prices || [])[0];
     const monthly = Number(price?.price_monthly?.gross || 0);
     cost += monthly;
+    if (isConcierge(s.labels['amux-sub'])) {          // paid by contract, so there is nothing in Stripe to match
+      if (Number(s.labels['amux-fail'] || 0) >= 2) problems.push(`${slug}: failing its checks (${s.labels['amux-fail']} in a row)`);
+      if (s.labels['amux-ready'] === '1') activation.push(activationRow(slug, ageHours(s), await fetchReport(env, slug)));
+      continue;
+    }
     if (!sub) { problems.push(`${slug}: server ${s.id} has no subscription Stripe knows (${s.labels['amux-sub']})`); continue; }
     if (['canceled', 'incomplete_expired'].includes(sub.status) && sub.metadata?.erase === '1') {
       await erase(env, sub.id, slug);   // the customer deleted the account: no snapshot is kept
@@ -1043,11 +1110,17 @@ async function verifyToken(env, t) {
 }
 
 // ------------------------------------------------------------------ routes
-async function route(req, env) {
+async function route(req, env, ctx) {
   const url = new URL(req.url);
   const p = url.pathname;
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(req) });
   if (p === '/health') return json({ ok: true, mode: env.MODE, measured: true });
+
+  if (p === '/admin/scrypt.js' && req.method === 'GET')      // the browser's password hashing (site/start/scrypt.js, packed by deploy.sh)
+    return new Response((await import('./scrypt-text.mjs')).default, { headers: { 'content-type': 'text/javascript', 'cache-control': 'public, max-age=3600', 'x-content-type-options': 'nosniff' } });
+  if (p === '/admin' || p.startsWith('/api/admin/'))
+    return adminRoute(req, env, p, { log, host, plans, hetzner, sendMail, mailLimited, signToken, verifyToken, slugProblem, slugTaken, paidOrder, userData, entryKey,
+                                     goldenImage, ensureDns, deprovision, EMAIL_RE, PW_HASH_RE });
 
   if (p === '/api/slug' && req.method === 'GET') {
     const name = (url.searchParams.get('name') || '').toLowerCase();
@@ -1067,6 +1140,10 @@ async function route(req, env) {
       (!/^[a-z0-9._+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(email) && 'Enter a valid email address.') ||
       (!/^scrypt\$[A-Za-z0-9+/=]{20,40}\$[A-Za-z0-9+/=]{40,50}$/.test(b.pw_hash || '') && 'Password could not be prepared; reload and try again.');
     if (problem) return json({ error: problem }, 400, cors(req));
+    const buyerIp = req.headers.get('cf-connecting-ip') || '';
+    const rk = `rl:checkout:${(await sha('i|' + buyerIp)).slice(0, 32)}:${Math.floor(Date.now() / 3600e3)}`, tries = await rlGet(env, rk);
+    if (tries >= 20) { log('ratelimit.refused', { route: 'checkout', scope: 'ip', count: tries }); return tooMany(req); }
+    await rlPut(env, rk, tries + 1);
     if (await slugTaken(env, slug)) return json({ error: 'That name is taken.' }, 409, cors(req));
     const prior = await paidOrder(env, slug);
     if (prior) {
@@ -1087,7 +1164,9 @@ async function route(req, env) {
     const buyer = (await sha(`buyer|${env.STRIPE_WEBHOOK_SECRET}|${email}|${signupIp}`)).slice(0, 24);
     const s = await stripe(env, 'POST', '/checkout/sessions', {
       mode: 'subscription', line_items: [{ price: price.id, quantity: 1 }], customer_email: email,
-      allow_promotion_codes: true, billing_address_collection: 'auto',   // no automatic tax: amux Cloud does not collect EU VAT
+      // Codes are off: FIRSTMONTH made the first month free, and Stripe counts every new email as a new
+      // customer, so one person could hold free servers for ever (owner, 2026-12-18).
+      ...(env.PROMO_CODES === 'on' ? { allow_promotion_codes: true } : {}), billing_address_collection: 'auto',   // no automatic tax: amux Cloud does not collect EU VAT
       branding_settings: BRANDING, metadata: { ...meta, buyer }, subscription_data: { metadata: meta },
       success_url: `${SITE}/start/welcome/?session_id={CHECKOUT_SESSION_ID}${api}`,
       cancel_url: `${SITE}/start/?canceled=1`,
@@ -1192,8 +1271,12 @@ async function route(req, env) {
     // One host per name: a canceled earlier subscription for a name bought again is still erased
     // below, but listing it twice read as two servers (codex e2e round 3, C12-3).
     const hosts = [...new Set(subs.map(s => host(s.metadata.slug)))];
-    if (url.searchParams.get('peek') === '1')
-      return json({ servers: hosts }, 200, cors(req));
+    // The link still opens after the deletion. An account already erased has nothing to offer again;
+    // one that only canceled does, because its 30-day snapshot is still kept.
+    if (url.searchParams.get('peek') === '1') {
+      const left = subs.filter(s => !(s.status === 'canceled' && s.metadata.erase === '1'));
+      return json({ servers: [...new Set(left.map(s => host(s.metadata.slug)))] }, 200, cors(req));
+    }
     if (!subs.some(s => s.metadata.slug === String(b.slug || '').trim().toLowerCase()))
       return json({ error: 'Type your server name exactly as shown to confirm.' }, 400, cors(req));
     for (const s of subs) {
@@ -1202,6 +1285,8 @@ async function route(req, env) {
         await stripe(env, 'DELETE', `/subscriptions/${s.id}`);   // the webhook erases; doing it here too is idempotent
       }
       await erase(env, s.id, s.metadata?.slug);
+      if (s.status === 'canceled' && s.metadata.erase !== '1')
+        await stripe(env, 'POST', `/subscriptions/${s.id}`, { metadata: { erase: '1' } }).catch(e => log('delete.mark_failed', { sub: s.id, error: String(e).slice(0, 200) }));
     }
     await sendMail(env, claims.email, 'Your amux Cloud account is deleted',
       `Your server${hosts.length > 1 ? 's are' : ' is'} deleted, with ${hosts.length > 1 ? 'their' : 'its'} backups and snapshots, ` +
@@ -1247,7 +1332,7 @@ async function route(req, env) {
     const ev = JSON.parse(body);
     const o = ev.data.object;
     if (ev.type === 'checkout.session.completed' && o.mode === 'subscription' && o.metadata?.pw_hash &&
-        ['paid', 'no_payment_required'].includes(o.payment_status)) {
+        (o.payment_status === 'paid' || (o.payment_status === 'no_payment_required' && env.PROMO_CODES === 'on'))) {
       const sub = typeof o.subscription === 'string' ? o.subscription : o.subscription?.id;
       await track(env, 'cloud_paid', 'paid:' + sub, o.metadata, { amount_usd: (o.amount_total || 0) / 100 });
       await provision(env, { sub, meta: o.metadata, email: (o.customer_details?.email || o.metadata?.email || '').toLowerCase() });
@@ -1255,6 +1340,8 @@ async function route(req, env) {
       await track(env, 'cloud_canceled', 'canceled:' + o.id, o.metadata,
                   { days_active: Math.round((Date.now() / 1000 - (o.created || Date.now() / 1000)) / 86400), erase: o.metadata?.erase === '1' });
       await deprovision(env, o.id, o.metadata?.erase === '1', o.metadata?.slug);
+    } else if (ev.type === 'charge.dispute.created') {
+      await paymentDisputed(env, o);
     }
     return json({ received: true });
   }
@@ -1265,8 +1352,8 @@ async function route(req, env) {
 }
 
 export default {
-  async fetch(req, env) {
-    try { return await route(req, env); }
+  async fetch(req, env, ctx) {
+    try { return await route(req, env, ctx); }
     catch (e) { log('error', { path: new URL(req.url).pathname, error: String(e.message || e).slice(0, 300) });
                 return json({ error: 'Something went wrong on our side. Please try again.' }, 500, cors(req)); }
   },
