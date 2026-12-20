@@ -81,6 +81,9 @@ pub struct SetPref {
     value: String,
 }
 
+/// Prefs the boundary guard reads. Only the owner writes them.
+const OWNER_ONLY: &[&str] = &["subagent_min_headroom_pct"];
+
 async fn set_pref(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<SetPref>) -> Response {
     if body.key.is_empty() {
         return (
@@ -96,6 +99,14 @@ async fn set_pref(State(state): State<AppState>, headers: HeaderMap, Json(body):
             "a connector grant was written as a preference; refused");
         return (StatusCode::FORBIDDEN, Json(json!({"code": "owner_only_connectors",
             "error": "connector access is set with PUT /api/scope, by the owner"}))).into_response();
+    }
+    // A boundary's tuning is the owner's: a worker that could write this key
+    // could switch off the account usage floor for every worker.
+    if OWNER_ONLY.contains(&body.key.as_str()) && !super::standing_approvals::is_owner_request(&headers) {
+        tracing::warn!(measured = true, n_considered = 1, verdict = "pref_owner_only_refused", key = %body.key,
+            "a boundary pref was written by a caller that is not the owner; refused");
+        return (StatusCode::FORBIDDEN, Json(json!({"code": "owner_only_pref",
+            "error": format!("{} is a boundary setting, changed by the owner in Settings", body.key)}))).into_response();
     }
     let key = match super::org::local_member_actor(&headers) {
         Some(a) if PERSONAL.contains(&body.key.as_str()) => personal_key(&body.key, a),
@@ -154,6 +165,21 @@ mod tests {
                 .body(axum::body::Body::from(json!({"key": key, "value": "{}"}).to_string())).unwrap();
             assert_eq!(app.clone().oneshot(req).await.unwrap().status(), want, "{key}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_workers_write_of_a_boundary_pref_is_refused() {
+        use tower::ServiceExt;
+        let app = routes().with_state(crate::api::standing_approvals::tests::test_state());
+        let post = |worker: Option<&str>| {
+            let mut b = axum::http::Request::builder().method("POST").uri("/").header("content-type", "application/json");
+            if let Some(w) = worker { b = b.header("x-amux-session", w); }
+            b.body(axum::body::Body::from(json!({"key": "subagent_min_headroom_pct", "value": "0"}).to_string())).unwrap()
+        };
+        let r = app.clone().oneshot(post(Some("some-worker"))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "a worker cannot turn the floor off");
+        let owner = app.clone().oneshot(post(None)).await.unwrap();
+        assert_eq!(owner.status(), StatusCode::OK, "the owner's own request still saves it");
     }
 
     #[test]
