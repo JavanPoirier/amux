@@ -467,6 +467,11 @@ setTimeout(function(){document.documentElement.classList.remove('boot-peek-pendi
           </div>
           <div style="font-size:var(--fs-2xs);color:var(--dim);margin-top:var(--space-0-5);">Pick &quot;Resume from summary&quot; automatically when the old-worker dialog appears</div>
           <div class="settings-row" style="justify-content:space-between;align-items:center;margin-top:var(--space-2-5);">
+            <label for="subagent-floor-input" style="font-size:var(--fs-lg);">Sub-agent usage floor (%)</label>
+            <input class="input" type="number" id="subagent-floor-input" min="0" max="100" step="1" inputmode="numeric" placeholder="10" style="width:5rem;" onchange="saveSubagentFloor(this.value)">
+          </div>
+          <div style="font-size:var(--fs-2xs);color:var(--dim);margin-top:var(--space-0-5);">Workers cannot start a new sub-agent while the account has less than this percent of its usage window left. 0 turns the floor off. Applies to the next sub-agent a worker starts.</div>
+          <div class="settings-row" style="justify-content:space-between;align-items:center;margin-top:var(--space-2-5);">
             <span style="font-size:var(--fs-lg);">Auto-file every command as a task</span>
             <label class="theme-toggle">
               <input type="checkbox" id="autotask-checkbox" onchange="toggleAutotask(this.checked)" checked>

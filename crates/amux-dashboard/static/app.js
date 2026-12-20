@@ -873,6 +873,29 @@ async function toggleAutotask(checked) {
   } catch (e) {}
 })();
 
+// Sub-agent usage floor. The boundary guard reads the pref `subagent_min_headroom_pct`
+// on each Agent/Task call, so a change applies to the next sub-agent with no restart.
+// Unset means boundaries.toml's [boundary.subagents].min_headroom_pct (10).
+async function saveSubagentFloor(v) {
+  const n = Number(v);
+  if (v === '' || !Number.isFinite(n) || n < 0 || n > 100) {
+    showToast('Enter a percent from 0 to 100 (0 turns the floor off)');
+    return;
+  }
+  const r = await fetch('/api/prefs', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ key: 'subagent_min_headroom_pct', value: String(Math.round(n)) })
+  });
+  showToast(r.ok ? (n === 0 ? 'Sub-agent usage floor off' : 'Sub-agents pause under ' + Math.round(n) + '% usage left') : 'Could not save the sub-agent floor');
+}
+(async function initSubagentFloor() {
+  try {
+    const d = await (await fetch('/api/prefs?key=subagent_min_headroom_pct')).json();
+    const el = document.getElementById('subagent-floor-input');
+    if (el && d && d.value != null) el.value = d.value;
+  } catch (e) { console.warn('subagent floor pref unreadable', e); }
+})();
+
 async function toggleAutoResume(checked) {
   await fetch('/api/prefs', {
     method: 'POST', headers: {'Content-Type': 'application/json'},

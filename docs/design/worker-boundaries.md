@@ -88,6 +88,9 @@ or `Task` tool call when either holds:
   100 minus the highest account-wide window percent in `GET /api/usage` (the
   5-hour session and weekly windows; model-scoped windows are ignored). `0`
   turns the floor off.
+  The owner changes the floor in Settings ("Sub-agent usage floor (%)", pref
+  `subagent_min_headroom_pct`); the guard reads it on every call, so no restart.
+  An unset or invalid pref falls back to `min_headroom_pct`.
 
 The refusal tells the model the running count, the limit, and when to retry
 (when one of its agents finishes, or the window's reset time). It is a refusal
