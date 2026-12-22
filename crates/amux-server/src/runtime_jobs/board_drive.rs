@@ -859,6 +859,11 @@ pub trait Fleet: Send + Sync {
     fn turn_ended(&self, _lane: &str) -> bool {
         false
     }
+    /// When the provider's own record last moved a turn (epoch seconds), for a
+    /// CLI that reports no hooks (Codex). None: hooks are the record.
+    fn provider_turn_ts(&self, _lane: &str) -> Option<f64> {
+        None
+    }
     /// The lane's done-WIP cap (AMUX_DISPATCH_DONE_WIP_MAX); 0 is off.
     fn done_wip_cap(&self, _lane: &str) -> usize {
         0
@@ -1027,6 +1032,9 @@ impl Fleet for LiveFleet {
         crate::api::session_verbs::provider_of(&crate::api::session_verbs::parse_env(lane)) == "claude"
             && crate::api::session_verbs::lane_report(&self.state, lane)
                 .is_some_and(|r| r.applies && r.state == "idle")
+    }
+    fn provider_turn_ts(&self, lane: &str) -> Option<f64> {
+        self.signals.as_ref()?.codex_turns.get(lane).map(|c| c.ts)
     }
     fn active_child_work(&self, lane: &str) -> bool {
         self.signals.as_ref().is_some_and(|signals| {
@@ -3596,23 +3604,55 @@ pub(crate) const RETIRE_WHEN_DONE_KEY: &str = "AMUX_RETIRE_WHEN_DONE";
 pub(crate) const RETIRE_IDLE_HOURS_KEY: &str = "AMUX_RETIRE_IDLE_HOURS";
 const RETIRE_IDLE_HOURS_DEFAULT: f64 = 24.0;
 
-/// INTENT'S WORKERS RETIRE WHEN THEIR WORK IS DONE (owner, 2026-12-16:
-/// "Intent ... spins up bespoke workers and then the workers stay alive,
-/// creating bloat ... spin down or get archived when the intent/goal is met").
-/// A worker created with AMUX_RETIRE_WHEN_DONE=1 is archived (reversible:
-/// Restore) once nothing is left for it: no open card (todo, doing, needsyou,
-/// review), no enabled schedule, not in a turn, and no message to or from it
-/// for AMUX_RETIRE_IDLE_HOURS (default 24). Archiving keeps its log, cards and
-/// files. Each decision logs intent_worker_retired / intent_worker_kept.
-/// An Intent worker's open work: (open cards, enabled schedules, newest
-/// message time in ms).
-fn intent_worker_load(conn: &Connection, lane: &str) -> anyhow::Result<(i64, i64, Option<i64>)> {
+/// A retirement this soon after a wake or start means idle was measured wrong.
+const RETIRE_AFTER_WAKE_WARN_S: f64 = 600.0;
+
+/// When an Intent worker last showed life, in epoch seconds. Idle runs from
+/// the newest of the three.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct SignsOfLife {
+    /// Last message to or from it.
+    message: Option<f64>,
+    /// Last wake, resume or start. The wake is recorded before the start, so it
+    /// counts when the start is refused (host out of memory).
+    wake: Option<f64>,
+    /// Last turn report. A stop restamps it, so it is at least "last alive".
+    turn: Option<f64>,
+}
+
+impl SignsOfLife {
+    fn idle_hours(&self, now: f64) -> f64 {
+        [self.message, self.wake, self.turn]
+            .into_iter()
+            .flatten()
+            .reduce(f64::max)
+            .map_or(f64::INFINITY, |t| (now - t) / 3600.0)
+    }
+    fn just_woken(&self, now: f64) -> bool {
+        self.wake.is_some_and(|t| now - t < RETIRE_AFTER_WAKE_WARN_S)
+    }
+}
+
+/// An Intent worker's open work and signs of life: (open cards, enabled
+/// schedules, when it last showed life).
+fn intent_worker_load(conn: &Connection, lane: &str) -> anyhow::Result<(i64, i64, SignsOfLife)> {
+    use rusqlite::OptionalExtension;
     let open: i64 = conn.query_row(
         "SELECT COUNT(*) FROM issues WHERE session=?1 AND deleted IS NULL AND COALESCE(archived,0)=0 \
          AND status IN ('todo','doing','needsyou','review')", [lane], |r| r.get(0))?;
     let scheds: i64 = conn.query_row("SELECT COUNT(*) FROM schedules WHERE session=?1 AND enabled=1", [lane], |r| r.get(0))?;
     let last_msg: Option<i64> = conn.query_row("SELECT MAX(ts) FROM cmd_history WHERE session=?1", [lane], |r| r.get(0))?;
-    Ok((open, scheds, last_msg))
+    let wake: Option<f64> = conn.query_row(
+        "SELECT MAX(ts) FROM session_events WHERE session=?1 AND type IN ('session.woken','session.started')",
+        [lane], |r| r.get(0))?;
+    let reports: Option<String> = conn
+        .query_row("SELECT value FROM prefs WHERE key='session_reports'", [], |r| r.get(0))
+        .optional()?;
+    let turn = match reports {
+        Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)?[lane]["ts"].as_f64(),
+        None => None,
+    };
+    Ok((open, scheds, SignsOfLife { message: last_msg.map(|ms| ms as f64 / 1000.0), wake, turn }))
 }
 
 /// Done: nothing open, nothing scheduled, and idle at least `hours`.
@@ -3620,11 +3660,26 @@ fn intent_worker_done(open: i64, scheds: i64, idle_h: f64, hours: f64) -> bool {
     open == 0 && scheds == 0 && idle_h >= hours
 }
 
+/// INTENT'S WORKERS RETIRE WHEN THEIR WORK IS DONE (owner, 2026-12-16:
+/// "Intent ... spins up bespoke workers and then the workers stay alive,
+/// creating bloat ... spin down or get archived when the intent/goal is met").
+/// A worker created with AMUX_RETIRE_WHEN_DONE=1 is archived (reversible:
+/// Restore) once nothing is left for it: no open card (todo, doing, needsyou,
+/// review), no enabled schedule, not in a turn, and no sign of life
+/// ([`SignsOfLife`]) for AMUX_RETIRE_IDLE_HOURS (default 24). Archiving keeps
+/// its log, cards and files.
+///
+/// Messages alone used to count, so a worker the owner woke after a quiet day
+/// was archived again 15 seconds later and their next message was refused
+/// (subagent-server-gate, 2026-12-22). A wake now buys a full idle window.
+///
+/// Each decision logs intent_worker_retired / intent_worker_kept with the
+/// timestamps it used; intent_worker_retired_after_wake is that bug returning.
 pub(crate) async fn retire_intent_workers<F: Fleet>(state: &AppState, fleet: &F) -> EphemeralReaperReport {
     let home = crate::config::amux_home();
     let mut report = EphemeralReaperReport { measured: true, ..Default::default() };
     let Ok(entries) = std::fs::read_dir(home.join("sessions")) else { return report };
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now = now_f64();
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().to_string();
         let Some(name) = file.strip_suffix(".env") else { continue };
@@ -3645,7 +3700,7 @@ pub(crate) async fn retire_intent_workers<F: Fleet>(state: &AppState, fleet: &F)
         }
         let lane = name.to_string();
         let read = state.store.read_async(move |conn| intent_worker_load(conn, &lane)).await;
-        let (open, scheds, last_msg) = match read {
+        let (open, scheds, mut life) = match read {
             Ok(v) => v,
             Err(error) => {
                 report.errors += 1;
@@ -3654,15 +3709,22 @@ pub(crate) async fn retire_intent_workers<F: Fleet>(state: &AppState, fleet: &F)
                 continue;
             }
         };
-        let idle_h = last_msg.map(|t| (now_ms - t) as f64 / 3_600_000.0).unwrap_or(f64::INFINITY);
+        life.turn = life.turn.into_iter().chain(fleet.provider_turn_ts(name)).reduce(f64::max);
+        let idle_h = life.idle_hours(now);
         if !intent_worker_done(open, scheds, idle_h, hours) {
-            tracing::debug!(session = %name, open, scheds, idle_h, verdict = "intent_worker_kept", "Intent worker still has work or was active recently");
+            tracing::debug!(session = %name, open, scheds, idle_h, last_message = ?life.message, last_wake = ?life.wake, last_turn = ?life.turn, verdict = "intent_worker_kept", "Intent worker still has work or was active recently");
             continue;
         }
         let (ok, msg) = crate::api::session_verbs::archive_session(state, name).await;
         if ok {
             report.reaped_done += 1;
-            tracing::warn!(session = %name, idle_h = idle_h.round(), measured = true, n_considered = 1,
+            if life.just_woken(now) {
+                tracing::warn!(session = %name, idle_h, limit_h = hours, last_message = ?life.message, last_wake = ?life.wake, last_turn = ?life.turn,
+                    measured = true, n_considered = 1, verdict = "intent_worker_retired_after_wake",
+                    "an Intent worker was archived within minutes of a wake or start; its idle window is too short or idle was measured wrong");
+            }
+            tracing::warn!(session = %name, idle_h = idle_h.round(), limit_h = hours, last_message = ?life.message, last_wake = ?life.wake, last_turn = ?life.turn,
+                measured = true, n_considered = 1,
                 verdict = "intent_worker_retired", "an Intent worker's work is done and it sat idle; archived (Restore brings it back)");
         } else {
             report.errors += 1;
@@ -13442,7 +13504,97 @@ mod tests {
         let (open, scheds, _last) = intent_worker_load(&conn, &lane).unwrap();
         assert_eq!((open, scheds), (1, 0));
         let (open, _, last) = intent_worker_load(&conn, "nobody-at-all").unwrap();
-        assert_eq!((open, last), (0, None));
+        assert_eq!((open, last), (0, SignsOfLife::default()));
+    }
+
+    #[test]
+    fn idle_runs_from_the_newest_sign_of_life() {
+        let now = 1_000_000.0;
+        let ago = |h: f64| Some(now - h * 3600.0);
+        let life = |message, wake, turn| SignsOfLife { message, wake, turn };
+        assert_eq!(life(ago(43.0), None, None).idle_hours(now), 43.0);
+        assert_eq!(life(ago(43.0), ago(1.0), ago(30.0)).idle_hours(now), 1.0, "a wake counts");
+        assert_eq!(life(ago(43.0), ago(40.0), ago(2.0)).idle_hours(now), 2.0, "its own turn counts");
+        assert_eq!(life(ago(3.0), ago(40.0), ago(30.0)).idle_hours(now), 3.0, "a message counts");
+        assert!(life(None, None, None).idle_hours(now).is_infinite());
+        assert!(life(ago(43.0), ago(0.1), None).just_woken(now));
+        assert!(!life(ago(43.0), ago(24.0), None).just_woken(now), "a retirement after a full window is not the bug");
+    }
+
+    /// An Intent worker with no work left whose last message is `msg_h` hours old.
+    fn quiet_intent_worker(home: &std::path::Path, store: &std::sync::Arc<crate::db::Store>, name: &str, msg_h: f64) {
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        std::fs::write(home.join(format!("sessions/{name}.env")), "CC_DIR=/tmp\nAMUX_RETIRE_WHEN_DONE=1\n").unwrap();
+        let (name, ts) = (name.to_string(), ((now_f64() - msg_h * 3600.0) * 1000.0) as i64);
+        store.write(move |c| {
+            crate::api::session_verbs::ensure_fleet_tables(c)?;
+            c.execute("INSERT INTO cmd_history(session, text, type, ts) VALUES(?1, 'do it', 'send', ?2)", rusqlite::params![name, ts])?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+    }
+    fn is_archived(home: &std::path::Path, name: &str) -> bool {
+        crate::config::parse_env_file(&home.join(format!("sessions/{name}.env"))).get("CC_ARCHIVED").map(String::as_str) == Some("1")
+    }
+    fn stopped_fleet() -> BoundaryFleet {
+        let fleet = BoundaryFleet::default();
+        fleet.running.store(false, std::sync::atomic::Ordering::SeqCst);
+        fleet
+    }
+
+    /// 2026-12-22: subagent-server-gate, quiet 43 h, was woken at 08:54:17 and
+    /// archived at 08:54:32. This is the real wake verb on an archived worker. A
+    /// test home refuses the start itself, which is the harder case (as when the
+    /// host is out of memory): only the wake is on record.
+    #[tokio::test]
+    async fn a_woken_intent_worker_keeps_a_full_idle_window() {
+        let (dir, state, store) = drive_state();
+        let _home = crate::api::settings::test_env::set_home(dir.path());
+        quiet_intent_worker(dir.path(), &store, "woken", 43.0);
+        quiet_intent_worker(dir.path(), &store, "left-alone", 43.0);
+        let env = dir.path().join("sessions/woken.env");
+        std::fs::write(&env, format!("{}CC_ARCHIVED=1\n", std::fs::read_to_string(&env).unwrap())).unwrap();
+        crate::api::session_verbs::wake_verb(&state, "woken").await;
+        assert!(!is_archived(dir.path(), "woken"), "premise: the wake un-archived it");
+        let report = retire_intent_workers(&state, &stopped_fleet()).await;
+        assert_eq!((report.n_considered, report.reaped_done, report.errors), (2, 1, 0));
+        assert!(!is_archived(dir.path(), "woken"), "a worker the owner just woke is kept");
+        assert!(is_archived(dir.path(), "left-alone"), "control: the same worker without a wake retires");
+
+        // Just short of a window later it is still kept; past one, it retires.
+        let age = |h: f64| {
+            let ts = now_f64() - h * 3600.0;
+            store.write(move |c| {
+                c.execute("UPDATE session_events SET ts=?1 WHERE session='woken' AND type='session.woken'", [ts])?;
+                Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+            }).unwrap();
+        };
+        age(23.5);
+        retire_intent_workers(&state, &stopped_fleet()).await;
+        assert!(!is_archived(dir.path(), "woken"));
+        age(24.5);
+        assert_eq!(retire_intent_workers(&state, &stopped_fleet()).await.reaped_done, 1);
+        assert!(is_archived(dir.path(), "woken"), "a full window after the wake it retires again");
+    }
+
+    #[tokio::test]
+    async fn a_start_or_a_recent_turn_keeps_an_intent_worker() {
+        let (dir, state, store) = drive_state();
+        let _home = crate::api::settings::test_env::set_home(dir.path());
+        for name in ["started", "worked", "old-turn"] {
+            quiet_intent_worker(dir.path(), &store, name, 43.0);
+        }
+        let now = now_f64();
+        store.write(move |c| {
+            c.execute("INSERT INTO session_events(ts, session, type, source) VALUES(?1, 'started', 'session.started', 'start_session')", [now - 60.0])?;
+            c.execute("INSERT OR REPLACE INTO prefs(key, value) VALUES('session_reports', ?1)", [serde_json::json!({
+                "worked": {"state": "idle", "ts": now - 3600.0}, "old-turn": {"state": "idle", "ts": now - 40.0 * 3600.0},
+            }).to_string()])?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        assert_eq!(retire_intent_workers(&state, &stopped_fleet()).await.reaped_done, 1);
+        assert!(!is_archived(dir.path(), "started"));
+        assert!(!is_archived(dir.path(), "worked"));
+        assert!(is_archived(dir.path(), "old-turn"));
     }
 
     #[tokio::test]
