@@ -51,6 +51,10 @@ test('LC-BLOCKED-OUTBOX: offline failed changes stay distinct from retryable edi
     if (info.project.use.hasTouch) await dismiss.tap(); else await dismiss.click();
     await expect.poll(async () => (await queue()).length).toBe(1);
     expect((await queue())[0].url).toBe('/api/board/' + cards[1].id);
+    // One press is enough: the modal redraws without the dismissed row, not
+    // from the queue as it was before the removal (owner, 2026-12-04).
+    await expect(modal).toBeVisible();
+    await expect(dismiss).toHaveCount(0);
     await page.locator('#conn-hist-modal #conn-modal-close').click();
     await context.setOffline(false);
     await page.evaluate(() => window.dispatchEvent(new Event('online')));

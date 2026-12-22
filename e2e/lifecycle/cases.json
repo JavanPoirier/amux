@@ -411,7 +411,7 @@
     "expected": "Status reflects usable data, zombie stream recovers, auth failure differs from retryable outage, no endless silent spinner.",
     "sources": [
       "e2e/golden.spec.ts",
-      "e2e/conn-history-classify.spec.ts"
+      "e2e/conn-modal-minimal.spec.ts"
     ]
   },
   {
