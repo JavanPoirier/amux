@@ -1580,13 +1580,42 @@ def running_list(count: dict) -> str:
         f"last wrote {fmt_age(r.get('idle_s'))} ago" for r in rows)
 
 
+def subagent_floor(cfg: dict) -> float:
+    """Headroom floor in percent. The owner's pref `subagent_min_headroom_pct`
+    (Settings tab, read live from GET /api/prefs) wins over the registry's
+    min_headroom_pct; an unreadable or invalid pref falls back to the registry."""
+    default = float(cfg.get("min_headroom_pct", 0) or 0)
+    raw = os.environ.get("AMUX_SUBAGENT_FLOOR_SAMPLE")  # tests: a fixed pref value
+    if raw is None:
+        url = endpoint_url()
+        if not url:
+            return default
+        import ssl
+        import urllib.request
+
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            req = urllib.request.Request(f"{url}/api/prefs?key=subagent_min_headroom_pct", headers=worker_identity_headers())
+            with urllib.request.urlopen(req, timeout=2, context=ctx) as r:
+                raw = (json.load(r) or {}).get("value")
+        except Exception:  # noqa: BLE001 - fail to the registry default
+            return default
+    try:
+        v = float(raw) if raw not in (None, "") else default
+    except ValueError:
+        return default
+    return v if 0 <= v <= 100 else default
+
+
 def check_subagents(b: dict, tool: str, transcript_path: str, ti: dict | None = None) -> tuple[int, str]:
     cfg = b.get("subagents") or {}
     if tool not in (cfg.get("tools") or ["Agent", "Task"]):
         return 0, ""
     ti = ti or {}
     limit = subagent_max(cfg)
-    floor = float(cfg.get("min_headroom_pct", 0) or 0)
+    floor = subagent_floor(cfg)
     if limit is None and floor <= 0:
         return 0, ""
     count = (count_running_subagents(transcript_path, cfg, host_start=host_process_start()) if limit is not None

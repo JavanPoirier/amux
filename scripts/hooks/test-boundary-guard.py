@@ -1038,6 +1038,17 @@ def main() -> int:
             code, ev = run_payload(agent_call(calm), home, {"AMUX_USAGE_SAMPLE": None, "AMUX_URL": "https://127.0.0.1:9"})
             expect("subagents: an unreachable amux server is unmeasured headroom, allowed",
                    code == 0 and any(e.get("verdict") == "subagent_cap_allowed_unmeasured" for e in ev), f"exit {code} {ev}")
+            # The owner's Settings pref `subagent_min_headroom_pct` replaces the registry floor (10).
+            code, ev = run_payload(agent_call(calm), home, {"AMUX_USAGE_SAMPLE": low, "AMUX_SUBAGENT_FLOOR_SAMPLE": "3"})
+            expect("subagents: a pref floor of 3% lets 5% headroom through", code == 0 and not refused(ev, "usage_headroom"), f"exit {code} {ev}")
+            code, ev = run_payload(agent_call(calm), home, {"AMUX_USAGE_SAMPLE": low, "AMUX_SUBAGENT_FLOOR_SAMPLE": "0"})
+            expect("subagents: a pref floor of 0 turns the floor off", code == 0 and not refused(ev, "usage_headroom"), f"exit {code} {ev}")
+            code, ev = run_payload(agent_call(calm), home, {"AMUX_USAGE_SAMPLE": low, "AMUX_SUBAGENT_FLOOR_SAMPLE": "20"})
+            hit = refused(ev, "usage_headroom")
+            expect("subagents: a pref floor of 20% refuses 5% headroom and logs the floor",
+                   code == 2 and bool(hit) and hit[0].get("min_headroom_pct") == 20, f"exit {code} {ev}")
+            code, ev = run_payload(agent_call(calm), home, {"AMUX_USAGE_SAMPLE": low, "AMUX_SUBAGENT_FLOOR_SAMPLE": "banana"})
+            expect("subagents: an invalid pref falls back to the registry floor", code == 2 and bool(refused(ev, "usage_headroom")), f"exit {code} {ev}")
             # Priority-aware over-cap allowance and subagent age (2026-10-27, MSG-98201).
             def marked(tp: str, desc: str = "[P1] land the shard fix", prompt: str = "y") -> dict:
                 pl = agent_call(tp)
