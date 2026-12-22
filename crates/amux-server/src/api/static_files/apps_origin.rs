@@ -512,7 +512,38 @@ async fn serve_view(id: &str, root: &str, uri: &Uri, tail: &str, method: &Method
     r
 }
 
-const SITE_SANDBOX: &str = "sandbox allow-scripts allow-popups allow-forms allow-popups-to-escape-sandbox allow-modals allow-downloads";
+/// The same site view under `/pub/<id>/` on the dashboard's own origin, for a
+/// browser that cannot reach the apps origin. Behind a one-host tunnel the
+/// apps port is never routed: cloudflared carried only :8824 to
+/// amux.javanpoirier.com, so the frame at `:8825` timed out and an HTML file
+/// opened from Files stayed blank (owner, 2026-12-05). The single-file
+/// fallback did not help either: its CSS and scripts load cross-site from a
+/// sandboxed frame, so the Lax owner cookie (and a proxy's own sign-in
+/// cookie) is not sent and every asset was refused. `/pub/` is already the
+/// path a front door leaves open for public links, and the view id is the
+/// same 128-bit, 12-hour key the apps origin accepts with no sign-in, so this
+/// opens nothing the apps origin did not. The caller (public_links::serve)
+/// asks only after no published link has this name, and sandboxes the answer.
+pub(crate) async fn serve_view_on_pub(id: &str, uri: &Uri, tail: &str, method: &Method, headers: &HeaderMap) -> Option<Response> {
+    let root = view_root(id)?;
+    if uri.path() == format!("/pub/{id}") {
+        return Some(axum::response::Redirect::permanent(&format!("/pub/{id}/")).into_response());
+    }
+    let link = Link {
+        id: id.to_string(),
+        kind: "internal".into(),
+        path: root,
+        created_by: "site_view".into(),
+        approved_by: "owner".into(),
+        ..Default::default()
+    };
+    let r = public_links::serve_link_file(&link, uri.path(), tail, method, headers).await;
+    tracing::info!(id = %id, status = r.status().as_u16(), measured = true, n_considered = 1, verdict = "app_site_view_on_pub",
+        "a site view was served on the dashboard origin because the browser could not reach the apps origin");
+    Some(r)
+}
+
+const SITE_SANDBOX: &str ="sandbox allow-scripts allow-popups allow-forms allow-popups-to-escape-sandbox allow-modals allow-downloads";
 
 /// The folder a page's site lives in. Starts at the page's folder, climbs as
 /// many levels as the page's own `../` links need (`../design-system/x.css`),
@@ -600,15 +631,34 @@ pub(crate) async fn site_view(State(state): State<AppState>, headers: HeaderMap,
     };
     let root_s = root.to_string_lossy().into_owned();
     with(&VIEWS, |m| m.insert(id.clone(), (root_s.clone(), Instant::now() + SESSION_TTL)));
-    tracing::info!(id = %id, root = %root_s, page = %rel.join("/"), measured = true, n_considered = 1, verdict = "app_site_view_issued",
+    // Through a relay (a tunnel, a proxy) with no AMUX_APPS_URL, the apps
+    // origin is a guess: the relay's host on amux's own apps port, which a
+    // one-host tunnel never carries (owner, 2026-12-05: the browser's own
+    // reachability probe still chose :8825 and the page stayed blank). Say so,
+    // and the dashboard opens the view under /pub/ instead.
+    let relayed = super::RELAY_HEADERS.iter().any(|h| headers.contains_key(*h));
+    let apps_set = crate::api::settings::effective_env(&crate::config::amux_home(), "AMUX_APPS_URL").is_some_and(|u| !u.trim().is_empty());
+    let prefer_pub = view_prefers_pub(relayed, apps_set);
+    tracing::info!(id = %id, root = %root_s, page = %rel.join("/"), relayed, apps_set, prefer_pub, measured = true, n_considered = 1, verdict = "app_site_view_issued",
         "an HTML file was opened as its folder's website on the apps origin");
     Json(json!({
         "url": format!("{base}/app/{id}/{}", rel.join("/")),
+        // The same view on the dashboard's origin (serve_view_on_pub), for a
+        // browser that cannot reach `url`'s port.
+        "pub_url": format!("/pub/{id}/{}", rel.join("/")),
+        "prefer_pub": prefer_pub,
         "root": root_s,
         "id": id,
         "expires_in_s": SESSION_TTL.as_secs(),
     }))
     .into_response()
+}
+
+/// Whether a site view should open under `/pub/` rather than on the apps
+/// origin: only when the request came through a relay and no apps address is
+/// configured, so the apps origin's host and port are a guess.
+fn view_prefers_pub(relayed: bool, apps_set: bool) -> bool {
+    relayed && !apps_set
 }
 
 /// The dashboard origins that open apps: the configured or learned public
@@ -747,6 +797,14 @@ mod tests {
         let out = inject_viewer("<!doctype html><body><header>x</header></body>", &src);
         assert!(out.starts_with(&format!("<!doctype html>{tag}<body><header>")), "{out}");
         assert_eq!(inject_viewer("<p>bare</p>", &src), format!("{tag}<p>bare</p>"));
+    }
+
+    #[test]
+    fn a_relayed_view_with_no_apps_address_opens_on_pub() {
+        assert!(view_prefers_pub(true, false), "through a tunnel with no AMUX_APPS_URL the apps port is a guess");
+        assert!(!view_prefers_pub(true, true), "a configured apps address is used");
+        assert!(!view_prefers_pub(false, false), "a direct browser reaches the apps port itself");
+        assert!(!view_prefers_pub(false, true));
     }
 
     #[test]
