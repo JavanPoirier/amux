@@ -73,3 +73,56 @@ test('closing the first tab carries the next tab\'s list view to the page', asyn
   await f3.evaluate("switchView('sessions')");
   expect(await f3.evaluate(STATE)).toEqual({q: '', statuses: ['stopped'], input: ''});
 });
+
+// Owner, 2026-12-14: after a server restart or a trial rebuild "the group
+// selection and the current worker view get skewed ... any tab I access has
+// the state of the last tab I was in". A tab's address was shared by every
+// browser tab, its group and filters were kept per browser tab, so a browser
+// tab that came back without its own copy gave every tab the group of the tab
+// it was last on. Each tab's list view is now kept beside its address.
+test('restore: a browser tab that comes back without its own copy shows each tab\'s own group, and a lost one is reported', async ({page}, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'the in-page tab bar is hidden on a phone');
+  await page.evaluate(filterTo('alpha', 'working'));
+  const one = await page.evaluate('_chromePageId') as number;
+  const two = await page.evaluate('_chromeAddTab(), _chromeActiveId') as number;
+  const f2 = await tabFrame(page, two);
+  await f2.evaluate(filterTo('beta', 'stopped'));
+  await expect.poll(() => page.evaluate(id => localStorage.getItem('amux_list_view_v1:tabid:' + id), two)).toContain('beta');
+  await page.evaluate(id => (window as any)._chromeSwitchTab(id), one);   // left on the first tab
+
+  // The same amux in a browser tab with no session copy (reopened, restored, another window).
+  const again = await page.context().newPage();
+  await page.close();
+  await again.goto('/');
+  await again.waitForFunction(READY);
+  expect(await again.evaluate(STATE), 'the first tab keeps its own').toEqual({q: 'alpha', statuses: ['working'], input: 'alpha'});
+  await again.evaluate(id => (window as any)._chromeSwitchTab(id), two);
+  const g2 = await tabFrame(again, two);
+  expect(await g2.evaluate(STATE), 'the second tab is on its own group, not the first tab\'s').toEqual({q: 'beta', statuses: ['stopped'], input: 'beta'});
+
+  // A tab that still has an address but lost its list view says so in server-rs.log.
+  await again.evaluate(id => { localStorage.removeItem('amux_list_view_v1:tabid:' + id); sessionStorage.removeItem('amux_list_view_v1:tab:' + id); }, two);
+  await again.reload();
+  await again.waitForFunction(READY);
+  await again.evaluate(id => (window as any)._chromeSwitchTab(id), two);
+  await tabFrame(again, two);
+  await expect.poll(async () => ((await again.evaluate("fetch('/api/client-debug?kind=list-view-restore&limit=200').then(r => r.json())") as any).beacons || [])
+    .map((r: any) => r.body || r).filter((b: any) => b.tab === two).map((b: any) => b.verdict), {timeout: 8000}).toContain('existing_tab_had_no_list_view');
+});
+
+test('restore: a page that opens on another tab\'s address takes that tab\'s group with it', async ({page}, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'the in-page tab bar is hidden on a phone');
+  await page.evaluate(filterTo('alpha', 'working'));
+  const two = await page.evaluate('_chromeAddTab(), _chromeActiveId') as number;
+  const f2 = await tabFrame(page, two);
+  await f2.evaluate(filterTo('beta', 'stopped'));
+  await f2.evaluate(() => (window as any).openPeek('beta-two'));
+  await expect.poll(() => page.evaluate(id => localStorage.getItem('amux_chrome_tab_view:' + id), two), {timeout: 5000}).toBe('#peek=beta-two');
+  await expect.poll(() => page.evaluate(id => localStorage.getItem('amux_list_view_v1:tabid:' + id), two)).toContain('beta');
+  // A navigation (an auth refresh, a pasted link) on the address the bar shows: the second tab's.
+  // A new document, not a hash change: the query makes it a navigation.
+  await page.goto('/?from=link#peek=beta-two');
+  await page.waitForFunction(READY);
+  expect(await page.evaluate('_chromePageId'), 'the page is the tab that showed the link').toBe(two);
+  expect(await page.evaluate("({q: searchQuery, statuses: [...filterStatuses]})"), 'with that tab\'s group, not the page\'s old one').toEqual({q: 'beta', statuses: ['stopped']});
+});
