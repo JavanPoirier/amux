@@ -1729,6 +1729,9 @@ async fn change_pause(
         )
             .into_response();
     }
+    if !paused {
+        fleet::record_wake(&state, &name, "api-resume").await;
+    }
     if let Some(row) = &row {
         let response = lifecycle_transition(
             state.clone(),
