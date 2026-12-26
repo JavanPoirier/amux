@@ -84,7 +84,7 @@ srv.serve_forever()' "$lp" "$rp" ;;
       *"cat > /opt/amux/bootstrap.sh"*) echo "bootstrap rerun"; rm -f "$raw"; exit "${FAKE_BOOTSTRAP_RC:-0}" ;;
       *"grep -q BOOTSTRAP_FAILED"*) rm -f "$raw"; [[ -n "${FAKE_BOOT_FAILED:-}" ]] && { echo "E: Unable to locate package xrdp"; echo BOOTSTRAP_FAILED; exit 0; }; exit 1 ;;
       *"tar -xzf"*) mv "$raw" "$FAKE_STDIN.tgz" ;;
-      *"amux start goal --detach"*) [[ -n "${FAKE_NO_WORKER:-}" ]] && { echo NO_WORKER; exit 3; }; echo BRIEF_TYPED ;;
+      *"amux start goal --detach"*) [[ -n "${FAKE_CLAUDE_OUT:-}" ]] && { echo CLAUDE_SIGNED_OUT; exit 5; }; [[ -n "${FAKE_NO_WORKER:-}" ]] && { echo NO_WORKER; exit 3; }; echo BRIEF_TYPED ;;
       *"python3 -"*) grep -q GITHUB_ON_BOX_MARK "$raw" 2>/dev/null; grep -q '"repo"' "$raw" && echo 'AMUX_BOX_GITHUB {"repo": "x", "file": "f"}'; echo 'AMUX_BOX_APPLY {"server_env_keys": 3, "codex_login": "ok", "server_restart": "ok", "health": "ok", "prefs_set": 1, "prefs_wanted": 1}' ;;
       *"--command bash -s")
         echo idle_watchdog=ok; echo external_ip=none; echo static_keys=none; echo amux_box_host_verify=1; echo amux_health=ok
@@ -115,7 +115,7 @@ case "$1" in
   box) [[ "$2" == _api ]] || exit 9
        echo "api $3 $4 $(cat)" >> "$FAKE_LOG"
        if [[ "$3" == POST && "$4" == /api/board ]]; then
-         [[ -n "${FAKE_NO_BOARD:-}" ]] && { printf '{"error":"isolated_no_board"}\n403'; exit 0; }
+         [[ -n "${FAKE_NO_BOARD:-}" ]] && { printf '{"error":"board_off"}\n403'; exit 0; }
          printf '{"id":"AMUX-77","card_created":true}\n201'
        elif [[ "$3" == GET && "$4" == /api/board/* ]]; then
          [[ "$4" == /api/board/AMUX-404 ]] && { printf '{"error":"not found"}\n404'; exit 0; }; printf '{"id":"x"}\n200'
@@ -471,6 +471,8 @@ ok "--include-key copies a denied key on purpose" 'up_host --include-key AMUX_OW
 ok "bootstrap.sh, update.sh and claude-accounts.sh parse" 'bash -n "$HERE/../cloud/desktop/bootstrap.sh" && bash -n "$HERE/../cloud/desktop/update.sh" && bash -n "$HERE/../cloud/desktop/claude-accounts.sh"'
 ok "bootstrap.sh has no separate box mode: a box is a standalone server with AMUX_PRIVATE" '! grep -q "AMUX_BOX_MODE" "$HERE/../cloud/desktop/bootstrap.sh" "$HERE/amux-box.py" && grep -q "tls internal" "$HERE/../cloud/desktop/bootstrap.sh"'
 ok "amux export --no-workers drops worker declarations and their work" 'python3 "$HERE/test-amux-export-no-workers.py" "$HERE/../amux"'
+ok "amux import names amux's own refusal, and a wrong password as one" 'python3 "$HERE/test-amux-import-401.py" "$HERE/../amux"'
+ok "a folder larger than Modal's buffer reaches a Modal box whole" 'python3 "$HERE/test-box-modal-stdin.py" 2>/dev/null'
 
 # 15. Security review, 2026-12-14. The config copy is an allowlist: model-provider keys and amux
 #     behaviour settings go; any other credential stays unless --include-key names it.
@@ -540,7 +542,7 @@ python3 "$BOX" pull "$ID" out --dest "$T/pulled" > "$T/out" 2>&1 && rc=0 || rc=$
 ok "pull never writes over an existing folder without --force" '[[ $rc != 0 ]] && grep -q "exists" "$T/out"'
 python3 "$BOX" down "$ID" >/dev/null 2>&1 || true
 
-# 16. One secret and one repo (owner via mxp-tubescience, 2026-12-14).
+# 16. One secret and one repo (owner via mxp-tailspin, 2026-12-14).
 n_before=$(ls "$T"/boxes/box-*.json 2>/dev/null | wc -l)
 FAKE_NO_SECRET=1 up_host --no-accounts --grant secret:nope --check "exit 1"
 ok "a refused secret leaves no box record behind (review F1/F2)" '[[ $(ls "$T"/boxes/box-*.json 2>/dev/null | wc -l) == "$n_before" ]]'
@@ -591,6 +593,14 @@ ok "verify reads a Modal box without Google Cloud checks (review F2)" '! grep -q
 echo running > "$T_MODAL/state"; : > "$T/log"
 AMUX_BOX_MODAL_PYTHON="$T/bin/fake-modal-python" python3 "$BOX" down "$ID" > "$T/out" 2>&1 || true
 ok "ending a Modal box terminates the sandbox and checks it is gone" 'grep -q "modal terminate sb-fake1" "$T/log" && grep -q "modal status sb-fake1" "$T/log" && grep -q "verdict=box_deleted" "$T/out" && [[ "$(cat "$T_MODAL/state")" == stopped ]]'
+python3 - "$T/boxes/$ID.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); r = d["receipt"]
+r.update(started=1000, ended=1720, hours=0.2, why="goal_met", cleanup_errors=["modal sandbox still running"])
+d["state"] = "cleanup_incomplete"; json.dump(d, open(sys.argv[1], "w"))
+PY
+AMUX_BOX_MODAL_PYTHON="$T/bin/fake-modal-python" python3 "$BOX" down "$ID" > "$T/out" 2>&1 || true
+ok "finishing a cleanup later keeps when and why the box ended" 'python3 -c "import json,sys; r=json.load(open(sys.argv[1]))[\"receipt\"]; assert (r[\"ended\"], r[\"hours\"], r[\"why\"], r[\"cleanup_errors\"]) == (1720, 0.2, \"goal_met\", []), r" "$T/boxes/$ID.json"'
 
 # 19. The box works its goal by itself (owner, 2026-12-14: "issue amux box and then forget about it").
 unset AMUX_BOX_MODAL_PYTHON
@@ -598,6 +608,11 @@ up_host --no-accounts --check "exit 1"; GID=$(box_id)
 ok "a goal box switches needs-you and the guards off on itself" 'grep -q "step=switches: AMUX_NEEDS_YOU=0 and AMUX_GUARDS=0" "$T/out" && grep -aq "AMUX_NEEDS_YOU=0 AMUX_GUARDS=0" "$T/log"'
 ok "the goal worker is registered, started and briefed on the box" 'grep -aq "amux register goal" "$T/log" && grep -aq "amux start goal --detach" "$T/log" && grep -aq "You are the only worker on an amux box" "$FAKE_STDIN" && grep -q "step=worker: codex worker" "$T/out"'
 python3 "$BOX" down "$GID" >/dev/null 2>&1 || true
+FAKE_CLAUDE_OUT=1 up_host --no-accounts --agent claude --check "exit 1"; CID=$(box_id)
+ok "a Claude worker on a signed-out box fails the step and names the sign-in" 'grep -q "box_step_failed id=$CID step=worker: Claude is not signed in on the box" "$T/out" && grep -q "verdict=box_claude_signed_out" "$T/out" && grep -aq CLAUDE_SIGNED_OUT "$T/log"'
+: > "$T/log"; python3 "$BOX" provision "$CID" --only worker > "$T/out" 2>&1 || true
+ok "--only worker starts just the goal worker" 'grep -aq "amux start goal --detach" "$T/log" && ! grep -q "step=import" "$T/out" && grep -q "step=worker: claude worker" "$T/out"'
+python3 "$BOX" down "$CID" >/dev/null 2>&1 || true
 FAKE_NO_WORKER=1 up_host --no-accounts --check "exit 1"; NID=$(box_id)
 ok "a worker that did not start fails the worker step, with what the box said" 'grep -q "step=worker" "$T/out" && grep -q "box_step_failed id=$NID step=worker" "$T/out" && grep -q NO_WORKER "$T/out"'
 python3 "$BOX" down "$NID" >/dev/null 2>&1 || true
@@ -643,6 +658,19 @@ sleep 2; python3 -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['st
 for _ in 1 2 3 4 5 6; do kill -0 $RPID 2>/dev/null || break; sleep 1; done
 ok "the relay ends once its box is no longer running" '! kill -0 $RPID 2>/dev/null && grep -q "verdict=box_ui_relay_ended id=$RB state=deleted" "$T/relay.out"'
 kill $RPID 2>/dev/null || true
+
+# The error a refused create leaves (2026-12-22: the record read "... failed: WARNING").
+python3 - "$BOX" > "$T/out" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("box_err", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+W = "WARNING: This command is using service account impersonation. All API calls will be executed as [p@x].\n"
+print("deny=" + m.gcloud_error(W + "ERROR: (gcloud.compute.instances.create) Required 'compute.instances.create' permission for 'projects/x'"))
+print("other=" + m.gcloud_error(W + "ERROR: (gcloud.compute.instances.create) Quota 'CPUS' exceeded"))
+print("plain=" + m.gcloud_error("something else\n  broke"))
+PYEOF
+ok "a refused create names the permission, not the impersonation warning" 'grep -q "^deny=(a role is missing, or an IAM deny policy.*compute.instances.create" "$T/out" && ! grep -q "WARNING" "$T/out"'
+ok "another refusal is shown as gcloud said it" 'grep -q "^other=ERROR: .*Quota .CPUS. exceeded" "$T/out"'
+ok "an error with no ERROR line is kept whole" 'grep -q "^plain=something else broke$" "$T/out"'
 
 [[ $fail == 0 ]] && echo "PASS $n checks (amux box: cap refusal, isolation, expiry, grants, reaper, teardown, receipts, host provisioning, config allowlist, settings-only bundle, role allowlist, tailscale key off metadata, provider verify)"
 exit $fail

@@ -3,15 +3,19 @@
 
 Cells:
   1. every plan of the REAL catalogue, 1 to 30 shards, owns each check exactly once
+  1b. no check uses an image or a scratch file another check made
   2. a shard keeps running after a failing check, records it, and exits 1
   3. verify passes a complete, green set of results
   4. verify refuses a missing shard, a duplicate, a failure, a foreign name and a wrong total
   5. after a re-run, the newest attempt of a shard is the one judged
   6. the catalogue refuses a step it could not run faithfully (a `uses` or `if`)
+  7. verify names slow checks whose recorded timings are wrong, and stays quiet when they are right
+  8. a check nobody has timed is planned as a slow one
 Exit 0 = all pass.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -62,6 +66,29 @@ for n in range(1, 31):
         break
 else:
     check(f"plans of 1..30 shards each own all {len(names)} catalogue checks exactly once", True, True)
+
+# 1b. no check leans on another: shards run steps on different machines. Four Cloud server
+# checks ran an image a fifth step built, and were red (exit 125) wherever it was not (12-25).
+def leaning(steps):
+    """[(what, the step that makes it, a step that only uses it)]: an image one step builds with
+    `docker build -t`, or a $RUNNER_TEMP path one step writes, named in another."""
+    makes, found = {}, []
+    for s in steps:
+        for m in re.findall(r"docker build\b[^\n]*?(?:-t|--tag)[ =]([\w./:-]+)", s["run"]):
+            makes.setdefault(m, s["name"])
+        for m in re.findall(r"(?:-o|>|mkdir(?: -p)?) ?\"?\$\{?RUNNER_TEMP\}?/([\w.-]+)", s["run"]):
+            makes.setdefault(m, s["name"])
+    for what, maker in makes.items():
+        found += [(what, maker, s["name"]) for s in steps
+                  if s["name"] != maker and re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(what), s["run"])]
+    return found
+
+
+import yaml
+with open(os.path.join(os.path.dirname(HERE), ".github", "workflows", "checks.yml")) as f:
+    check("no catalogue check uses what another one made", leaning(yaml.safe_load(f)["jobs"]["catalogue"]["steps"]), [])
+check("and one that did is named", leaning([{"name": "build", "run": "docker build -q -t my-test ."},
+                                            {"name": "use", "run": "docker run --rm my-test bash x.sh"}]), [("my-test", "build", "use")])
 
 # 2. a shard runs on past a failure
 steps = [{"name": "a passes", "run": "true"},
@@ -120,6 +147,32 @@ check("verify with no results at all is red and says unmeasured", (r.returncode,
 root = fake_root([{"name": "x", "run": "true", "if": "always()"}], 1)
 r = cc(["plan", "1"], root)
 check("a catalogue step with `if` is refused", r.returncode != 0 and "exactly `name` and `run`" in r.stderr, True)
+
+# 7. stale timings: a warning, never a failure
+def timed(seconds, recorded):
+    root = fake_root([{"name": "slow", "run": "true"}, {"name": "quick", "run": "true"}], 1)
+    json.dump({"seconds": recorded}, open(os.path.join(root, "scripts", "ci-checks-durations.json"), "w"))
+    d = os.path.join(root, "res")
+    os.makedirs(d)
+    json.dump({"shard": 1, "total": 1, "attempt": 1, "seconds": seconds + 1, "results": [
+        {"name": "slow", "rc": 0, "seconds": seconds}, {"name": "quick", "rc": 0, "seconds": 1}]},
+        open(os.path.join(d, "s.json"), "w"))
+    r = cc(["verify", d], root)
+    return r.returncode, "WARN" in r.stdout, "stale_timings=1" in r.stdout
+
+
+check("a check 9x slower than recorded is named, and the run still passes", timed(619, {"slow": 65, "quick": 1}), (0, True, True))
+check("a slow check with no recorded time is named", timed(80, {"quick": 1}), (0, True, True))
+check("right timings are quiet", timed(80, {"slow": 70, "quick": 1}), (0, False, False))
+check("a quick check that doubled is not worth a warning", timed(8, {"slow": 2, "quick": 1}), (0, False, False))
+
+# 8. an untimed check is planned at the 90th percentile, not the median
+root = fake_root([{"name": f"c{i}", "run": "true"} for i in range(11)], 2)
+json.dump({"seconds": {f"c{i}": (100 if i == 9 else 1) for i in range(10)}},
+          open(os.path.join(root, "scripts", "ci-checks-durations.json"), "w"))
+shards = json.loads(cc(["plan", "2"], root).stdout)
+home = {c: b["shard"] for b in shards for c in b["checks"]}
+check("an untimed check does not join the shard that holds the longest one", home["c10"] != home["c9"], True)
 
 print(f"verdict=test_ci_checks failures={fails} measured=true")
 sys.exit(1 if fails else 0)

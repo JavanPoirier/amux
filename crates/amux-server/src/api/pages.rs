@@ -67,6 +67,47 @@ pub fn view_routes() -> Router<AppState> {
     Router::new()
         .route("/pages/{name}", get(view))
         .route("/pages/{name}/", get(view))
+        .route("/app-signin/{id}", get(super::page_api::app_sign_in))
+        .route(
+            "/pages/{name}/api/{*api_path}",
+            axum::routing::any(page_api_handler),
+        )
+}
+
+async fn page_api_handler(
+    State(state): State<AppState>,
+    axum::extract::Path((name, api_path)): axum::extract::Path<(String, String)>,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    // The page's own check. This route sits outside the API's auth, and a call
+    // here counts as the owner's: with no check, anyone who could reach the
+    // port ran the app's SQL and woke its worker. Outside callers use /pub/<id>/api.
+    if state.auth_token.is_some()
+        && !super::static_files::owner_access(&state, &headers, &uri, peer.map(|axum::Extension(c)| c.0.ip()))
+    {
+        tracing::warn!(target: "amux::pages", page = %name, method = %method, measured = true, n_considered = 1,
+            verdict = "page_api_refused", "a call to an app's private API without owner access");
+        return bad(StatusCode::UNAUTHORIZED, "sign in to amux to call this; outside callers use the app's public address");
+    }
+    let dir = match existing(&name) {
+        Ok(d) => d,
+        Err(r) => return *r,
+    };
+    let caller = headers
+        .get("x-amux-session")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("owner")
+        .to_string();
+    let query = uri.query().unwrap_or("");
+    let headers = super::page_api::at_base(headers, "", "");
+    super::page_api::handle_api_request(
+        &state, &name, &dir, &method, &api_path, query, &headers, &body, &caller, "",
+    )
+    .await
 }
 
 pub(crate) fn root() -> PathBuf {
@@ -109,6 +150,79 @@ fn meta(dir: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+/// What an app's page says about its visitors and where it may be shown.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Site {
+    /// Visits are not counted.
+    pub uncounted: bool,
+    /// The websites that may show it in a frame; `None` is any, empty is none.
+    pub embed: Option<Vec<String>>,
+}
+
+pub(crate) fn site(dir: &Path) -> Site {
+    let m = meta(dir);
+    Site {
+        uncounted: m["analytics"] == json!(false),
+        embed: m["embed"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()),
+    }
+}
+
+impl Site {
+    /// The `frame-ancestors` rule, or `None` when any website may show it.
+    pub(crate) fn frame_rule(&self) -> Option<String> {
+        self.embed.as_ref().map(|l| format!("frame-ancestors {}", if l.is_empty() { "'none'".into() } else { l.join(" ") }))
+    }
+}
+
+/// `{"analytics": bool, "embed": null | ["https://example.com"]}`, either alone.
+pub(super) fn set_site(dir: &Path, body: &Value) -> Result<Site, String> {
+    let mut m = meta(dir);
+    if let Some(v) = body.get("analytics") {
+        m["analytics"] = json!(v.as_bool().ok_or("analytics is true or false")?);
+    }
+    match body.get("embed") {
+        None => {}
+        Some(Value::Null) => m["embed"] = Value::Null,
+        Some(v) => {
+            let mut out = Vec::new();
+            for raw in v.as_array().ok_or("embed is a list of websites, or null for any")? {
+                let raw = raw.as_str().unwrap_or("").trim();
+                // It goes into a header, so it is rebuilt from what was parsed.
+                let u = url::Url::parse(raw).ok().filter(|u| matches!(u.scheme(), "https" | "http") && u.host_str().is_some())
+                    .ok_or_else(|| format!("{raw:?} is not a website address, such as https://example.com"))?;
+                out.push(u.origin().ascii_serialization());
+            }
+            m["embed"] = json!(out);
+        }
+    }
+    let (to, part) = (dir.join("page.json"), dir.join(".page.json.part"));
+    std::fs::write(&part, serde_json::to_string_pretty(&m).unwrap_or_default()).and_then(|()| std::fs::rename(&part, &to)).map_err(|e| e.to_string())?;
+    Ok(site(dir))
+}
+
+/// Every app whose visits are counted, with its title.
+pub(crate) fn counted() -> Vec<(String, String)> {
+    let Ok(rd) = std::fs::read_dir(root()) else { return Vec::new() };
+    let mut out: Vec<_> = rd.flatten().filter_map(|e| {
+        let (name, dir) = (e.file_name().to_string_lossy().to_string(), e.path());
+        (valid_name(&name) && dir.join("index.html").is_file() && !site(&dir).uncounted).then(|| {
+            let title = summary(&name, &dir)["title"].as_str().unwrap_or(&name).to_string();
+            (name, title)
+        })
+    }).collect();
+    out.sort();
+    out
+}
+
+/// The page as a visitor gets it: with the line that counts the visit.
+pub(crate) fn with_analytics(html: String, base: &str, key: &str) -> String {
+    let tag = format!("<script async src=\"{base}_amux/t/a.js\" data-key=\"{key}\" data-as=\"amuxAnalytics\"></script>");
+    match html.to_ascii_lowercase().rfind("</body>") {
+        Some(i) => format!("{}{tag}{}", &html[..i], &html[i..]),
+        None => html + &tag,
+    }
+}
+
 pub(crate) fn worker_for(name: &str) -> String {
     page_dir(name)
         .map(|d| meta(&d))
@@ -135,7 +249,7 @@ CREATE TABLE IF NOT EXISTS _amux (key TEXT PRIMARY KEY, value TEXT);
 /// A connection to one page's file and nothing else: `ATTACH` is refused by
 /// SQLite itself (the attached-database limit is zero), so a statement cannot
 /// reach amux.db or another page whatever shape it takes.
-fn open_db(dir: &Path) -> rusqlite::Result<rusqlite::Connection> {
+pub(super) fn open_db(dir: &Path) -> rusqlite::Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open(dir.join("page.db"))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -146,7 +260,7 @@ fn open_db(dir: &Path) -> rusqlite::Result<rusqlite::Connection> {
 
 /// A blob that is UTF-8 comes back as text: a worker storing HTML with
 /// `readfile()` or a `X'..'` literal writes a BLOB, and the page then showed
-/// "<624 bytes>" in place of the draft (MTP page, 2026-10-21). Any other blob
+/// "<624 bytes>" in place of the draft (LAKESHORE page, 2026-10-21). Any other blob
 /// comes back as base64, so nothing a page stores is unreadable to it.
 fn cell(v: ValueRef<'_>) -> Value {
     match v {
@@ -164,7 +278,7 @@ fn cell(v: ValueRef<'_>) -> Value {
     }
 }
 
-fn to_sql(v: &Value) -> SqlValue {
+pub(super) fn to_sql(v: &Value) -> SqlValue {
     match v {
         Value::Null => SqlValue::Null,
         Value::Bool(b) => SqlValue::Integer(*b as i64),
@@ -248,6 +362,8 @@ fn summary(name: &str, dir: &Path) -> Value {
         "updated_at": modified(&dir.join("index.html")),
         "data_updated_at": modified(&dir.join("page.db-wal")).max(modified(&dir.join("page.db"))),
         "url": format!("/pages/{name}"),
+        // The page's HTML, for the shared History panel (its version-store asset).
+        "file": dir.join("index.html").to_string_lossy(),
     })
 }
 
@@ -278,7 +394,7 @@ const STARTER_HTML: &str = r#"<!doctype html>
 "#;
 
 fn contract(name: &str, dir: &Path, instructions: &str) -> String {
-    format!(
+    let mut out = format!(
         "# Page: {name}\n\n\
 This folder is an amux page. You are its worker: you build it and you are its backend.\n\n\
 - `index.html` is the page. It is served at `/pages/{name}` and in the dashboard's Apps tab,\n  \
@@ -287,6 +403,13 @@ links and CDNs work; relative files do not (use `amux.file(path)` for those).\n\
 - `page.db` is its SQLite database ({db}). Read and write it with `sqlite3 page.db`.\n  \
 You choose the tables. The page opens instantly from what is stored here, so store\n  \
 what it shows rather than computing it on load.\n\
+- Parts add a backend without writing one. `GET $AMUX_URL/api/page-api/{name}/parts` lists what the\n  \
+app has; POST one there (with your X-Amux-Session header) to add it:\n  \
+  - `{{\"part\":\"sign-in\"}}`: accounts for the app's own users.\n  \
+  - `{{\"part\":\"table\",\"table\":\"repairs\",\"fields\":{{\"unit\":\"text\",\"cost\":\"number\"}},\"who\":\"each\"}}`: a table and its\n    \
+list, add, read, change and delete API. `who` is each (own rows), everyone (signed in) or key.\n  \
+  - `{{\"part\":\"files\"}}`: photos and PDFs. `{{\"part\":\"ask\"}}`: questions you answer.\n  \
+Add sign-in first when people have their own data. Then edit routes.json for anything special.\n\
 - In the page, `window.amux` is ready before any script runs:\n  \
   - `await amux.sql(sql, params)` runs one statement on page.db. A read returns `{{rows, columns}}`\n    \
 (rows are objects); a write returns `{{changes, last_id}}`.\n  \
@@ -311,10 +434,20 @@ Nothing a person outside the company reads is sent from a page without the owner
         } else {
             instructions.trim()
         },
-    )
+    );
+
+    if let Some(cfg) = super::page_api::load_routes_pub(dir) {
+        if !cfg.routes.is_empty() {
+            out.push_str(&super::page_api::api_contract_section(name, &cfg.routes));
+        }
+    }
+
+    out
 }
 
 /// POST /api/pages {name, html?, instructions?, seed_sql?, description?, worker?}
+///
+/// `parts` is a list of parts to start with (page_parts.rs), added in order.
 ///
 /// `worker` names an existing worker to answer for the page; without it a
 /// worker `page-<name>` is created with the page folder as its directory.
@@ -366,6 +499,15 @@ async fn create(State(state): State<AppState>, headers: HeaderMap, Json(body): J
             return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("could not write {}: {e}", p.display()));
         }
     }
+    // One refused part does not lose the app: each says what became of it.
+    let asked = body.get("parts").and_then(Value::as_array).cloned().unwrap_or_default();
+    let parts: Vec<Value> = {
+        let dir = dir.clone();
+        tokio::task::spawn_blocking(move || asked.iter().map(|p| match super::page_parts::add_part(&dir, p) {
+            Ok(routes) => json!({ "part": p["part"], "routes": routes }),
+            Err(e) => json!({ "part": p["part"], "error": e }),
+        }).collect()).await.unwrap_or_default()
+    };
     // The worker is an ordinary amux worker whose folder is the page: same
     // create path as the dashboard's, so every worker capability comes with it.
     let worker_status = if attach.is_empty() {
@@ -384,6 +526,7 @@ async fn create(State(state): State<AppState>, headers: HeaderMap, Json(body): J
         verdict = "page_created", "page created");
     let mut out = summary(&name, &dir);
     out["worker_created"] = json!(attach.is_empty() && worker_status.is_success());
+    out["parts"] = json!(parts);
     out["worker_attached"] = json!(!attach.is_empty());
     out["worker_status"] = json!(worker_status.as_u16());
     (StatusCode::CREATED, Json(out)).into_response()
@@ -403,17 +546,39 @@ async fn detail(UrlPath(name): UrlPath<String>) -> Response {
 
 /// DELETE moves the folder to `.trash/`, so a deleted page can be put back
 /// by hand. Its worker is left alone; the owner removes it like any worker.
-async fn remove(UrlPath(name): UrlPath<String>) -> Response {
+/// Its public link and domains go: a link left behind would make the next app
+/// given this name public at once. So do its repository link and the workers
+/// allowed to release it, first: the next app must not inherit them.
+async fn remove(State(state): State<AppState>, UrlPath(name): UrlPath<String>) -> Response {
     let dir = match existing(&name) {
         Ok(d) => d,
         Err(r) => return *r,
     };
+    if let Err(e) = super::app_cicd::forget(&state.store, &name).await {
+        return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("not deleted: its release permissions could not be removed: {e}"));
+    }
     let trash = root().join(".trash");
     let _ = std::fs::create_dir_all(&trash);
     let dest = trash.join(format!("{name}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S")));
     match std::fs::rename(&dir, &dest) {
         Ok(()) => {
-            tracing::info!(target: "amux::pages", page = %name, moved_to = %dest.display(), verdict = "page_trashed", "page moved to trash");
+            use super::static_files::{domains, public_links};
+            let home = crate::config::amux_home();
+            let links = public_links::update(&home, |links| {
+                let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(links).into_iter().partition(|l| l.kind == "page" && l.path == name);
+                *links = kept;
+                Ok(gone)
+            });
+            let unpublished = links.as_ref().map(Vec::len).unwrap_or(0);
+            match links {
+                Ok(gone) => {
+                    super::app_identity::forget_tree();
+                    domains::release(&home, gone.into_iter().flat_map(|l| l.domains).collect());
+                }
+                Err((_, why)) => tracing::warn!(target: "amux::pages", page = %name, why, measured = true, n_considered = 1,
+                    verdict = "page_link_left_behind", "a trashed page's public link could not be removed; it answers not found"),
+            }
+            tracing::info!(target: "amux::pages", page = %name, moved_to = %dest.display(), unpublished, verdict = "page_trashed", "page moved to trash");
             Json(json!({ "ok": true, "moved_to": dest, "worker": worker_for(&name) })).into_response()
         }
         Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, format!("could not move the page: {e}")),
@@ -713,6 +878,11 @@ pub(crate) fn take_snapshot(dir: &Path, reason: &str) -> Result<String, String> 
             .map_err(|e| e.to_string())?;
     }
     let _ = std::fs::copy(dir.join("index.html"), out.join("index.html"));
+    // The API belongs to the tables it reads. An app without one says so, and
+    // a snapshot from before this has no file, which leaves the API alone.
+    if std::fs::copy(dir.join("routes.json"), out.join("routes.json")).is_err() {
+        std::fs::write(out.join("routes.json"), r#"{"routes":[],"typed_params":true}"#).map_err(|e| e.to_string())?;
+    }
     // Keep the newest SNAPSHOT_KEEP.
     if let Ok(rd) = std::fs::read_dir(&snaps) {
         let mut all: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -785,6 +955,9 @@ async fn restore(UrlPath(name): UrlPath<String>, Json(body): Json<Value>) -> Res
         }
         if src.join("index.html").is_file() {
             std::fs::copy(src.join("index.html"), dir.join("index.html")).map_err(|e| e.to_string())?;
+        }
+        if src.join("routes.json").is_file() {
+            std::fs::copy(src.join("routes.json"), dir.join("routes.json")).map_err(|e| e.to_string())?;
         }
         Ok(undo)
     })
@@ -918,6 +1091,33 @@ mod tests {
         assert!(!body.contains("tok123") && !body.contains("AmuxPages.mount"), "nothing of the page or the token leaks: {body}");
     }
 
+    /// Left behind, the link made the next app with the name public at once.
+    #[tokio::test]
+    async fn deleting_an_app_takes_its_public_link_and_no_other() {
+        use crate::api::static_files::public_links::{load, update, Link};
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::api::settings::test_env::set_home(home.path());
+        std::fs::create_dir_all(test_root().join("gone-app")).unwrap();
+        std::fs::write(test_root().join("gone-app/index.html"), "<p>x</p>").unwrap();
+        let link = |id: &str, kind: &str, path: &str| Link { id: id.into(), kind: kind.into(), path: path.into(), approved_by: "owner".into(), ..Default::default() };
+        update(home.path(), |l| { l.extend([link("a1", "page", "gone-app"), link("b2", "page", "other-app"), link("c3", "file", "gone-app")]); Ok(()) }).unwrap();
+        assert_eq!(remove(State(app_state(None)), UrlPath("gone-app".into())).await.status(), StatusCode::OK);
+        let left: Vec<String> = load(home.path()).into_iter().map(|l| l.id).collect();
+        assert_eq!(left, ["b2", "c3"]);
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_without_owner_access_cannot_reach_an_apps_api() {
+        let peer = || Some(axum::Extension(axum::extract::ConnectInfo("100.64.0.9:5000".parse::<std::net::SocketAddr>().unwrap())));
+        for (name, value) in [("x-amux-session", "w"), ("x-real-ip", "127.0.0.1")] {
+            let mut h = HeaderMap::new();
+            h.insert(axum::http::HeaderName::from_static(name), value.parse().unwrap());
+            let r = page_api_handler(State(app_state(Some("tok123"))), axum::extract::Path(("locked".into(), "items".into())),
+                axum::http::Method::POST, h, "/pages/locked/api/items".parse().unwrap(), peer(), Default::default()).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn the_owner_token_opens_the_page_with_the_host() {
         let (status, body) = view_as(Some("tok123"), "/pages/open?_token=tok123", "open").await;
@@ -943,9 +1143,9 @@ mod tests {
 
     #[test]
     fn names_are_plain_segments() {
-        assert!(valid_name("mtp"));
+        assert!(valid_name("lakeshore"));
         assert!(valid_name("lead-research-2"));
-        for bad in ["", "MTP", "../x", "a/b", "-x", "a b", "a.b", &"x".repeat(49)] {
+        for bad in ["", "LAKESHORE", "../x", "a/b", "-x", "a b", "a.b", &"x".repeat(49)] {
             assert!(!valid_name(bad), "{bad:?} must be refused");
         }
     }
@@ -1006,7 +1206,7 @@ mod tests {
         mark_delivered(&d, 1).unwrap();
         conn.execute("INSERT INTO asks (kind, text) VALUES ('ask', 'four')", []).unwrap();
         assert_eq!(undelivered(&d).unwrap().iter().map(|x| x.0).collect::<Vec<_>>(), vec![4]);
-        let text = delivery_text("mtp", &d, &undelivered(&d).unwrap());
+        let text = delivery_text("lakeshore", &d, &undelivered(&d).unwrap());
         assert!(text.contains("#4 ask: four") && text.contains("status to 'done'"), "{text}");
     }
 
@@ -1028,5 +1228,24 @@ mod tests {
         let conn = open_db(&d).unwrap();
         let v: String = conn.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(v, "before");
+    }
+
+    #[test]
+    fn an_app_is_counted_and_shown_anywhere_until_it_says_otherwise() {
+        let d = tmp();
+        std::fs::write(d.join("page.json"), r#"{"worker":"w"}"#).unwrap();
+        assert_eq!(site(&d), Site::default());
+        assert_eq!(site(&d).frame_rule(), None);
+        let s = set_site(&d, &json!({"analytics": false, "embed": ["https://Shop.example/path?x", "http://localhost:3000"]})).unwrap();
+        assert!(s.uncounted);
+        assert_eq!(s.frame_rule().as_deref(), Some("frame-ancestors https://shop.example http://localhost:3000"));
+        assert_eq!(meta(&d)["worker"], "w", "the rest of page.json is kept");
+        for bad in [json!(["example.com"]), json!(["javascript:alert(1)"]), json!("https://a.test"), json!(["https://a.test; script-src *", 7])] {
+            assert!(set_site(&d, &json!({ "embed": bad })).is_err(), "{bad}");
+        }
+        assert_eq!(set_site(&d, &json!({"embed": []})).unwrap().frame_rule().as_deref(), Some("frame-ancestors 'none'"));
+        assert!(set_site(&d, &json!({"embed": null})).unwrap().uncounted, "one setting leaves the other alone");
+        assert_eq!(with_analytics("<p>hi</p></BODY></html>".into(), "/pub/x/", "amx_k"),
+            "<p>hi</p><script async src=\"/pub/x/_amux/t/a.js\" data-key=\"amx_k\" data-as=\"amuxAnalytics\"></script></BODY></html>");
     }
 }

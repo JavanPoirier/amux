@@ -209,7 +209,7 @@ test('settings_select_tabs_display', async ({ page, request }) => {
   await openSettings(page);
 
   const sel = page.locator('#tabs-display-select');
-  await expect(sel).toHaveValue('both'); // default
+  await expect(sel).toHaveValue('text'); // default
 
   const [res] = await Promise.all([
     waitForPrefWrite(page, 'tabs_display'),
@@ -594,7 +594,7 @@ test('settings_about_modal_open_close', async ({ page }) => {
   await settle(page);
   await openSettings(page);
 
-  await page.locator('#settings-menu span', { hasText: 'About amux' }).click();
+  await page.locator('#settings-menu span', { hasText: 'About & token stats' }).click();
   await expect(page.locator('#settings-menu')).not.toHaveClass(/open/);
   const overlay = page.locator('#about-overlay');
   await expect(overlay).toHaveClass(/active/);
@@ -679,7 +679,18 @@ test('settings_usage_meter', async ({ page, request }) => {
   // So if you are here because you shipped a provider: add it, that is the
   // intended maintenance. The comment above says "all shipped providers have a
   // compact row", and this list is what makes that claim checkable.
-  expect(wire.providers.map((provider: any) => provider.id).sort()).toEqual([
+  //
+  // A second Claude login (another CLAUDE_CONFIG_DIR on this host, e.g. a Teams
+  // profile in ~/.claude-team) is one more row of the SAME provider, not a new
+  // provider: it declares `provider: 'claude'` and an id `claude:<hex>`
+  // (api/usage_profiles.rs). Those are checked by shape, the rest exactly.
+  const profileRows = wire.providers.filter((provider: any) => provider.provider === 'claude' && provider.id !== 'claude');
+  for (const row of profileRows) {
+    expect(row.id, 'a Claude profile row is keyed by its keychain suffix').toMatch(/^claude:[0-9a-f]{8}$/);
+    expect(row.label).toMatch(/^Claude · /);
+  }
+  expect(wire.claude_profile_count, 'the profile scan reports how many Claude logins it read').toBe(1 + profileRows.length);
+  expect(wire.providers.filter((provider: any) => !profileRows.includes(provider)).map((provider: any) => provider.id).sort()).toEqual([
     'claude', 'codex', 'gemini', 'grok', 'muse', 'ollama', 'opencode',
   ]);
 

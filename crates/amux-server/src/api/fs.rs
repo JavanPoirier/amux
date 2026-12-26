@@ -167,7 +167,8 @@ pub(crate) fn parse_qs(query: &str) -> Vec<(String, String)> {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                // `get`: the two bytes may cut a character in half ("%a\u{e9}").
+                if let Some(b) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
                     out.push(b);
                     i += 3;
                     continue;
@@ -346,6 +347,8 @@ const SENSITIVE_HOME: &[&str] = &[
     ".amux/playwright-auth",
     ".amux/vapid_private.pem",
     ".amux/match-password.txt",
+    ".amux/front-door-owner",
+    ".amux/owner-token",
 ];
 /// File names under `~/.amux` refused by prefix, because copies are made with
 /// suffixes (`amux.env.bak-...`, `server.env.save`).
@@ -430,7 +433,7 @@ async fn resolve_rel(method: Method, RawQuery(q): RawQuery) -> Response {
             _ => {
                 // Not under the cwd or an ancestor: the elided path may start
                 // BELOW the cwd (`ff-capture/...FLOW-MAP.md` from
-                // customers/tubescience, where ff-capture is under parity/).
+                // customers/tailspin, where ff-capture is under parity/).
                 // Bounded breadth-first with resolve_rel_descend's skip list
                 // and limits.
                 let mut frontier = vec![PathBuf::from(cwd.trim_end_matches('/'))];
@@ -853,9 +856,9 @@ pub(crate) fn segment_is_elided(seg: &str) -> bool {
 }
 
 /// Resolve a path a worker printed with part of a name elided, the way Claude
-/// Code shortens long paths (tubescience-parity, 2026-09-24:
-/// `customers/tubescience/parity/ff-capture/...FLOW-MAP.md` for
-/// `.../2026-09-24-FLAWLESS-FOOTAGE-FLOW-MAP.md`). An elided segment matches
+/// Code shortens long paths (tailspin-parity, 2026-09-24:
+/// `customers/tailspin/parity/ff-capture/...FLOW-MAP.md` for
+/// `.../2026-09-24-SAMPLE-FOOTAGE-FLOW-MAP.md`). An elided segment matches
 /// entries that start with the text before the marker and end with the text
 /// after it. Bases are the cwd, then its ancestors, nearest first. Returns the
 /// match when exactly one entry fits at the first base with any fit; several
@@ -921,7 +924,7 @@ pub(crate) fn resolve_rel_elided_at(
     Ok(None)
 }
 
-/// Normalise what a worker printed before resolving it (tubescience-parity's
+/// Normalise what a worker printed before resolving it (tailspin-parity's
 /// click test, 2026-09-24): `~/x` is the owner's home, and a LEADING pure
 /// ellipsis segment (`.../2026-09-24-FLOW-MAP.md`) means "somewhere below",
 /// so it is dropped and the rest is found by the ancestor walk and descent.
@@ -1003,7 +1006,7 @@ pub(crate) fn resolve_rel_candidates(
 /// `/USERS/x` and `/System/Volumes/Data/Users/x` as `/Users/x`, and neither
 /// is a symlink, so `resolve_nonstrict` leaves both as they were and a
 /// comparison on the raw path misses them.
-fn fold_macos_path(p: &Path) -> String {
+pub(crate) fn fold_macos_path(p: &Path) -> String {
     let lower = p.to_string_lossy().to_lowercase();
     match lower.strip_prefix("/system/volumes/data/") {
         Some(rest) => format!("/{rest}"),
@@ -1018,6 +1021,38 @@ pub fn is_path_allowed(p: &Path) -> bool {
             "a file route was asked for a path on the sensitive list; refused");
     }
     allowed
+}
+
+/// `is_path_allowed` for an operation on the WHOLE tree at `p`: move, rename and
+/// delete act on everything under it, so a folder that holds a refused path is
+/// refused too. Checked on the named path alone, `~/.amux` could be moved aside
+/// and its credentials read at the new place (security review, 2026-12-18).
+pub fn is_tree_allowed(p: &Path) -> bool {
+    if !is_path_allowed(p) {
+        return false;
+    }
+    let root = fold_macos_path(&resolve_nonstrict(p));
+    let holds = format!("{}/", root.trim_end_matches('/'));
+    let home = fold_macos_path(&resolve_nonstrict(&home_dir()));
+    let home = home.trim_end_matches('/');
+    let inside = SENSITIVE_HOME.iter().map(|s| format!("{home}/{s}"))
+        .chain(SENSITIVE_AMUX_NAME_PREFIXES.iter().map(|n| format!("{home}/.amux/{n}")))
+        .chain(BLOCKED_SYSTEM_PATHS.iter().chain(BLOCKED_SYSTEM_PREFIXES).map(|s| s.to_lowercase()))
+        .any(|denied| denied.starts_with(&holds));
+    if inside {
+        tracing::warn!(target: "amux::fs", measured = true, n_considered = 1, verdict = "file_tree_refused",
+            "a move, rename or delete named a folder that holds a path on the sensitive list; refused");
+    }
+    !inside
+}
+
+/// ripgrep globs that keep it out of the refused paths. The filter on each result
+/// decides; these keep a search from even reading them, so neither its timing nor
+/// its counts answer a question about their contents.
+fn search_exclusions() -> Vec<String> {
+    SENSITIVE_HOME.iter().map(|s| format!("!**/{s}"))
+        .chain(SENSITIVE_AMUX_NAME_PREFIXES.iter().map(|n| format!("!**/.amux/{n}*")))
+        .collect()
 }
 
 fn path_allowed_folded(p: &Path) -> bool {
@@ -1604,6 +1639,8 @@ pub(crate) fn sanitize_upload_name(filename: &str) -> String {
 }
 
 async fn upload(req: Request) -> Response {
+    let who = super::versions::actor(req.headers());
+    let who_did = super::doc_api::Who::from_headers(req.headers(), "upload");
     if req.method() != Method::POST {
         return not_found().await;
     }
@@ -1684,6 +1721,8 @@ async fn upload(req: Request) -> Response {
         // write itself is the chunked upload's writer, so the two paths
         // cannot disagree about atomicity or collision names.
         let on_existing = if overwrite {
+            super::versions::record_pre_image(&dest);
+            super::rt_y::expect_write(&dest, &part.data, &who_did, true);
             super::upload::OnExisting::Replace
         } else {
             super::upload::OnExisting::Suffix
@@ -1695,6 +1734,7 @@ async fn upload(req: Request) -> Response {
             Ok(p) => p,
             Err(e) => return j(500, json!({"error": e.to_string()})),
         };
+        super::versions::record_file(&dest, &who, "upload", None);
         let final_name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1729,7 +1769,7 @@ async fn rename(req: Request) -> Response {
         return j(400, json!({"error": "invalid name"}));
     }
     let src = resolve_nonstrict(&expanduser(&src_path));
-    if !is_path_allowed(&src) {
+    if !is_tree_allowed(&src) {
         return j(403, json!({"error": "access denied"}));
     }
     if !src.exists() {
@@ -1981,6 +2021,12 @@ pub(crate) async fn fs_search(
     for g in globs {
         cmd.args(["--glob", g]);
     }
+    // From /, so the globs see whole paths wherever the search starts. The iglobs
+    // are read after the caller's own globs, and the last match wins.
+    cmd.current_dir("/");
+    for g in search_exclusions() {
+        cmd.args(["--iglob", &g]);
+    }
     // -e marks the query as a PATTERN: without it a query starting with '-'
     // is re-read as a flag (the private-key-scan defect, py:21155).
     cmd.arg("-e").arg(q).arg("--").arg(&rp);
@@ -2011,6 +2057,7 @@ pub(crate) async fn fs_search(
     let mut results: Vec<Value> = Vec::new();
     let mut seen_files: std::collections::BTreeSet<String> = Default::default();
     let mut truncated = false;
+    let mut allowed: std::collections::HashMap<String, bool> = Default::default();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if results.len() as i64 >= cap {
             truncated = true;
@@ -2024,6 +2071,10 @@ pub(crate) async fn fs_search(
         }
         let d = ev.get("data").cloned().unwrap_or(json!({}));
         let pth = d["path"]["text"].as_str().unwrap_or("").to_string();
+        // Before it is counted: a count would say whether a refused file matches.
+        if !*allowed.entry(pth.clone()).or_insert_with(|| path_allowed_folded(Path::new(&pth))) {
+            continue;
+        }
         let txt = d["lines"]["text"]
             .as_str()
             .unwrap_or("")
@@ -2351,7 +2402,16 @@ fn ls_read_dir(
     opened: &std::collections::HashMap<String, f64>,
 ) -> (u16, Value) {
     if !p.is_dir() {
-        return (400, json!({"error": "not a directory"}));
+        // The error string is a contract (callers match it), so the reason is a
+        // field beside it: `exists:false` says nothing is at the path, which the
+        // Files view shows as a missing folder rather than "not a directory"
+        // (owner, 2026-12-21: a worker's folder that did not exist read as a file).
+        let exists = p.exists();
+        if !exists {
+            tracing::info!(target: "amux::fs", measured = true, n_considered = 1, verdict = "ls_path_missing",
+                "a folder listing asked for a path that does not exist");
+        }
+        return (400, json!({"error": "not a directory", "exists": exists}));
     }
     let rd = match retry_eintr(|| std::fs::read_dir(p)) {
         Ok(rd) => rd,
@@ -2496,7 +2556,7 @@ async fn move_file(req: Request) -> Response {
     }
     let src = resolve_nonstrict(&expanduser(&src_path));
     let dest = resolve_nonstrict(&expanduser(&dest_path));
-    if !is_path_allowed(&src) || !is_path_allowed(&dest) {
+    if !is_tree_allowed(&src) || !is_path_allowed(&dest) {
         return j(403, json!({"error": "access denied"}));
     }
     if !src.exists() {
@@ -3403,6 +3463,7 @@ async fn delete_path(req: Request) -> Response {
     if req.method() != Method::DELETE {
         return not_found().await;
     }
+    let who = super::versions::actor(req.headers());
     let bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
         Ok(b) => b,
         Err(e) => return j(500, json!({"error": e.to_string()})),
@@ -3416,19 +3477,27 @@ async fn delete_path(req: Request) -> Response {
         return j(400, json!({"error": "missing 'path'"}));
     }
     let target = resolve_nonstrict(&expanduser(&target_path));
-    if !is_path_allowed(&target) {
+    if !is_tree_allowed(&target) {
         return j(403, json!({"error": "access denied"}));
     }
     if !target.exists() {
         return j(404, json!({"error": "not found"}));
     }
+    // Keep the content before it is removed, so a delete can be undone from
+    // History (docs/design/universal-versioning.md).
+    let (kept, not_kept) = if target.is_dir() {
+        super::versions::record_dir_delete(&target, &who)
+    } else {
+        (usize::from(super::versions::record_delete(&target, &who)), 0)
+    };
     let res = if target.is_dir() {
         std::fs::remove_dir_all(&target)
     } else {
         std::fs::remove_file(&target)
     };
     match res {
-        Ok(()) => j(200, json!({"ok": true, "deleted": pystr(&target)})),
+        Ok(()) => j(200, json!({"ok": true, "deleted": pystr(&target),
+                                "versions_kept": kept, "versions_not_kept": not_kept})),
         Err(e) => j(500, json!({"error": e.to_string()})),
     }
 }
@@ -3539,6 +3608,48 @@ mod tests {
             assert!(super::is_path_allowed(std::path::Path::new(&p)), "{p} was refused");
         }
     }
+    /// Security review, 2026-12-18: a search started above a refused folder read
+    /// the files inside it. Not listed, not counted, whatever glob is asked for.
+    #[tokio::test]
+    async fn a_search_never_reads_a_refused_file() {
+        if super::rg_bin().is_none() {
+            eprintln!("not run: ripgrep is not installed");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        for f in [".ssh/id", ".amux/server.env.bak", "ok/a.txt"] {
+            let p = t.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "needle-x\n").unwrap();
+        }
+        let root = t.path().to_string_lossy().to_string();
+        for globs in [vec![], vec!["**/*".to_string()], vec!["**/.ssh/**".to_string(), "**/*.bak".to_string(), "*.txt".to_string()]] {
+            let r = super::fs_search(&root, "needle-x", 0, true, "smart", true, &globs).await;
+            assert_eq!(r["matches"], 1, "{globs:?}: {r:?}");
+            assert_eq!(r["files"], 1);
+            assert!(r["results"][0]["path"].as_str().unwrap().ends_with("ok/a.txt"), "{r:?}");
+        }
+        let inside = t.path().join(".amux").to_string_lossy().to_string();
+        assert_eq!(super::fs_search(&inside, "needle-x", 0, true, "smart", true, &[]).await["matches"], 0);
+    }
+
+    /// Security review, 2026-12-18: the folder that holds the credentials is not
+    /// moved, renamed or deleted, nor any folder above it.
+    #[test]
+    fn a_folder_that_holds_a_refused_path_is_refused_whole() {
+        let h = super::home_dir().to_string_lossy().to_string();
+        for p in [format!("{h}/.amux"), format!("{}/.AMUX/", h.to_uppercase()), format!("{h}/Dev/../.amux"), format!("{h}/.config"),
+                  h.clone(), "/".into(), "/etc".into(), "/private/etc".into(), format!("{h}/.ssh"), format!("{h}/.amux/gmail-tokens/x"),
+                  format!("{h}/.amux/front-door-owner")] {
+            assert!(!super::is_tree_allowed(std::path::Path::new(&p)), "{p} was allowed");
+        }
+        for p in [format!("{h}/.amux/tmp"), format!("{h}/.amux/notes/a.md"), format!("{h}/Dev/amux"), "/tmp/x".into(), format!("{h}/.amuxed")] {
+            assert!(super::is_tree_allowed(std::path::Path::new(&p)), "{p} was refused");
+        }
+        // Browsing the folder itself still works; its refused entries do not open.
+        assert!(super::is_path_allowed(std::path::Path::new(&format!("{h}/.amux"))));
+    }
+
     #[test]
     fn printed_paths_are_normalised_before_resolving() {
         assert_eq!(normalize_printed_rel("~/.amux/x.sh", Some("/Users/e")), "/Users/e/.amux/x.sh");
@@ -3568,21 +3679,21 @@ mod tests {
     #[test]
     fn an_elided_path_resolves_to_its_one_file_from_a_repo_ancestor() {
         let tree: std::collections::HashMap<&str, Vec<&str>> = [
-            ("/r/customers/tubescience/parity/ff-capture", vec!["2026-09-24-FLAWLESS-FOOTAGE-FLOW-MAP.md", "notes.md", "endpoint_inventory.json"]),
+            ("/r/customers/tailspin/parity/ff-capture", vec!["2026-09-24-SAMPLE-FOOTAGE-FLOW-MAP.md", "notes.md", "endpoint_inventory.json"]),
         ].into_iter().collect();
         let names = |d: &Path| tree.get(d.to_str().unwrap()).map(|v| v.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
         let exists = |p: &Path| {
             let s = p.to_str().unwrap();
-            s == "/r/customers" || s == "/r/customers/tubescience" || s == "/r/customers/tubescience/parity" || s == "/r/customers/tubescience/parity/ff-capture"
+            s == "/r/customers" || s == "/r/customers/tailspin" || s == "/r/customers/tailspin/parity" || s == "/r/customers/tailspin/parity/ff-capture"
                 || tree.values().flatten().any(|n| s.ends_with(&format!("/{n}")))
         };
-        let got = resolve_rel_elided("/r/customers/tubescience", "customers/tubescience/parity/ff-capture/...FLOW-MAP.md", &names, &exists);
-        assert_eq!(got, Ok(Some(PathBuf::from("/r/customers/tubescience/parity/ff-capture/2026-09-24-FLAWLESS-FOOTAGE-FLOW-MAP.md"))));
+        let got = resolve_rel_elided("/r/customers/tailspin", "customers/tailspin/parity/ff-capture/...FLOW-MAP.md", &names, &exists);
+        assert_eq!(got, Ok(Some(PathBuf::from("/r/customers/tailspin/parity/ff-capture/2026-09-24-SAMPLE-FOOTAGE-FLOW-MAP.md"))));
         // The unicode ellipsis works the same way.
-        let got = resolve_rel_elided("/r/customers/tubescience", "parity/ff-capture/2026-09-24\u{2026}MAP.md", &names, &exists);
+        let got = resolve_rel_elided("/r/customers/tailspin", "parity/ff-capture/2026-09-24\u{2026}MAP.md", &names, &exists);
         assert!(matches!(got, Ok(Some(_))), "{got:?}");
         // Several fits are reported, never guessed between.
-        assert!(matches!(resolve_rel_elided("/r/customers/tubescience", "parity/ff-capture/....md", &names, &exists), Err(v) if v.len() == 2));
+        assert!(matches!(resolve_rel_elided("/r/customers/tailspin", "parity/ff-capture/....md", &names, &exists), Err(v) if v.len() == 2));
         // `..` is navigation, not elision.
         assert_eq!(resolve_rel_elided("/r", "../x/y.md", &names, &exists), Ok(None));
     }
@@ -3730,6 +3841,22 @@ mod tests {
     }
 
     // ---- last opened (the "Opened" column) ----
+
+    #[tokio::test]
+    async fn a_missing_folder_says_it_does_not_exist_and_a_file_says_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        let app = Router::new().route("/api/ls", any(ls)).with_state(state());
+        let q = |p: std::path::PathBuf| format!("/api/ls?path={}", p.to_string_lossy());
+        let (st, v) = call(&app, "GET", &q(d.join("gone")), None, vec![]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"], "not a directory", "callers match this string");
+        assert_eq!(v["exists"], false, "nothing is there: {v}");
+        let (st, v) = call(&app, "GET", &q(d.join("a.txt")), None, vec![]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["exists"], true, "a file is there: {v}");
+    }
 
     #[tokio::test]
     async fn an_opened_file_carries_its_time_in_the_listing_and_others_stay_null() {

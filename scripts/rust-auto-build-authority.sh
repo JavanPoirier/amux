@@ -20,6 +20,18 @@ refuse() { say "REFUSED — $*"; exit 0; }
 # for minutes, and the only trace was the gate's GitHub read. Every exit before
 # the builder runs either refused (logged) or is an error, so say which line.
 handed_off=0
+# WATCH THE REF BETWEEN PASSES (2026-12-25). launchd starts a job at most every
+# 10 s whatever StartInterval says, so a push waited 8 s at p50 and 13 s at p90
+# for the next pass, and a build that finished waited again. A pass that leaves
+# nothing to do stays for up to this many seconds, reads the ref once a second
+# and starts the next pass the moment it moves. On only under launchd's own job;
+# children get 0, since the local gate runs this script's tests.
+LINGER_S="${AMUX_AUTHORITY_LINGER_S:-}"
+if [ -z "$LINGER_S" ]; then
+  case "${XPC_SERVICE_NAME:-}" in com.amux.server-rs-builder*) LINGER_S=45 ;; *) LINGER_S=0 ;; esac
+fi
+case "$LINGER_S" in *[!0-9]*) LINGER_S=0 ;; esac
+export AMUX_AUTHORITY_LINGER_S=0
 trap '_rc=$?; [ "$_rc" = 0 ] || [ "$handed_off" = 1 ] || say "EXITED $_rc before reaching the builder (last command near line ${BASH_LINENO[0]:-$LINENO}) verdict=authority_launcher_died"' EXIT
 # The gate's last verdict, as JSON, for readers outside this log (`amux
 # requests` says why a landed fix is not live). Written by rename so a reader
@@ -51,7 +63,7 @@ if [ -r "$ENV_FILE" ]; then
   read_keys=""
   while IFS='=' read -r k v; do
     case "$k" in
-      AMUX_CI_REQUIRED_WORKFLOWS|AMUX_DEPLOY_CI_GATE|AMUX_DEPLOY_PREBUILD|AMUX_ACTIVATION_ROLLBACK|AMUX_ACTIVATION_HEALTH_S|AMUX_DEPLOY_TARGET_DIR|AMUX_DEPLOY_NICE|AMUX_RS_BUILD_COOLDOWN|AMUX_DEPLOY_PREBUILT_DIR) ;;
+      AMUX_CI_REQUIRED_WORKFLOWS|AMUX_DEPLOY_CI_GATE|AMUX_DEPLOY_PREBUILD|AMUX_ACTIVATION_ROLLBACK|AMUX_ACTIVATION_HEALTH_S|AMUX_DEPLOY_TARGET_DIR|AMUX_DEPLOY_NICE|AMUX_RS_BUILD_COOLDOWN|AMUX_DEPLOY_PREBUILT_DIR|AMUX_AUTHORITY_FETCH|AMUX_AUTHORITY_FETCH_INTERVAL_S|AMUX_AUTHORITY_FETCH_TIMEOUT_S) ;;
       *) continue ;;
     esac
     [ -z "${!k+x}" ] || continue
@@ -64,6 +76,76 @@ if [ -r "$ENV_FILE" ]; then
 fi
 
 [ -n "$REPO" ] || refuse "AMUX_AUTHORITY_REPO is unset; no checkout may choose the live image"
+# `timeout` is GNU coreutils: macOS has none on launchd's PATH, and the first
+# local gate on the Mac failed with "timeout: command not found" (2026-11-12).
+# Perl's alarm is on every macOS and Linux this runs on.
+bounded() { # <seconds> <cmd...>
+  local s="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$s" "$@"
+  else perl -e 'alarm shift; exec @ARGV or exit 127' "$s" "$@"; fi
+}
+
+# THE UPDATER FETCHES ITS OWN REF (2026-12-23). Until now nothing here fetched:
+# the ref moved only when someone on this machine landed amux work or ran
+# `git fetch`. A self-hosted install where nobody does either never updated,
+# and the gate below kept reporting "current" against a ref that had stopped.
+# This fetches ONLY the activation ref's remote-tracking ref, at most once per
+# AMUX_AUTHORITY_FETCH_INTERVAL_S (default 300; the timer runs every 5 s), under
+# AMUX_AUTHORITY_FETCH_TIMEOUT_S (default 60). A fetch moves no HEAD, index or
+# worktree file, so a shared checkout's uncommitted work is never touched. It is
+# fast-forward only (no `+` in the refspec): a rewritten remote main is refused
+# and logged instead of adopted. Everything after it is unchanged: the CI gate
+# still elects the commit and the no-rollback check still holds. A failed fetch
+# is logged and the pass carries on with the ref it already has, so the live
+# image stays. AMUX_AUTHORITY_FETCH=0 turns it off. A ref that is not
+# <remote>/<branch> (a sha, refs/amux/trial) is never fetched.
+FETCH_STAMP="${AMUX_AUTHORITY_FETCH_STAMP:-$HOME/.amux/activation-fetch.stamp}"
+fetch_activation_ref() {
+  local remote branch interval last now before after url https out rc=0
+  [ "${AMUX_AUTHORITY_FETCH:-1}" = 1 ] || return 0
+  case "$REF" in
+    refs/remotes/*/*) remote="${REF#refs/remotes/}" ;;
+    */*) remote="$REF" ;;
+    *) return 0 ;;
+  esac
+  branch="${remote#*/}"; remote="${remote%%/*}"
+  case "$remote" in refs|"") return 0 ;; esac
+  [ -n "$branch" ] && git -C "$REPO" remote 2>/dev/null | grep -qxF "$remote" || return 0
+  interval="${AMUX_AUTHORITY_FETCH_INTERVAL_S:-300}"
+  now=$(date +%s)
+  last=$(cat "$FETCH_STAMP" 2>/dev/null || echo 0)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  [ $((now - last)) -ge "$interval" ] || return 0
+  mkdir -p "$(dirname "$FETCH_STAMP")" 2>/dev/null || true
+  echo "$now" > "$FETCH_STAMP" 2>/dev/null || true
+  before=$(git -C "$REPO" rev-parse -q --verify "refs/remotes/$remote/$branch" 2>/dev/null || true)
+  local spec="refs/heads/$branch:refs/remotes/$remote/$branch"
+  out=$(GIT_TERMINAL_PROMPT=0 bounded "${AMUX_AUTHORITY_FETCH_TIMEOUT_S:-60}" \
+        git -C "$REPO" fetch --quiet --no-tags --no-recurse-submodules -- "$remote" "$spec" 2>&1) || rc=$?
+  if [ "$rc" != 0 ]; then
+    # amux is public: under launchd there is often no SSH agent, so retry an
+    # ssh remote over anonymous https, as the Pull button does.
+    url=$(git -C "$REPO" remote get-url "$remote" 2>/dev/null || true)
+    case "$url" in
+      git@*:*) https="${url#git@}"; https="https://${https%%:*}/${https#*:}" ;;
+      ssh://git@*) https="https://${url#ssh://git@}" ;;
+      *) https="" ;;
+    esac
+    if [ -n "$https" ]; then
+      rc=0
+      out=$(GIT_TERMINAL_PROMPT=0 bounded "${AMUX_AUTHORITY_FETCH_TIMEOUT_S:-60}" \
+            git -C "$REPO" -c credential.helper= fetch --quiet --no-tags --no-recurse-submodules -- "${https%.git}" "$spec" 2>&1) || rc=$?
+    fi
+  fi
+  if [ "$rc" != 0 ]; then
+    say "FETCH of $REF failed (exit $rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)); deciding from the ref already here, live image kept verdict=authority_fetch_failed"
+    return 0
+  fi
+  after=$(git -C "$REPO" rev-parse -q --verify "refs/remotes/$remote/$branch" 2>/dev/null || true)
+  [ "$before" = "$after" ] || say "FETCHED $REF ${before:0:9} -> ${after:0:9}; the CI gate below decides what goes live verdict=authority_fetch_moved"
+}
+fetch_activation_ref
 tip=$(git -C "$REPO" rev-parse --verify -q "${REF}^{commit}" 2>/dev/null) \
   || refuse "cannot resolve $REF in $REPO; refusing an unmeasured activation"
 
@@ -149,6 +231,35 @@ again=[w+" attempt "+str(r.get("run_attempt",1)) for w in need for r in [sorted(
 if again: print("WARN CI-GATE "+runs[0].get("head_sha","?")[:9]+" green only after a re-run ("+", ".join(again)+") verdict=ci_green_after_rerun", file=sys.stderr)
 print("green")'
 }
+# When <sha> was PUSHED: the created_at of its first workflow run, from GitHub's
+# JSON. The commit time is before the land gate ran, so push_to_live counted from it
+# read p50 342 s for deploys that took 35 s from the push.
+record_pushed_at() { # <sha> <runs json>
+  local sha="$1"
+  [ ! -s "$PUSHED_AT/$sha" ] || return 0
+  printf '%s' "$2" | python3 -c '
+import json,sys,datetime as dt
+r=json.load(sys.stdin).get("workflow_runs") or []
+if r: print(int(min(dt.datetime.fromisoformat(x["created_at"].replace("Z","+00:00")).timestamp() for x in r)))' \
+    > "$PUSHED_AT/.$sha" 2>/dev/null && [ -s "$PUSHED_AT/.$sha" ] && mv -f "$PUSHED_AT/.$sha" "$PUSHED_AT/$sha" \
+    || rm -f "$PUSHED_AT/.$sha"
+}
+# The first read of a new tip is often seconds after the push, before GitHub has
+# created a run, and once the local gate has passed nothing read GitHub for that
+# commit again: 18 of the 50 deploys to 2026-12-25 had no push time and reported
+# from_push_s=unmeasured. Ask again after the gate, at most 5 times per commit.
+ensure_pushed_at() { # <sha>
+  local sha="$1" n runs
+  [ -z "${AMUX_CI_VERDICT_CMD:-}" ] && [ ! -s "$PUSHED_AT/$sha" ] || return 0
+  [ ! -e "$CI_CACHE/$sha.localonly" ] || return 0
+  [ $(( $(date +%s) - $(git -C "$REPO" log -1 --format=%ct "$sha") )) -lt 86400 ] || return 0
+  n=$(cat "$PUSHED_AT/.$sha.tries" 2>/dev/null | wc -c | tr -d ' ' || true)
+  [ "${n:-0}" -lt 5 ] || return 0
+  printf x >> "$PUSHED_AT/.$sha.tries" 2>/dev/null || return 0
+  runs=$(ci_runs_json "$sha") || return 0
+  record_pushed_at "$sha" "$runs"
+  [ ! -s "$PUSHED_AT/$sha" ] || rm -f "$PUSHED_AT/.$sha.tries"
+}
 ci_verdict() {   # green | red | pending | none | unmeasured
   local sha="$1" cached
   # A COMMIT ON NO REMOTE BRANCH HAS NO GITHUB RUNS (2026-12-04). A local ref
@@ -184,19 +295,10 @@ ci_verdict() {   # green | red | pending | none | unmeasured
         echo "$cached"; return
       fi ;;
   esac
-  local token v
-  local runs
+  local v runs
   if runs=$(ci_runs_json "$sha"); then
     v=$(printf '%s' "$runs" | ci_judge_runs 2>>"$LOG") || v=unmeasured
-    # When it was PUSHED: the first workflow run's created_at. The commit time
-    # is before the land gate ran, so push_to_live counted from it read p50
-    # 342 s for deploys that took 35 s from the push.
-    [ -s "$PUSHED_AT/$sha" ] || printf '%s' "$runs" | python3 -c '
-import json,sys,datetime as dt
-r=json.load(sys.stdin).get("workflow_runs") or []
-if r: print(int(min(dt.datetime.fromisoformat(x["created_at"].replace("Z","+00:00")).timestamp() for x in r)))' \
-      > "$PUSHED_AT/.$sha" 2>/dev/null && [ -s "$PUSHED_AT/.$sha" ] && mv -f "$PUSHED_AT/.$sha" "$PUSHED_AT/$sha" \
-      || rm -f "$PUSHED_AT/.$sha"
+    record_pushed_at "$sha" "$runs"
   else
     v=unmeasured
   fi
@@ -216,19 +318,15 @@ if r: print(int(min(dt.datetime.fromisoformat(x["created_at"].replace("Z","+00:0
 # commit, in a scratch worktree. A pass is the gate's verdict; a failure or an
 # error says nothing, and the walk waits for GitHub as before. Once per sha.
 # AMUX_DEPLOY_LOCAL_GATE=0 turns it off.
-# `timeout` is GNU coreutils: macOS has none on launchd's PATH, and the first
-# local gate on the Mac failed with "timeout: command not found" (2026-11-12).
-# Perl's alarm is on every macOS and Linux this runs on.
-bounded() { # <seconds> <cmd...>
-  local s="$1"; shift
-  if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$s" "$@"
-  else perl -e 'alarm shift; exec @ARGV or exit 127' "$s" "$@"; fi
-}
-# Start rust-prebuild.sh on <sha> in the background when its Rust inputs differ from
-# the last prebuilt commit, so the deploy compile overlaps the local gate. Same guards
-# as the prebuild below (off switch, once per sha, a failed one rests 10 minutes).
-early_prebuild() { # <sha>
+# Start rust-prebuild.sh on <sha> in the background when it changes something the
+# compile reads, so the deploy compile overlaps the local gate. Off switch, once per
+# sha, a failed one rests 10 minutes.
+#
+# IN ITS OWN SESSION (2026-12-25). launchd kills what is left of a job's process
+# group when the job exits, and nohup does not leave the group: of 581 prebuilds
+# started, 1 finished. Every other one compiled for the length of the gate, was
+# killed when the pass ended, and the builder started the same compile again.
+start_prebuild() { # <sha> <what for> <verdict>
   local sha="$1" done pre
   [ "${AMUX_DEPLOY_PREBUILD:-1}" = 1 ] && [ -f "$WORK/scripts/rust-prebuild.sh" ] || return 0
   # Absent until the first prebuild finishes; under set -e a bare failed
@@ -237,13 +335,34 @@ early_prebuild() { # <sha>
   [ "$done" != "$sha" ] || return 0
   { [ "$(cat "$HOME/.amux/prebuild-done.failed" 2>/dev/null)" = "$sha" ] \
       && [ -n "$(find "$HOME/.amux/prebuild-done.failed" -mmin -10 2>/dev/null)" ]; } && return 0
-  [ -n "$done" ] && git -C "$REPO" diff --quiet "$done" "$sha" -- crates Cargo.toml Cargo.lock 2>/dev/null && return 0
-  pgrep -f "rust-prebuild.*$sha" >/dev/null 2>&1 && return 0
+  [ -n "$done" ] && ! compile_inputs_differ "$done" "$sha" && return 0
+  # A docs, script or dashboard commit goes live on the binary already
+  # installed (rust-auto-build.sh restamp_without_compile). Compiling it holds
+  # the builder's lock against that and gives nothing back.
+  local installed
+  installed=$(sed -n 's/.*"compiled_at": *"\([0-9a-f]\{40\}\)".*/\1/p' "${AMUX_RS_INSTALL:-$HOME/.local/bin/amux-server-rs}.identity.json" 2>/dev/null || true)
+  if [ -n "$installed" ] && ! compile_inputs_differ "$installed" "$sha"; then return 0; fi
+  # Its command line is the copy's path below, then the repo and the sha.
+  pgrep -f "amux-prebuild-sh.*$sha" >/dev/null 2>&1 && return 0
+  # From a copy of the target's script: this worktree moves on the next pass,
+  # and bash reads a running script by offset. The copy removes itself.
   pre=$(mktemp "${TMPDIR:-/tmp}/amux-prebuild-sh.XXXXXX") || return 0
   cp "$WORK/scripts/rust-prebuild.sh" "$pre"
-  ( nohup bash "$pre" "$REPO" "$sha" >/dev/null 2>&1; rm -f "$pre" ) &
+  AMUX_PREBUILD_SELF="$pre" perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' \
+    bash "$pre" "$REPO" "$sha" </dev/null >/dev/null 2>&1 &
   disown 2>/dev/null || true
-  say "PREBUILD tip $sha alongside the local gate (pid $!) verdict=prebuild_launched_early"
+  say "PREBUILD tip $sha $2 (pid $!) verdict=$3"
+}
+# Whether two commits differ in anything the compile reads apart from the
+# dashboard, which is served from a snapshot. The includes outside crates/ are
+# the list the builder last read (rust-auto-build.sh compile_includes); without
+# it only crates/ and the manifests count. An unreadable commit counts as differing.
+compile_inputs_differ() { # <a> <b>
+  local paths=() p
+  while IFS= read -r p; do [ -n "$p" ] && paths+=("$p"); done \
+    < <(sed 1d "${AMUX_RS_BUILD_STAMP:-$HOME/.amux/rust-build-stamp}.includes" 2>/dev/null || true)
+  ! git -C "$REPO" diff --quiet "$1" "$2" -- crates Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml .cargo \
+    ${paths[@]+"${paths[@]}"} ':(exclude)crates/amux-dashboard/static' 2>/dev/null
 }
 
 local_gate() { # <sha>: prints green when gate.yml's steps pass here
@@ -253,18 +372,27 @@ local_gate() { # <sha>: prints green when gate.yml's steps pass here
   mark="$CI_CACHE/$sha.local"
   if [ -f "$mark" ]; then cat "$mark"; return 0; fi
   parent=$(git -C "$REPO" rev-parse -q --verify "$sha^1" 2>/dev/null) || return 0
-  d=$(mktemp -d "${TMPDIR:-/tmp}/amux-local-gate.XXXXXX") || return 0
+  # ONE KEPT WORKTREE, moved to each commit (2026-12-25). A new one per gate cost
+  # 19.9 s to create and 14.5 s to delete at load 113, for a gate whose own checks
+  # took seconds. Reset and cleaned first, so nothing of the last commit remains.
+  # AMUX_LOCAL_GATE_KEEP=0 goes back to a new worktree for each commit.
+  d="${AMUX_LOCAL_GATE_WORKTREE:-${WORK}.gate}"
   t0=$(date +%s)
-  if git -C "$REPO" worktree add --detach -q "$d/w" "$sha" 2>/dev/null \
-     && [ -x "$d/w/scripts/ci-fast-gate.sh" ] && [ -x "$d/w/scripts/ci-secret-scan.sh" ]; then
+  if ! { [ "${AMUX_LOCAL_GATE_KEEP:-1}" = 1 ] && [ -e "$d/.git" ] && git -C "$d" reset -q --hard && git -C "$d" clean -qffdx \
+         && git -C "$d" checkout -q --detach "$sha"; } 2>/dev/null; then
+    rm -rf -- "${d:?}"; git -C "$REPO" worktree prune 2>/dev/null || true
+    git -C "$REPO" worktree add --detach -q "$d" "$sha" 2>/dev/null || true
+  fi
+  if [ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$sha" ] \
+     && [ -x "$d/scripts/ci-fast-gate.sh" ] && [ -x "$d/scripts/ci-secret-scan.sh" ]; then
     # launchd gives this job /usr/bin:/bin:/usr/sbin:/sbin; the gate's script
     # tests expect the tools a CI runner has (node, Homebrew's coreutils).
     # A test over AMUX_FAST_GATE_S is named and does not fail the gate (checks.yml runs
     # it in full); here the budget is shorter, since this gate only decides the deploy.
-    if (cd "$d/w" && PATH="${AMUX_LOCAL_GATE_PATH-/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin}:$PATH" \
+    if (cd "$d" && PATH="${AMUX_LOCAL_GATE_PATH-/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin}:$PATH" \
           AMUX_FAST_GATE_S="${AMUX_LOCAL_GATE_BUDGET_S:-30}" \
           bounded "${AMUX_LOCAL_GATE_TIMEOUT_S:-150}" bash -c \
-          'scripts/ci-secret-scan.sh && scripts/ci-fast-gate.sh "$1" "$2"' _ "$parent" "$sha") > "$d/log" 2>&1; then
+          'scripts/ci-secret-scan.sh && scripts/ci-fast-gate.sh "$1" "$2"' _ "$parent" "$sha") > "$d.log" 2>&1; then
       rc=green
     else
       rc=failed
@@ -275,12 +403,10 @@ local_gate() { # <sha>: prints green when gate.yml's steps pass here
     # without a token (60 requests an hour); asking about a passed tip on every pass
     # would spend that and read "unmeasured", which refuses every deploy.
     [ "$rc" = green ] && echo green > "$CI_CACHE/$sha"
-    say "LOCAL GATE $sha $rc in $(( $(date +%s) - t0 ))s ($(tail -1 "$d/log" | cut -c1-160)) verdict=local_gate_$rc"
+    say "LOCAL GATE $sha $rc in $(( $(date +%s) - t0 ))s ($(tail -1 "$d.log" | cut -c1-160)) verdict=local_gate_$rc"
   else
     say "LOCAL GATE $sha could not check out the commit; waiting for GitHub verdict=local_gate_unmeasured"
   fi
-  git -C "$REPO" worktree remove --force "$d/w" >/dev/null 2>&1 || true
-  rm -rf -- "${d:?}"
   [ "${rc:-}" = green ] && echo green
   return 0
 }
@@ -326,7 +452,7 @@ if [ "${AMUX_DEPLOY_CI_GATE:-1}" != "0" ]; then
       # Compile while the gate runs, not after it: with the gate local and
       # synchronous, the prebuild below (which waits for a pending verdict) started
       # only once the gate had passed, so 73c7a9f32 gated for 101 s and then compiled.
-      early_prebuild "$sha"
+      start_prebuild "$sha" "alongside the local gate" prebuild_launched_early
       [ "$(local_gate "$sha")" = green ] && v=green
     fi
     [ -n "$tip_state" ] || tip_state="$v"
@@ -378,29 +504,58 @@ else
   printf '%s\n' "$REPO" > "$MARKER"
 fi
 
-# Before the pass below, which takes about 10 s and is the gap between a push
-# and its compile. BUILD WHILE CI RUNS (owner, 2026-10-29: "we need to speed up how this
+# BUILD WHILE CI RUNS (owner, 2026-10-29: "we need to speed up how this
 # works"). With the tip still pending, compile it now in the builder's stable
 # directory, so when it goes green its activation finds nothing to compile.
-# From a copy of the target's script, in the background: this worktree moves
-# on the next pass, and bash reads a running script by offset.
 # AMUX_DEPLOY_PREBUILD=0 turns it off.
-if [ "${AMUX_DEPLOY_PREBUILD:-1}" = 1 ] && [ "$target" != "$tip" ] && [ "${tip_state:-}" = pending ] \
-   && [ -f "$WORK/scripts/rust-prebuild.sh" ] && [ "$(cat "$HOME/.amux/prebuild-done" 2>/dev/null)" != "$tip" ] \
-   && ! { [ "$(cat "$HOME/.amux/prebuild-done.failed" 2>/dev/null)" = "$tip" ] \
-          && [ -n "$(find "$HOME/.amux/prebuild-done.failed" -mmin -10 2>/dev/null)" ]; } \
-   && ! git -C "$REPO" diff --quiet "$target" "$tip" -- crates Cargo.toml Cargo.lock 2>/dev/null; then
-  pre=$(mktemp "${TMPDIR:-/tmp}/amux-prebuild-sh.XXXXXX")
-  cp "$WORK/scripts/rust-prebuild.sh" "$pre"
-  ( nohup bash "$pre" "$REPO" "$tip" >/dev/null 2>&1; rm -f "$pre" ) &
-  disown 2>/dev/null || true
-  say "PREBUILD tip $tip while its CI runs (pid $!) verdict=prebuild_launched"
+if [ "$target" != "$tip" ] && [ "${tip_state:-}" = pending ]; then
+  start_prebuild "$tip" "while its CI runs" prebuild_launched
 fi
 say "BUILD $target from detached $REF worktree=$WORK (source checkout=$REPO)"
 # The builder's own authority check compares against this ref, so hand it the
 # ELECTED sha: passing $REF made it refuse every held-back green commit.
 rc=0
 handed_off=1
+ensure_pushed_at "$target" &
+pushed_pid=$!
 AMUX_REPO="$WORK" AMUX_RS_ACTIVATION_REF="$target" "$WORK/scripts/rust-auto-build.sh" || rc=$?
+wait "$pushed_pid" 2>/dev/null || true   # one bounded read; ending here would kill it
+
+next_pass() { # <why>
+  say "NEXT PASS now: $1 verdict=authority_next_pass"
+  AMUX_AUTHORITY_LINGER_S="$LINGER_S" exec bash "$0"
+}
+ref_now() { # the ref's sha: its loose file without a fork, else git
+  local v=""
+  [ -z "$ref_file" ] || read -r v < "$ref_file" 2>/dev/null || true
+  [ -n "$v" ] || v=$(git -C "$REPO" rev-parse -q --verify "${REF}^{commit}" 2>/dev/null || true)
+  printf '%s' "$v"
+}
+linger() {
+  local lock="${AMUX_RS_BUILD_LOCK:-$HOME/.amux/rust-build.lock}" ref_file="" common held=0 end live now
+  [ "$LINGER_S" -gt 0 ] || return 0
+  common=$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  case "$REF" in
+    refs/*) ref_file="$common/$REF" ;;
+    */*) ref_file="$common/refs/remotes/$REF" ;;
+  esac
+  if [ -d "$lock" ]; then
+    held=1   # a prebuild is compiling: the next pass installs it when it ends
+  else
+    # Anything else unfinished (a cooldown, a deferral, a refusal) keeps the
+    # timer's own pace.
+    live=$(curl -sk --max-time 4 "${AMUX_RS_HEALTH_URL:-https://localhost:${AMUX_RS_PORT:-8824}/api/health}" 2>/dev/null \
+      | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("commit_full") or "")' 2>/dev/null || true)
+    [ "$live" = "$target" ] || return 0
+  fi
+  end=$((SECONDS + LINGER_S))
+  while [ "$SECONDS" -lt "$end" ]; do
+    now=$(ref_now)
+    if [ -n "$now" ] && [ "$now" != "$tip" ]; then next_pass "$REF moved to $now"; fi
+    if [ "$held" = 1 ] && [ ! -d "$lock" ]; then next_pass "the build that held the lock ended"; fi
+    sleep 1
+  done
+}
+[ "$rc" != 0 ] || linger
 
 exit "$rc"

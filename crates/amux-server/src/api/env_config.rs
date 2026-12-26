@@ -48,39 +48,30 @@ struct EnvSpec {
     groups: Vec<GroupSpec>,
     #[serde(default)]
     workers: Vec<WorkerSpec>,
-    // `files` (seeded docs) is APPLIED (AMUX-2977 phase 2): the seeded docs ARE
-    // a vertical's content, so an env without them has workers and nothing to
-    // work on (amux-cloud's highest-value gap).
     #[serde(default)]
     files: Vec<FileSpec>,
-    // `schedules` is APPLIED (AMUX-2977 phase 2): one per (worker,title),
-    // enabled:false honored HARD (never auto-run — the owner's rule), created via
-    // the SAME path a hand-made schedule uses so `expr`/next_run match exactly.
     #[serde(default)]
     schedules: Vec<ScheduleSpec>,
-    // `cards` (initial board issues — the demo's visible content) is APPLIED
-    // (AMUX-2977, amux-cloud co-design): a vertical's starting work belongs in
-    // the YAML so the whole env round-trips. Idempotent by (worker,title).
     #[serde(default)]
     cards: Vec<CardSpec>,
-    // `messages` (seeded inbox — a vertical's kickoff/coordination messages) is
-    // APPLIED (AC-352, the owner's "entirely via YAML"): each is a Messages post
-    // where its recipient reads it, delivered by the ordinary Messages path
-    // (conversations::seed_post); a group fans out to each member.
     #[serde(default)]
     messages: Vec<MessageSpec>,
-    // Still phase-2, parsed-and-reported so a full spec is not rejected.
     #[serde(default)]
-    columns: Vec<Value>,
+    columns: Vec<ColumnSpec>,
     #[serde(default)]
     global: Option<Value>,
-    // What people see, what work may cost, and the factories (env_view.rs; owner, 2026-12-16).
     #[serde(default)]
     view: Option<super::env_view::ViewSpec>,
     #[serde(default)]
     resources: Option<super::env_view::ResourceSpec>,
     #[serde(default)]
     factories: Vec<super::env_view::FactorySpec>,
+    #[serde(default)]
+    skins: Option<Value>,
+    #[serde(default)]
+    scope: Vec<ScopeSpec>,
+    #[serde(default)]
+    policies: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,7 +110,7 @@ struct ScheduleSpec {
     worker: String,
     title: String,
     /// Human schedule string (e.g. "every weekday at 07:00"), re-parsed by the
-    /// real scheduler — NOT a cron literal (matches the exporter's `expr`).
+    /// real scheduler.
     #[serde(default)]
     expr: String,
     /// Default FALSE: an applied env never auto-runs; a human arms it.
@@ -127,6 +118,61 @@ struct ScheduleSpec {
     enabled: bool,
     #[serde(default)]
     command: String,
+    /// `tmux` (default, sends a prompt) or `shell` (runs the command directly).
+    #[serde(default)]
+    kind: String,
+    /// A shell command that must exit 0 for the schedule to fire.
+    #[serde(default)]
+    when: String,
+    /// Maximum number of fires before auto-disable.
+    #[serde(default)]
+    max_runs: Option<i64>,
+    /// ISO local datetime: fire once at this time, then done.
+    #[serde(default)]
+    once: String,
+    /// ISO local datetime: no fire after this.
+    #[serde(default)]
+    until: String,
+}
+
+struct ScheduleWrite {
+    worker: String,
+    title: String,
+    expr: String,
+    enabled: bool,
+    command: String,
+    kind: String,
+    when: String,
+    max_runs: Option<i64>,
+    once: String,
+    until: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ColumnSpec {
+    id: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    position: Option<i64>,
+    #[serde(default)]
+    gate: Option<Value>,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScopeSpec {
+    /// `global`, a group name, or a worker name.
+    name: String,
+    /// `global`, `group`, or `worker`.
+    level: String,
+    /// Key-value env vars to set at this scope.
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    /// Skin JSON to set at this scope.
+    #[serde(default)]
+    skin: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,28 +213,42 @@ struct WorkerSpec {
     prompt: String,
 }
 
+/// A board column's label, position, gate and mode, as `statuses` keeps them.
+type ColumnFields = (Option<String>, Option<i64>, Option<String>, Option<String>);
+/// A column to write: its id, then its fields.
+type ColumnWrite = (String, Option<String>, Option<i64>, Option<String>, Option<String>);
+/// Env settings to write at one scope: its level, its name, the pairs.
+type ScopeEnvWrite = (String, String, Vec<(String, String)>);
+
 // ---- GET /api/env/schema ---------------------------------------------------
 
 async fn schema() -> Response {
     Json(json!({
-        "applied_now": ["view", "resources", "factories", "groups", "workers", "files", "schedules", "cards", "messages", "worker.prompt"],
+        "applied_now": ["view", "resources", "factories", "groups", "workers", "files",
+                        "schedules", "cards", "messages", "worker.prompt",
+                        "columns", "global", "skins", "scope"],
         "view_shape": {"home": "factories (a tab), or \"app: <name>\"", "tabs": ["factories", "apps", "files"], "theme": "amux-light", "dark_mode": false, "name": "shown on the sign-in page", "tagline": "", "color": "#b93f2c"},
         "resources_shape": {"worker_model": "sonnet", "helper_model": "haiku", "card_max_usd": 5, "boxes_usd_per_day": 20},
         "factories_shape": [{"name": "Close", "template": "close", "rhythm": "nightly | weekdays | weekly | monthly | on request", "approvals": "hold | never", "samples": false, "brief": "(instead of a template)"}],
-        "phase_2": ["columns", "gates", "global"],
         "files_shape": [{"path": "/abs/path/doc.md", "content": "literal file content"}],
-        "schedules_shape": [{"worker": "backend-dev", "title": "nightly", "expr": "daily at 02:00", "enabled": false, "command": "the prompt"}],
+        "schedules_shape": [{"worker": "backend-dev", "title": "nightly", "expr": "daily at 02:00", "enabled": false, "command": "the prompt", "kind": "tmux", "when": "", "max_runs": null, "once": "", "until": ""}],
         "cards_shape": [{"worker": "backend-dev", "title": "First issue", "desc": "...", "status": "backlog", "type": "code", "epic": ""}],
         "messages_shape": [{"to": "backend-dev (worker name, group, or \"human\")", "from": "(worker name or \"human\"/\"owner\", default owner)", "text": "the message body"}],
-        "worker_prompt": "a `prompt` string on each worker — steered as the first task, on create only",
+        "columns_shape": [{"id": "review", "label": "In Review", "position": 3, "gate": ["evidence required"], "mode": "explicit"}],
+        "global_shape": {"AMUX_HELPER_MODEL": "haiku", "AMUX_WORKER_MODEL_DEFAULT": "sonnet"},
+        "skins_shape": {"global": {"bg": "#fff"}, "group": {"ops": {"bg": "#111"}}, "worker": {"backend-dev": {"bg": "#222"}}},
+        "scope_shape": [{"name": "ops", "level": "group", "env": {"AMUX_DISPATCH_BACKLOG_WHEN_IDLE": "1"}, "skin": {"bg": "#000"}}],
+        "worker_prompt": "a `prompt` string on each worker: steered as the first task, on create only",
         "example": {
             "groups": [{"name": "engineering", "department": "Engineering", "goal": "Ship the platform"}],
             "workers": [{
                 "name": "backend-dev", "dir": "/path/to/repo", "groups": ["engineering"],
                 "desc": "Backend API work", "model": "sonnet", "provider": "claude"
-            }]
+            }],
+            "columns": [{"id": "review", "label": "In Review", "position": 3}],
+            "scope": [{"name": "engineering", "level": "group", "env": {"AMUX_DISPATCH_BACKLOG_WHEN_IDLE": "1"}}],
         },
-        "idempotent": "a group is its name, a worker is its env file — re-applying converges, never duplicates",
+        "idempotent": "a group is its name, a worker is its env file, a column is its id, a scope is (level,name). Re-applying converges, never duplicates.",
         "content_type": "text/yaml | application/x-yaml | application/json",
     }))
     .into_response()
@@ -224,14 +284,27 @@ async fn apply(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    // One document here writes files, launch settings and prompts for any
+    // worker, so it is the owner's alone, a dry run included, and a worker's
+    // name in a header is never the owner (mixpeek-security, 2026-12-18).
+    if !super::connectors::owner_request(&headers, "env_apply") {
+        tracing::warn!(target: "env_apply", measured = true, n_considered = 1, verdict = "env_apply_refused",
+            "an environment apply from something other than the owner was refused before it was read");
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "code": "owner_only",
+            "error": "only the owner applies an environment; use Settings, or send the owner credential with no X-Amux-Session"}))).into_response();
+    }
     let dry = q.dry_run != 0;
     let ct = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    let Some(is_json) = spec_is_json(ct) else {
+        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, Json(json!({
+            "error": "send the environment as application/json, text/yaml or application/x-yaml"}))).into_response();
+    };
     let raw = String::from_utf8_lossy(&body);
     // JSON is a subset of YAML for serde_yaml, but honor an explicit JSON type.
-    let spec: EnvSpec = if ct.contains("json") {
+    let spec: EnvSpec = if is_json {
         match serde_json::from_str(&raw) {
             Ok(s) => s,
             Err(e) => return bad(format!("invalid JSON: {e}")),
@@ -339,6 +412,7 @@ async fn apply(
     // Validated up front so a dry-run reports the same create/update/unchanged
     // an apply would produce (the shape amux-cloud's accounting.yaml round-trips).
     let mut file_writes: Vec<(std::path::PathBuf, String)> = vec![];
+    let file_roots = file_roots(&spec.workers);
     for f in &spec.files {
         let p = f.path.trim();
         if p.is_empty() || !std::path::Path::new(p).is_absolute() {
@@ -346,7 +420,15 @@ async fn apply(
                 "detail": "path must be absolute"}));
             continue;
         }
-        let path = std::path::PathBuf::from(p);
+        let path = match seed_path(&file_roots, &home, p) {
+            Ok(path) => path,
+            Err(detail) => {
+                tracing::warn!(target: "env_apply", measured = true, n_considered = 1, verdict = "env_apply_file_refused",
+                    "an environment named a file outside the folders it declares, or inside the amux home; not written");
+                report.push(json!({"kind": "file", "path": f.path, "action": "error", "detail": detail}));
+                continue;
+            }
+        };
         let action = match std::fs::read_to_string(&path) {
             Ok(existing) if existing == f.content => "unchanged",
             Ok(_) => "update",
@@ -379,15 +461,13 @@ async fn apply(
                 .collect()
         })
         .unwrap_or_default();
-    let mut sched_writes: Vec<(String, String, String, bool, String)> = vec![];
+    let mut sched_writes: Vec<ScheduleWrite> = vec![];
     for s in &spec.schedules {
         let (worker, title) = (s.worker.trim(), s.title.trim());
         if worker.is_empty() || title.is_empty() {
             report.push(json!({"kind": "schedule", "action": "error", "detail": "worker and title are required"}));
             continue;
         }
-        // Validate the expr up front so a dry-run refuses a bad one (the same
-        // grammar the /api/schedules create path enforces).
         let expr = s.expr.trim();
         if !expr.is_empty() {
             if let Err(e) = crate::runtime_jobs::scheduler::ScheduleExpr::parse(expr) {
@@ -400,16 +480,22 @@ async fn apply(
         }
         let exists = existing_scheds.contains(&(worker.to_string(), title.to_string()));
         let action = if exists { "exists" } else { "create" };
+        let kind = if s.kind.trim().is_empty() { "tmux" } else { s.kind.trim() };
         report.push(json!({"kind": "schedule", "worker": worker, "title": title,
-            "action": action, "enabled": s.enabled}));
+            "action": action, "enabled": s.enabled, "sched_kind": kind}));
         if !dry && !exists {
-            sched_writes.push((
-                worker.to_string(),
-                title.to_string(),
-                expr.to_string(),
-                s.enabled,
-                s.command.clone(),
-            ));
+            sched_writes.push(ScheduleWrite {
+                worker: worker.to_string(),
+                title: title.to_string(),
+                expr: expr.to_string(),
+                enabled: s.enabled,
+                command: s.command.clone(),
+                kind: kind.to_string(),
+                when: s.when.trim().to_string(),
+                max_runs: s.max_runs,
+                once: s.once.trim().to_string(),
+                until: s.until.trim().to_string(),
+            });
         }
     }
 
@@ -542,16 +628,184 @@ async fn apply(
         }
     }
 
-    // Phase-2 stanzas still parsed-and-reported (not silently dropped).
-    if !spec.columns.is_empty() {
-        report.push(
-            json!({"kind": "columns", "action": "not-yet-applied", "count": spec.columns.len(),
-            "detail": "phase 2 (AMUX-2977) — parsed and reported, not written"}),
-        );
+    // ---- columns: board statuses (idempotent by id) ---------------------------
+    let mut column_writes: Vec<ColumnWrite> = vec![];
+    for c in &spec.columns {
+        let id = c.id.trim();
+        if id.is_empty() {
+            report.push(json!({"kind": "column", "action": "error", "detail": "column needs an id"}));
+            continue;
+        }
+        let current: Option<ColumnFields> = state
+            .store
+            .read()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT label, position, gate, mode FROM statuses WHERE id=?1",
+                    rusqlite::params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .ok()
+            });
+        let gate_str = c
+            .gate
+            .as_ref()
+            .filter(|g| g.is_array())
+            .map(|g| g.to_string());
+        let action = if let Some((cur_label, cur_pos, cur_gate, cur_mode)) = &current {
+            let label_ok = c.label.is_none() || c.label.as_deref() == cur_label.as_deref();
+            let pos_ok = c.position.is_none() || c.position == *cur_pos;
+            let gate_ok = gate_str.is_none() || gate_str.as_deref() == cur_gate.as_deref();
+            let mode_ok = c.mode.is_none() || c.mode.as_deref() == cur_mode.as_deref();
+            if label_ok && pos_ok && gate_ok && mode_ok {
+                "unchanged"
+            } else {
+                "update"
+            }
+        } else {
+            "create"
+        };
+        report.push(json!({"kind": "column", "id": id, "action": action}));
+        if action != "unchanged" {
+            column_writes.push((
+                id.to_string(),
+                c.label.clone(),
+                c.position,
+                gate_str.clone(),
+                c.mode.clone(),
+            ));
+        }
     }
-    if spec.global.is_some() {
-        report.push(json!({"kind": "global", "action": "not-yet-applied",
-            "detail": "phase 2 — server.env writes need a restart, deliberately not automatic"}));
+
+    // ---- global: server.env key=value pairs ---------------------------------
+    let mut global_writes: Vec<(String, String)> = vec![];
+    if let Some(g) = &spec.global {
+        if let Some(obj) = g.as_object() {
+            let global_env = crate::config::parse_env_file(&home.join("server.env"));
+            for (k, v) in obj {
+                let val = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let cur = global_env.get(k).cloned().unwrap_or_default();
+                let action = if cur == val { "unchanged" } else { "update" };
+                report.push(json!({"kind": "global", "key": k, "action": action}));
+                if action != "unchanged" {
+                    global_writes.push((k.clone(), val));
+                }
+            }
+        }
+    }
+
+    // ---- skins: all three scope levels (global, group, worker) ---------------
+    let mut skin_writes: Vec<(String, String)> = vec![];
+    if let Some(skins) = &spec.skins {
+        if let Some(obj) = skins.as_object() {
+            for (level, v) in obj {
+                let pairs: Vec<(String, Value)> = if level == "global" {
+                    vec![("skin:global".to_string(), v.clone())]
+                } else {
+                    v.as_object()
+                        .map(|m| {
+                            m.iter()
+                                .map(|(n, sv)| (format!("skin:{level}:{n}"), sv.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                for (key, val) in pairs {
+                    let want = val.to_string();
+                    let have: Option<String> = state.store.read().ok().and_then(|c| {
+                        c.query_row(
+                            "SELECT value FROM prefs WHERE key=?1",
+                            rusqlite::params![key],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                    });
+                    let action = if have.as_deref() == Some(want.as_str()) {
+                        "unchanged"
+                    } else {
+                        "update"
+                    };
+                    report.push(json!({"kind": "skin", "key": key, "action": action}));
+                    if action != "unchanged" {
+                        skin_writes.push((key, want));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- scope: per-group and per-worker env vars and skins ------------------
+    let mut scope_env_writes: Vec<ScopeEnvWrite> = vec![];
+    let mut scope_skin_writes: Vec<(String, String, String)> = vec![];
+    for s in &spec.scope {
+        let level = s.level.trim();
+        let name = s.name.trim();
+        if !matches!(level, "global" | "group" | "worker") {
+            report.push(json!({"kind": "scope", "name": name, "action": "error",
+                "detail": "level must be global, group, or worker"}));
+            continue;
+        }
+        if !s.env.is_empty() {
+            let path = match level {
+                "global" => home.join("amux.env"),
+                "group" => home.join("env").join(format!("{name}.env")),
+                _ => home.join("sessions").join(format!("{name}.env")),
+            };
+            let current = crate::config::parse_env_file(&path);
+            let mut changes: Vec<(String, String)> = vec![];
+            for (k, v) in &s.env {
+                let cur = current.get(k).cloned().unwrap_or_default();
+                if cur != *v {
+                    changes.push((k.clone(), v.clone()));
+                }
+            }
+            let action = if changes.is_empty() {
+                "unchanged"
+            } else {
+                "update"
+            };
+            report.push(json!({"kind": "scope_env", "level": level, "name": name,
+                "action": action, "keys": s.env.keys().collect::<Vec<_>>()}));
+            if !changes.is_empty() {
+                scope_env_writes.push((level.to_string(), name.to_string(), changes));
+            }
+        }
+        if let Some(skin) = &s.skin {
+            let key = if level == "global" {
+                "skin:global".to_string()
+            } else {
+                format!("skin:{level}:{name}")
+            };
+            let want = skin.to_string();
+            let have: Option<String> = state.store.read().ok().and_then(|c| {
+                c.query_row(
+                    "SELECT value FROM prefs WHERE key=?1",
+                    rusqlite::params![key],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            });
+            let action = if have.as_deref() == Some(want.as_str()) {
+                "unchanged"
+            } else {
+                "update"
+            };
+            report.push(json!({"kind": "scope_skin", "level": level, "name": name, "action": action}));
+            if action != "unchanged" {
+                scope_skin_writes.push((key, want, format!("scope:{level}:{name}")));
+            }
+        }
+    }
+
+    // ---- policies: read-only, reported but not written -----------------------
+    if !spec.policies.is_empty() {
+        report.push(json!({"kind": "policies", "action": "not-applied",
+            "detail": "policies live in boundaries.toml (repo) and capability-policy.toml; edit those files directly",
+            "count": spec.policies.len()}));
     }
 
     if dry {
@@ -595,6 +849,11 @@ async fn apply(
 
     // ---- files: write each seed doc to its absolute path -------------------
     for (path, content) in file_writes {
+        // Resolved again: a folder created or linked since the check above.
+        if let Err(detail) = seed_path(&file_roots, &home, &path.to_string_lossy()) {
+            errors.push(json!({"kind": "file", "path": path.to_string_lossy(), "error": detail}));
+            continue;
+        }
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -626,62 +885,62 @@ async fn apply(
     // ---- schedules: create the absent ones via the real scheduler path -----
     if !sched_writes.is_empty() {
         let writes = sched_writes;
-        // Capture the result, don't swallow it: a swallowed insert error is
-        // exactly how this shipped creating 0 schedules with a 200 (a NOT NULL
-        // column left unset). A failure now lands in `errors` in the response.
         let res = state
             .store
             .write_async(move |conn| {
                 use crate::runtime_jobs::scheduler as sch;
                 let now = chrono::Local::now();
                 let now_ts = chrono::Utc::now().timestamp();
-                for (worker, title, expr, enabled, command) in &writes {
-                    // Re-check inside the write so two concurrent applies cannot
-                    // both create the same (worker,title).
-                    let already = sch::list_schedules(conn, Some(worker))
+                for w in &writes {
+                    let already = sch::list_schedules(conn, Some(&w.worker))
                         .unwrap_or_default()
                         .iter()
-                        .any(|s| s.str_field("title") == title);
+                        .any(|s| s.str_field("title") == w.title);
                     if already {
                         continue;
                     }
-                    let (sched_type, next_run) = if expr.is_empty() {
+                    let is_once = !w.once.is_empty();
+                    let (sched_type, next_run) = if is_once {
+                        ("once".to_string(), w.once.clone())
+                    } else if w.expr.is_empty() {
                         ("once".to_string(), sch::fmt_minute(now))
                     } else {
-                        match sch::ScheduleExpr::parse(expr) {
+                        match sch::ScheduleExpr::parse(&w.expr) {
                             Ok(p) => (
                                 "recurring".to_string(),
                                 p.next_run_after(now)
                                     .map(sch::fmt_minute)
                                     .unwrap_or_else(|| sch::fmt_minute(now)),
                             ),
-                            Err(_) => continue, // already reported as error in the dry pass
+                            Err(_) => continue,
                         }
                     };
                     let mut m = serde_json::Map::new();
-                    m.insert("title".into(), json!(title));
-                    m.insert("session".into(), json!(worker));
-                    m.insert("command".into(), json!(command));
-                    m.insert("kind".into(), json!("tmux"));
+                    m.insert("title".into(), json!(w.title));
+                    m.insert("session".into(), json!(w.worker));
+                    m.insert("command".into(), json!(w.command));
+                    m.insert("kind".into(), json!(w.kind));
                     m.insert("sched_type".into(), json!(sched_type));
-                    m.insert("run_at".into(), json!(sch::fmt_minute(now)));
+                    let run_at = if is_once { w.once.clone() } else { sch::fmt_minute(now) };
+                    m.insert("run_at".into(), json!(run_at));
                     m.insert("next_run".into(), json!(next_run));
                     m.insert("last_run".into(), Value::Null);
-                    m.insert("enabled".into(), json!(*enabled as i64));
+                    m.insert("enabled".into(), json!(w.enabled as i64));
                     m.insert("run_count".into(), json!(0));
                     m.insert(
                         "schedule_expr".into(),
-                        if expr.is_empty() {
-                            Value::Null
-                        } else {
-                            json!(expr)
-                        },
+                        if w.expr.is_empty() { Value::Null } else { json!(w.expr) },
                     );
+                    if !w.when.is_empty() {
+                        m.insert("when".into(), json!(w.when));
+                    }
+                    if let Some(max) = w.max_runs {
+                        m.insert("max_runs".into(), json!(max));
+                    }
+                    if !w.until.is_empty() {
+                        m.insert("until".into(), json!(w.until));
+                    }
                     m.insert("watch".into(), json!(0));
-                    // These columns are NOT NULL DEFAULT <x> — but insert_schedule
-                    // lists every column explicitly, so an omitted key inserts NULL
-                    // (violating the constraint) rather than falling to the default.
-                    // Set them to the create handler's defaults.
                     m.insert("watch_timeout".into(), json!(120));
                     m.insert("done_action".into(), json!("disable"));
                     m.insert("trigger_cooldown".into(), json!(120));
@@ -787,6 +1046,121 @@ async fn apply(
         }
     }
 
+    // ---- columns: upsert board statuses --------------------------------------
+    if !column_writes.is_empty() {
+        let cols = column_writes;
+        let res = state
+            .store
+            .write_async(move |conn| {
+                for (id, label, position, gate, mode) in &cols {
+                    conn.execute(
+                        "INSERT INTO statuses (id, label, position, is_builtin) VALUES (?1, ?2, ?3, 0) \
+                         ON CONFLICT(id) DO NOTHING",
+                        rusqlite::params![id, label, position],
+                    )?;
+                    if let Some(l) = label {
+                        conn.execute(
+                            "UPDATE statuses SET label=?1 WHERE id=?2",
+                            rusqlite::params![l, id],
+                        )?;
+                    }
+                    if let Some(p) = position {
+                        conn.execute(
+                            "UPDATE statuses SET position=?1 WHERE id=?2",
+                            rusqlite::params![p, id],
+                        )?;
+                    }
+                    if let Some(g) = gate {
+                        conn.execute(
+                            "UPDATE statuses SET gate=?1, gate_custom=1 WHERE id=?2",
+                            rusqlite::params![g, id],
+                        )?;
+                    }
+                    if let Some(m) = mode {
+                        conn.execute(
+                            "UPDATE statuses SET mode=?1 WHERE id=?2",
+                            rusqlite::params![m, id],
+                        )?;
+                    }
+                }
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .await;
+        if let Err(e) = res {
+            errors.push(json!({"kind": "column", "error": e.to_string()}));
+        }
+    }
+
+    // ---- global: merge into server.env --------------------------------------
+    if !global_writes.is_empty() {
+        let path = home.join("server.env");
+        let updates: Vec<(String, Option<String>)> = global_writes.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        if let Err(e) = crate::api::session_verbs::EnvFile::merge_plain(&path, &updates) {
+            errors.push(json!({"kind": "global", "error": e.to_string()}));
+        }
+    }
+
+    // ---- skins: write to prefs ----------------------------------------------
+    if !skin_writes.is_empty() {
+        let skins = skin_writes;
+        let res = state
+            .store
+            .write_async(move |conn| {
+                for (key, want) in &skins {
+                    conn.execute(
+                        "INSERT INTO prefs (key, value) VALUES (?1, ?2) \
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        rusqlite::params![key, want],
+                    )?;
+                }
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .await;
+        if let Err(e) = res {
+            errors.push(json!({"kind": "skin", "error": e.to_string()}));
+        }
+    }
+
+    // ---- scope env: merge into the right env file ---------------------------
+    for (level, name, changes) in &scope_env_writes {
+        let path = match level.as_str() {
+            "global" => home.join("amux.env"),
+            "group" => {
+                let p = home.join("env");
+                if let Err(e) = std::fs::create_dir_all(&p) {
+                    tracing::warn!(target: "env_apply", path = %p.display(), error = %e, "scope env dir create failed");
+                }
+                p.join(format!("{name}.env"))
+            }
+            _ => home.join("sessions").join(format!("{name}.env")),
+        };
+        let opts: Vec<(String, Option<String>)> = changes.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
+        if let Err(e) = crate::api::session_verbs::EnvFile::merge_plain(&path, &opts) {
+            errors.push(json!({"kind": "scope_env", "level": level, "name": name, "error": e.to_string()}));
+        }
+    }
+
+    // ---- scope skins: write to prefs ----------------------------------------
+    if !scope_skin_writes.is_empty() {
+        let skins = scope_skin_writes;
+        let res = state
+            .store
+            .write_async(move |conn| {
+                for (key, want, _tag) in &skins {
+                    conn.execute(
+                        "INSERT INTO prefs (key, value) VALUES (?1, ?2) \
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        rusqlite::params![key, want],
+                    )?;
+                }
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .await;
+        if let Err(e) = res {
+            errors.push(json!({"kind": "scope_skin", "error": e.to_string()}));
+        }
+    }
+
     Json(json!({
         "applied": true,
         "report": report,
@@ -796,6 +1170,43 @@ async fn apply(
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+/// Is the document JSON (true) or YAML (false)? None for any other type. The
+/// form types a web page can send across sites without a preflight are refused.
+fn spec_is_json(content_type: &str) -> Option<bool> {
+    match content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "application/json" => Some(true),
+        "text/yaml" | "application/x-yaml" => Some(false),
+        _ => None,
+    }
+}
+
+/// The folders a document may seed files in: the `dir` of each worker it
+/// declares, with links resolved. The filesystem root is no folder of anyone's.
+fn file_roots(workers: &[WorkerSpec]) -> Vec<std::path::PathBuf> {
+    workers.iter()
+        .map(|w| std::path::Path::new(w.dir.trim()))
+        .filter(|d| d.is_absolute())
+        .map(super::fs::resolve_nonstrict)
+        .filter(|d| d.parent().is_some())
+        .collect()
+}
+
+/// Where a seeded file really lands, links resolved, or why it is refused: it
+/// must be inside a folder this document declares and outside the amux home,
+/// and never on the file routes' own sensitive list.
+fn seed_path(roots: &[std::path::PathBuf], home: &std::path::Path, p: &str) -> Result<std::path::PathBuf, String> {
+    let path = super::fs::resolve_nonstrict(std::path::Path::new(p));
+    let folded = |p: &std::path::Path| std::path::PathBuf::from(super::fs::fold_macos_path(p));
+    let at = folded(&path);
+    if at.starts_with(folded(&super::fs::resolve_nonstrict(home))) || !super::fs::is_path_allowed(&path) {
+        return Err("an environment may not write inside the amux home or to a protected path".into());
+    }
+    if !roots.iter().any(|r| path.starts_with(r) && path != *r) {
+        return Err("the file must be inside the `dir` of a worker this environment declares".into());
+    }
+    Ok(path)
+}
 
 fn bad(msg: String) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
@@ -901,6 +1312,71 @@ fn write_env_atomic(path: &std::path::Path, body: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::api::sessions_legacy::worker_model_env;
+
+    /// mixpeek-security, 2026-12-18: a seeded file lands only in a folder the
+    /// same document declares, after links, and never in the amux home.
+    #[test]
+    fn a_seeded_file_stays_in_a_declared_folder_and_out_of_the_amux_home() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (work, home, other) = (base.join("work"), base.join("work/.amux"), base.join("other"));
+        for p in [&work, &home, &other] { std::fs::create_dir_all(p).unwrap(); }
+        std::os::unix::fs::symlink(&other, work.join("link")).unwrap();
+        let spec = |dir: &str| serde_json::from_value::<WorkerSpec>(json!({"name": "w", "dir": dir})).unwrap();
+        let roots = file_roots(&[spec(work.to_str().unwrap()), spec("/"), spec("relative"), spec("")]);
+        assert_eq!(roots, vec![work.clone()], "the root, a relative folder and no folder declare nothing");
+        let ok = |p: std::path::PathBuf| seed_path(&roots, &home, p.to_str().unwrap()).is_ok();
+        assert!(ok(work.join("docs/new/a.md")), "a folder not made yet");
+        for p in [other.join("a.md"), work.join("../other/a.md"), work.join("link/a.md"), home.join("server.env"),
+            work.join(".AMUX/server.env"), work.clone(), base.join("workshop/a.md")] {
+            assert!(!ok(p.clone()), "{}", p.display());
+        }
+        assert!(seed_path(&[], &home, work.join("a.md").to_str().unwrap()).is_err(), "nothing declared");
+    }
+
+    #[test]
+    fn only_a_json_or_yaml_document_is_read() {
+        assert_eq!(spec_is_json("application/json; charset=utf-8"), Some(true));
+        assert_eq!(spec_is_json("text/yaml"), Some(false));
+        assert_eq!(spec_is_json("application/x-yaml"), Some(false));
+        for t in ["", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data", "text/plain; a=json"] {
+            assert_eq!(spec_is_json(t), None, "{t}");
+        }
+    }
+
+    /// Neither no proof nor a worker's name is the owner, an admin worker's
+    /// name and a dry run included, and the answer comes before the body is read.
+    #[tokio::test]
+    async fn an_environment_is_applied_by_the_owner_alone() {
+        use crate::api::human_proof::{test_override, Mode, OWNER_PROOF_HEADER};
+        use tower::ServiceExt;
+        let d = tempfile::tempdir().unwrap();
+        let _g = crate::api::settings::test_env::set_home(d.path());
+        std::fs::create_dir_all(d.path().join("sessions")).unwrap();
+        std::fs::write(d.path().join("sessions/boss.env"), "CC_TAGS=admin\n").unwrap();
+        let _o = test_override::set(Mode::Report, true);
+        let work = std::fs::canonicalize(d.path()).unwrap().parent().unwrap().join(format!("w-{}", ulid::Ulid::new()));
+        let app = routes().with_state(crate::api::standing_approvals::tests::test_state());
+        let send = |owner: bool, who: Option<&str>, q: &str, ct: &str, body: String| {
+            let mut b = axum::http::Request::builder().method("POST").uri(format!("/apply{q}")).header("content-type", ct);
+            if owner { b = b.header(OWNER_PROOF_HEADER, "1"); }
+            if let Some(w) = who { b = b.header("x-amux-session", w); }
+            let app = app.clone();
+            async move { app.oneshot(b.body(axum::body::Body::from(body)).unwrap()).await.unwrap().status() }
+        };
+        for q in ["", "?dry_run=1"] {
+            for (owner, who) in [(false, None), (false, Some("boss")), (true, Some("boss"))] {
+                assert_eq!(send(owner, who, q, "application/json", "not json".into()).await, StatusCode::FORBIDDEN, "{who:?} {q}");
+            }
+        }
+        assert_eq!(send(true, None, "", "text/plain", "{}".into()).await, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let spec = json!({"workers": [{"name": "seeded", "dir": work}], "files": [
+            {"path": work.join("a.md"), "content": "in"}, {"path": d.path().join("server.env"), "content": "out"}]});
+        assert_eq!(send(true, None, "", "application/json", spec.to_string()).await, StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(work.join("a.md")).unwrap(), "in");
+        assert!(!d.path().join("server.env").exists(), "never inside the amux home");
+        std::fs::remove_dir_all(&work).unwrap();
+    }
 
     // Pull the value of a CC_ key out of render_worker_env's `K="V"` body.
     fn env_val(body: &str, key: &str) -> String {

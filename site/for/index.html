@@ -19,21 +19,20 @@
   <meta property="og:type" content="article">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css?v=20261212">
-    <link rel="stylesheet" href="/nav.css?v=20261212">
+    <link rel="stylesheet" href="/nav.css?v=20261224">
   <meta property="og:site_name" content="amux">
   <meta name="twitter:image" content="https://amux.io/og/for.jpg">
   <meta name="twitter:title" content="For Developers — amux">
   <meta name="twitter:description" content="amux for every language, stack, and city.">
   <script type="application/ld+json">{"@context": "https://schema.org", "@type": "WebPage", "name": "For Developers — amux", "description": "amux for every language, stack, and city.", "url": "https://amux.io/for/", "image": "https://amux.io/og/for.jpg", "isPartOf": {"@type": "WebSite", "name": "amux", "url": "https://amux.io/"}, "publisher": {"@type": "Organization", "name": "Mixpeek", "url": "https://mixpeek.com"}}</script>
-  <script src="/site.js?v=20261212"></script>
+  <link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/site.js?v=20261224"></script>
+  <link rel="stylesheet" href="/stage.css?v=20261224">
 </head>
 <body>
   <header class="site-header">
-    <a class="logo" href="/">amux</a>
+    <a class="logo" href="/" aria-label="amux home"><svg class="logo-mark" viewBox="0 0 64 64" aria-hidden="true"><defs><mask id="amux-hdr-m"><rect width="64" height="64" fill="#fff"/><rect x="9.5" y="34" width="45" height="12" rx="6" fill="#000"/></mask></defs><path mask="url(#amux-hdr-m)" d="M32 9 L11 55 M32 9 L53 55" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="12" y="36.5" width="11" height="7" rx="3.5"/><rect x="26.5" y="36.5" width="11" height="7" rx="3.5"/><rect x="41" y="36.5" width="11" height="7" rx="3.5"/></svg>amux</a>
     <nav aria-label="Main">
       <details class="nav-drop" data-cta-loc="nav-solutions">
         <summary><span class="nd-label">solutions</span><span class="nd-sr">Menu</span><svg class="nd-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="nd-burger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
@@ -46,6 +45,7 @@
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
           <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
           <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
+          <a href="/solutions/law-firms/" data-cta-loc="nav-solutions-law-firms">Law firms</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
           <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
@@ -64,7 +64,8 @@
       <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
-  <main>
+  <main class="idx">
+    <img class="idx-print" src="/art/prints/sunrise-wide.svg" width="2400" height="720" alt="">
     <div class="breadcrumb"><a href="/">amux</a> <span class="sep">›</span> <span>For Developers</span></div>
     <h1>For Developers</h1><p class="subtitle">amux for every language, stack, and city.</p><ul style="list-style:none;margin-left:0"><li style="margin-bottom:1rem"><a href="/for/san-francisco/" style="font-weight:500">AI Coding Agents for San Francisco Developers</a><br><span style="color:var(--muted);font-size:0.85rem">Run parallel Claude Code agents tailored for the SF Bay Area engineering culture — fast iteration, high autonomy, overnight runs.</span></li>
 <li style="margin-bottom:1rem"><a href="/for/new-york/" style="font-weight:500">AI Coding Agents for New York Developers</a><br><span style="color:var(--muted);font-size:0.85rem">NYC developers ship across fintech, media, and adtech. amux runs parallel Claude Code agents so you can scale output without scaling headcount.</span></li>
@@ -100,7 +101,7 @@
 <li style="margin-bottom:1rem"><a href="/for/solopreneurs/" style="font-weight:500">amux for Solopreneurs — Run an AI Engineering Team Solo</a><br><span style="color:var(--muted);font-size:0.85rem">One person, one dashboard, a fleet of coding agents. amux lets solopreneurs run what amounts to a 10-person engineering team — with CRM, email, browser automation, and a scheduler built in.</span></li>
 <li style="margin-bottom:1rem"><a href="/for/startup-founders/" style="font-weight:500">amux for Startup Founders — Run an AI Engineering Team Without Hiring</a><br><span style="color:var(--muted);font-size:0.85rem">Startup founders use amux to coordinate a fleet of Claude Code, Codex, or Gemini CLI agents that build features, fix bugs, write tests, and draft docs in parallel — managed from one dashboard or their phone.</span></li>
 <li style="margin-bottom:1rem"><a href="/for/ai-engineers/" style="font-weight:500">amux for AI Engineers — Workflow Orchestration, Multi-Model Routing &amp; Harness Engineering</a><br><span style="color:var(--muted);font-size:0.85rem">AI engineers use amux as their agent control plane — orchestrating multi-model fleets (Claude Code, Codex, Gemini CLI), tracking token spend from JSONL transcripts, integrating MCP servers fleet-wide, and running pipelines that resume after usage limits. Open source, REST API, single Rust binary.</span></li>
-<li style="margin-bottom:1rem"><a href="/for/indie-hackers/" style="font-weight:500">amux for Indie Hackers — Run an AI Engineering Team Solo</a><br><span style="color:var(--muted);font-size:0.85rem">Indie hackers use amux to run 5-10 coding agents from their phone — shipping features overnight, automating support with the built-in Gmail API, and building products that compound while they sleep. Free, open source, self-hosted.</span></li>
+<li style="margin-bottom:1rem"><a href="/for/indie-hackers/" style="font-weight:500">amux for Indie Hackers — Run an AI Engineering Team Solo</a><br><span style="color:var(--muted);font-size:0.85rem">Indie hackers use amux to run 5-10 coding agents from their phone — shipping features overnight, automating support with the built-in Gmail API, and building products that compound while they sleep. Free, source-available, self-hosted.</span></li>
 <li style="margin-bottom:1rem"><a href="/for/freelancers/" style="font-weight:500">amux for Freelancers — Scale Your Client Load Without Hiring</a><br><span style="color:var(--muted);font-size:0.85rem">Freelancers use amux to run one coding agent per client project in parallel — delivering faster, taking on more clients, and managing relationships with the built-in CRM and Gmail API, all from one dashboard or their phone.</span></li>
 <li style="margin-bottom:1rem"><a href="/for/engineering-managers/" style="font-weight:500">amux for Engineering Managers — Multiply Team Velocity Without Headcount</a><br><span style="color:var(--muted);font-size:0.85rem">Engineering managers use amux to give every developer an AI coding team — shared dashboard across all agent sessions, built-in kanban for task coordination, overnight runs that resume after usage limits, and phone-first monitoring from anywhere.</span></li>
 <li style="margin-bottom:1rem"><a href="/for/product-managers/" style="font-weight:500">amux for Product Managers — AI Agent Visibility Without Code</a><br><span style="color:var(--muted);font-size:0.85rem">Product managers use amux to assign tasks to AI coding agents, monitor sprint progress from a kanban board, and steer overnight agent fleets — all without writing a line of code.</span></li>

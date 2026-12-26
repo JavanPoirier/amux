@@ -18,7 +18,9 @@ async function appTokens(page: Page): Promise<{ token: string; ui: string }> {
 }
 
 test('worker card shows the truthful board status breakdown on the sched row', async ({ page, request }, testInfo) => {
-  test.setTimeout(60_000);
+  // More than its own waits add up to (45 + 20 + 15 + 15 + 15 s, twice a page
+  // load): at 60 s a loaded Mac ended the test inside a wait that was still good.
+  test.setTimeout(180_000);
   await page.goto('/');
   const { token, ui } = await appTokens(page);
   const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
@@ -70,7 +72,10 @@ test('worker card shows the truthful board status breakdown on the sched row', a
     // This used to flatten todo/backlog into "active", which made idle workers
     // look busy. Assert the complete text and semantic hooks so that misleading
     // aggregation cannot return unnoticed.
+    // A closed card says only what is being done; the whole breakdown is in the open card.
     const meta = card.locator('.meta-count');
+    await expect(meta).toHaveText(/1 doing$/, { timeout: 15000 });
+    await page.evaluate(n => (window as any).toggle(n), worker);
     await expect(meta).toContainText('1 doing · 1 todo · 1 backlog', { timeout: 15000 });
     await expect(card.locator('.mc-doing')).toHaveText('1');
     await expect(card.locator('.mc-todo')).toHaveText('1');

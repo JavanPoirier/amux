@@ -73,7 +73,13 @@ const NOT_AUTH: &[&str] = &[
 /// `__Secure-1PSID` (Google), `li_at` (LinkedIn), `sessionid`, `jwt`, ...
 pub fn is_auth_cookie(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    if NOT_AUTH.contains(&n.as_str()) || n.starts_with("_ga_") || n.starts_with("_hj") {
+    if NOT_AUTH.contains(&n.as_str()) || n.starts_with("_ga_") || n.starts_with("_hj") || n.starts_with("optimizely") || n.starts_with("cjuser") {
+        return false;
+    }
+    // A CSRF token is set on the signed-out sign-in form too: Appian's
+    // `__appianCsrfToken` matched "token", and a profile holding only the
+    // sign-in page's cookies read as signed in (AF-1947).
+    if n.contains("xsrf") || (n.contains("csrf") && n.contains("token")) {
         return false;
     }
     const MARKERS: &[&str] = &[
@@ -81,6 +87,25 @@ pub fn is_auth_cookie(name: &str) -> bool {
         "refresh", "user", "account", "identity", "csrf_state", "_secure-",
     ];
     MARKERS.iter().any(|m| n.contains(m))
+}
+
+/// The cookie that IS the login, for sites whose other cookies fool the name
+/// guess. Slack's is named `d`, which no pattern matches, while its analytics
+/// cookies `cjUser` and `optimizelySession` match "user" and "sess": a profile
+/// with no Slack login read as signed in to Slack (2026-12-21).
+const LOGIN_COOKIES: &[(&str, &[&str])] = &[
+    ("slack.com", &["d"]),
+    ("github.com", &["user_session"]),
+    ("linkedin.com", &["li_at"]),
+];
+
+/// Whether `name` carries a login for `site`: its known login cookie where
+/// there is one, else [`is_auth_cookie`]'s guess.
+pub fn is_login_cookie(site: &str, name: &str) -> bool {
+    match LOGIN_COOKIES.iter().find(|(s, _)| *s == site) {
+        Some((_, names)) => names.contains(&name),
+        None => is_auth_cookie(name),
+    }
 }
 
 /// One row of a Chrome `cookies` table, as much as this module needs.
@@ -146,10 +171,10 @@ pub fn summarize(rows: &[CookieRow], now: i64) -> JarSummary {
         }
         out.cookies += 1;
         *hosts.entry(r.host.trim_start_matches('.').to_string()).or_default() += 1;
-        if !is_auth_cookie(&r.name) {
+        let Some(site) = site_of(&r.host) else { continue };
+        if !is_login_cookie(&site, &r.name) {
             continue;
         }
-        let Some(site) = site_of(&r.host) else { continue };
         let e = sites.entry(site).or_insert((0, None, false));
         e.0 += 1;
         match r.expires_unix() {
@@ -261,7 +286,7 @@ pub fn resolve_for_site(site: &str, cands: &[Candidate], default_profile: &str) 
     let bound = crate::integrations::browser_login_sync::is_session_bound(site);
     // The cookies cannot decide the PICK either: no profile holds a live
     // session for a bound site, so the one that happens to keep its cookies
-    // was chosen. Live, that was `ethan-tubescience`, a customer profile, for
+    // was chosen. Live, that was `ethan-tailspin`, a customer profile, for
     // every google.com task. Pick by registration, then the default.
     let mut choice = resolve_by_cookies(site, cands, default_profile, !bound);
     // A DEVICE-BOUND SESSION IS NEVER REPORTED AS SIGNED IN (AF-1022). Google
@@ -275,8 +300,8 @@ pub fn resolve_for_site(site: &str, cands: &[Candidate], default_profile: &str) 
         choice.signed_in = false;
         choice.why = format!(
             "{site} binds its session to the browser that signed in, so cookie evidence in an amux profile \
-             does not mean signed in (and the login sync never copies it). For a {site} sign-in, act in the \
-             owner's real Chrome (`amux cdp open <url>`), or expect a sign-in page in {}",
+             does not mean signed in (and the login sync never copies it). Expect a sign-in page in {}: the owner \
+             signs in there once, in the dashboard Browser tab, and that session is the profile's own",
             choice.profile
         );
     }
@@ -415,8 +440,10 @@ mod tests {
         assert_eq!(jar.signed_in_to(), vec!["github.com", "x.com"]);
         assert_eq!(jar.cookies, 5);
         assert_eq!(jar.cookies_expired, 1);
+        // GitHub's login is user_session. logged_in is a yes/no flag that outlives it,
+        // so the login lasts as long as user_session does.
         let gh = jar.login_for("github.com").unwrap();
-        assert_eq!(gh.expires_at, Some(now + 86_400 * 365));
+        assert_eq!(gh.expires_at, Some(now + 86_400 * 14));
         assert_eq!(jar.login_for("x.com").unwrap().expires_at, None);
         assert!(jar.login_for("brex.com").is_none(), "brex has only a tracker and an expired session");
     }
@@ -437,7 +464,7 @@ mod tests {
         let g = resolve_for_site("google.com", &cands, "owner");
         assert_eq!(g.profile, "owner", "cookies do not decide a bound site's pick: the default, not the customer profile");
         assert!(g.session_bound && !g.signed_in, "{g:?}");
-        assert!(g.why.contains("amux cdp open"), "the reason names the route that works: {}", g.why);
+        assert!(g.why.contains("Browser tab") && !g.why.contains("cdp"), "the reason says who signs in, and where: {}", g.why);
         let accounts = resolve_for_site("accounts.google.com", &cands, "owner");
         assert!(accounts.session_bound && !accounts.signed_in, "a subdomain is bound too");
         let only_customer = vec![cand("owner", "primary", &[], true, JarSummary::default()), cands[1].clone()];

@@ -1896,17 +1896,46 @@ def _tunnel_request_headers(headers, own_host):
     return out
 
 
-def _tunnel_reply_header_ok(name, value, own_host):
-    """Whether a tunnel's reply header reaches the visitor. It sets no cookie beyond its own host, no gateway cookie,
-    and on the gateway's host no cookie and no service worker."""
+_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+_HEADER_BAD_VALUE_RE = re.compile(r"[\r\n\x00]")
+# On the gateway's own host (/t/<tid>/) a tunnel's page shares an origin with every signed-in visitor, so only
+# headers that describe the content pass (Mythos 12-20 F1).
+_GATEWAY_HOST_REPLY_HEADERS = frozenset({
+    "content-type", "cache-control", "etag", "last-modified", "content-disposition", "content-language",
+    "content-encoding", "expires", "vary", "location", "accept-ranges", "content-range"})
+
+
+def _tunnel_reply_header_refusal(name, value, own_host):
+    """Why a tunnel's reply header does not reach the visitor, or None when it does. Its name is an HTTP token and
+    neither name nor value holds CR, LF or NUL: http.server writes both raw, so a line break would add headers of the
+    tunnel's choosing (a gateway cookie) or end the headers early and drop the sandbox below into the body (Mythos
+    12-20 F1). It sets no cookie beyond its own host, no gateway cookie, and on the gateway's host only a content
+    header, never a cookie or a service worker, and a Location only to a path."""
+    if not _HEADER_NAME_RE.fullmatch(name):
+        return "bad_name"
+    if _HEADER_BAD_VALUE_RE.search(value):
+        return "crlf_or_nul_in_value"
     name = name.lower()
-    if name == "service-worker-allowed":
-        return own_host
+    if not own_host:
+        if name not in _GATEWAY_HOST_REPLY_HEADERS:
+            return "not_allowed_on_gateway_host"
+        if name == "location":
+            v = value.strip()
+            # A path, relative or absolute, never another site: no scheme, no "//", no backslash.
+            if v.startswith("//") or "\\" in v or ":" in v.split("/", 1)[0]:
+                return "offsite_location"
+        return None
     if name != "set-cookie":
-        return True
-    if not own_host or _GATEWAY_COOKIE_RE.match(value.split("=", 1)[0].strip()):
-        return False
-    return not any(a.split("=", 1)[0].strip().lower() == "domain" for a in value.split(";")[1:])
+        return None
+    if _GATEWAY_COOKIE_RE.match(value.split("=", 1)[0].strip()):
+        return "gateway_cookie"
+    if any(a.split("=", 1)[0].strip().lower() == "domain" for a in value.split(";")[1:]):
+        return "cookie_domain"
+    return None
+
+
+def _tunnel_reply_header_ok(name, value, own_host):
+    return _tunnel_reply_header_refusal(name, value, own_host) is None
 
 
 def _tunnel_serve_public(handler, tid, path, qs, own_host=False):
@@ -1928,7 +1957,11 @@ def _tunnel_serve_public(handler, tid, path, qs, own_host=False):
             upstream_cl = v
         if k.lower() in ("transfer-encoding", "connection", "content-length"):
             continue
-        if not _tunnel_reply_header_ok(k, str(v), own_host):
+        why = _tunnel_reply_header_refusal(str(k), str(v), own_host)
+        if why:
+            # The name only, printable and cut short; never the value (A4).
+            shown = "".join(c if c.isprintable() else "?" for c in str(k))[:64]
+            print(f"[tunnel] verdict=tunnel_reply_header_dropped tid={tid} header={shown!r} why={why}", flush=True)
             continue
         handler.send_header(k, v)
     if not own_host:

@@ -8,6 +8,7 @@
 # worker's pane. Every input here is a fixture: the /api/resources payload, the
 # ps snapshot, and renice (which records instead of acting).
 set -euo pipefail
+. "$(dirname "$0")/mac-cleanup-test-env.sh"
 HERE=$(cd "$(dirname "$0")" && pwd)
 TICK="$HERE/mac-cleanup-tick.sh"
 FIX=$(mktemp -d "${TMPDIR:-/tmp}/util.XXXXXX")

@@ -162,7 +162,7 @@ DANGER = [
     # a 15:41 commit became a parentless root. For four hours every lane asking "is
     # fix X in sha Y" from that tree got a wrong NO for anything older than that
     # afternoon — with no error and no output — while GitHub's compare said
-    # ahead=163/141/318 for the same three pairs (tubescience, TUBES-2339).
+    # ahead=163/141/318 for the same three pairs (tailspin, TSPIN-2339).
     #
     # The caller is still unknown, and that is exactly why this belongs in the
     # guard: nothing in the repo does this (scripts/, .githooks/, server/scripts/
@@ -206,6 +206,16 @@ _HEREDOC_INTRO = re.compile(r'<<-?\s*([\'"]?)(\w+)\1')
 # still be scanned (bash <<EOF ... git reset --hard ... EOF really runs). Only
 # non-executable sinks (cat/tee/python/etc.) get their bodies stripped.
 _SHELL_SINK = re.compile(r'\b(?:ba|z|da|k)?sh\b|\beval\b|\bsource\b')
+
+def _amux_headers(sess):
+    """Who is asking: the worker's name and the token that proves it, so the
+    server's record names this worker rather than an unproven claim."""
+    h = {"Content-Type": "application/json", "X-Amux-Session": sess}
+    token = os.environ.get("AMUX_WORKER_TOKEN", "")
+    if token:
+        h["X-Amux-Worker-Token"] = token
+    return h
+
 
 def amux_base_url():
     """Where to reach the amux server, self-healing a STALE INHERITED PORT.
@@ -1080,7 +1090,7 @@ def _amend_staged_check(scrubbed, run_dir):
                 base = os.environ.get("AMUX_URL") or "https://localhost:8824"
         req = urllib.request.Request(
             base + "/api/git/staged-guard", data=body, method="POST",
-            headers={"Content-Type": "application/json", "X-Amux-Session": sess})
+            headers=_amux_headers(sess))
         with urllib.request.urlopen(req, timeout=5, context=ctx) as r:
             d = json.loads(r.read().decode())
         return _amend_staged_decision(d)
@@ -1380,8 +1390,7 @@ def _discard_verdict(cmd, scrubbed, run_dir):
     sess = os.environ.get("AMUX_SESSION", "")
     body = json.dumps({"session": sess, "dir": top, "paths": rel, "op": "discard"}).encode()
     req = urllib.request.Request(base + "/api/git/staged-guard", data=body, method="POST",
-                                 headers={"Content-Type": "application/json",
-                                          "X-Amux-Session": sess})
+                                 headers=_amux_headers(sess))
     res = json.load(urllib.request.urlopen(req, timeout=4, context=ctx))
     foreign = res.get("foreign") or []
     shared = res.get("shared") or []
@@ -1626,8 +1635,7 @@ def _has_cotenants(run_dir):
         req = urllib.request.Request(
             amux_base_url() + "/api/git/staged-guard",
             data=body, method="POST",
-            headers={"Content-Type": "application/json",
-                     "X-Amux-Session": os.environ.get("AMUX_SESSION", "")})
+            headers=_amux_headers(os.environ.get("AMUX_SESSION", "")))
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE

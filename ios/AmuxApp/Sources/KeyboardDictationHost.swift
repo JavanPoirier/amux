@@ -23,11 +23,36 @@ final class KeyboardDictationHost: ObservableObject {
     private let engine = AVAudioEngine()
     /// The take being written, shared with the audio thread under a lock:
     /// buffers are written in order, straight from the tap.
+    /// While a take records it also measures each buffer's loudness and
+    /// publishes the newest to the App Group about 15 times a second, for the
+    /// keyboard's level meter; `peak` is the loudest level of the take.
     private final class Writer: @unchecked Sendable {
         private let lock = NSLock()
         private var file: AVAudioFile?
-        func set(_ f: AVAudioFile?) { lock.lock(); file = f; lock.unlock() }
-        func write(_ b: AVAudioPCMBuffer) { lock.lock(); defer { lock.unlock() }; try? file?.write(from: b) }
+        private var lastPublish = 0.0
+        private(set) var peak = 0.0
+        /// Buffers measured this take: 0 means the peak is no reading at all.
+        private(set) var measured = 0
+        private let defaults = AmuxStore.defaults
+        func set(_ f: AVAudioFile?) {
+            lock.lock(); file = f; peak = 0; measured = 0; lastPublish = 0; lock.unlock()
+            if f == nil { defaults.removeObject(forKey: KeyboardDictation.Key.level) }
+        }
+        func takePeak() -> (peak: Double, buffers: Int) { lock.lock(); defer { lock.unlock() }; return (peak, measured) }
+        func write(_ b: AVAudioPCMBuffer) {
+            lock.lock(); defer { lock.unlock() }
+            guard let file else { return }
+            try? file.write(from: b)
+            guard let ch = b.floatChannelData, b.frameLength > 0 else { return }
+            let level = KeyboardDictation.level(rms: KeyboardDictation.rms(UnsafeBufferPointer(start: ch[0], count: Int(b.frameLength))))
+            peak = max(peak, level)
+            measured += 1
+            let now = Date().timeIntervalSince1970
+            if now - lastPublish >= KeyboardDictation.levelInterval {
+                lastPublish = now
+                defaults.set([level, now], forKey: KeyboardDictation.Key.level)
+            }
+        }
     }
     private let writer = Writer()
     private var fileURL: URL?
@@ -50,6 +75,7 @@ final class KeyboardDictationHost: ObservableObject {
     func start() {
         observe()
         Task { await sendWaiting() }
+        Task { await loadContextKinds() }
         if phase != .off { touch(); return }
         if Self.testClip != nil { begin(); return }
         // Asked for first: starting the engine without an answer gives an
@@ -78,7 +104,7 @@ final class KeyboardDictationHost: ObservableObject {
             }
             input.removeTap(onBus: 0)
             let w = writer
-            input.installTap(onBus: 0, bufferSize: 4096, format: format) { buf, _ in w.write(buf) }
+            input.installTap(onBus: 0, bufferSize: 2048, format: format) { buf, _ in w.write(buf) }
             engine.prepare()
             try engine.start()
         } catch {
@@ -148,9 +174,16 @@ final class KeyboardDictationHost: ObservableObject {
     private func interrupted() {
         guard phase == .ready || phase == .recording, Self.testClip == nil else { return }
         if phase == .recording {
-            publish(KeyboardDictation.Result(take: take, error: "Something else took the microphone. Tap to start again"))
+            // What was said before the interruption is kept and sent like any
+            // take that could not go at once, so it reaches Dictation history.
             writer.set(nil)
-            if let u = fileURL { try? FileManager.default.removeItem(at: u) }
+            let ms = Int((Date().timeIntervalSince(takeStarted ?? Date())) * 1000)
+            let kept = fileURL.map { ms >= 800 && keep($0, take: take, ms: ms) } ?? false
+            if !kept, let u = fileURL { try? FileManager.default.removeItem(at: u) }
+            log.info("keyboard_dictation verdict=take_interrupted kept=\(kept) dur_ms=\(ms)")
+            publish(KeyboardDictation.Result(take: take, error: kept ? "Something else took the microphone. What you said is saved to Dictation history"
+                                                                     : "Something else took the microphone. Tap to start again"))
+            if kept { Task { await sendWaiting() } }
         }
         end("interrupted")
     }
@@ -162,7 +195,10 @@ final class KeyboardDictationHost: ObservableObject {
             return
         }
         take = defaults.string(forKey: KeyboardDictation.Key.take) ?? UUID().uuidString
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("kbd-\(take).m4a")
+        // Recorded where it outlives the app: a take cut off by a crash is
+        // found and sent by recoverInterrupted().
+        try? FileManager.default.createDirectory(at: Self.recordingDir, withIntermediateDirectories: true)
+        let url = Self.recordingDir.appendingPathComponent("kbd-\(take).m4a")
         let fmt = engine.inputNode.outputFormat(forBus: 0)
         do {
             let f = try AVAudioFile(forWriting: url, settings: [
@@ -192,8 +228,16 @@ final class KeyboardDictationHost: ObservableObject {
 
     private func finishTake() async {
         guard phase == .recording, let url = fileURL else { return }
+        let (peak, buffers) = writer.takePeak()
         writer.set(nil)  // releases the file, which finalizes it
         let ms = Int((Date().timeIntervalSince(takeStarted ?? Date())) * 1000)
+        // A take that never rose above a quiet room says the mic heard nothing
+        // (a muted route, a call holding the mic), before the server says so.
+        // No buffer measured is a different fact from a quiet room: the tap
+        // never delivered audio, or it was not float PCM.
+        if buffers == 0 { log.warning("keyboard_dictation verdict=take_unmeasured measured=false buffers=0 dur_ms=\(ms)") }
+        else if peak < 0.05 { log.warning("keyboard_dictation verdict=take_silent measured=true buffers=\(buffers) peak=\(peak, format: .fixed(precision: 3)) dur_ms=\(ms)") }
+        else { log.info("keyboard_dictation verdict=take_level measured=true buffers=\(buffers) peak=\(peak, format: .fixed(precision: 3)) dur_ms=\(ms)") }
         let id = take
         setPhase(.transcribing)
         guard let server = AmuxStore.serverURL else {
@@ -201,8 +245,12 @@ final class KeyboardDictationHost: ObservableObject {
             publish(KeyboardDictation.Result(take: id, error: "No amux server is chosen in the app"))
             setPhase(.ready); return
         }
+        // The keyboard's context for this take, if the settings allowed it. Logged by size only.
+        let ctx = KeyboardDictation.contextHeader(defaults.object(forKey: KeyboardDictation.Key.context), take: id)
+        defaults.removeObject(forKey: KeyboardDictation.Key.context)
+        if let h = ctx.values.first { log.info("keyboard_dictation verdict=take_context_sent bytes=\(h.count)") }
         do {
-            let d = try await AmuxClient.uploadFile(url, to: KeyboardDictation.dictateURL(server: server, take: id, ms: ms), contentType: "audio/mp4", server: server)
+            let d = try await AmuxClient.uploadFile(url, to: KeyboardDictation.dictateURL(server: server, take: id, ms: ms), contentType: "audio/mp4", server: server, headers: ctx)
             let text = d["text"] as? String ?? ""
             let error = d["error"] as? String ?? ""
             publish(KeyboardDictation.Result(take: id, text: text, error: !error.isEmpty ? error : text.isEmpty ? "Heard nothing. Tap to try again" : ""))
@@ -220,10 +268,41 @@ final class KeyboardDictationHost: ObservableObject {
         touch()
     }
 
+    /// Which context kinds the keyboard may send (Dictation settings > Context
+    /// for cleanup), written to the App Group for the keyboard. A server that
+    /// cannot be read leaves them off.
+    private func loadContextKinds() async {
+        var kinds = ["surrounding": false, "selection": false]
+        if let server = AmuxStore.serverURL, let s = try? await AmuxClient.getJSON(path: "api/dictation/settings", server: server) {
+            kinds = KeyboardDictation.contextKinds(fromSettings: s)
+        }
+        defaults.set(kinds, forKey: KeyboardDictation.Key.contextKinds)
+        log.info("keyboard_dictation verdict=context_kinds_loaded surrounding=\(kinds["surrounding"] == true) selection=\(kinds["selection"] == true)")
+    }
+
     // MARK: Takes waiting for a connection
 
     private static var waitingDir: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("keyboard-takes", isDirectory: true)
+    }
+    private static var recordingDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("keyboard-recording", isDirectory: true)
+    }
+    /// A recording left by a take the app never finished (a crash or a kill
+    /// mid-take) joins the takes waiting to send. Only files untouched for a
+    /// minute, so a take being spoken now is left alone.
+    private func recoverInterrupted() {
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(at: Self.recordingDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for f in files where f.pathExtension == "m4a" && f != fileURL {
+            let at = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            guard at < Date().addingTimeInterval(-60) else { continue }
+            let id = String(f.deletingPathExtension().lastPathComponent.dropFirst(4))
+            let size = (try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size < 2000 { try? fm.removeItem(at: f); continue }
+            let kept = keep(f, take: id.isEmpty ? UUID().uuidString : id, ms: 0)
+            log.info("keyboard_dictation verdict=interrupted_take_recovered kept=\(kept) bytes=\(size)")
+        }
     }
     private static func status(of error: Error) -> Int? {
         if case AmuxClient.ClientError.http(let code, _) = error { return code }
@@ -246,6 +325,7 @@ final class KeyboardDictationHost: ObservableObject {
     /// Sends what waits, oldest first; stops at the first failure a later try
     /// can get past. Runs at a session start and when amux comes to the front.
     func sendWaiting() async {
+        recoverInterrupted()
         guard !sendingWaiting, let server = AmuxStore.serverURL else { return }
         let files = ((try? FileManager.default.contentsOfDirectory(at: Self.waitingDir, includingPropertiesForKeys: [.creationDateKey])) ?? [])
             .sorted { ((try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast)

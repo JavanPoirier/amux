@@ -39,7 +39,12 @@ pub const MAX_ATTEMPTS: i64 = 3;
 
 /// Every platform with a publisher, in the order `GET /api/social` lists them.
 /// The metrics windows are read for exactly these.
-pub const PUBLISHERS: &[&str] = &["youtube", "devto", "linkedin", "x", "instagram"];
+/// The platforms whose publisher reads a post's metrics. The metrics windows
+/// job polls only these: a browser publisher with no metrics read (TikTok,
+/// Threads) would fail every window and retry it daily for nothing.
+pub const MEASURED: &[&str] = &["youtube", "devto", "linkedin", "x", "instagram"];
+
+pub const PUBLISHERS: &[&str] = &["youtube", "devto", "linkedin", "x", "instagram", "tiktok", "threads"];
 
 /// What to post: the request, with the account already resolved.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -154,6 +159,12 @@ pub fn publisher(platform: &str) -> Option<&'static dyn Publisher> {
         "linkedin" => Some(&super::social_native::LinkedInPublisher),
         "x" => Some(&super::social_native::XPublisher),
         "instagram" => Some(&super::social_native::Instagram),
+        // TikTok Studio's web uploader in the signed-in browser profile
+        // (social_tiktok); the Content Posting API needs an audited app.
+        "tiktok" => Some(&super::social_tiktok::TikTok),
+        // threads.com's composer in the signed-in browser profile
+        // (social_threads); the Threads API needs a Meta app token.
+        "threads" => Some(&super::social_threads::Threads),
         _ => None,
     }
 }
@@ -513,7 +524,7 @@ fn queue_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let draft: Draft = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default();
     Ok(json!({
         "id": r.get::<_, i64>(0)?, "group_id": r.get::<_, String>(1)?, "platform": r.get::<_, String>(2)?,
-        "account": r.get::<_, String>(3)?, "file": draft.file, "title": draft.title, "caption": draft.caption,
+        "account": r.get::<_, String>(3)?, "file": draft.file, "title": draft.title, "caption": draft.caption, "trial": draft.trial, "files": draft.files.len(),
         "scheduled_at": r.get::<_, i64>(5)?, "status": r.get::<_, String>(6)?, "attempts": r.get::<_, i64>(7)?,
         "next_attempt_at": r.get::<_, i64>(8)?, "error": r.get::<_, Option<String>>(9)?,
         "post_row": r.get::<_, Option<i64>>(10)?, "post_id": r.get::<_, String>(11)?, "url": r.get::<_, String>(12)?,
@@ -614,6 +625,78 @@ pub async fn reschedule(State(state): State<AppState>, Path(id): Path<i64>, Json
     transition(&state, id, states, vec![id.into(), when.into(), social::now().into()], "reschedule").await
 }
 
+#[derive(Deserialize)]
+pub struct EditBody {
+    #[serde(default)]
+    caption: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+}
+
+/// `POST /api/social/queue/{id}/edit`: change a queued or failed post's
+/// caption, title or media before it publishes (owner, 2026-12-24: "I should
+/// be able to edit them too"). A held post is refused: the owner's approval
+/// card shows its words, and an approve made on those must not publish others.
+pub async fn edit(State(state): State<AppState>, Path(id): Path<i64>, Json(b): Json<EditBody>) -> Response {
+    let cur = state.store.read().ok().and_then(|c| {
+        c.query_row("SELECT status, draft FROM social_queue WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()
+    });
+    let Some((status, raw)) = cur else {
+        return social::err(StatusCode::NOT_FOUND, format!("no queued social post {id}"));
+    };
+    if !matches!(status.as_str(), "queued" | "failed") {
+        let why = if status == "held" { "approve or reject it first: its approval shows the words as written" } else { "only a queued or failed post can be edited" };
+        return social::err(StatusCode::CONFLICT, format!("cannot edit a post that is {status}; {why}"));
+    }
+    let mut d: Draft = serde_json::from_str(&raw).unwrap_or_default();
+    let mut changed: Vec<&str> = Vec::new();
+    if let Some(c) = b.caption {
+        if c != d.caption {
+            d.caption = c;
+            changed.push("caption");
+        }
+    }
+    if let Some(t) = b.title {
+        let t = t.trim().to_string();
+        let t = if t.is_empty() { None } else { Some(t) };
+        if t != d.title {
+            d.title = t;
+            changed.push("title");
+        }
+    }
+    if let Some(f) = b.file {
+        let f = f.trim().to_string();
+        if !f.is_empty() && !std::path::Path::new(&f).is_file() {
+            return social::err(StatusCode::BAD_REQUEST, format!("no file at {f}"));
+        }
+        if f != d.file {
+            d.file = f;
+            changed.push("file");
+        }
+    }
+    if d.caption.trim().is_empty() && d.file.is_empty() && d.files.is_empty() {
+        return social::err(StatusCode::BAD_REQUEST, "a post needs a caption or media");
+    }
+    if changed.is_empty() {
+        tracing::info!(id, measured = true, n_considered = 0, verdict = "social_queue_edit_noop", "social post edit changed nothing");
+    }
+    let draft = match serde_json::to_string(&d) {
+        Ok(s) => s,
+        Err(e) => return social::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    tracing::info!(id, fields = %changed.join(","), measured = true, n_considered = changed.len(), verdict = "social_queue_edited", "social post edited before publishing");
+    transition(
+        &state,
+        id,
+        "UPDATE social_queue SET draft = ?2, updated_at = ?3 WHERE id = ?1 AND status IN ('queued', 'failed')",
+        vec![id.into(), draft.into(), social::now().into()],
+        "edit",
+    )
+    .await
+}
+
 /// This process, so a row it claimed can be told from one a dead process left.
 fn boot_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
@@ -632,6 +715,38 @@ struct Claimed {
     session: String,
 }
 
+tokio::task_local! {
+    /// The queue row being published, so a publisher can say how far it got.
+    static QUEUE_ROW: i64;
+}
+
+/// The mark on a row whose publisher has not sent anything yet.
+const UNSENT: &str = "composing; nothing sent yet";
+/// A post interrupted before it was sent is tried again this long after its
+/// time, then left for a person.
+const RESUME_WITHIN_S: i64 = 6 * 3600;
+
+/// Say whether the row being published is still unsent. A browser publisher
+/// calls it with `true` before it opens the composer and with `false` right
+/// before it presses Post, and must not press Post when that fails: a restart
+/// in between then sends the post again instead of asking the owner to go and
+/// look (rows 230, 261 and 262 on 2026-12-24, none of which was sent).
+pub(crate) async fn mark_unsent(state: &AppState, unsent: bool) -> Result<(), Failure> {
+    let Ok(id) = QUEUE_ROW.try_with(|id| *id) else { return Ok(()) };
+    state
+        .store
+        .write_async(move |conn| {
+            let n = conn.execute(
+                "UPDATE social_queue SET notes = ?2 WHERE id = ?1 AND status = 'publishing' AND claimed_by = ?3",
+                rusqlite::params![id, unsent.then_some(UNSENT), boot_id()],
+            )?;
+            Ok(crate::db::WriteOutcome { applied: n > 0, events: vec![] })
+        })
+        .await
+        .map_err(|e| Failure::retry(format!("could not record how far the post got: {e}")))
+        .and_then(|r| if r.applied { Ok(()) } else { Err(Failure::retry("this post is no longer this publisher's to send")) })
+}
+
 /// A publish still running after this long is reported uncertain.
 const PUBLISH_HUNG_S: i64 = 1800;
 
@@ -648,6 +763,15 @@ pub async fn publish_pass(ctx: &SocialCtx, state: &AppState) -> Value {
         .write_async({
             let me = me.clone();
             move |conn| {
+                let again = conn.execute(
+                    "UPDATE social_queue SET status = 'queued', next_attempt_at = ?2, updated_at = ?2, notes = NULL, claimed_by = NULL
+                     WHERE status = 'publishing' AND COALESCE(claimed_by, '') != ?1 AND notes = ?3 AND scheduled_at > ?2 - ?4",
+                    rusqlite::params![me, at, UNSENT, RESUME_WITHIN_S],
+                )?;
+                if again > 0 {
+                    tracing::warn!(job = "social-publish", verdict = "social_queue_resumed", measured = true, n_considered = again,
+                        "the server stopped before a post was sent; it is tried again now");
+                }
                 let n = conn.execute(
                     "UPDATE social_queue SET status = 'uncertain', updated_at = ?2,
                        error = 'the server stopped while this post was being published, so it may be live; check the platform, then cancel it or reschedule it with force'
@@ -733,7 +857,7 @@ pub async fn publish_pass(ctx: &SocialCtx, state: &AppState) -> Value {
         }
         let result = match publisher(&c.draft.platform) {
             Some(p) => match p.check(ctx, &c.draft) {
-                Ok(()) => p.publish(ctx, state, headers.clone(), &c.draft).await,
+                Ok(()) => QUEUE_ROW.scope(c.id, p.publish(ctx, state, headers.clone(), &c.draft)).await,
                 Err(f) => Err(f),
             },
             None => Err(Failure::refused(StatusCode::NOT_IMPLEMENTED, format!("{} has no publisher", c.draft.platform))),

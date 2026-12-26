@@ -8,7 +8,7 @@ This is the plan. Nothing in it is built yet.
 ## What mixpeek-vision did, in one night
 
 The owner gave one worker one job, "the manager of the Mixpeek overarching vision", and
-the reason: the TubeScience work had built capabilities outside Mixpeek's primitives,
+the reason: the Tailspin work had built capabilities outside Mixpeek's primitives,
 which defeated the product. Over 17 messages (10-29 19:47 to 10-30 09:20) and 13 commits,
 the lane built five things:
 
@@ -76,8 +76,9 @@ busy, though, and the job is different.
   - **A5. An instrument says whether it measured** (`measured`, `n_considered`), so a zero
     is never ambiguous.
   - **A6. Reuse the existing paradigm** for a view, a dialog or a list. No second copy.
-  - **A7. Isolation means isolation:** no board, no injected prompts and no routing for an
-    isolated worker.
+  - **A7. Isolation means isolation:** no injected prompts and no routing for an isolated
+    worker, and no messages to or from other workers. Its board is off until the owner turns it
+    on, and a card note is never typed into or out of it (owner, 2026-12-21).
   - **A8. The owner's gates hold:** money, anyone outside the company, production data, and
     `[owner]` paths.
   - **A9. A durable change carries its recovery,** proven with a real kill and restart.
@@ -85,7 +86,7 @@ busy, though, and the job is different.
   - **A11. A change to shared infrastructure is proven against the failure it can cause.**
     It is added from 2026-10-29: the tmux control client passed every test and still
     crashed the tmux server holding the whole fleet.
-- **The ethos's nine rules stay** as the review lens. VISION.md links to them and does not
+- **The ethos's rules stay** as the review lens. VISION.md links to them and does not
   repeat them.
 - **Commit bodies and board cards name what they touch,** for example `Vision: A1, A5`.
   The land gate's review reads the cited invariants.

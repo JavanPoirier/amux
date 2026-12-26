@@ -17,11 +17,8 @@
   <meta property="og:image:width" content="1200">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary_large_image">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css?v=20261212">
-  <link rel="stylesheet" href="/nav.css?v=20261212">
+  <link rel="stylesheet" href="/nav.css?v=20261224">
   <link rel="stylesheet" href="/concierge/kit.css">
   <style>
     .sol main { max-width: 860px; }
@@ -88,11 +85,13 @@
   <meta name="twitter:image" content="https://amux.io/og/solutions-home-services.jpg">
   <meta name="twitter:title" content="Revenue leakage in HVAC and home services, fixed for you | amux Concierge">
   <meta name="twitter:description" content="amux Concierge stops revenue leakage and margin compression for HVAC, plumbing and electrical contractors: price book updates when supplier costs change, parts billed on every job, unbilled jobs, supplier overcharges, receivables, maintenance agreements and warranty claims. Workers draft; you approve.">
-  <script src="/site.js?v=20261212"></script>
+  <link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/site.js?v=20261224"></script>
+  <link rel="stylesheet" href="/stage.css?v=20261224">
 </head>
 <body class="sol">
   <header class="site-header">
-    <a class="logo" href="/">amux</a>
+    <a class="logo" href="/" aria-label="amux home"><svg class="logo-mark" viewBox="0 0 64 64" aria-hidden="true"><defs><mask id="amux-hdr-m"><rect width="64" height="64" fill="#fff"/><rect x="9.5" y="34" width="45" height="12" rx="6" fill="#000"/></mask></defs><path mask="url(#amux-hdr-m)" d="M32 9 L11 55 M32 9 L53 55" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="12" y="36.5" width="11" height="7" rx="3.5"/><rect x="26.5" y="36.5" width="11" height="7" rx="3.5"/><rect x="41" y="36.5" width="11" height="7" rx="3.5"/></svg>amux</a>
     <nav aria-label="Main">
       <details class="nav-drop" data-cta-loc="nav-solutions">
         <summary><span class="nd-label">solutions</span><span class="nd-sr">Menu</span><svg class="nd-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="nd-burger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
@@ -105,6 +104,7 @@
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
           <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
           <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
+          <a href="/solutions/law-firms/" data-cta-loc="nav-solutions-law-firms">Law firms</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
           <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
@@ -124,6 +124,7 @@
       <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
+<link rel="stylesheet" href="/ix/ix.css?v=20261224b">
   <main>
     <div class="breadcrumb"><a href="/">amux</a> <span class="sep">›</span> <a href="/solutions/">Solutions</a> <span class="sep">›</span> <span>HVAC and home services</span></div>
     <p class="sol-eyebrow">amux Concierge for HVAC and home services</p>
@@ -132,6 +133,8 @@
     <div data-cta-loc="sol-top"><a class="sol-btn" href="https://calendly.com/mixpeek/brief-chat?utm_source=amux.io&amp;utm_medium=solutions&amp;utm_campaign=home-services" target="_blank" rel="noopener">Book a 15-minute call &rarr;</a>
       <p class="sol-alt">Or email <a href="mailto:hello@amux.io?subject=amux%20for%20home%20services">hello@amux.io</a> &middot; <a href="/concierge/?source=solutions-home-services">How it works and what it costs</a> &middot; <button type="button" class="sol-share" data-share>Share this page</button></p></div>
     <p class="sol-note">For HVAC, plumbing, electrical and other service contractors. We build it, run it and maintain it. You approve what matters from your phone.</p>
+
+    <figure class="ix" data-ix="case" data-preset="home-services" aria-label="A price book update after supplier costs rose: 41 prices change, margins go back to target, and the update waits on your OK."><p class="ix-static">A price book update after supplier costs rose: 41 prices change, margins go back to target, and the update waits on your OK.</p></figure>
 
     <h2 id="what">What is revenue leakage in a home services business?</h2>
     <p class="sol-body">Revenue leakage is money a contractor earns but never collects, or gives away without deciding to. In HVAC, plumbing and electrical shops it shows up in five places: a flat-rate price book that lags behind supplier cost increases, materials used on a job but left off the invoice, completed jobs that never get invoiced, unpaid invoices that age past the point of collection, and maintenance agreements, warranty claims and estimates that nobody follows up. Each one looks small on a single ticket. Across a year of tickets they compress your margin, even while the schedule stays full.</p>
@@ -185,12 +188,12 @@
       <li class="lc-text">FieldEdge</li>
       <li class="lc-text">Service Fusion</li>
       <li class="lc-text">Other field service software</li>
-      <li><img src="/concierge/logos/quickbooks.png" alt="QuickBooks" width="20" height="20" loading="lazy"><span aria-hidden="true">QuickBooks</span></li>
+      <li><span class="mono-mark" style="--mc:#A93F10" aria-hidden="true">Q</span><span>QuickBooks</span></li>
       <li class="lc-text">Distributor portals and price sheets</li>
-      <li><img src="/concierge/logos/excel.png" alt="Excel" width="20" height="20" loading="lazy"><span aria-hidden="true">Excel</span></li>
-      <li><img src="/concierge/logos/googlesheets.png" alt="Google Sheets" width="20" height="20" loading="lazy"><span aria-hidden="true">Google Sheets</span></li>
-      <li><img src="/concierge/logos/gmail.png" alt="Gmail" width="20" height="20" loading="lazy"><span aria-hidden="true">Gmail</span></li>
-      <li><img src="/concierge/logos/outlook.png" alt="Outlook" width="20" height="20" loading="lazy"><span aria-hidden="true">Outlook</span></li>
+      <li><span class="mono-mark" style="--mc:#0F4E55" aria-hidden="true">E</span><span>Excel</span></li>
+      <li><span class="mono-mark" style="--mc:#A93F10" aria-hidden="true">G</span><span>Google Sheets</span></li>
+      <li><span class="mono-mark" style="--mc:#0F4E55" aria-hidden="true">G</span><span>Gmail</span></li>
+      <li><span class="mono-mark" style="--mc:#0F4E55" aria-hidden="true">O</span><span>Outlook</span></li>
     </ul>
     <p class="sol-note">amux works through your own logins, in the browser and on screen, the way your office staff would. No vendor integration needed.</p>
 
@@ -228,7 +231,8 @@
     </div>
     <p class="sol-note">Other teams? See <a href="/solutions/by-team/">use cases by team</a>.</p>
   </main>
-  <footer class="site-foot">
+  <script src="/ix/presets.js?v=20261224b" defer></script><script src="/ix/ix.js?v=20261224b" defer></script>
+<footer class="site-foot">
   <div class="site-foot-inner">
     <div class="site-foot-brand">
       <a href="/" class="site-foot-logo">amux</a>

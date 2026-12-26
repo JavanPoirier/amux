@@ -7,11 +7,11 @@
 //!   level: results             # results | builder | everything; or say home and tabs yourself
 //!   people:                    # who sees another level, by email or name
 //!     sam@example.com: builder
-//!   home: factories            # a tab id, or "app: Black Spruce" to open one app
+//!   home: factories            # a tab id, or "app: Acme Property" to open one app
 //!   tabs: [factories, pages]   # the bar, or `all`
 //!   theme: amux-light
 //!   dark_mode: false           # false removes dark mode for everyone on this server
-//!   name: Black Spruce         # the sign-in page and the browser tab
+//!   name: Acme Property         # the sign-in page and the browser tab
 //!   tagline: Property operations
 //!   color: "#b93f2c"
 //! resources:
@@ -27,7 +27,7 @@
 //!   - name: Unit turnover      # an outcome over workers and apps that already exist
 //!     about: Every empty unit, from move-out to sign-off
 //!     workers: [unit-turnover]
-//!     apps: [Black Spruce]
+//!     apps: [Acme Property]
 //!     results: ~/files/Reports
 //!     reads: ~/files/Exports
 //! ```
@@ -578,15 +578,172 @@ pub(crate) fn export(state: &AppState, home: &Path) -> Value {
     }).collect()).unwrap_or_default();
     workers.sort_by_key(|w| w["name"].as_str().unwrap_or("").to_string());
     let schedules: Vec<Value> = state.store.read().ok().map(|c| crate::runtime_jobs::scheduler::list_schedules(&c, None).unwrap_or_default().iter()
-        .filter(|s| !leads.iter().any(|l| l == s.str_field("session")) && s.str_field("kind") != "shell" && !s.str_field("schedule_expr").is_empty())
-        .map(|s| json!({"worker": s.str_field("session"), "title": s.str_field("title"), "expr": s.str_field("schedule_expr"), "command": s.str_field("command")})).collect()).unwrap_or_default();
+        .filter(|s| {
+            if leads.iter().any(|l| l == s.str_field("session")) { return false; }
+            !s.str_field("schedule_expr").is_empty() || s.str_field("sched_type") == "once"
+        })
+        .map(|s| {
+            let mut m = serde_json::Map::new();
+            m.insert("worker".into(), json!(s.str_field("session")));
+            m.insert("title".into(), json!(s.str_field("title")));
+            let expr = s.str_field("schedule_expr");
+            if !expr.is_empty() { m.insert("expr".into(), json!(expr)); }
+            m.insert("command".into(), json!(s.str_field("command")));
+            let kind = s.str_field("kind");
+            if !kind.is_empty() && kind != "tmux" { m.insert("kind".into(), json!(kind)); }
+            let enabled = s.raw().get("enabled").and_then(Value::as_i64).unwrap_or(0) != 0;
+            if enabled { m.insert("enabled".into(), json!(true)); }
+            let when = s.str_field("when");
+            if !when.is_empty() { m.insert("when".into(), json!(when)); }
+            if let Some(max) = s.raw().get("max_runs").and_then(Value::as_i64) { m.insert("max_runs".into(), json!(max)); }
+            let until = s.str_field("until");
+            if !until.is_empty() { m.insert("until".into(), json!(until)); }
+            if s.str_field("sched_type") == "once" && expr.is_empty() {
+                let run_at = s.str_field("run_at");
+                if !run_at.is_empty() { m.insert("once".into(), json!(run_at)); }
+            }
+            Value::Object(m)
+        }).collect()).unwrap_or_default();
+
+    // ---- columns: board statuses --------------------------------------------
+    let columns: Vec<Value> = state.store.read().ok().map(|conn| {
+        let mut cols = Vec::new();
+        if let Ok(mut st) = conn.prepare(
+            "SELECT id, label, position, gate, mode, COALESCE(gate_custom,0) FROM statuses ORDER BY position",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| {
+                let gate_custom = r.get::<_, i64>(5)? == 1;
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "label": r.get::<_, Option<String>>(1)?,
+                    "position": r.get::<_, Option<i64>>(2)?,
+                    "gate": if gate_custom {
+                        r.get::<_, Option<String>>(3)?
+                            .and_then(|g| serde_json::from_str::<Value>(&g).ok())
+                    } else { None },
+                    "mode": r.get::<_, Option<String>>(4)?,
+                }))
+            }) {
+                cols.extend(rows.flatten());
+            }
+        }
+        cols
+    }).unwrap_or_default();
+
+    // ---- skins: all three scope levels --------------------------------------
+    let skins: Value = state.store.read().ok().map(|conn| {
+        let mut skins = serde_json::Map::new();
+        if let Ok(mut st) = conn.prepare("SELECT key, value FROM prefs WHERE key LIKE 'skin:%'") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (k, v) in rows.flatten() {
+                    let parsed: Value = serde_json::from_str(&v).unwrap_or(Value::Null);
+                    let rest = k.trim_start_matches("skin:");
+                    match rest.split_once(':') {
+                        Some((lvl, name)) => {
+                            skins.entry(lvl.to_string())
+                                .or_insert_with(|| json!({}))
+                                .as_object_mut()
+                                .map(|m| m.insert(name.to_string(), parsed));
+                        }
+                        None => { skins.insert(rest.to_string(), parsed); }
+                    }
+                }
+            }
+        }
+        Value::Object(skins)
+    }).unwrap_or(json!({}));
+
+    // ---- global: server.env key-value pairs ---------------------------------
+    let global: Value = {
+        let env = crate::config::parse_env_file(&home.join("server.env"));
+        let mut m = serde_json::Map::new();
+        for (k, v) in &env {
+            if exportable(k, v) {
+                m.insert(k.clone(), json!(v));
+            }
+        }
+        tracing::info!(verdict = "env_export_withheld", withheld = env.len() - m.len(), measured = true, n_considered = env.len(),
+            "server.env lines left out of the environment export");
+        Value::Object(m)
+    };
+
+    // ---- scope: per-group and per-worker env vars ---------------------------
+    let mut scope: Vec<Value> = vec![];
+    if let Ok(rd) = std::fs::read_dir(home.join("env")) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| {
+                e.file_name().to_string_lossy().strip_suffix(".env")?.to_string().into()
+            })
+            .collect();
+        names.sort();
+        for name in names {
+            let env = crate::config::parse_env_file(&home.join("env").join(format!("{name}.env")));
+            if !env.is_empty() {
+                let m: serde_json::Map<String, Value> = env.into_iter()
+                    .filter(|(k, v)| exportable(k, v))
+                    .map(|(k, v)| (k, json!(v)))
+                    .collect();
+                if !m.is_empty() {
+                    scope.push(json!({"name": name, "level": "group", "env": Value::Object(m)}));
+                }
+            }
+        }
+    }
+
     let mut out = serde_json::Map::new();
     out.insert("view".into(), Value::Object(view));
     out.insert("resources".into(), Value::Object(res));
     out.insert("factories".into(), json!(facs));
+    out.insert("groups".into(), export_groups(state));
     out.insert("workers".into(), json!(workers));
     out.insert("schedules".into(), json!(schedules));
+    out.insert("columns".into(), json!(columns));
+    if skins.as_object().is_some_and(|o| !o.is_empty()) {
+        out.insert("skins".into(), skins);
+    }
+    if global.as_object().is_some_and(|o| !o.is_empty()) {
+        out.insert("global".into(), global);
+    }
+    if !scope.is_empty() {
+        out.insert("scope".into(), json!(scope));
+    }
     Value::Object(out)
+}
+
+/// Whether a line of an env file may leave in the export: one of amux's own
+/// settings, holding nothing that opens a door. server.env is also where every
+/// credential lives (docs/credentials.md), and for part of 2026-12-24 the export
+/// carried them all, about 60 by name, to any local caller. So a line this is not
+/// sure of stays: leaving one out costs a line to copy by hand.
+fn exportable(key: &str, value: &str) -> bool {
+    let k = key.to_ascii_uppercase();
+    let ours = k.starts_with("AMUX_") || k.starts_with("CC_");
+    let named = crate::runtime_jobs::registry::is_secret_env(&k)
+        || super::worker_identity::credential_like(&k)
+        || ["PASS", "COOKIE", "DSN", "WEBHOOK", "PRIVATE", "BEARER", "AUTH", "PHONE"].iter().any(|w| k.contains(w));
+    // A login inside a URL, or a value with a known credential's shape.
+    let held = value.split_once("://").is_some_and(|(_, rest)| rest.split('/').next().unwrap_or("").contains('@'))
+        || ["sk-", "sk_", "ghp_", "github_pat_", "xox", "AKIA", "AIza", "ya29.", "eyJ", "-----BEGIN"].iter().any(|p| value.contains(p));
+    ours && !value.is_empty() && !named && !held
+}
+
+fn export_groups(state: &AppState) -> Value {
+    state.store.read().ok().map(|conn| {
+        let mut groups = Vec::new();
+        if let Ok(mut st) = conn.prepare("SELECT name, department, goal FROM group_config ORDER BY name") {
+            if let Ok(rows) = st.query_map([], |r| {
+                Ok(json!({
+                    "name": r.get::<_, String>(0)?,
+                    "department": r.get::<_, String>(1)?,
+                    "goal": r.get::<_, String>(2)?,
+                }))
+            }) {
+                groups.extend(rows.flatten());
+            }
+        }
+        json!(groups)
+    }).unwrap_or(json!([]))
 }
 
 /// The export as a person reads it: what they see first, then limits, then who does the work, each
@@ -596,11 +753,22 @@ pub(crate) fn as_yaml(all: &Value) -> Result<String, serde_yaml::Error> {
         ("view", "What people see. level: results, builder or everything; people: a level each, by email. Or home (a tab, or \"app: <name>\") and tabs (a list, or all). Also theme, dark_mode, name, tagline, color."),
         ("resources", "Limits and models. worker_model, helper_model, card_max_usd, boxes_usd_per_day."),
         ("factories", "Each is an outcome: name, about, template, rhythm, approvals (hold or never), sources, checks, samples. Over what already exists: workers, apps, results, reads."),
+        ("groups", "Each: name, department, goal."),
         ("workers", "Each: name, dir, desc, model, groups."),
-        ("schedules", "Each: worker, title, expr, command."),
+        ("schedules", "Each: worker, title, expr, command, kind (tmux or shell), when, max_runs, once, until."),
+        ("columns", "Board statuses. Each: id, label, position, gate, mode."),
+        ("skins", "UI themes at global, group and worker scope. global: {...}, group: {ops: {...}}, worker: {backend-dev: {...}}."),
+        ("global", "amux's own server-wide settings. Key-value pairs. Credentials are never listed: they stay in server.env."),
+        ("scope", "Per-group and per-worker settings. Each: name, level (group or worker), env (key-value), skin."),
     ];
     let mut out = String::new();
     for (key, about) in PARTS {
+        if all.get(key).is_none() || all[key].is_null()
+            || all[key].as_object().is_some_and(|o| o.is_empty())
+            || all[key].as_array().is_some_and(|a| a.is_empty())
+        {
+            continue;
+        }
         let mut one = serde_json::Map::new();
         one.insert((*key).into(), all[*key].clone());
         out.push_str(&format!("{}# {about}\n{}", if out.is_empty() { "" } else { "\n" }, serde_yaml::to_string(&one)?));
@@ -614,11 +782,42 @@ mod tests {
 
     fn view(y: &str) -> ViewSpec { serde_yaml::from_str(y).unwrap() }
 
+    /// 2026-12-24: the export carried every line of server.env.
+    #[test]
+    fn only_settings_are_exportable() {
+        for (k, v) in [("AMUX_HELPER_MODEL", "haiku"), ("AMUX_CARD_MAX_USD", "5"), ("CC_WORKTREE", "1"), ("AMUX_SITE", "https://amux.io/a@b")] {
+            assert!(exportable(k, v), "{k} is a setting");
+        }
+        for (k, v) in [("AMUX_TUNNEL_TOKEN", "x"), ("AMUX_GODMODE_PASSWORD", "x"), ("AMUX_S3_KEY", "x"), ("AMUX_BASIC_AUTH", "x"), ("AMUX_OWNER_PHONE", "+1"),
+            ("OPENAI_API_KEY", "x"), ("NETSUITE_LOGIN_PASSWORD", "x"), ("STRIPE", "plain"), ("AMUX_DB", "postgres://me:pw@host/db"),
+            ("AMUX_NOTE", "sk-ant-abc"), ("AMUX_BLOB", "eyJhbGciOi"), ("AMUX_EMPTY", ""), ("#AMUX_X", "1")] {
+            assert!(!exportable(k, v), "{k} stays where it is");
+        }
+    }
+
+    #[test]
+    fn no_credential_from_the_server_or_a_group_reaches_the_yaml() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("env")).unwrap();
+        std::fs::write(d.path().join("server.env"), "AMUX_HELPER_MODEL=haiku\nOPENAI_API_KEY=leak-one\nAMUX_TUNNEL_TOKEN=leak-two\n").unwrap();
+        std::fs::write(d.path().join("env/ops.env"), "AMUX_WORKER_CPUS=4\nSLACK_CLIENT_SECRET=leak-three\n").unwrap();
+        let state = AppState {
+            store: std::sync::Arc::new(crate::db::Store::open(&d.path().join("t.db")).unwrap()),
+            started: std::time::Instant::now(),
+            build_hash: "test".into(),
+            auth_token: None,
+            reconciled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let y = as_yaml(&export(&state, d.path())).unwrap();
+        assert!(y.contains("AMUX_HELPER_MODEL") && y.contains("AMUX_WORKER_CPUS"), "{y}");
+        assert!(!y.contains("leak-"), "{y}");
+    }
+
     #[test]
     fn a_view_becomes_the_prefs_the_dashboard_reads() {
-        let p = view_prefs(&view("home: 'app: Black Spruce'\ntabs: [Factories, apps, files]\ndark_mode: false\nname: Black Spruce\ncolor: '#b93f2c'\n")).unwrap();
+        let p = view_prefs(&view("home: 'app: Acme Property'\ntabs: [Factories, apps, files]\ndark_mode: false\nname: Acme Property\ncolor: '#b93f2c'\n")).unwrap();
         let g = |k: &str| p.iter().find(|x| x.0 == k).map(|x| x.1.as_str());
-        assert_eq!(g("view_home"), Some("app:Black Spruce"));
+        assert_eq!(g("view_home"), Some("app:Acme Property"));
         assert_eq!(g("home"), Some("intent"), "a list of tabs is the short bar");
         assert_eq!(g("tabs_shown"), Some(r#"["factories","pages","files"]"#), "Apps is the tab people see; pages is its id");
         assert_eq!((g("view_dark_mode"), g("ui_theme")), (Some("off"), Some("amux-light")), "no dark mode means the light theme");
@@ -692,9 +891,10 @@ mod tests {
 
     #[test]
     fn the_export_reads_view_first_and_reads_back_the_same() {
-        let all = json!({"workers": [{"name": "a"}], "view": {"home": "factories", "tabs": ["factories"]}, "resources": {"card_max_usd": 5.0}, "factories": [], "schedules": []});
+        let all = json!({"workers": [{"name": "a"}], "view": {"home": "factories", "tabs": ["factories"]}, "resources": {"card_max_usd": 5.0}, "factories": [{"name": "Close"}], "schedules": [{"title": "nightly"}]});
         let y = as_yaml(&all).unwrap();
-        let at = |k: &str| y.find(&format!("\n{k}:")).unwrap();
+        // `view` is the first key, so it starts the document with no newline before it.
+        let at = |k: &str| format!("\n{y}").find(&format!("\n{k}:")).unwrap();
         assert!(at("view") < at("resources") && at("resources") < at("factories") && at("factories") < at("workers"), "{y}");
         assert_eq!(serde_yaml::from_str::<Value>(&y).unwrap(), all);
     }

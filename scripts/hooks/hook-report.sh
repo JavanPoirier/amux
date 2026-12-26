@@ -48,8 +48,12 @@ case "$OSTYPE:$HOSTTYPE" in
     fi
     ;;
 esac
+# ONE PROCESS PER STEP (MSG-162392, 2026-12-22). A report started 14 processes and
+# runs on every tool call of every lane; it now starts 4. `$(exec cmd)` runs cmd
+# in the substitution's own process where `$(cmd 2>/dev/null)` starts a second
+# one, and the builtins `read` and `[ -d ]` stand in for sed, printf and mkdir.
 if [ "${1:-}" = "--drain-subagents" ]; then
-  /usr/bin/python3 - "${2:-}" "${3:-}" "${4:-}" "${5:-lifecycle_queue}" <<'PY'
+  exec /usr/bin/python3 - "${2:-}" "${3:-}" "${4:-}" "${5:-lifecycle_queue}" <<'PY'
 import fcntl,json,os,ssl,sys,tempfile,time,urllib.error,urllib.request
 queue,url,session,queue_kind=sys.argv[1:5]
 if not queue or not url or not session: raise SystemExit(0)
@@ -195,7 +199,7 @@ while True:
     if retry_failures >= 90: raise SystemExit(0)
     time.sleep(2)
 PY
-  exit 0
+  exit 0   # reached only when the exec itself failed
 fi
 MODE="${1:-idle}"; SRC="${2:-stop-hook}"
 DERIVED=0
@@ -248,7 +252,8 @@ fi
 # A Chat tab runs its own Claude with AMUX_SESSION=<worker>@chat. It is not a
 # worker and has no status the server tracks, so its reports were 404 "is
 # <worker>'s Chat tab, not a worker", about 460 a day from 16 tabs (AF-1101).
-case "$AMUX_SESSION" in *@chat) exit 0 ;; esac
+# Converse's sidecar and the named ones (@converse, @sc-<id>) are the same.
+case "$AMUX_SESSION" in *@*) exit 0 ;; esac
 # ISOLATED WORKERS (AMUX-3232). An isolated worker has AMUX_SESSION stripped at
 # spawn, so DERIVED=1 is the discriminator. But "derived" also covers a real lane
 # that lost its env var mid-run (the original MR-43 case). The two are separated
@@ -261,10 +266,15 @@ if [ "$DERIVED" = "1" ]; then
     exit 0
   fi
 fi
-IN=$(cat 2>/dev/null)
+IN=$(exec cat 2>/dev/null)
 E="$AH/endpoint.json"
-C=$(sed -n 's/.*"canonical_url":"\([^"]*\)".*/\1/p' "$E" 2>/dev/null)
-L=$(sed -n 's/.*"legacy_port":\([0-9]*\).*/\1/p' "$E" 2>/dev/null)
+C=""; L=""
+if [ -r "$E" ]; then
+  while IFS= read -r _l || [ -n "$_l" ]; do
+    case "$_l" in *'"canonical_url":"'*'"'*) C="${_l##*\"canonical_url\":\"}"; C="${C%%\"*}" ;; esac
+    case "$_l" in *'"legacy_port":'*) L="${_l##*\"legacy_port\":}"; L="${L%%[!0-9]*}" ;; esac
+  done < "$E"
+fi
 U="${AMUX_URL:-$C}"
 case "$U" in *localhost:$L|*127.0.0.1:$L) U="${C:-$U}";; esac
 # Any other localhost port endpoint.json does not name is stale too (a reboot
@@ -285,7 +295,7 @@ REPORT_URL="$U/api/sessions/$AMUX_SESSION/report"
 # That is also why the count could not simply be switched on: an mtime cannot
 # tell "thinking, will write in 90s" from "finished 30s ago", and with no
 # events there was nothing better to prefer. Two live specimens, one in each
-# direction, on the same afternoon: tubescience read IDLE while blocked on a
+# direction, on the same afternoon: tailspin read IDLE while blocked on a
 # background agent, and mvs-pitr read WORKING with an AGENTS badge over an
 # empty composer, its subagents long finished and their transcripts still
 # inside the 240s window.
@@ -343,7 +353,7 @@ case "${MODE/subagent-/subagent:}" in
     esac
     ;;
 esac
-BODY=$(printf '%s' "$IN" | /usr/bin/python3 -c '
+BODY=$(exec /usr/bin/python3 -c '
 import json,sys,os,time,uuid
 raw=sys.stdin.read()
 mode,src=sys.argv[1],sys.argv[2]
@@ -480,7 +490,7 @@ if "subagent" not in out and (not out.get("model") or not out.get("tokens")):
         with open(lg,"a") as f: f.write(json.dumps(d2)+"\n")
     except Exception: pass
 print(json.dumps(out))
-' "$MODE" "$SRC" 2>/dev/null)
+' "$MODE" "$SRC" <<<"$IN" 2>/dev/null)
 # One parser above now owns both subagent spellings, reset, conversation
 # attribution, and main-turn reports. Keeping a fast hand-built JSON branch for
 # subagents dropped the hook payload's session_id and made subagent status less
@@ -502,8 +512,8 @@ QD="$AH/hook-report-queue"
 QF="$QD/$AMUX_SESSION.json"
 case "${MODE/subagent-/subagent:}" in
   subagent:*)
-    mkdir -p "$QD" 2>/dev/null; chmod 700 "$QD" 2>/dev/null || true
-    QUEUE_NOTE=$(/usr/bin/python3 - "$QF" "$BODY" "$REPORT_URL" <<'PY'
+    [ -d "$QD" ] || { mkdir -p "$QD" 2>/dev/null; chmod 700 "$QD" 2>/dev/null || true; }
+    QUEUE_NOTE=$(exec /usr/bin/python3 - "$QF" "$BODY" "$REPORT_URL" <<'PY'
 import fcntl,json,os,sys,tempfile,time,uuid
 path,raw,url=sys.argv[1:4]
 try: body=json.loads(raw)
@@ -585,15 +595,15 @@ if [ -s "$QF" ]; then
   nohup bash "$0" --drain-subagents "$QF" "$REPORT_URL" "$AMUX_SESSION" \
     </dev/null >/dev/null 2>&1 &
 fi
-# Main-turn state has the same outage problem as lifecycle. Primis returned to
+# Main-turn state has the same outage problem as lifecycle. Wingtip returned to
 # a prompt at 15:22, but its Stop hook received http=000 during a rebuild; the
 # preceding active report remained authoritative for another 139 seconds. A
 # one-row atomic queue preserves the newest state through that outage. The
 # shared drain's compare-by-event-id removal means a drain posting an older row
 # cannot delete or overtake a newer replacement.
 SF="$QD/$AMUX_SESSION.state.json"
-mkdir -p "$QD" 2>/dev/null; chmod 700 "$QD" 2>/dev/null || true
-STATE_NOTE=$(/usr/bin/python3 - "$SF" "$BODY" <<'PY'
+[ -d "$QD" ] || { mkdir -p "$QD" 2>/dev/null; chmod 700 "$QD" 2>/dev/null || true; }
+STATE_NOTE=$(exec /usr/bin/python3 - "$SF" "$BODY" <<'PY'
 import fcntl,json,os,sys,tempfile,time,uuid
 path,raw=sys.argv[1:3]
 try: body=json.loads(raw)

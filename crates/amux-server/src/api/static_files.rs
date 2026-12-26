@@ -79,11 +79,11 @@ pub fn routes() -> Router<AppState> {
         // while the equivalent GET answers `{"error": "not found"}`.
         // `serve_path` still refuses to hand the SPA shell to a non-GET.
         // Public links (public_links.rs): anyone with the link, no sign-in.
-        .route("/pub/{id}", axum::routing::any(public_links::serve))
+        .route("/pub/{id}", axum::routing::any(public_links::serve_routed))
         // `{*rest}` never matches an empty tail, so the app's root needs its own
         // route or it falls through to the dashboard shell.
-        .route("/pub/{id}/", axum::routing::any(public_links::serve))
-        .route("/pub/{id}/{*rest}", axum::routing::any(public_links::serve))
+        .route("/pub/{id}/", axum::routing::any(public_links::serve_routed))
+        .route("/pub/{id}/{*rest}", axum::routing::any(public_links::serve_routed))
         // An outside app's browser build (api/tools.rs), on this origin so the
         // Files view can frame it and pass it files. `/tools/{id}` alone would
         // resolve the build's relative URLs against `/tools/`, so it redirects.
@@ -418,6 +418,8 @@ mod clear_sw_landing_tests {
 pub(crate) mod app_ports;
 pub(crate) mod app_relay;
 pub(crate) mod apps_origin;
+pub(crate) mod domains;
+pub(crate) mod endpoint_links;
 pub(crate) mod public_links;
 pub(crate) mod public_origin;
 pub(crate) mod cf_access;
@@ -525,7 +527,7 @@ async fn owner_shell_with_new_session(
     response
 }
 
-fn request_authority(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+pub(super) fn request_authority(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -912,7 +914,7 @@ fn gzipped(path: &str, content: &[u8]) -> Option<Vec<u8>> {
 fn mime_for(path: &str) -> &'static str {
     match path.rsplit('.').next() {
         Some("html") => "text/html; charset=utf-8",
-        Some("js") => "text/javascript; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("json") => "application/json",
         Some("svg") => "image/svg+xml",

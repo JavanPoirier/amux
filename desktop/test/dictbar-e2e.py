@@ -109,7 +109,9 @@ for _ in range(120):
 json.dump({"connections": [{"name": "localhost", "url": url}], "lastUrl": url, "cleanExit": True,
            "windows": [{"url": url + "/#view=board", "frame": "{{80, 80}, {1200, 800}}"}]}, open(CFG, "w"))
 APPENV = dict(os.environ, AMUX_DESKTOP_CONFIG=CFG, AMUX_DESKTOP_TEST="1", AMUX_DESKTOP_TEST_STATE=ST,
-              AMUX_DESKTOP_DICTATION_FILE=SPEECH, AMUX_DESKTOP_TEST_DICTBAR="1", AMUX_DICTATION_OUTBOX=OUTBOX)
+              AMUX_DESKTOP_DICTATION_FILE=SPEECH, AMUX_DESKTOP_TEST_DICTBAR="1", AMUX_DICTATION_OUTBOX=OUTBOX,
+              # The recognizer's speed is measured here; cleanup's model budget is dictbar-clean-e2e.py's.
+              AMUX_DICTATION_CLEAN_BUDGET_MS="0")
 p = subprocess.Popen([BIN], env=APPENV, stdout=open(LOG, "a"), stderr=subprocess.STDOUT)
 
 
@@ -145,7 +147,11 @@ def js(code, timeout=15):
 
 
 def bar(op=None, wait=0.6, **kw):
+    """Sends op, then reads the state the app writes 0.3 s after it. The file
+    is removed first: reading the last op's state lost a take's text."""
     if op:
+        if os.path.exists(ST + ".dictbar"):
+            os.remove(ST + ".dictbar")
         hook("dictbar?" + urllib.parse.urlencode(dict(op=op, **kw), quote_via=urllib.parse.quote), wait)
     for _ in range(40):
         if os.path.exists(ST + ".dictbar"):
@@ -263,6 +269,23 @@ try:
     before = log().count("verdict=global_dictation_started")
     st = bar("tap", 0.8)
     check("a quick 🌐 tap dictates nothing", not st.get("running") and log().count("verdict=global_dictation_started") == before, st)
+    # 🌐🌐 keeps the take open until the next tap (owner, 2026-12-22: "double
+    # click the globe on Mac and it keeps the dictation thing open"), with
+    # quick taps and with a slow 0.25 s second tap, which used to become a
+    # hold whose release ended the take.
+    for ms in (80, 250):
+        time.sleep(1.0)   # apart from the tap above, so it is not a pair with it
+        bar("double", 0, ms=str(ms), gap="150")
+        time.sleep(ms * 2 / 1000 + 0.15 + 0.5)
+        st = bar("state", 0)
+        check(f"🌐🌐 ({ms} ms taps) starts a take", st.get("running") and st.get("shows") == "recording", st)
+        time.sleep(3.0)
+        st = bar("state", 0)
+        check(f"and it is still open 3 s later, hands-free ({ms} ms taps)", st.get("running"), st)
+        bar("tap", 0)
+        st = wait_text(None)
+        check(f"one tap ends it and types the words ({ms} ms taps)", not st.get("running") and len(words(st.get("text", ""))) >= 3, st)
+    check("each double tap is logged as staying open", log().count("verdict=global_dictation_double_tap") >= 2 and "stays_open=1" in log(), "")
     # Click to start, click to stop.
     st = bar("click", 1.0)
     check("a click starts a take", st.get("running") and st.get("shows") == "recording", st)

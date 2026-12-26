@@ -10,6 +10,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The whole catalogue on a branch, before it lands: gh workflow run checks.yml --ref <branch>
+  workflow_dispatch:
+
+# One run at a time on main, plus the newest one waiting (the rule rust.yml uses,
+# with its reasons). Without it every push ran the whole catalogue: on 2026-12-23
+# 27 runs were queued, about 800 jobs, and the 20 s deploy gate waited up to 13
+# minutes behind them. No check here reads the push's own range, so the newest
+# run answers for the commits it replaced; gate.yml still scans every push for
+# secrets. A pull request cancels its own older run. A re-run gets its own group.
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.ref }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # SHARDED (2026-11-02). Every check below used to run as one step of a single
@@ -25,8 +37,13 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
+      # 13, not more: the plan runs 20 jobs at once for the whole organisation, so a
+      # shard past what the longest check needs only makes other runs queue. Measured
+      # 2026-12-23: 13 shards and 18 both finish in 247 s, the length of the longest
+      # check (a land through the merge queue 2/2). Split that before adding shards.
+      # `scripts/ci-checks.py plan N` prints each shard's estimate for any N.
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     steps:
       # Full history, blobs on demand: the client-version guard below diffs
       # against the push's base, which a shallow clone cannot reach.
@@ -71,8 +88,9 @@ jobs:
       - name: Every catalogue check ran exactly once and passed
         run: |
           python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
-          python3 scripts/ci-checks.py verify "$RUNNER_TEMP/checks-results"
+          # Timings first, so a red run still has them.
           python3 scripts/ci-checks.py durations "$RUNNER_TEMP/checks-results" > "$RUNNER_TEMP/ci-checks-durations.json"
+          python3 scripts/ci-checks.py verify "$RUNNER_TEMP/checks-results"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -108,7 +126,7 @@ jobs:
       - name: the shared-checkout guard's own matrix
         run: python3 ./scripts/git-hooks/test_git_shared_guard.py
       - name: a land-review finding outside the diff does not block (AF-1798)
-        run: python3 scripts/test_land_review_outside_diff.py
+        run: python3 scripts/test_land_review_outside_diff.py && python3 scripts/test_land_review_rounds.py && python3 scripts/test-main-review-sweep.py && python3 scripts/test-pre-push-receipt.py
       - name: the land gate runs the repo-wide checks a change touches (AF-1821)
         run: python3 scripts/test-land-gate-checks-leg.py
       - name: the land gate runs the push hook's own pushed-commit checks
@@ -117,6 +135,8 @@ jobs:
       # runner (docs/design/cicd-two-minutes.md, Z9).
       - name: no self-hosted job is reachable from a pull request
         run: python3 scripts/ci-self-hosted-guard.py --self-test && python3 scripts/ci-self-hosted-guard.py
+      - name: the land runner refuses every job but a dispatched land.yml
+        run: bash scripts/test-land-runner.sh
       # A tag is a pointer its owner can move; a workflow holding a real secret
       # pins third-party actions to a commit sha (red-team run 7, class g).
       - name: a secret-bearing workflow pins third-party actions to a sha
@@ -125,6 +145,10 @@ jobs:
         run: bash scripts/test-land-ssh-keepalive.sh
       - name: amux box makes a private, expiring, narrowly granted machine and removes all of it
         run: bash scripts/test-amux-box.sh
+      - name: amux box on GKE renders the Job it was asked for, reads before it makes, and previews before it deletes
+        run: bash scripts/test-amux-box-gke.sh
+      - name: amux import names amux's own refusal, and a large folder reaches a Modal box whole
+        run: python3 scripts/test-amux-import-401.py && python3 scripts/test-box-modal-stdin.py && python3 scripts/test-amux-box-places.py
       - name: amux export --no-workers leaves workers, cards and schedules out
         run: python3 scripts/test-amux-export-no-workers.py
       # A strained Mac gets a polite deploy build (nice 10, half the cores).
@@ -132,6 +156,14 @@ jobs:
         run: bash scripts/test-deploy-strained-yield.sh
       - name: Rust-input cache key (scripts/ci-rust-key.mjs)
         run: node --test tests/ci-rust-key.test.mjs
+      # Nothing ran this until 2026-12-23, and three of its tests were red: three
+      # Rust tests that read the tree were unknown to the selector, so a change they
+      # guard could skip them.
+      - name: the affected-test selector picks what a change can break (scripts/ci-affected.mjs)
+        run: node --test tests/ci-affected.test.mjs
+      # Also in no workflow until 2026-12-23; it was green.
+      - name: peek render registry
+        run: node --test tests/peek-render-registry.test.mjs
       # Browser methods: the backend ladder, agent selection, and the OpAgent
       # adapter against fixtures produced by OpAgent's own Python.
       # One header on every amux.io page: scripts/site-header.html, /nav.css,
@@ -147,8 +179,12 @@ jobs:
       # And `type` fails when nothing editable has focus or the text did not
       # land, instead of reporting success (12-14: an approved Slack DM typed
       # six times into a composer that read back empty).
-      - name: amux cdp outbound hold, and type says when the text did not land
-        run: node --test skills/chrome-cdp/scripts/cdp-outbound.test.mjs skills/chrome-cdp/scripts/cdp-type.test.mjs
+      - name: amux cdp outbound hold, type says when the text did not land, tabs run with focus emulation
+        run: node --test skills/chrome-cdp/scripts/cdp-outbound.test.mjs skills/chrome-cdp/scripts/cdp-type.test.mjs skills/chrome-cdp/scripts/cdp-focus.test.mjs skills/chrome-cdp/scripts/cdp-signin.test.mjs skills/chrome-cdp/scripts/profile-sync.test.mjs
+      # AF-1947: `amux browser for` loads the page in the profile and exits 3
+      # when the session there is dead, instead of trusting cookie names.
+      - name: amux browser for checks the live session
+        run: ./scripts/test-browser-for-live.sh
       # The stall watchdog pages the owner only for a wake that is absent from
       # the worker's history after a retry, and counts a worker's own sends as
       # progress (2026-10-26 13:47Z false page).
@@ -159,10 +195,16 @@ jobs:
       # gateway handler against fake workspaces: no cloud, Clerk or Docker.
       - name: Cloud gateway ChatGPT front door (tenant rules)
         run: python3 cloud/tests/test_chatgpt_front.py
-      # Prepaid AI credits: no spending past the balance, no credit without a payment,
-      # refunds and disputes taken back, and the concierge admin page's sign-in.
-      - name: Cloud signup, AI credits and concierge (offline fakes)
-        run: node --no-warnings cloud/start/test-worker.mjs && node --no-warnings cloud/start/test-credits.mjs && node --no-warnings cloud/start/test-credits-independent.mjs
+      # The signup Worker against offline fakes of Stripe, Hetzner and Cloudflare,
+      # and the concierge admin page's sign-in.
+      - name: Custom domain service (against an in-memory Cloudflare)
+        run: node --no-warnings cloud/domains/test-worker.mjs
+      - name: Cloud signup and concierge (offline fakes)
+        run: node --no-warnings cloud/start/test-worker.mjs
+      # amux Cloud accounts (account.mjs, off in production): a code signs in, and a
+      # server's member signs on, against offline fakes.
+      - name: Cloud accounts (offline fakes)
+        run: cd cloud/start && npm ci --ignore-scripts --no-audit --no-fund && node --no-warnings test-account.mjs
       # Who a visitor is, and what a tunnel may see of them: attacks written from
       # the findings of 2026-12-18 and the code before the fix.
       - name: Cloud gateway identity and tunnel attacks
@@ -294,10 +336,16 @@ jobs:
       # look, and every finding must reach the lane's message.
       - name: the advisory watch fails closed
         run: python3 scripts/test-advisory-watch.py
+      - name: the CI/CD audit reads unmeasured, never 0, when a source is gone
+        run: python3 scripts/test-cicd-audit.py
       - name: attachment metadata cannot manufacture cross-repo instructions (AF-888)
         run: python3 scripts/test-friction-attachments.py
       - name: peer collaboration cannot inflate board-drive nudge pressure (AF-890)
         run: python3 scripts/test-friction-nudges.py
+      - name: a CI/CD opportunity is computed from records, and a missing one reads not measured
+        run: python3 scripts/test-cicd-opportunities.py
+      - name: work started to cut CI/CD time cannot land by weakening a test
+        run: python3 scripts/test-land-gate-opportunity.py
       # AF-360. The dashboard stamps every outgoing message with the send time
       # and had no guard against text that already carried one, so re-sending
       # produced a nested stamp. Measured live on MSG-35221. The reader strips a
@@ -393,6 +441,10 @@ jobs:
         run: |
           set -uo pipefail
           ./scripts/test-cli-email-reply.sh
+      - name: a batch of queued lands passes the push guard on its waiters' own tickets
+        run: |
+          set -uo pipefail
+          ./scripts/test-land-batch-consent.sh
       - name: amux register stores each provider's own --yolo spelling
         run: |
           set -uo pipefail
@@ -583,6 +635,27 @@ jobs:
         run: ./scripts/test-amux-cloud.sh
       - name: The Cloud sign-in door queues a page load's burst instead of dropping it
         run: python3 cloud/desktop/test_door_backlog.py
+      - name: only public links and the signing page skip the cloud sign-in door
+        run: python3 cloud/desktop/test_public_links_path.py
+      # Each builds the image it runs in if this machine has none: a shard runs these steps
+      # anywhere, so no step may rely on an earlier one. Then it runs with no network at all.
+      - name: Behind an AWS load balancer, only its signed statement opens the cloud sign-in door
+        run: |
+          IMAGE="$(bash cloud/desktop/alb-test-image.sh)"
+          docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 -e CADDY_BIN=/opt/caddy/caddy -v "$PWD":/w:ro -w /w "$IMAGE" bash -c \
+            'set -e; python3 -m unittest cloud/desktop/test_door_alb.py; python3 cloud/desktop/test_caddy_aws_alb.py; bash cloud/desktop/test_caddy_member_header.sh'
+      - name: A Cloud server set up behind an AWS load balancer has no password, no SSH, no sudo and no way back to main
+        run: |
+          IMAGE="$(bash cloud/desktop/alb-test-image.sh)"
+          docker run --rm --network none -v "$PWD":/w:ro "$IMAGE" bash /w/cloud/desktop/test_bootstrap_alb.sh
+      - name: A pinned Cloud server installs only a signed image it was told to, and goes back whole when it is wrong
+        run: |
+          IMAGE="$(bash cloud/desktop/alb-test-image.sh)"
+          docker run --rm --network none -v "$PWD":/w:ro "$IMAGE" bash /w/cloud/desktop/test_update_pinned.sh
+      - name: A worker on that server reaches the names on its list through the proxy, and nothing else at all
+        run: |
+          IMAGE="$(bash cloud/desktop/alb-test-image.sh)"
+          docker run --rm --network none --cap-add NET_ADMIN -v "$PWD":/w:ro "$IMAGE" bash /w/cloud/desktop/test_egress.sh
       - name: A Cloud server's update, run as root, follows no link a worker planted in its home
         run: docker run --rm -v "$PWD":/w:ro ubuntu:24.04 bash /w/cloud/desktop/test_update_home_writes.sh
       - name: Re-running a Cloud server's setup, as root, follows no link a worker planted in its home
@@ -605,6 +678,13 @@ jobs:
         run: docker run --rm --cap-add NET_ADMIN -v "$PWD":/w:ro ubuntu:24.04 bash /w/cloud/desktop/test_edge_metadata_independent.sh
       - name: The sign-in door throttles password guessing and enforces the owner's address allowlist
         run: python3 -m unittest cloud/desktop/test_door_page.py cloud/desktop/test_door_throttle.py cloud/desktop/test_door_allowlist.py cloud/desktop/test_door_owner_proof.py cloud/desktop/test_door_totp.py
+      - name: The AWS server's checks, runbook tool and permission boundary, against recorded answers
+        run: |
+          python3 -c 'import yaml, botocore, cryptography' 2>/dev/null || pip install --quiet pyyaml botocore cryptography
+          python3 -m unittest cloud/aws/test_aws.py
+          python3 cloud/connectors/test_microsoft365.py
+          python3 cloud/aws/test_people.py
+          python3 cloud/aws/test_app_copies.py
       - name: Python reading a shared site-packages defaults grpc to fork-safe (Mac crashes RCA 20261018-105230)
         run: |
           set -uo pipefail
@@ -626,6 +706,10 @@ jobs:
         run: |
           set -uo pipefail
           ./scripts/test-mac-cleanup-worktrees.sh
+      - name: the harness worktree reaper removes only landed, clean, unused worktrees and hands off orphaned work
+        run: |
+          set -uo pipefail
+          ./scripts/test-worktree-reaper.sh
       - name: the assess stage names what is still constrained and escalates it once per cooldown (DESKT-57)
         run: |
           set -uo pipefail
@@ -662,6 +746,14 @@ jobs:
         run: |
           set -uo pipefail
           ./scripts/test-mac-cleanup-deadline.sh
+      - name: the cleanup tick hands the temp folders it cannot reach to one background pass, and its closing part ends in time
+        run: |
+          set -uo pipefail
+          ./scripts/test-mac-cleanup-temp-pass.sh
+      - name: the cleanup tick hands an unfinished build-output scan to a pass of its own, and never deletes behind a link
+        run: |
+          set -uo pipefail
+          ./scripts/test-mac-cleanup-build-pass.sh
       - name: the cleanup tick checks its own run history and escalates when it is failing
         run: |
           set -uo pipefail
@@ -734,12 +826,18 @@ jobs:
       - name: amux start relaunches a stopped worker whose pane is still open
         run: |
           set -uo pipefail
-          command -v tmux >/dev/null || { sudo apt-get update && sudo apt-get install -y tmux; } || exit 1
+          bash scripts/ci-rmux.sh /tmp/rmux-bin || exit 1
+          export PATH="/tmp/rmux-bin:$PATH"
           bash scripts/test-cli-start-after-stop.sh
+      # A renamed worker's stale AMUX_WORKER (read first by the server as
+      # X-Amux-Worker) is corrected from the pane name, like AMUX_SESSION.
+      - name: a renamed worker sends as its new name
+        run: bash scripts/test-cli-renamed-worker-identity.sh
       - name: start-all gets past a worker whose folder is gone
         run: |
           set -uo pipefail
-          command -v tmux >/dev/null || { sudo apt-get update && sudo apt-get install -y tmux; } || exit 1
+          bash scripts/ci-rmux.sh /tmp/rmux-bin || exit 1
+          export PATH="/tmp/rmux-bin:$PATH"
           bash scripts/test-cli-start-all-bad-dir.sh
       - name: the commit-intent manifest round-trips
         run: |
@@ -761,6 +859,14 @@ jobs:
         run: |
           set -uo pipefail
           bash scripts/test-pre-commit-migration-guard.sh
+      - name: pre-commit defers the Rust lint run on a critical host and logs it
+        run: |
+          set -uo pipefail
+          bash scripts/test-pre-commit-rust-at-critical.sh
+      - name: amux wait resources wakes a worker once when the machine leaves critical
+        run: |
+          set -uo pipefail
+          bash scripts/test-wait-resources.sh
       - name: a commit that cites no owner request names the lane's open ones (post-commit)
         run: |
           set -uo pipefail
@@ -779,6 +885,12 @@ jobs:
         run: |
           set -uo pipefail
           bash scripts/test-install-linger.sh
+      - name: installers keep a self-hosted install updatable (AMUX_REPO_DIR, no silent pull)
+        run: |
+          set -uo pipefail
+          bash scripts/test-self-hosted-updates.sh
+      - name: the one-line install asks its questions, survives a cut download and starts the server (curl | bash)
+        run: python3 scripts/test-install-onboarding.py
       - name: a large read is routed to the delegate, an image never is
         run: |
           set -uo pipefail
@@ -830,7 +942,7 @@ jobs:
       - name: verbs the docs and access ladder name exist in the shipped CLI
         run: |
           set -uo pipefail
-          bash scripts/test-cli-verbs-present.sh && bash scripts/test-browser-for-session-bound.sh
+          bash scripts/test-cli-verbs-present.sh && bash scripts/test-browser-for-session-bound.sh && bash scripts/test-complain.sh
       - name: amux order fills and submits a fixture checkout, payment frames included (AF-1617)
         run: |
           set -uo pipefail
@@ -843,21 +955,23 @@ jobs:
           # unless it is the last line, so this test could fail and the step pass.
           bash scripts/test-land-regenerate.sh
           NO_REGEN=1 bash scripts/test-land-regenerate.sh
+          bash scripts/test-land-generated-files.sh
+          NO_CONF=1 bash scripts/test-land-generated-files.sh
           bash scripts/test-land-regenerate-delete.sh
           bash scripts/test-grep-all-pipefail.sh
           bash scripts/test-land-regenerate-always.sh && bash scripts/test-land-regenerate-always.sh "" conflict && bash scripts/test-land-regenerate-always.sh "" failing && bash scripts/test-land-regenerate-always.sh "" worktree
       - name: land precheck verdict and attributed cancel (1/8)
         run: |
           set -uo pipefail
-          python3 scripts/test-land-gate-revert-first.py && python3 scripts/test-land-gate-own-tree.py && bash scripts/test-land-waiter-replayed.sh && python3 scripts/test-land-gate-rust-classify.py && python3 scripts/test-land-gate-build-scope.py && python3 scripts/test-land-gate-host-and-assets.py && python3 scripts/test-land-gate-e2e-server.py && bash scripts/test-land-gate-capped.sh && python3 scripts/test-land-gate-rank.py && bash scripts/test-land-precheck-verdict.sh && bash scripts/test-land-requeue.sh && bash scripts/test-land-cancel-for.sh && bash scripts/test-land-blame.sh && bash scripts/test-land-cancel-holder.sh && bash scripts/test-land-cancel-in-batch.sh && bash scripts/test-land-batch-other-clone.sh
+          python3 scripts/test-land-gate-revert-first.py && python3 scripts/test-land-gate-own-tree.py && python3 scripts/test-land-gate-one-build.py && python3 scripts/test-land-usage.py && python3 scripts/test-land-gate-compile-errors.py && python3 scripts/test-land-gate-memory.py && python3 scripts/test-land-gate-dep-variant.py && bash scripts/test-land-waiter-replayed.sh && python3 scripts/test-land-gate-rust-classify.py && python3 scripts/test-land-gate-rust-select.py && python3 scripts/test-land-gate-build-scope.py && python3 scripts/test-land-gate-host-and-assets.py && python3 scripts/test-land-gate-e2e-server.py && python3 scripts/test-land-gate-e2e-errors.py && bash scripts/test-land-gate-capped.sh && python3 scripts/test-land-gate-rank.py && bash scripts/test-land-precheck-verdict.sh && bash scripts/test-land-requeue.sh && bash scripts/test-land-cancel-for.sh && bash scripts/test-land-blame.sh && bash scripts/test-land-cancel-holder.sh && bash scripts/test-land-cancel-in-batch.sh && bash scripts/test-land-batch-other-clone.sh
       - name: land precheck verdict and attributed cancel (2/8)
         run: |
           set -uo pipefail
-          bash scripts/test-land-holder-pid-reused.sh && bash scripts/test-land-cancel-shared-checkout.sh && bash scripts/test-land-refusal-spares.sh && bash scripts/test-land-demote-sticks.sh && bash scripts/test-land-to-head.sh
+          bash scripts/test-land-holder-pid-reused.sh && bash scripts/test-land-cancel-shared-checkout.sh && bash scripts/test-land-refusal-spares.sh && bash scripts/test-land-demote-sticks.sh && bash scripts/test-land-reexec-keeps-gate.sh && bash scripts/test-land-to-head.sh && bash scripts/test-vision-review.sh
       - name: land precheck verdict and attributed cancel (3/8)
         run: |
           set -uo pipefail
-          bash scripts/test-land-resume-place.sh && bash scripts/test-land-shared-config-guard.sh && bash scripts/test-land-heal-core-worktree.sh && bash scripts/test-land-already-landed.sh && bash scripts/test-land-shared-clone-remote.sh && bash scripts/test-land-fast-gate.sh && bash scripts/test-land-stale-hooks.sh && bash scripts/test-land-field-unread.sh
+          bash scripts/test-land-resume-place.sh && bash scripts/test-land-recover.sh && bash scripts/test-land-shared-config-guard.sh && bash scripts/test-land-heal-core-worktree.sh && bash scripts/test-land-already-landed.sh && bash scripts/test-land-shared-clone-remote.sh && bash scripts/test-land-fast-gate.sh && bash scripts/test-land-stale-hooks.sh && bash scripts/test-land-field-unread.sh
       - name: two machines share one remote land lease (1/2)
         run: |
           set -uo pipefail
@@ -866,10 +980,44 @@ jobs:
         run: |
           set -uo pipefail
           bash scripts/test-land-remote-lease.sh "" b
-      - name: land precheck verdict and attributed cancel (4/8)
-        run: |
-          set -uo pipefail
-          bash scripts/test-land-fix-forward.sh && bash scripts/test-land-priority-before-gate.sh && bash scripts/test-land-net-retry.sh && bash scripts/test-land-regenerate-scoped.sh && bash scripts/test-land-regenerate-reuse.sh && bash scripts/test-land-regenerate-chains.sh && NO_CHAINS=1 bash scripts/test-land-regenerate-chains.sh && FAIL_LEG=1 bash scripts/test-land-regenerate-chains.sh && bash scripts/test-land-from-subdir.sh && bash scripts/test-land-work-niced.sh && CONTROL=1 bash scripts/test-land-work-niced.sh && HOSTCFG=1 bash scripts/test-land-work-niced.sh && bash scripts/test-land-gate-slots.sh && bash scripts/test-land-app-credential.sh
+      # One step per script (2026-12-23). These ran as two steps of 16 and 20 scripts
+      # chained with &&: 289 s and 619 s, and no shard can finish before its longest
+      # step. As steps of their own the planner spreads them, and one red script no
+      # longer hides the ones after it.
+      - name: "land: test-land-fix-forward"
+        run: bash scripts/test-land-fix-forward.sh
+      - name: "land: test-land-priority-before-gate"
+        run: bash scripts/test-land-priority-before-gate.sh
+      - name: "land: test-land-net-retry"
+        run: bash scripts/test-land-net-retry.sh
+      - name: "land: test-land-regenerate-scoped"
+        run: bash scripts/test-land-regenerate-scoped.sh
+      - name: "land: test-land-regenerate-reuse"
+        run: bash scripts/test-land-regenerate-reuse.sh
+      - name: "land: test-land-regenerate-partial"
+        run: bash scripts/test-land-regenerate-partial.sh
+      - name: "land: test-land-regenerate-chains"
+        run: bash scripts/test-land-regenerate-chains.sh
+      - name: "land: test-land-regenerate-chains NO_CHAINS=1"
+        run: NO_CHAINS=1 bash scripts/test-land-regenerate-chains.sh
+      - name: "land: test-land-regenerate-chains FAIL_LEG=1"
+        run: FAIL_LEG=1 bash scripts/test-land-regenerate-chains.sh
+      - name: "land: test-land-from-subdir"
+        run: bash scripts/test-land-from-subdir.sh
+      - name: "land: test-land-work-niced"
+        run: bash scripts/test-land-work-niced.sh
+      - name: "land: test-land-work-niced CONTROL=1"
+        run: CONTROL=1 bash scripts/test-land-work-niced.sh
+      - name: "land: test-land-work-niced HOSTCFG=1"
+        run: HOSTCFG=1 bash scripts/test-land-work-niced.sh
+      - name: "land: test-land-gate-slots"
+        run: bash scripts/test-land-gate-slots.sh && bash scripts/test-own-cpu-group.sh && bash scripts/test-land-reader-gone.sh
+      - name: "land: test-land-gate-fold"
+        run: bash scripts/test-land-gate-fold.sh
+      - name: "land: test-land-app-credential"
+        run: bash scripts/test-land-app-credential.sh
+      - name: "land: test-land-gate-turn-clock"
+        run: python3 scripts/test-land-gate-turn-clock.py
       - name: a land through the merge queue (1/2)
         run: |
           set -uo pipefail
@@ -878,10 +1026,46 @@ jobs:
         run: |
           set -uo pipefail
           bash scripts/test-land-merge-queue.sh "" b
-      - name: land precheck verdict and attributed cancel (5/8)
-        run: |
-          set -uo pipefail
-          bash scripts/test-land-leg-summary.sh && bash scripts/test-land-window.sh && bash scripts/test-land-wait-report.sh && bash scripts/test-land-wait-poll-scaled.sh && bash scripts/test-land-precheck-grace.sh && bash scripts/test-land-prio-loan.sh && bash scripts/test-land-gate-siblings.sh && bash scripts/test-land-inflight-fixes.sh && bash scripts/test-lane-efficiency.sh && bash scripts/test-land-precheck-base.sh && bash scripts/test-land-precheck-first.sh && bash scripts/test-land-sha-gate.sh && bash scripts/test-land-recheck-head.sh && bash scripts/test-land-unjudged-wait.sh && bash scripts/test-land-timeline.sh && bash scripts/test-land-skip-alone.sh && bash scripts/test-land-skip-recheck.sh && bash scripts/test-land-skip-recheck-slots.sh && bash scripts/test-land-precheck-bounds.sh
+      - name: "land: test-land-leg-summary"
+        run: bash scripts/test-land-leg-summary.sh
+      - name: "land: test-land-window"
+        run: bash scripts/test-land-window.sh
+      - name: "land: test-land-wait-report"
+        run: bash scripts/test-land-wait-report.sh
+      - name: "land: test-land-wait-poll-scaled"
+        run: bash scripts/test-land-wait-poll-scaled.sh
+      - name: "land: test-land-precheck-grace"
+        run: bash scripts/test-land-precheck-grace.sh
+      - name: "land: test-land-prio-loan"
+        run: bash scripts/test-land-prio-loan.sh
+      - name: "land: test-land-gate-siblings"
+        run: bash scripts/test-land-gate-siblings.sh
+      - name: "land: test-land-inflight-fixes"
+        run: bash scripts/test-land-inflight-fixes.sh
+      - name: "land: test-lane-efficiency"
+        run: bash scripts/test-lane-efficiency.sh
+      - name: "land: test-land-precheck-base"
+        run: bash scripts/test-land-precheck-base.sh
+      - name: "land: test-land-precheck-first"
+        run: bash scripts/test-land-precheck-first.sh
+      - name: "land: test-land-sha-gate"
+        run: bash scripts/test-land-sha-gate.sh
+      - name: "land: test-land-recheck-head"
+        run: bash scripts/test-land-recheck-head.sh
+      - name: "land: test-land-unjudged-wait"
+        run: bash scripts/test-land-unjudged-wait.sh
+      - name: "land: test-land-timeline"
+        run: bash scripts/test-land-timeline.sh
+      - name: "land: test-land-skip-alone"
+        run: bash scripts/test-land-skip-alone.sh
+      - name: "land: test-land-skip-recheck"
+        run: bash scripts/test-land-skip-recheck.sh
+      - name: "land: test-land-skip-recheck-slots"
+        run: bash scripts/test-land-skip-recheck-slots.sh
+      - name: "land: test-land-precheck-bounds"
+        run: bash scripts/test-land-precheck-bounds.sh
+      - name: "land: test-land-precheck-inherited"
+        run: bash scripts/test-land-precheck-inherited.sh
       - name: land precheck verdict and attributed cancel (6/8)
         run: |
           set -uo pipefail
@@ -906,6 +1090,8 @@ jobs:
         run: |
           set -uo pipefail
           python3 scripts/test-send-retry-identity.py
+      - name: overlap finds another lane's unlanded work and says what it could not read
+        run: python3 scripts/test-overlap.py
       - name: board help never registers an artifact
         run: python3 scripts/test-board-help.py
       - name: wake watches fire once, expire, cap, share one CI poller, and never read unreadable as no event
@@ -955,6 +1141,10 @@ jobs:
         run: |
           set -uo pipefail
           python3 tests/cli_post.py
+      - name: amux doc sends the edit it was given and prints the current text when refused
+        run: |
+          set -uo pipefail
+          python3 tests/cli_doc.py
       - name: the multiplayer browser contract's shape holds
         run: |
           set -uo pipefail
@@ -1085,8 +1275,10 @@ jobs:
         run: ./scripts/test-cdp-keepalive.sh
       # GitHub #469: `cdp open` waits for load (bounded), a worker's tabs close
       # with close-mine, and a tab id dropped from the shared cache is found.
+      # The second script needs full Chromium: list names the Chrome profile, and a
+      # worker's own tabs keep focus.
       - name: CDP worker tabs against a headless Chromium
-        run: npm ci --ignore-scripts && npx playwright install --only-shell chromium && AMUX_REQUIRE_CHROMIUM=1 ./scripts/test-cdp-worker-tabs.sh
+        run: npm ci --ignore-scripts && npx playwright install chromium && AMUX_REQUIRE_CHROMIUM=1 ./scripts/test-cdp-worker-tabs.sh && AMUX_REQUIRE_CHROMIUM=1 ./scripts/test-cdp-chrome-profile.sh
       # AMUX-4689: a refused test run must certify nothing. The refusal half
       # compiles nothing; the control reuses the workspace target dir and the
       # smallest crate, so this stays a seconds-scale step in the no-compile job.
@@ -1150,9 +1342,15 @@ jobs:
           bash scripts/test-safe-cargo-env.sh
           bash scripts/test-safe-cargo-split.sh
           bash scripts/test-safe-cargo-critical.sh || exit 1
+          bash scripts/test-safe-cargo-gate-first.sh || exit 1
+          bash scripts/test-safe-cargo-folder-lock.sh || exit 1
+          bash scripts/test-safe-cargo-deploy-turn.sh || exit 1
+          bash scripts/test-safe-cargo-quiet-wait.sh || exit 1
+          bash scripts/test-native-arch-reexec.sh || exit 1
           ./scripts/test-build-activation-authority.sh
           ./scripts/test-build-restamp.sh || exit 1
           ./scripts/test-build-activation-launcher.sh
+          ./scripts/test-build-launcher-handoff.sh
           ./scripts/test-authority-launcher-sync.sh
           ./scripts/test-build-shell-run-defer.sh
           python3 scripts/test-claude-rotate.py
@@ -1160,6 +1358,8 @@ jobs:
           # Policy unit tests, including opt-in (default off). `|| exit 1`: this
           # step has no -e, so a middle line's failure would otherwise not count.
           python3 scripts/tests/test_claude_rotate.py || exit 1
+          # Network watch reads the request log from the history database the live one was split into.
+          python3 scripts/tests/test_network_watch.py || exit 1
           ./scripts/test-main-ci-watch.sh
       - name: SessionStart freshness + deployment and watchdog recovery (2/3)
         run: |
@@ -1176,6 +1376,10 @@ jobs:
           # (implicit state machines #22); an old one is still broken.
           ./scripts/test-build-lock-young.sh
           ./scripts/test-build-repo-hooks-sync.sh
+          # #573: worker hooks under ~/.amux follow the activated commit; a
+          # hand edit and the owner's boundary guard are left alone.
+          ./scripts/test-build-worker-hooks-sync.sh
+          ./scripts/test-build-cli-sync.sh
           # AF-1012: a link failure on unresolved symbols clears the stale
           # amux_server incremental trees and retries once; a compile error does not.
           ./scripts/test-build-link-retry.sh
@@ -1188,6 +1392,7 @@ jobs:
           python3 scripts/check_rules_tree.py
           # The builder compiles main's tip while its CI runs (2026-10-29).
           ./scripts/test-rust-prebuild.sh
+          ./scripts/test-ci-secret-scan.sh
           python3 ./scripts/test-watchdog-recovery.py
       - name: SessionStart freshness + deployment and watchdog recovery (3/3)
         run: |
@@ -1198,6 +1403,9 @@ jobs:
           # reach the board" at every error would pass the failure cases while
           # destroying the retry/do-not-retry distinction.
           ./scripts/test-board-transport-failure.sh
+          # No credential reaches curl's command line, where ps and any
+          # stalled-process listing print it (mixpeek-funnel, 2026-12-19).
+          python3 scripts/test-curl-secret-argv.py
           # AEAB-48: the push-guard must count what a push ACTUALLY ships. Its
           # case B is the load-bearing one — a guard hollowed out to walk
           # nothing would sail through the rebase case and let genuinely
@@ -1280,3 +1488,106 @@ jobs:
           # normal checkout, which is exactly how this went unnoticed. Both
           # directions confirmed to fail before wiring in.
           ./scripts/test-install-hooks-worktree.sh
+          bash scripts/test-install-hooks-ssh-keepalive.sh
+      # The checks below ran at the end of rust.yml's `check` job until 2026-12-23,
+      # one failing step skipping the rest: shellcheck was red in all 12 runs
+      # sampled, so none of the others had run on main.
+      # AF-74. The `amux` bash CLI is a shipped client with no compiler behind
+      # it, and `bash -n` (the pre-commit gate) proves the file PARSES, not that
+      # its names resolve. This catches the classes shellcheck CAN see.
+      #
+      # IT DOES NOT COVER AMUX-3145, the incident that motivated the card, and
+      # that is measured, not assumed: I rebuilt the specimen (deleted the
+      # `local AMUX_API=...` decl from cmd_start so the later use is unbound)
+      # and this gate exits 0 on it. SC2154 only fires for a name assigned
+      # NOWHERE in the file; `AMUX_API` is assigned in other functions, and
+      # shellcheck does not do per-function `local` scope analysis. A comment
+      # here claiming it guards the unbound-var class would be exactly the
+      # theatre ethos rule 7 is about. That class needs a runtime smoke test
+      # (mocked tmux, AMUX_API unset, reach the real inject) -- filed as AF-78.
+      #
+      # -e excludes the 9 findings present when this landed, each deliberate:
+      #   SC1090 dynamic `source`; SC2016 single-quoted python heredocs (the
+      #   whole point is NOT expanding); SC2221/SC2222 overlapping case globs in
+      #   the sign-in matcher; SC2015 two intentional A && B || C; SC1039 an
+      #   indented heredoc terminator.
+      # A DENY-LIST on purpose: a new code fails the build instead of being
+      # silently absorbed, which is what an allow-list would do.
+      - name: shellcheck the amux CLI (new classes only; NOT the AMUX-3145 scope shape)
+        run: shellcheck -S warning -e SC1090,SC2016,SC2221,SC2222,SC2015,SC1039 amux
+      # AF-78. The shellcheck step above says in its own name what it cannot see: the
+      # AMUX-3145 scope shape, a `local` USED outside the function that declared it.
+      # SC2154 fires only for a name assigned NOWHERE in the file, and AMUX_API is
+      # `local`-assigned in five other functions, so shellcheck exits 0 on it while
+      # `set -euo pipefail` makes the out-of-scope use a hard "unbound variable" at
+      # launch. This runtime smoke runs the REAL non-dry-run launch path (tmux stubbed,
+      # AMUX_API unset, no fleet touched) so that shape surfaces as a non-zero exit, and
+      # it carries its own negative control (a deliberately-broken copy with the
+      # declaration deleted) so the check provably CAN fail (ethos rule 7). It
+      # complements the static gate; it does not replace it.
+      - name: runtime smoke -- CLI launch unbound-var (the AMUX-3145 scope shape shellcheck cannot see)
+        run: bash scripts/test-cli-launch-unbound.sh
+      # M0 for the OpenCode provider. The bash start path builds an `opencode`
+      # command for CC_PROVIDER=opencode and rewrites amux's --yolo into
+      # opencode's --auto; before that branch existed the run fell through to
+      # `claude` (the D6 divergence the CLI's own comments warn about). Dry-run
+      # only, so no tmux/fleet is touched. Carries a claude positive control.
+      - name: runtime smoke -- OpenCode provider command build (M0)
+        run: bash scripts/test-cli-opencode-provider.sh
+      # AF-120: the frustrations audit existed, detected its failure class
+      # precisely (a headingless append folds into the previous entry and
+      # vanishes from every census), and NOTHING RAN IT — six malformed
+      # entries landed on main while the purpose-built check sat unread.
+      # This step is its CI consumer; the pre-commit hook is the local one.
+      # Exit contract (the script's own docstring, which the first wiring of
+      # this step did not read): 0 clean, 1 structural problems (decidable
+      # with NO board, so it must fail here), 2 board unreachable with
+      # structure clean — CI never has a board, so 2 is this environment's
+      # green. Failing on 2 turned the consumer red on every push (33b92a5).
+      - name: frustrations.md structural audit + its own test suite (AF-120)
+        run: |
+          set +e
+          python3 scripts/frustrations_audit.py > /dev/null
+          rc=$?
+          set -e
+          if [ "$rc" != "0" ] && [ "$rc" != "2" ]; then
+            python3 scripts/frustrations_audit.py | head -20
+            exit "$rc"
+          fi
+      # MHC-377. `amux board status-update <ID> --outcome-file <path>` used to
+      # record the literal flag string, print "status update posted" and exit 0,
+      # losing the file. Silent, on the success path, and shellcheck cannot see
+      # it because `local text="$*"` is valid shell. Sixteen writes were lost to
+      # it across two sessions before anyone read a field back. Pins both
+      # directions: the flag shapes must refuse without POSTing, and prose,
+      # --stdin and --file must reach the wire byte-for-byte.
+      - name: runtime smoke -- board status-update refuses flag-shaped prose (MHC-377 data loss)
+        run: bash scripts/test-cli-status-update-flags.sh
+      # AF-195. The guard refuses a commit whose staged bytes are not the bytes
+      # on disk, and must NOT refuse `git commit -a` or `git commit -- <path>`,
+      # which resolve through a temporary index built FROM the working tree.
+      # That second half is a claim about git's behaviour rather than about our
+      # code, so it needs a real repo and a real `git commit` — reading the hook
+      # cannot settle it, and getting it wrong makes the guard fire on every
+      # ordinary commit, which is how a guard becomes a thing people bypass.
+      - name: runtime smoke -- staged-guard refuses an index that is not the worktree (AF-195)
+        run: bash scripts/test-index-worktree-divergence.sh
+      # AMUX-3667. CI has no `.cargo/config.toml` (install.sh writes it and it
+      # is gitignored), so this SKIPS here and exits 0. That is deliberate and
+      # it is not theatre: the half CI can genuinely break is the CONTROL —
+      # this job sets CARGO_TARGET_DIR itself, serve-head.sh exports its own
+      # (AMUX-2961), and a future change that let `build.target-dir` win over
+      # the env would move both silently. The script asserts that precedence
+      # empirically, so when a config IS present the control runs; keeping the
+      # step wired means the day someone commits a config, or CI starts running
+      # install.sh, the assertion is already here rather than remembered.
+      - name: runtime smoke -- a bare cargo does not build into the checkout (AMUX-3667)
+        run: bash scripts/test-cargo-target-dir-pinned.sh
+      # AMUX-3682. Two runtime hooks ran uncommitted for four days each because
+      # install.sh copied the WORKTREE while its own comments claimed the
+      # committed copy was authoritative. CI is the right home for this: the
+      # dirty-worktree cell builds its own throwaway repo, so it needs no
+      # fixture from this checkout and cannot pass for the wrong reason on a
+      # clean CI tree.
+      - name: runtime smoke -- hooks install from HEAD, not the worktree (AMUX-3682)
+        run: bash scripts/test-hook-install-from-head.sh

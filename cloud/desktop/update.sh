@@ -13,6 +13,8 @@
 #      within 120 s. Otherwise put the previous binaries back and restart again.
 #   4. Make sure the server and Caddy are running even when nothing changed (crash recovery).
 #
+# A server set up with AMUX_UPDATES=pinned does none of this: see "Pinned" below.
+#
 # The outcome is written to /var/lib/amux-update/status.json, which amux-door serves at
 # /_door/status, so cloud.amux.io's monitor sees a failed or stuck update without logging in.
 # Every run logs one line with verdict=... to the journal (journalctl -t amux-update).
@@ -25,7 +27,8 @@ IMAGE_REPO="${AMUX_IMAGE_REPO:-mixpeek/amux}"
 STATE=/var/lib/amux-update
 STATUS="$STATE/status.json"
 install -d -m 755 "$STATE"
-exec 9>"$STATE/lock"; flock -n 9 || { echo "another update is running"; exit 0; }
+exec 9>"$STATE/lock"
+flock -n 9 || { echo "another update is running"; [[ "${1:-}" == --to ]] && exit 1; exit 0; }   # a person who named an image is told it did not happen
 
 UID_N=$(id -u "$USER_NAME")
 as_user() { runuser -u "$USER_NAME" -- env HOME="$HOME_DIR" "$@"; }
@@ -76,75 +79,7 @@ PY
   say "verdict=$1 commit=$(commit_of) $2"
 }
 
-# 0. ROOT RUNS ONLY ROOT-OWNED CODE (security review 2026-12-14 #4). Everything this script runs
-# or installs as root (itself, the door, the Caddy files and their migration, edge hardening) comes
-# from ROOT_SRC, a clone only root can write, fetched from GitHub. The amux user's checkout ($SRC)
-# is still updated for the bash CLI and the user-side hooks, which run as that user anyway; a worker
-# that edits it gains nothing. Before this, any worker could edit $SRC and be root within minutes.
-ROOT_SRC=/opt/amux/src
-ROOT_REMOTE="${AMUX_ROOT_SRC_REMOTE:-https://github.com/mixpeek/amux.git}"
-install -d -o root -g root -m 755 /opt/amux
-if [[ ! -d "$ROOT_SRC/.git" ]]; then
-  rm -rf "$ROOT_SRC.new"
-  if git clone -q --depth 1 --branch main "$ROOT_REMOTE" "$ROOT_SRC.new" && mv "$ROOT_SRC.new" "$ROOT_SRC"; then
-    say "verdict=root_src_cloned from $ROOT_REMOTE"
-  else
-    say "WARN verdict=root_src_unavailable: could not clone $ROOT_REMOTE; nothing from the checkout runs as root until it can"
-  fi
-elif git -C "$ROOT_SRC" fetch -q --depth 1 origin main && git -C "$ROOT_SRC" reset -q --hard FETCH_HEAD; then
-  :
-else
-  say "WARN verdict=root_src_fetch_failed: keeping $ROOT_SRC at $(git -C "$ROOT_SRC" rev-parse --short HEAD 2>/dev/null)"
-fi
-chown -R root:root "$ROOT_SRC" 2>/dev/null; chmod -R go-w "$ROOT_SRC" 2>/dev/null
-# Never $SRC in its place: that would run the user's files as root.
-RSRC="$ROOT_SRC"
-# The timer runs this script from ROOT_SRC; a server set up before this still points at $SRC.
-UNIT=/etc/systemd/system/amux-update.service
-# Only once that copy exists: a first clone that failed would otherwise leave the timer on a missing file.
-if [[ -f "$ROOT_SRC/cloud/desktop/update.sh" && -f $UNIT ]] && grep -q "^ExecStart=/bin/bash $SRC/cloud/desktop/update.sh" $UNIT; then
-  sed -i "s|^ExecStart=/bin/bash $SRC/cloud/desktop/update.sh|ExecStart=/bin/bash $ROOT_SRC/cloud/desktop/update.sh|" $UNIT \
-    && systemctl daemon-reload && say "verdict=update_unit_runs_root_owned_copy"
-fi
-
-# 1. Checkout (fast-forward only; a diverged checkout is reported, never forced).
-SELF="$RSRC/cloud/desktop/update.sh"
-before=$(sha256sum "$SELF" 2>/dev/null | cut -c1-64)
-# The builder's launcher self-heals by writing a version of itself from main into this checkout
-# (scripts/rust-auto-build-authority.sh). That left the checkout dirty, the pull below refused,
-# and this run went on with the old update.sh, whose image step then put an older server over a
-# source-mode build (sandbox, 2026-10-27). The file is main's either way, so take it back first.
-AUTH=scripts/rust-auto-build-authority.sh
-if ! as_user git -C "$SRC" diff --quiet -- "$AUTH" 2>/dev/null; then
-  as_user git -C "$SRC" checkout -- "$AUTH" && say "verdict=authority_selfheal_reset $AUTH taken back to the checkout's own before the pull"
-fi
-if ! as_user git -C "$SRC" pull -q --ff-only 2>/dev/null; then
-  say "WARN checkout $SRC did not fast-forward; keeping its current scripts"
-fi
-# This run is executing the bytes it started with. If the pull changed this script, run the new
-# one now (once), so a fix in it lands in this run rather than an hour later.
-if [[ -z "${AMUX_UPDATE_REEXEC:-}" && -f "$SELF" && "$(sha256sum "$SELF" | cut -c1-64)" != "$before" ]]; then
-  say "update.sh changed in the pull; running the new version"
-  exec 9>&-
-  AMUX_UPDATE_REEXEC=1 exec bash "$SELF"
-fi
-as_user make -C "$SRC" install-cli BIN_DIR="$BIN_DIR" >/dev/null 2>&1 || say "WARN install-cli failed"
-
-# The sign-in (door.py) ships from the checkout too, so its fixes arrive with the scripts.
-# The door writes its own state there (the address allowlist, sign-in counts); older hosts made it 750.
-[[ -d /etc/amux-door ]] && chmod 770 /etc/amux-door
-if [[ -f "$RSRC/cloud/desktop/door.py" ]] && ! cmp -s "$RSRC/cloud/desktop/door.py" /opt/amux-door/door.py; then
-  install -m 755 "$RSRC/cloud/desktop/door.py" /opt/amux-door/door.py.new && mv /opt/amux-door/door.py.new /opt/amux-door/door.py
-  systemctl restart amux-door && say "door.py updated from the checkout"
-fi
-
-# An installed claude-rotate follows the checkout too; it is a copy, so the pull alone leaves it
-# behind (2026-11-05: mixpeek-dev ran a day-old rotator).
-REFRESH="$SRC/scripts/claude-rotate-refresh.sh"
-if [[ -f "$REFRESH" ]]; then
-  say "$(as_user bash "$REFRESH" "$SRC/scripts/claude-rotate.py" "$HOME_DIR/.amux/claude-rotate/claude-rotate.py" 2>&1 | tail -1)"
-fi
-
+install_worker_hooks() {   # from the user's checkout, as the user
 # Claude status hooks, as install.sh registers them on a local install. Without them no Claude
 # worker reports its state and its lane reads "unknown" (codex e2e round 3: the first worker never
 # got its start prompt). Idempotent: the installer replaces only amux's own entries. Codex hooks are
@@ -199,6 +134,121 @@ if [[ -f "$HOOKS" ]]; then
     say "verdict=status_hooks_install_failed provider=claude workers will not report state"
   fi
 fi
+}
+install_owner_proof() {    # the secret amux minted, to the door
+PROOF_SRC="$HOME_DIR/.amux/front-door-owner"
+proof=$(as_user head -c 4096 "$PROOF_SRC" 2>/dev/null)
+if [[ -n "$proof" && "$proof" != "$(cat /etc/amux-door/front-door-owner 2>/dev/null)" ]]; then
+  printf '%s' "$proof" | install -m 600 -o amux-door -g amux-door /dev/stdin /etc/amux-door/front-door-owner \
+    && say "verdict=front_door_owner_proof_installed"
+fi
+unset proof
+}
+
+# ── Pinned (bootstrap.sh AMUX_UPDATES=pinned) ──
+# This server runs one signed image and changes only when a person names another:
+#   sudo bash /opt/amux/src/cloud/desktop/update.sh --to sha256:<digest>
+# Nothing below this block runs on a pinned server: no fetch of main, no pull of the checkout, no
+# "newest" of anything. The mode is root's file, so no worker can lift it, and an unreadable or
+# unexpected value counts as pinned.
+PINNED_FILE=/etc/amux/updates
+if [[ -e "$PINNED_FILE" || "${1:-}" == --to ]]; then
+  if [[ "${1:-}" != --to ]]; then
+    say "verdict=pinned_no_auto_update: this server changes only with update.sh --to sha256:<digest>"
+    exit 0
+  fi
+  if [[ ! -e "$PINNED_FILE" ]]; then
+    say "verdict=pinned_only: --to is for a server set up with AMUX_UPDATES=pinned"; exit 2
+  fi
+  PIN_SH="$(dirname "$(readlink -f "$0")")/update-pinned.sh"
+  # shellcheck source=/dev/null
+  . "$PIN_SH"
+  pinned_update "${2:-}"; exit $?
+fi
+
+# 0. ROOT RUNS ONLY ROOT-OWNED CODE (security review 2026-12-14 #4). Everything this script runs
+# or installs as root (itself, the door, the Caddy files and their migration, edge hardening) comes
+# from ROOT_SRC, a clone only root can write, fetched from GitHub. The amux user's checkout ($SRC)
+# is still updated for the bash CLI and the user-side hooks, which run as that user anyway; a worker
+# that edits it gains nothing. Before this, any worker could edit $SRC and be root within minutes.
+ROOT_SRC=/opt/amux/src
+ROOT_REMOTE="${AMUX_ROOT_SRC_REMOTE:-https://github.com/mixpeek/amux.git}"
+install -d -o root -g root -m 755 /opt/amux
+if [[ ! -d "$ROOT_SRC/.git" ]]; then
+  rm -rf "$ROOT_SRC.new"
+  if git clone -q --depth 1 --branch main "$ROOT_REMOTE" "$ROOT_SRC.new" && mv "$ROOT_SRC.new" "$ROOT_SRC"; then
+    say "verdict=root_src_cloned from $ROOT_REMOTE"
+  else
+    say "WARN verdict=root_src_unavailable: could not clone $ROOT_REMOTE; nothing from the checkout runs as root until it can"
+  fi
+elif git -C "$ROOT_SRC" fetch -q --depth 1 origin main && git -C "$ROOT_SRC" reset -q --hard FETCH_HEAD; then
+  :
+else
+  say "WARN verdict=root_src_fetch_failed: keeping $ROOT_SRC at $(git -C "$ROOT_SRC" rev-parse --short HEAD 2>/dev/null)"
+fi
+chown -R root:root "$ROOT_SRC" 2>/dev/null; chmod -R go-w "$ROOT_SRC" 2>/dev/null
+# Never $SRC in its place: that would run the user's files as root.
+RSRC="$ROOT_SRC"
+# The system libraries the Craft apps' Linux command-line builds load (docs/design/external-tools.md).
+# Installed again whenever the list changes, so a server set up before it gets them too.
+DEPS="$RSRC/scripts/tools/linux-runtime-deps.sh"
+if [[ -f "$DEPS" ]]; then
+  DEPS_SUM=$(sha256sum "$DEPS" | cut -c1-16)
+  if [[ "$(cat "$STATE/runtime-deps" 2>/dev/null)" != "$DEPS_SUM" ]]; then
+    if bash "$DEPS" >/dev/null 2>&1; then
+      echo "$DEPS_SUM" > "$STATE/runtime-deps"; say "verdict=runtime_deps_installed list=$DEPS_SUM"
+    else
+      say "WARN verdict=runtime_deps_failed: the Craft apps' command-line builds may not start; retried next run"
+    fi
+  fi
+fi
+# The timer runs this script from ROOT_SRC; a server set up before this still points at $SRC.
+UNIT=/etc/systemd/system/amux-update.service
+# Only once that copy exists: a first clone that failed would otherwise leave the timer on a missing file.
+if [[ -f "$ROOT_SRC/cloud/desktop/update.sh" && -f $UNIT ]] && grep -q "^ExecStart=/bin/bash $SRC/cloud/desktop/update.sh" $UNIT; then
+  sed -i "s|^ExecStart=/bin/bash $SRC/cloud/desktop/update.sh|ExecStart=/bin/bash $ROOT_SRC/cloud/desktop/update.sh|" $UNIT \
+    && systemctl daemon-reload && say "verdict=update_unit_runs_root_owned_copy"
+fi
+
+# 1. Checkout (fast-forward only; a diverged checkout is reported, never forced).
+SELF="$RSRC/cloud/desktop/update.sh"
+before=$(sha256sum "$SELF" 2>/dev/null | cut -c1-64)
+# The builder's launcher self-heals by writing a version of itself from main into this checkout
+# (scripts/rust-auto-build-authority.sh). That left the checkout dirty, the pull below refused,
+# and this run went on with the old update.sh, whose image step then put an older server over a
+# source-mode build (sandbox, 2026-10-27). The file is main's either way, so take it back first.
+AUTH=scripts/rust-auto-build-authority.sh
+if ! as_user git -C "$SRC" diff --quiet -- "$AUTH" 2>/dev/null; then
+  as_user git -C "$SRC" checkout -- "$AUTH" && say "verdict=authority_selfheal_reset $AUTH taken back to the checkout's own before the pull"
+fi
+if ! as_user git -C "$SRC" pull -q --ff-only 2>/dev/null; then
+  say "WARN checkout $SRC did not fast-forward; keeping its current scripts"
+fi
+# This run is executing the bytes it started with. If the pull changed this script, run the new
+# one now (once), so a fix in it lands in this run rather than an hour later.
+if [[ -z "${AMUX_UPDATE_REEXEC:-}" && -f "$SELF" && "$(sha256sum "$SELF" | cut -c1-64)" != "$before" ]]; then
+  say "update.sh changed in the pull; running the new version"
+  exec 9>&-
+  AMUX_UPDATE_REEXEC=1 exec bash "$SELF"
+fi
+as_user make -C "$SRC" install-cli BIN_DIR="$BIN_DIR" >/dev/null 2>&1 || say "WARN install-cli failed"
+
+# The sign-in (door.py) ships from the checkout too, so its fixes arrive with the scripts.
+# The door writes its own state there (the address allowlist, sign-in counts); older hosts made it 750.
+[[ -d /etc/amux-door ]] && chmod 770 /etc/amux-door
+if [[ -f "$RSRC/cloud/desktop/door.py" ]] && ! cmp -s "$RSRC/cloud/desktop/door.py" /opt/amux-door/door.py; then
+  install -m 755 "$RSRC/cloud/desktop/door.py" /opt/amux-door/door.py.new && mv /opt/amux-door/door.py.new /opt/amux-door/door.py
+  systemctl restart amux-door && say "door.py updated from the checkout"
+fi
+
+# An installed claude-rotate follows the checkout too; it is a copy, so the pull alone leaves it
+# behind (2026-11-05: mixpeek-dev ran a day-old rotator).
+REFRESH="$SRC/scripts/claude-rotate-refresh.sh"
+if [[ -f "$REFRESH" ]]; then
+  say "$(as_user bash "$REFRESH" "$SRC/scripts/claude-rotate.py" "$HOME_DIR/.amux/claude-rotate/claude-rotate.py" 2>&1 | tail -1)"
+fi
+
+install_worker_hooks
 
 # Follow main within minutes: servers set up before 2026-10-27 checked hourly. Rewrite the timer
 # once (bootstrap.sh writes the same unit); the new cadence applies from its next run.
@@ -275,13 +325,7 @@ fi
 # ~/.amux/front-door-owner; the door returns it to Caddy for the owner and Caddy forwards it, so
 # amux can tell the owner from a local process. Copied to the door (0600, amux-door) when it
 # changes; an older Caddyfile gains the strip and copy lines once, validated, reverted if refused.
-PROOF_SRC="$HOME_DIR/.amux/front-door-owner"
-proof=$(as_user head -c 4096 "$PROOF_SRC" 2>/dev/null)
-if [[ -n "$proof" && "$proof" != "$(cat /etc/amux-door/front-door-owner 2>/dev/null)" ]]; then
-  printf '%s' "$proof" | install -m 600 -o amux-door -g amux-door /dev/stdin /etc/amux-door/front-door-owner \
-    && say "verdict=front_door_owner_proof_installed"
-fi
-unset proof
+install_owner_proof
 if [[ -f $CF ]] && grep -q 'copy_headers X-Door-User X-Amux-Member$' $CF; then
   cp -p $CF $CF.prev
   sed -i -e 's|^\( *\)request_header -X-Amux-Member$|\1request_header -X-Amux-Member\n\1request_header -X-Amux-Front-Door-Owner|' \
@@ -499,6 +543,26 @@ else
   docker image prune -af >/dev/null 2>&1 || true
 fi
 
+fi
+
+# Apps on hostnames of their own (caddy-app-domains.caddy): a catch-all site for every host no
+# other site here names, on a server enrolled with the domain service (AMUX_DOMAINS_KEY).
+# Validated before reload; rolled back if Caddy rejects it.
+DOMS="$RSRC/cloud/desktop/caddy-app-domains.caddy"
+if [[ -f $CF && -f "$DOMS" ]] && user_has '^AMUX_DOMAINS_KEY=.' "$HOME_DIR/.amux/server.env" \
+   && { ! cmp -s "$DOMS" /etc/caddy/amux-app-domains.caddy || ! grep -q '^# amux-app-domains begin' $CF; }; then
+  had=$([[ -f /etc/caddy/amux-app-domains.caddy ]] && echo 1 || echo 0)
+  cp -p $CF $CF.prev; [[ $had == 1 ]] && cp -p /etc/caddy/amux-app-domains.caddy /etc/caddy/amux-app-domains.caddy.prev
+  install -m 644 "$DOMS" /etc/caddy/amux-app-domains.caddy
+  grep -q '^# amux-app-domains begin' $CF \
+    || printf '# amux-app-domains begin\n:443 {\n  import /etc/caddy/amux-app-domains.caddy\n}\n# amux-app-domains end\n' >> $CF
+  if runuser -u caddy -- caddy validate --config $CF --adapter caddyfile >/dev/null 2>&1 && systemctl reload caddy; then
+    say "verdict=caddy_app_domains_installed"
+  else
+    mv $CF.prev $CF
+    if [[ $had == 1 ]]; then mv /etc/caddy/amux-app-domains.caddy.prev /etc/caddy/amux-app-domains.caddy; else rm -f /etc/caddy/amux-app-domains.caddy; fi
+    systemctl reload caddy; say "WARN verdict=caddy_app_domains_rejected previous Caddyfile kept"
+  fi
 fi
 
 # Edge hardening, re-run every update: Cloudflare's address list moves, and a host bootstrapped

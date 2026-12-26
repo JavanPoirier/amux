@@ -13,6 +13,9 @@ ok() { if eval "$2"; then echo "  PASS  $1"; pass=$((pass+1)); else echo "  FAIL
 TMP=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TMP"' EXIT
 export HOME="$TMP/home" AMUX_LAND_PRECHECK_POLL_S=1
 mkdir -p "$HOME"
+# From a repository that declares nothing: amux's own .amux/land.conf says its precheck is
+# light, so from this checkout no cell below waited for anything (red since 122ced2e9).
+git init -q -b main "$TMP/plain" && cd "$TMP/plain" || exit 1
 ok "with no guard installed the level reads unknown, never a wait" '[ "$(AMUX_LAND_GUARD_LEVEL_CMD= _land_guard_level)" = unknown ]'
 log="$TMP/land.log"; : > "$log"
 D="$(_land_pc_slot_dir)"
@@ -25,7 +28,8 @@ export AMUX_LAND_PRECHECK_SLOTS=1 AMUX_LAND_PRECHECK_MEM_WAIT_S=0
 mkdir -p "$D"; sleep 60 & holder=$!
 ln -s "$holder@$(_land_pstart $holder)" "$D/slot-1"
 admit_bg "$TMP/got1"; w=$!
-sleep 3
+# Polled, not a fixed 3 s: sourcing amux in a fresh bash took longer than that at load 125 (12-24).
+for _ in $(seq 1 40); do grep -q 'verdict=land_precheck_slot_wait' "$log" && break; sleep 0.5; done
 ok "it has not run while the slot is held" '[ ! -s "$TMP/got1" ]'
 ok "it says why (verdict=land_precheck_slot_wait, naming the holder)" "grep -q 'verdict=land_precheck_slot_wait' \"\$log\" && grep -q 'pid(s) $holder' \"\$log\""
 kill "$holder"; wait "$holder" 2>/dev/null
@@ -119,6 +123,29 @@ rm -f "$lock.q"/*; : > "$log"
 ok "and an idle one found that way runs at once" 'grep -q "verdict=land_precheck_head_runs" "$log"'
 _land_precheck_release; kill "$h7" 2>/dev/null; rm -f "$D/slot-1"; unset lock
 
+echo "5g. when a repository falls idle ONE waiting enqueue leads it, and the rest keep to the slots"
+export AMUX_LAND_PRECHECK_SLOTS=1 AMUX_LAND_PRECHECK_MEM_WAIT_S=0
+sleep 60 & h8=$!; rm -f "$D"/slot-* "$D"/wait-* "$D"/lead-*; ln -s "$h8@$(_land_pstart $h8)" "$D/slot-1"
+idle="$TMP/land-idle"; mkdir -p "$idle.q"; echo lane > "$idle.q/100000000011-$h8"; : > "$log"
+crowd=()
+for i in 1 2 3 4 5 6; do
+  bash -c 'source "$1"; set +e; lock="$2"; _land_precheck_admit "me$3" "$4" enqueue; echo ran >> "$5"; sleep 6; _land_precheck_release' _ "$ROOT/amux" "$idle" "$i" "$log" "$TMP/ran5g" &
+  crowd+=($!)
+done
+for _ in $(seq 1 20); do [ "$(grep -c 'verdict=land_precheck_slot_wait' "$log")" -ge 6 ] && break; sleep 1; done
+ok "control: with a land queued all six wait" '[ "$(grep -c "verdict=land_precheck_slot_wait" "$log")" -eq 6 ] && [ ! -s "$TMP/ran5g" ]'
+rm -f "$idle.q"/*; sleep 4
+ok "the queue empties and one runs, not six (2026-12-22: 39 at once)" '[ "$(wc -l < "$TMP/ran5g" 2>/dev/null || echo 0)" -eq 1 ] && [ "$(grep -c "verdict=land_precheck_head_runs" "$log")" -eq 1 ]'
+sleep 6
+ok "the next leads once the first is done" '[ "$(wc -l < "$TMP/ran5g")" -eq 2 ]'
+kill "${crowd[@]}" "$h8" 2>/dev/null; wait "${crowd[@]}" 2>/dev/null; rm -f "$D"/slot-* "$D"/wait-*
+ln -sfn "999999@gone" "$D/lead-$(basename "$idle")"; lock="$idle"; : > "$log"
+_land_precheck_admit me "$log" enqueue
+ok "a leader that died is replaced" 'grep -q "verdict=land_precheck_head_runs" "$log"'
+_land_precheck_release
+ok "and the claim is given back" '[ -z "$(ls "$D"/lead-* 2>/dev/null)" ]'
+unset lock
+
 echo "5e. slots go to waiters in arrival order, not to whoever polls first"
 export AMUX_LAND_PRECHECK_SLOTS=1
 sleep 60 & h8=$!; rm -f "$D/slot-1" "$D"/wait-*; ln -s "$h8@$(_land_pstart $h8)" "$D/slot-1"
@@ -159,6 +186,34 @@ wait "$rf" "$rr"
 ok "the first precheck follows, leaving no ticket behind" '[ -s "$TMP/rc-first" ] && [ -z "$(ls "$D" | grep "^wait-")" ]'
 grep -q "ahead of first prechecks as a recheck (verdict=land_precheck_slot_taken)" "$log" && ok "the take says it went ahead as a recheck" true || ok "the take says it went ahead as a recheck" false
 
+echo "5g. a poll costs the same however long the line is (MSG-162392, 12-22: 32 + 5 processes per ticket, 77 a second from 19 waiters)"
+export AMUX_LAND_PRECHECK_SLOTS=1 AMUX_LAND_PRECHECK_MEM_WAIT_S=0
+rm -f "${D:?}"/slot-* "${D:?}"/wait-*
+sleep 120 & h12=$!; ln -s "$h12@$(_land_pstart $h12)" "$D/slot-1"; ahead=""
+for i in 1 2 3 4 5 6 7 8; do
+  sleep 120 & p=$!; ahead="$ahead $p"; ln -s "$p@$(_land_pstart $p)" "$D/wait-00000000000$i-$p"
+done
+mkdir -p "$TMP/shim"
+for n in ls ps readlink tr seq grep cut sed cat sort date git shasum mv rm sleep; do
+  printf '#!/bin/sh\necho %s >> "%s"\nexec "%s" "$@"\n' "$n" "$TMP/calls" "$(command -v "$n")" > "$TMP/shim/$n"
+done
+chmod +x "$TMP/shim/"*; : > "$TMP/calls"; : > "$log"
+( export PATH="$TMP/shim:$PATH"; exec bash -c 'source "$1"; set +e; _land_precheck_admit me "$2" enqueue; echo "got=$_LAND_PC_SLOT" > "$3"; _land_precheck_release' _ "$ROOT/amux" "$log" "$TMP/g5g" ) & w=$!
+for _ in $(seq 1 60); do grep -q 'waits at place 9 of 9 in line' "$log" && break; sleep 0.5; done
+ok "eight live tickets put the ninth at place 9" 'grep -q "waits at place 9 of 9 in line" "$log"'
+: > "$TMP/calls"   # counted in polls, not seconds: at load 150 a 1 s poll took 5
+for _ in $(seq 1 240); do [ "$(grep -c '^sleep' "$TMP/calls")" -ge 3 ] && break; sleep 0.5; done
+polls="$(grep -c '^sleep' "$TMP/calls")"; others="$(grep -vc '^sleep' "$TMP/calls")"
+ok "a poll behind eight others starts at most 3 processes ($others in $polls polls)" '[ "$polls" -ge 2 ] && [ "$others" -le $((polls * 3 + 3)) ]'
+ok "and no live ticket is dropped" '[ "$(ls "$D" | grep -c "^wait-")" = 9 ] && [ -L "$D/slot-1" ]'
+printf '#!/bin/sh\nexit 1\n' > "$TMP/shim/ps"; sleep 3
+ok "a ps that does not answer drops nobody and frees no slot" '[ "$(ls "$D" | grep -c "^wait-")" = 9 ] && [ -L "$D/slot-1" ] && [ ! -s "$TMP/g5g" ]'
+printf '#!/bin/sh\nexec /bin/ps "$@"\n' > "$TMP/shim/ps"
+kill $h12 $ahead 2>/dev/null; wait $h12 $ahead 2>/dev/null
+for _ in $(seq 1 30); do [ -s "$TMP/g5g" ] && break; sleep 0.5; done
+ok "it takes the slot once the line ahead is gone" 'grep -q "got=$D/slot-1" "$TMP/g5g"'
+wait "$w"; rm -f "${D:?}"/slot-* "${D:?}"/wait-*
+
 echo "5c. a waiter in a slot wait leaves it when new land code is installed"
 export AMUX_LAND_PRECHECK_SLOTS=1
 q="$TMP/land-y.q"; mkdir -p "$q"; echo lane > "$q/000000000001-1"; sleep 30 & hd=$!; mv "$q/000000000001-1" "$q/000000000001-$hd"
@@ -198,6 +253,42 @@ ok "the later priority land takes the freed slot first" '[ -s "$TMP/g7prio" ] &&
 wait "$w7a" "$w7b" 2>/dev/null
 ok "the ordinary waiter runs after it" '[ -s "$TMP/g7plain" ]'
 rm -f "$D"/slot-* "$D"/wait-*
+
+echo "8. a waiting land says so in its own output and --status lists the line (mixpeek-cicd, 12-24)"
+export AMUX_LAND_PRECHECK_SLOTS=1 AMUX_LAND_PRECHECK_MEM_WAIT_S=0
+rm -f "$D"/slot-* "$D"/wait-*; : > "$log"
+mkdir -p "$HOME/.amux/locks/detached"
+sleep 60 & h8=$!
+ln -s "$h8@$(_land_pstart $h8)" "$D/slot-1"
+printf 'holder-lane\n/x\n/y\n' > "$HOME/.amux/locks/detached/$h8"
+printf 'me\n/x\n/y\n' > "$HOME/.amux/locks/detached/$$"   # this shell is the waiters' parent, as a detached wrapper is
+bash -c 'source "$1"; set +e; AMUX_LAND_GUARD_LEVEL_CMD="echo ok" _land_precheck_admit me "$2" enqueue; _land_precheck_release' _ "$ROOT/amux" "$log" > "$TMP/dlog8" 2>&1 & w8=$!
+for _ in $(seq 1 20); do grep -q 'place 1 of 1' "$TMP/dlog8" 2>/dev/null && break; sleep 0.5; done
+ok "the wait is in the land's own output with its place in line" 'grep -q "^amux land: enqueue precheck waits at place 1 of 1 in line: 0 of 1 precheck slot(s) free, held by pid(s) $h8" "$TMP/dlog8"'
+ok "and still in land.log (verdict=land_precheck_slot_wait)" 'grep -q "verdict=land_precheck_slot_wait" "$log"'
+st8="$(_land_status_precheck_line me)"
+ok "--status names the slot holder with its lane" 'printf "%s" "$st8" | grep -q "1 of 1 slot(s) held by $h8 (holder-lane); 1 waiting"'
+ok "and the waiter at its place, as yours" 'printf "%s" "$st8" | grep -Eq "^ +1  me +waiting 0 min for a precheck slot \(pid $w8, first precheck\)  <- you"'
+bash -c 'source "$1"; set +e; AMUX_LAND_GUARD_LEVEL_CMD="echo ok" _land_precheck_admit me "$2" recheck; _land_precheck_release' _ "$ROOT/amux" "$log" > /dev/null 2>&1 & w8b=$!
+for _ in $(seq 1 30); do grep -q 'place 2 of 2' "$TMP/dlog8" 2>/dev/null && break; sleep 0.5; done
+ok "a recheck that cuts ahead moves it, and the new place is printed" 'grep -q "^amux land: enqueue precheck waits at place 2 of 2 in line" "$TMP/dlog8"'
+kill "$h8" 2>/dev/null; wait "$h8" 2>/dev/null
+for _ in $(seq 1 30); do grep -q 'took slot' "$TMP/dlog8" 2>/dev/null && break; sleep 0.5; done
+ok "and when it runs, its output says after how long" 'grep -q "^amux land: enqueue precheck took slot 1 of 1 after" "$TMP/dlog8"'
+wait "$w8" "$w8b" 2>/dev/null
+rm -f "$D"/slot-* "$D"/wait-* "$HOME/.amux/locks/detached/$h8" "$HOME/.amux/locks/detached/$$"
+ok "an empty line prints nothing" '[ -z "$(_land_status_precheck_line me)" ]'
+
+echo "a repository that declares its precheck light waits for neither the machine nor a slot"
+R="$TMP/light"; git init -q -b main "$R"; mkdir -p "$R/.amux"
+printf '[amux]\n\tlandPrecheckLight = true\n' > "$R/.amux/land.conf"
+( cd "$R" && git add .amux/land.conf && git -c user.name=t -c user.email=t@t commit -qm conf && git update-ref refs/remotes/origin/main HEAD )
+light() { ( cd "$1" && AMUX_LAND_PRECHECK_SLOTS=1 AMUX_LAND_GUARD_LEVEL_CMD="echo critical" AMUX_LAND_PRECHECK_MEM_WAIT_S=3 _land_precheck_admit me "$log" enqueue ); }
+rm -f "$D"/slot-* "$D"/wait-*; ln -s "$holder@$(_land_pstart $holder)" "$D/slot-1" 2>/dev/null
+: > "$log"; t0=$(date +%s); light "$R"
+ok "it starts at once on a critical machine with every slot held" '[ $(( $(date +%s) - t0 )) -lt 3 ] && grep -q "verdict=land_precheck_light" "$log" && ! grep -q mem_wait "$log"'
+rm -f "$D"/slot-* "$D"/wait-*; R2="$TMP/heavy"; git init -q -b main "$R2"; : > "$log"; light "$R2"
+ok "a repository that declares nothing still waits (the control)" 'grep -q "verdict=land_precheck_mem_wait" "$log" && ! grep -q precheck_light "$log"'
 
 echo "test-land-precheck-bounds: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

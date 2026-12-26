@@ -2300,6 +2300,16 @@ pub struct ShellReconcile {
     pub watched: Vec<(i64, String)>,
 }
 
+/// The `+` keeps the order without offering the id to the planner. Plain
+/// `ORDER BY r.id` made SQLite walk every run in id order to save a sort: 648,000
+/// rows to find one, with the writer held 51 to 63 s at each start, until the
+/// watchdog restarted the server and it began again (2026-12-25).
+const RUNNING_SHELL_RUNS: &str = "SELECT r.id, r.schedule_id, r.delivery, r.note FROM schedule_runs r
+             LEFT JOIN schedules s ON s.id = r.schedule_id
+             WHERE r.status='running'
+               AND (r.delivery='shell' OR (r.delivery IS NULL AND s.kind='shell'))
+             ORDER BY +r.id";
+
 /// THE STARTUP SWEEP FOR SHELL RUNS (cicd-two-minutes item 1). A shell run is
 /// a detached process with its result in files (shell_detached.rs), so a
 /// `running` shell row at startup is usually NOT lost: if its process is alive
@@ -2314,11 +2324,7 @@ pub struct ShellReconcile {
 pub fn reconcile_shell_runs_at_startup(conn: &Connection) -> rusqlite::Result<ShellReconcile> {
     let rows: Vec<(i64, String, Option<String>, Option<String>)> = {
         let mut stmt = conn.prepare(
-            "SELECT r.id, r.schedule_id, r.delivery, r.note FROM schedule_runs r
-             LEFT JOIN schedules s ON s.id = r.schedule_id
-             WHERE r.status='running'
-               AND (r.delivery='shell' OR (r.delivery IS NULL AND s.kind='shell'))
-             ORDER BY r.id",
+            RUNNING_SHELL_RUNS,
         )?;
         let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         it.collect::<rusqlite::Result<_>>()?
@@ -2588,6 +2594,7 @@ impl LiveDeliverer {
                     None => {
                         let files = det::new_run_files(&shell_runs_dir(&sid), SHELL_RUN_LOGS_KEPT)
                             .ok_or_else(|| format!("could not create {}", shell_runs_dir(&sid).display()))?;
+                        let cmd = crate::api::customer_isolation::server_command(&owner, &cmd, None)?;
                         let mut command = det::detached_command(&cmd, &files)
                             .map_err(|e| format!("could not prepare the run's output files: {e}"))?;
                         // The lane's env first, so the owner's secrets and the
@@ -2963,6 +2970,10 @@ impl Deliverer for LiveDeliverer {
     }
 
     async fn deliver(&self, sched: &DurableSchedule, source: &str) -> RunOutcome {
+        // Inspect the full command before a long brief becomes a pointer.
+        // Adoption of an already-running shell never calls deliver again.
+        crate::api::owner_direction::review_schedule(&self.state, sched.str_field("session").trim(),
+            sched.id(), sched.str_field("command")).await;
         if sched.str_field("kind") == "shell" {
             // NOT GATED BY THE RESERVE, and the exemption is the point: a shell
             // schedule wakes no model turn, so it consumes none of the plan
@@ -4381,6 +4392,7 @@ mod tests {
             "SELECT schedule_id, COUNT(*) FROM schedule_runs WHERE status='running' GROUP BY schedule_id ORDER BY schedule_id",
             "UPDATE schedule_runs SET status='interrupted' WHERE status='running' AND delivery IS NULL",
             "UPDATE schedule_runs SET status='interrupted' WHERE status='running' AND delivery='shell'",
+            RUNNING_SHELL_RUNS,
         ] {
             let plan: Vec<String> = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -4391,6 +4403,16 @@ mod tests {
                 .unwrap();
             assert!(plan.iter().any(|p| p.contains("idx_schedule_runs_running")), "{sql}: {plan:?}");
         }
+        // The other read of that write: from a week of steering rows to their
+        // messages, never through every message ever sent (167,006, 11 s).
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::api::session_verbs::INTERRUPTED_RECEIPTS))
+            .unwrap()
+            .query_map([0.0], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(plan[0].contains("idx_steering_history_queued_at") && !plan.iter().any(|p| p.starts_with("SCAN")), "{plan:?}");
     }
 
     #[test]
@@ -7282,7 +7304,7 @@ mod tests {
                     conn,
                     &make_row(
                         "SCHED-419",
-                        "tubescience",
+                        "tailspin",
                         Some("0 * * * *"),
                         "2020-01-01T00:00",
                     ),

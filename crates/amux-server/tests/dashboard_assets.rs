@@ -413,10 +413,12 @@ fn worker_card_and_peek_share_actions_and_the_canonical_file_entry() {
     // one ternary, so the source carries both while a worker renders exactly one
     // of them. This counts the inventory in source, not the rendered menu.
     // 30 with copy-worker-link (a /w/<worker> deep link, api/deep_links.rs).
+    // 32 with start (a stopped worker) and wake (an archived one).
+    // 33 with priority (the same dialog Metrics > Resources opens).
     assert_eq!(
         inventory.matches("{ key: '").count(),
-        30,
-        "the shared worker-action inventory has 30 source entries (28 actions plus the pause/resume pair)"
+        33,
+        "the shared worker-action inventory has 33 source entries"
     );
 
     let browse_start = app
@@ -427,9 +429,11 @@ fn worker_card_and_peek_share_actions_and_the_canonical_file_entry() {
         .find("function _reportWorkerActionParity")
         .expect("file entry must precede the parity diagnostic");
     let browse = &browse_tail[..browse_end];
+    // Owner, 2026-12-24: the worker's files open in its own Files tab, under
+    // its tab row, never by leaving the worker for the global Files page.
     assert!(
-        browse.contains("openExplore(root, name)"),
-        "worker file entry must use full Files route"
+        browse.contains("_peekFilesShow(root)") && !browse.contains("openExplore("),
+        "worker file entry must open the worker's Files tab"
     );
     assert!(
         !browse.contains("togglePeekSplit"),
@@ -544,7 +548,7 @@ fn message_card_links_survive_the_capped_board_working_set() {
         );
     }
     assert!(
-        app.contains("function _msgOpenCard(cardId)")
+        app.contains("function _msgOpenCard(cardId")
             && app.contains("_bdAudit('message-card-nav'")
             && body.contains("_msgOpenCard("),
         "message-card controls must use the shared navigation helper and emit a durable client-debug verdict"
@@ -743,7 +747,7 @@ fn only_the_explicitly_claimed_card_is_live_without_a_synthetic_unclaimed_state(
         .unwrap();
     let badge_tail = &app[badge_start..];
     let badge = &badge_tail[..badge_tail.find("function updatePeekStatus()").unwrap()];
-    assert!(badge.contains("runtimeBoard.syncing") && badge.contains("_runtimeBoardSyncBadge()"));
+    assert!(badge.contains("runtimeBoard.syncing") && badge.contains("_runtimeBoardSyncBadge(s)"));
     assert!(
         !render.contains("_cardDoingItem(s.name)"),
         "the worker card must not rebuild runtime truth from an independently refreshed boardItems snapshot"
@@ -819,7 +823,7 @@ fn only_the_explicitly_claimed_card_is_live_without_a_synthetic_unclaimed_state(
         "snapshotEpoch !== _boardSnapshotEpoch",
         "function _runtimeBoardPresentation(s)",
         "if (status !== 'linked' || !cardId)",
-        "_runtimeBoardSyncBadge()",
+        "_runtimeBoardSyncBadge(s)",
     ] {
         assert!(
             app.contains(needle),
@@ -1614,8 +1618,8 @@ fn the_worker_tab_customizer_is_the_grid_glyph() {
     let end = btn.find("</button>").expect("the button closes");
     let inner = &btn[..end];
     assert!(
-        inner.ends_with("&#x229E;"),
-        "the peek tab customizer must show the ⊞ glyph, not a word: got {:?}",
+        inner.contains("data-ic=\"grid-2x2-plus\"") || inner.ends_with("&#x229E;"),
+        "the peek tab customizer must show the grid icon, not a word: got {:?}",
         &inner[inner.len().saturating_sub(24)..]
     );
     assert!(
@@ -1750,28 +1754,28 @@ fn the_worker_list_card_has_no_attach_file_button() {
     );
 }
 
-/// The settings menu must ESCAPE the sticky .header-row (position:sticky;
-/// z-index:40) on mobile, or its absolutely-positioned dropdown paints behind
-/// #session-view and is invisible (owner, 2026-09-12: "when I press the
-/// settings button on mobile I don't see anything"). Only leaving that stacking
-/// context (position:fixed) works; raising z-index does not. Pin the mobile
-/// fixed override so a later refactor cannot silently re-trap it.
+/// Settings is a full page (owner, 2026-12-22: "the settings popup should be full
+/// screen") and a child of the sticky .header-row, whose stacking level once hid it
+/// behind the session view (owner, 2026-09-12: "when I press the settings button on
+/// mobile I don't see anything"). So it is fixed at every size and the header is
+/// lifted while it is open. e2e/settings-in-view.spec.ts looks at the result.
 #[test]
-fn the_mobile_settings_menu_escapes_the_sticky_header() {
+fn settings_is_a_fixed_page_lifted_out_of_the_sticky_header() {
     let css = asset("app.css");
-    // Locate the actual selector and declarations. A character budget after
-    // a prose marker failed as soon as the rationale exceeded that budget.
-    let rule = regex::Regex::new(
-        r"(?s)@media\s*\(max-width:\s*600px\)\s*\{\s*\.settings-menu\s*\{([^}]+)",
-    )
-    .unwrap();
-    let captures = rule
+    let menu = regex::Regex::new(r"(?s)\n\s*\.settings-menu\s*\{([^}]+)\}")
+        .unwrap()
         .captures(&css)
-        .expect("the mobile settings-menu rule must be present");
-    let block = &captures[1];
+        .expect("the settings-menu rule must be present")[1]
+        .to_string();
     assert!(
-        block.contains("position: fixed"),
-        "the mobile settings-menu override must use position:fixed to leave the header stacking context"
+        menu.contains("position: fixed") && menu.contains("inset:"),
+        "Settings must fill the window: {menu}"
+    );
+    assert!(
+        regex::Regex::new(r"\.header-row:has\(\.settings-menu\.open\)\s*\{\s*z-index:")
+            .unwrap()
+            .is_match(&css),
+        "the sticky header must be lifted while Settings is open, or it traps the page behind the view"
     );
 }
 
@@ -1881,17 +1885,17 @@ fn the_toolbar_buttons_are_boxed_not_borderless() {
 /// to match. Also: the bell button must not re-add an inline border:none that
 /// would beat the stylesheet box.
 #[test]
-fn the_toolbar_icons_render_as_consistent_emoji() {
+fn the_toolbar_icons_are_one_line_icon_set() {
     let html = asset("index.html");
-    let gear = regex::Regex::new(r#"id="settings-btn"[^>]*>([^<]*)</button>"#)
-        .unwrap()
-        .captures(&html)
-        .map(|c| c[1].to_string())
-        .expect("settings-btn must exist");
-    assert!(
-        gear.contains("&#x2699;&#xFE0F;") || gear.contains('\u{2699}'),
-        "the settings gear must render as an emoji (U+2699 + VS16) to match the bell (AMUX-4475); got: {gear:?}"
-    );
+    // Owner, 2026-12-22: "way too colorful and playful", so no emoji on the toolbar.
+    for id in ["settings-btn", "notif-btn", "cmdk-btn"] {
+        let btn = regex::Regex::new(&format!(r#"(?s)id="{id}"[^>]*>(.*?)</button>"#))
+            .unwrap()
+            .captures(&html)
+            .map(|c| c[1].to_string())
+            .unwrap_or_else(|| panic!("{id} must exist"));
+        assert!(btn.trim_start().starts_with("<svg class=\"ic\""), "{id} draws a line icon, not an emoji: {btn:?}");
+    }
     let notif = regex::Regex::new(r#"id="notif-btn"[^>]*style="([^"]*)""#)
         .unwrap()
         .captures(&html)

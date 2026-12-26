@@ -982,6 +982,36 @@ pub fn worker_launcher_is_developer_tool(read: Result<(String, Vec<(String, i64)
     .evidence(evidence)]
 }
 
+/// Does every version row that says its content is kept still have its blob?
+/// (docs/design/universal-versioning.md, recovery.) A row whose blob is gone
+/// lists in History and then fails to restore: the loss is silent until the
+/// day someone needs that version. `read` is `(blobs checked, stored blobs,
+/// missing (id, asset, sha))`; `Err` is why the store could not be read,
+/// which is unknown, never a pass. Saving the same bytes again heals a row
+/// (`version_blob_healed`).
+pub fn versions_rows_have_blobs(read: Result<crate::api::versions::MissingBlobs, String>) -> Vec<InvariantResult> {
+    const ID: &str = "versions.rows_have_blobs";
+    let (checked, total, missing) = match read {
+        Ok(r) => r,
+        Err(why) => return vec![InvariantResult::unknown(ID, why)],
+    };
+    let evidence = json!({
+        "measured": true, "n_considered": checked, "stored_blobs": total,
+        "capped": checked < total, "missing": missing.len(),
+        "examples": missing.iter().take(10).map(|(id, asset, sha)| json!({"id": id, "asset": asset, "sha256": sha})).collect::<Vec<_>>(),
+    });
+    if missing.is_empty() {
+        return vec![InvariantResult::pass(ID).evidence(evidence)];
+    }
+    vec![InvariantResult::fail(
+        ID,
+        "every stored version's blob is on disk under ~/.amux/objects",
+        format!("{} of {checked} stored blobs are missing; those versions list in History and cannot be restored", missing.len()),
+    )
+    .evidence(evidence)
+    .magnitude(missing.len() as i64)]
+}
+
 /// DOES THE SERVED COMMIT ADVANCE WHEN origin/main MOVES? (AMUX-4957)
 ///
 /// The check that would have caught AMUX-4947 on day one and did not exist.
@@ -1259,6 +1289,32 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // off the migrations. 44 numeric timestamp columns; 5 are milliseconds and
     // they are the whole trap.
     ("_amux_invariant_incident", "resolved_at", false),
+    // 20261224193000: Scheduling (api/bookings/), epoch seconds.
+    ("bk_types", "updated_at", false),
+    ("bk_schedules", "updated_at", false),
+    ("bk_bookings", "starts", false),
+    ("bk_bookings", "ends", false),
+    ("bk_bookings", "updated_at", false),
+    ("bk_links", "created_at", false),
+    ("bk_polls", "updated_at", false),
+    // 20261225170000: App repositories and releases (api/app_release.rs now()), epoch seconds.
+    ("app_repos", "linked_at", false),
+    ("app_release_workers", "allowed_at", false),
+    ("app_releases", "created_at", false),
+    ("app_lands", "created_at", false),
+    ("app_lands", "finished_at", false),
+    ("app_releases", "finished_at", false),
+    // 20261224180000: signatures (api/signatures/store.rs now()), epoch seconds.
+    ("sig_docs", "updated_at", false),
+    ("sig_codes", "at", false),
+    ("sig_sessions", "expires", false),
+    ("sig_mail", "next_at", false),
+    ("sig_mail", "at", false),
+    ("sig_templates", "updated_at", false),
+    // 20261224110021: document edits (api/doc_edits.rs), epoch seconds.
+    ("doc_edits", "started_at", false),
+    ("doc_edits", "ts", false),
+    ("doc_authorship", "ts", false),
     // 0204: one row per signed-in device (api/owner_sessions.rs), epoch seconds.
     ("owner_sessions", "created_at", false),
     ("owner_sessions", "expires_at", false),
@@ -1289,6 +1345,13 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("crm_sequences", "paused_at", false),
     ("crm_touches", "window_opened_at", false),
     // 0175: api/outbound.rs writes now_f64() as i64, epoch seconds.
+    // 20261223205731: the decision record (api/decision_record.rs), epoch seconds.
+    ("turn_captures", "started_at", false),
+    ("turn_captures", "ended_at", false),
+    ("turn_captures", "world_at", false),
+    ("turn_captures", "end_world_at", false),
+    ("decision_records", "proposed_at", false),
+    ("decision_records", "decided_at", false),
     ("outbound_requests", "created_at", false),
     ("outbound_requests", "decided_at", false),
     ("outbound_requests", "window_until", false),
@@ -1356,6 +1419,22 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // Channel settings (0139): conversations.rs writes the channel columns
     // with Utc::now().timestamp() and membership rows with now_ms().
     ("conversation_members", "ts", true),
+    // 0210 and 0211: api/conversations/reminders.rs and collab.rs write now_ms().
+    ("conversation_reminders", "due_at", true),
+    ("conversation_reminders", "created_at", true),
+    ("conversation_reminders", "fired_at", true),
+    ("conversation_prefs", "updated_at", true),
+    ("conversation_saved", "remind_at", true),
+    ("conversation_saved", "reminded_at", true),
+    ("conversation_saved", "created_at", true),
+    ("conversation_drafts", "updated_at", true),
+    ("conversation_scheduled", "send_at", true),
+    ("conversation_scheduled", "created_at", true),
+    ("conversation_status", "updated_at", true),
+    ("conversation_status", "until", true),
+    ("conversation_status", "dnd_until", true),
+    ("conversation_usergroups", "updated_at", true),
+    ("conversation_reaction_log", "ts", true),
     ("group_config", "channel_created_at", false),
     ("group_config", "channel_archived_at", false),
     ("link_previews", "fetched_at", true),
@@ -5307,7 +5386,7 @@ pub fn decomposed_tasks_have_comprehensive_details(
             // CLAUDE.md INSTRUCTS every lane to use the second: "Register every
             // file, URL, commit, PR, screenshot or test asset". Reading only the
             // field reported cards as evidence-free that had done exactly what
-            // they were told. Measured: TUBES-2484 and TUBES-2493, each with an
+            // they were told. Measured: TSPIN-2484 and TSPIN-2493, each with an
             // implementation artifact naming a path and a commit.
             let no_field = row.evidence.as_deref().is_none_or(|v| v.trim().is_empty());
             if no_field && row.artifact_count == 0 {
@@ -5460,8 +5539,8 @@ mod decomposition_detail_tests {
     /// instructs lanes to use the second: "Register every file, URL, commit,
     /// PR, screenshot or test asset with `amux board artifact <ID> <ref>`".
     /// Reading only the `evidence` field reported cards as evidence-free that
-    /// had done exactly what they were told. Measured: TUBES-2484 and
-    /// TUBES-2493, each carrying an implementation artifact naming a path and a
+    /// had done exactly what they were told. Measured: TSPIN-2484 and
+    /// TSPIN-2493, each carrying an implementation artifact naming a path and a
     /// commit, both reported as missing terminal evidence.
     #[test]
     fn a_registered_artifact_satisfies_terminal_evidence() {
@@ -6876,10 +6955,44 @@ mod negative_controls {
             "parsed only {} entries from the real file",
             es.len()
         );
+        // A lane whose board is off (or an isolated one) has no card to link and
+        // says so: `CARD: none (<why>)`. That is an accounted-for entry, so the
+        // 90% bound counts it; 52 such entries took ids alone to 441 of 495 and
+        // reddened rust on main (2026-12-20). The id floor below still fails a
+        // format change that stops ids being extracted.
+        let with_ids = es.iter().filter(|e| !e.4.is_empty()).count();
+        let declared_none = {
+            let mut n = 0usize;
+            let (mut started, mut in_entry, mut seen_card) = (false, false, false);
+            for line in MD.lines() {
+                if !started {
+                    started = line.trim() == "---";
+                    continue;
+                }
+                if line.starts_with("## ") {
+                    (in_entry, seen_card) = (true, false);
+                } else if in_entry && !seen_card {
+                    if let Some(v) = line.strip_prefix("CARD:") {
+                        seen_card = true;
+                        if extract_card_ids(v).is_empty()
+                            && v.trim_start().to_ascii_lowercase().starts_with("none")
+                        {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            n
+        };
         assert!(
-            es.iter().filter(|e| !e.4.is_empty()).count() * 10 >= es.len() * 9,
-            "at least 90% of entries must yield a card id; got {} of {}",
-            es.iter().filter(|e| !e.4.is_empty()).count(),
+            (with_ids + declared_none) * 10 >= es.len() * 9,
+            "at least 90% of entries must name a card id or declare `CARD: none (<why>)`; \
+             got {with_ids} with ids and {declared_none} declared none of {}",
+            es.len()
+        );
+        assert!(
+            with_ids * 2 >= es.len(),
+            "card-id extraction must still find ids in most entries; got {with_ids} of {}",
             es.len()
         );
         assert!(
@@ -7277,7 +7390,7 @@ mod negative_controls {
             },
             // one card is enough to prove the pipeline works for the lane.
             SessionPromptStats {
-                session: "tubescience".into(),
+                session: "tailspin".into(),
                 cardable: 6,
                 carded: 2,
                 distinct_cardable: 6,
@@ -8326,7 +8439,7 @@ mod negative_controls {
     // -- session.self_reports_landing (the 2026-08-13 reporting outage) --------
 
     /// THE INCIDENT'S OWN ARTIFACT: the 2026-08-13 fleet, freshest report from
-    /// `primis` at 7379s and everything else 40h+. The check must FAIL and name
+    /// `wingtip` at 7379s and everything else 40h+. The check must FAIL and name
     /// the freshest lane and its age — the fleet MINIMUM is what discriminates a
     /// dead control plane from a legitimately quiet lane.
     #[test]
@@ -8341,7 +8454,7 @@ mod negative_controls {
             })
             .collect();
         lanes.push(LaneReport {
-            name: "primis".into(),
+            name: "wingtip".into(),
             report_age_s: Some(7_379.0),
             last_state: "active".into(),
         });
@@ -8354,7 +8467,7 @@ mod negative_controls {
         );
         // Names the freshest lane and age, so the reader does not re-derive it.
         assert!(
-            rs[0].observed.contains("primis"),
+            rs[0].observed.contains("wingtip"),
             "must name freshest lane: {}",
             rs[0].observed
         );
@@ -11861,6 +11974,19 @@ mod served_commit_tests {
         assert_eq!(served_commit_is_current(Some(&ci), "", 1800)[0].status, Status::Pass);
         assert_eq!(served_commit_is_current(Some(&lag(1, 1811)), "", 1800)[0].status, Status::Fail,
             "no target named: the age rule still applies");
+    }
+
+    #[test]
+    fn a_version_row_without_its_blob_fails_and_an_unread_store_is_unknown() {
+        let ok = versions_rows_have_blobs(Ok((3, 3, vec![])));
+        assert_eq!(ok[0].status, Status::Pass);
+        assert_eq!(ok[0].evidence["n_considered"], 3);
+        let gone = versions_rows_have_blobs(Ok((3, 5, vec![(9, "file:/x.md".into(), "ab".into())])));
+        assert_eq!(gone[0].status, Status::Fail);
+        assert_eq!(gone[0].evidence["missing"], 1);
+        assert_eq!(gone[0].evidence["capped"], true);
+        assert_eq!(gone[0].evidence["examples"][0]["asset"], "file:/x.md");
+        assert_eq!(versions_rows_have_blobs(Err("locked".into()))[0].status, Status::Unknown);
     }
 
     /// AF-1582: a red main holding deploys passes as CI in progress for an

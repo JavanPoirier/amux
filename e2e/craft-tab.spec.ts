@@ -20,8 +20,19 @@ async function openCraft(page: any, info: any, files: Record<string, string> = {
   }
   await page.goto('/');
   await page.evaluate(() => (window as any).switchView('craft'));
-  await expect(page.locator('#craft-body .craft-kind')).toHaveCount(4);
+  await expect(page.locator('#craft-body .craft-kind')).toHaveCount(8);   // four seeded, and Signatures, Draw, Scheduling and Analytics, which are part of amux
   return craft('figcraft');
+}
+// An app's own format opens in its app. On a phone the built-in viewer comes
+// first (owner, 2026-12-23) and the owner switches to the app.
+async function inItsApp(page: any) {
+  const frame = page.locator('#file-body iframe.file-tool-frame');
+  await expect(page.locator('#file-overlay')).toHaveClass(/active/);
+  const file = await page.locator('#file-overlay').getAttribute('data-path');
+  expect(file, 'the viewer names its file').toBeTruthy();
+  if (page.viewportSize()!.width > 700) { await expect(frame, 'its own app opens it').toHaveCount(1); return; }
+  await expect(frame, 'the built-in viewer comes first').toHaveCount(0);
+  await page.evaluate((x: string) => (window as any)._toolViewSwitch(x, false), file);
 }
 const kind = (page: any, name: string) => page.locator('#craft-body .craft-kind', { hasText: name });
 const card = (page: any, name: string) => page.locator('#craft-files .craft-card', { hasText: name });
@@ -29,7 +40,7 @@ const card = (page: any, name: string) => page.locator('#craft-files .craft-card
 test('home offers kinds of asset with an icon and a description, never an app', async ({ page }, info) => {
   await openCraft(page, info, { 'home-landing.figcraft': 'a', 'home-deep/inside.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><path d="M0 0h9v9z"/></svg>' });
   const tiles = page.locator('#craft-body .craft-kind');
-  await expect(tiles.locator('b')).toHaveText(['Slides', 'Apps and websites', 'Logos and illustrations', 'Music']);
+  await expect(tiles.locator('b')).toHaveText(['Slides', 'Signatures', 'Draw', 'Apps and websites', 'Logos and illustrations', 'Music', 'Scheduling', 'Analytics']);
   for (const t of await tiles.all()) {
     await expect(t.locator('.craft-ico svg')).toHaveCount(1);
     await expect(t.locator('.craft-kind-text .craft-dim')).not.toHaveText('');
@@ -85,6 +96,7 @@ test('a kind is its folder: cards, sizes, list, folders, the menu, and opening a
   await page.keyboard.press('Escape');
   await page.evaluate(() => document.querySelectorAll('.explore-menu-popup').forEach(e => e.remove()));
   await c.locator('.art-open').click();
+  await inItsApp(page);
   await expect(page.frameLocator('#file-body iframe.file-tool-frame').locator('#doc')).toHaveValue('a worker made this');
 });
 
@@ -119,6 +131,7 @@ test('New saves into the folder under the typed name and never replaces a file',
 
   // Opening another file in the viewer, or another tab, leaves this editor working.
   await page.evaluate(p => (window as any).openFilePreview(p), path.join(folder, tag + '.figcraft'));
+  await inItsApp(page);
   await expect(page.frameLocator('#file-body iframe.file-tool-frame').locator('#doc')).toHaveValue('already here');
   await page.evaluate(() => { (window as any).closeFilePreview(); (window as any).switchView('files'); (window as any).switchView('craft'); });
   await app.locator('#doc').fill('third version');
@@ -165,4 +178,38 @@ test('the controls are one row with room to tap', async ({ page }, info) => {
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), where).toBe(true);
   }
+});
+
+test('Draw is a kind here: its folder lists drawings, and New starts one in the Draw tab', async ({ page }, info) => {
+  await openCraft(page, info);
+  await kind(page, 'Draw').click();
+  await expect(page.locator('#craft-body h1')).toContainText('Draw');
+  await page.locator('#craft-bar .craft-new').click();
+  await expect(page.locator('#draw-view')).toBeVisible();
+  await expect(page.locator('#draw-title')).toHaveValue(/^Untitled/, { timeout: 30000 });
+  // Back in Craft, the kind is where it was left.
+  await page.evaluate(() => (window as any).switchView('craft'));
+  await expect(page.locator('#craft-body h1')).toContainText('Draw');
+});
+
+test('Draw lists the folder the owner keeps drawings in, before Draw was ever opened', async ({ page }, info) => {
+  const dir = path.join(String(info.project.metadata?.home || ''), 'my-drawings');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'plan.excalidraw'), '{"type":"excalidraw","version":2,"elements":[]}');
+  await page.route(/\/api\/prefs\?key=draw_dir$/, r => r.fulfill({ json: { key: 'draw_dir', value: dir } }));
+  await openCraft(page, info);
+  await kind(page, 'Draw').click();
+  await expect(card(page, 'plan.excalidraw')).toHaveCount(1);
+});
+
+test('home finds a kind by what it is for, and offers what is not installed', async ({ page }, info) => {
+  await openCraft(page, info);
+  await page.locator('#craft-bar .craft-q').fill('signed');
+  await expect(page.locator('#craft-body .craft-kind b')).toHaveText(['Signatures']);
+  await page.locator('#craft-bar .craft-q').fill('');
+  // An app nobody chose is offered beside the ones it belongs with.
+  await page.evaluate(() => { (window as any).eval("_toolsCache.find(a => a.id === 'deckcraft').chosen = false; _craftRender()"); });
+  const docs = page.locator('#craft-body .craft-group', { has: page.locator('h2', { hasText: 'Documents' }) });
+  await expect(docs.locator('.craft-add-btn')).toHaveText(['Slides']);
+  await expect(docs.locator('.craft-kind b')).toHaveText(['Signatures']);
 });

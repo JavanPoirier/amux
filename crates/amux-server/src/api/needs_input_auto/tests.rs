@@ -388,7 +388,7 @@ fn owner_action_asks_go_back_to_the_worker_unless_the_boundary_holds_them() {
     let off = Policy { send_back: false, ..Policy::default() };
     assert!(matches!(decide(&off, &item("card", "credential", "credential", "Can you mint a key?")), Decision::Never(_)));
     let t = send_back_text("MM-83", "Can you mint a key?");
-    assert!(t.contains("CDP") && t.contains("amux computer") && t.contains("revoke the old") && !t.contains('\u{2014}'));
+    assert!(!t.contains("CDP") && t.contains("amux browser route") && t.contains("amux computer") && t.contains("revoke the old") && !t.contains('\u{2014}'));
 }
 
 #[tokio::test]
@@ -416,7 +416,7 @@ async fn send_back_once_then_the_reask_is_the_owners_and_stale_pending_is_retrie
     st.store
         .write(move |conn| {
             conn.execute(
-                "UPDATE issues SET status='needsyou', ask_question='Studio sign-in failed on all three rungs (browser: no profile, CDP: Chrome closed, CUA: no Studio session). Can you mint the key?' WHERE id='KEY-1'",
+                "UPDATE issues SET status='needsyou', ask_question='Studio sign-in failed on both (browser: no profile, computer: no Studio session). Can you mint the key?' WHERE id='KEY-1'",
                 [],
             )?;
             Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
@@ -496,8 +496,8 @@ fn production_and_customer_changes_are_judged_as_prod_data() {
     // The three asks the policy approved on 2026-10-02, verbatim.
     for (id, q) in [
         ("MO-4149", "May gs12-compute disable webhook wh_eedaf761b44205c3 (brand_brain_ops_webhook, url placeholder.brand-brain.example.com, Bearer PLACEHOLDER_TOKEN) in your own org int_40ed22c1 (The owner Personal), which has failed every collection.documents.written delivery since at least 2026-09-27 (23,307 FAILED events, 17,062 in the last 24 h) and keeps WebhookDLQBacklog and WebhookSLOBurnRateCritical paging?"),
-        ("MO-4150", "Should the TubeScience ts-api Deployment stay at 1 replica under the HTTPScaledObject (0 to 1, hand-applied 2026-09-28 by mixpeek-finances and now declared in the model) or go back to the 3 replicas the chart rendered before?"),
-        ("MO-4160", "May gs12-gates run the 8.7 end-to-end pipeline test through the TubeScience tenant ring, which promotes a no-op change (identical image, no config change) to the TubeScience production plane and rolls it back on a planted verify failure, once the nine stages exist (after 8.2, 8.3 and 8.4), and in which window?"),
+        ("MO-4150", "Should the Tailspin ts-api Deployment stay at 1 replica under the HTTPScaledObject (0 to 1, hand-applied 2026-09-28 by mixpeek-finances and now declared in the model) or go back to the 3 replicas the chart rendered before?"),
+        ("MO-4160", "May gs12-gates run the 8.7 end-to-end pipeline test through the Tailspin tenant ring, which promotes a no-op change (identical image, no config change) to the Tailspin production plane and rolls it back on a planted verify failure, once the nine stages exist (after 8.2, 8.3 and 8.4), and in which window?"),
     ] {
         let it = item("card", "decision", "other", q);
         assert_eq!(never_reason(&it), None, "{id}: not a never-rule");
@@ -670,7 +670,7 @@ fn price_deletion_multiple_choice_and_expired_asks_stay_with_the_owner() {
 #[test]
 fn an_ask_carrying_an_owner_note_is_never_answered_by_the_policy() {
     let mut it = item("card", "other", "decision", "Rename the cache flag?");
-    it["owner_notes"] = json!(["mxp-gs12@chat: only if it never touches TubeScience"]);
+    it["owner_notes"] = json!(["mxp-gs12@chat: only if it never touches Tailspin"]);
     assert_eq!(decide(&Policy::default(), &it), Decision::Never("owner_noted"));
     it["owner_notes"] = json!([]);
     assert_eq!(decide(&Policy::default(), &it), Decision::Approve);

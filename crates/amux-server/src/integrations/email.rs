@@ -161,7 +161,7 @@ pub fn sig_html_to_text(sig_html: &str) -> String {
     // `<[^>]+>` stripper below and were DELETED, so every line break in a real
     // signature silently vanished.
     //
-    // What the recipient saw, from the primis reply of that evening, read back
+    // What the recipient saw, from the wingtip reply of that evening, read back
     // off the SENT message rather than reasoned about:
     //
     //   Alex Owner
@@ -290,9 +290,18 @@ pub fn urlencode(s: &str) -> String {
     out
 }
 
+/// A header value on one line: every control character (CR and LF above all)
+/// becomes a space. A value with a line break in it would end the header and
+/// start a new one, so a caller who sets a subject or a recipient could add
+/// Bcc: or any other header to the message.
+pub fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 /// RFC 2047 encoded-word for non-ASCII header values (what Python's email
 /// lib does implicitly for Subject etc.). ASCII passes through verbatim.
 pub fn encode_header_value(s: &str) -> String {
+    let s = &one_line(s);
     if s.is_ascii() {
         s.to_string()
     } else {
@@ -414,20 +423,20 @@ pub fn build_rfc822(spec: &MimeSpec) -> String {
             "Content-Type: multipart/alternative; boundary=\"{inner}\""
         ));
     }
-    lines.push(format!("To: {}", spec.to));
-    lines.push(format!("From: {}", spec.from));
+    lines.push(format!("To: {}", one_line(spec.to)));
+    lines.push(format!("From: {}", one_line(spec.from)));
     lines.push(format!("Subject: {}", encode_header_value(spec.subject)));
     if !spec.cc.is_empty() {
-        lines.push(format!("Cc: {}", spec.cc));
+        lines.push(format!("Cc: {}", one_line(spec.cc)));
     }
     if !spec.in_reply_to.is_empty() {
-        lines.push(format!("In-Reply-To: {}", spec.in_reply_to));
+        lines.push(format!("In-Reply-To: {}", one_line(spec.in_reply_to)));
         let refs = if spec.references.is_empty() {
             spec.in_reply_to
         } else {
             spec.references
         };
-        lines.push(format!("References: {refs}"));
+        lines.push(format!("References: {}", one_line(refs)));
     }
     for (k, v) in spec.extra_headers {
         if !k.is_empty() && !k.contains(['\r', '\n', ':']) && !v.contains(['\r', '\n']) {
@@ -485,7 +494,7 @@ pub fn compose_bodies(body: &str, sig_html: &str) -> (String, String, bool) {
     // (owner, 2026-08-25, with a rendered screenshot).
     //
     // `pre-wrap` ALONE was not enough, and the proof is inside one delivered
-    // message. The welcome email to siripuru.v@media.net went out with a correct
+    // message. The welcome email to v.reddy@example.com went out with a correct
     // MIME — 11 blank-line breaks in text/plain, `pre-wrap` plus raw newlines in
     // the HTML, both verified by reading the SENT message back. It rendered as a
     // wall of text, breaks lost mid-sentence ("adtech-platform-docs You work in
@@ -729,6 +738,34 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<(u16, Value), String> {
         Err("post_form_basic not implemented by this transport".into())
     }
+    /// POST JSON to a Mixpeek API, which picks the namespace from the
+    /// `X-Namespace` header (`integrations/mixpeek.rs`). Defaulted to an error
+    /// like `post_raw`, so an older mock fails the caller loudly.
+    async fn post_json_ns(
+        &self,
+        _url: &str,
+        _bearer: Option<&str>,
+        _namespace: &str,
+        _body: &Value,
+    ) -> Result<(u16, Value), String> {
+        Err("post_json_ns not implemented by this transport".into())
+    }
+    /// GET bytes, one HTTP range at a time: a photo's or a video's own file.
+    async fn get_range(&self, _url: &str, _range: Option<&str>) -> Result<RangeReply, String> {
+        Err("get_range not implemented by this transport".into())
+    }
+}
+
+/// One answer of `get_range`: the headers a player needs, and the bytes as
+/// they arrive. Never collected here: a video is gigabytes, and an instance
+/// may send all of it whatever range was asked.
+#[derive(Debug, Default)]
+pub struct RangeReply {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub content_range: Option<String>,
+    pub content_length: Option<String>,
+    pub body: axum::body::Body,
 }
 
 /// Production transport (reqwest, 30s timeout — the Python side bounds each
@@ -822,6 +859,35 @@ impl HttpTransport for ReqwestTransport {
         let status = res.status().as_u16();
         let text = res.text().await.map_err(|e| e.to_string())?;
         Ok((status, text))
+    }
+    async fn post_json_ns(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+        namespace: &str,
+        body: &Value,
+    ) -> Result<(u16, Value), String> {
+        // Mixpeek's search can take over a minute to answer after a quiet spell
+        // (measured 2026-12-25), and its answer is worth the wait.
+        let mut req = self.client.post(url).header("X-Namespace", namespace).json(body).timeout(std::time::Duration::from_secs(120));
+        if let Some(t) = bearer {
+            req = req.bearer_auth(t);
+        }
+        to_pair(req.send().await.map_err(|e| e.to_string())?).await
+    }
+    async fn get_range(&self, url: &str, range: Option<&str>) -> Result<RangeReply, String> {
+        let mut req = self.client.get(url);
+        if let Some(r) = range {
+            req = req.header("range", r);
+        }
+        let res = req.send().await.map_err(|e| e.to_string())?;
+        let head = |n: &str| res.headers().get(n).and_then(|h| h.to_str().ok()).map(str::to_string);
+        let (status, content_type) = (res.status().as_u16(), head("content-type"));
+        let (content_range, content_length) = (head("content-range"), head("content-length"));
+        let chunks = futures::stream::try_unfold(res, |mut res| async move {
+            Ok::<_, reqwest::Error>(res.chunk().await?.map(|c| (c, res)))
+        });
+        Ok(RangeReply { status, content_type, content_range, content_length, body: axum::body::Body::from_stream(chunks) })
     }
     async fn post_json_with_header(
         &self,
@@ -1575,6 +1641,11 @@ impl GmailClient {
         }))
     }
 
+    /// Send a message built elsewhere, exactly as it is (Signatures' own mail).
+    pub async fn send_raw(&self, account: &str, rfc822: &[u8]) -> Result<(), String> {
+        self.api(account, "POST", &format!("{GMAIL_BASE}/messages/send"), Some(&json!({ "raw": base64url(rfc822) }))).await.map(|_| ())
+    }
+
     /// Python `_gmail_find_message_by_rfc822`: indexed `rfc822msgid:` lookup
     /// -> metadata resource (or None).
     /// Where a message carrying `token` sits in `account`'s mailbox: its Gmail
@@ -1670,7 +1741,7 @@ impl GmailClient {
     /// Fetch ONE message with `format=full` and return its FULL parsed body (not
     /// the snippet) plus the attachment list. The read-one endpoint reused the
     /// LIST path (metadata + `snippet`), so bodies were truncated and attachments
-    /// invisible (AMUX-3354, autodesk).
+    /// invisible (AMUX-3354, proseware).
     pub async fn get_message_full(&self, account: &str, gmail_id: &str) -> Result<Value, String> {
         let url = format!("{GMAIL_BASE}/messages/{}?format=full", urlencode(gmail_id));
         let full = self.api(account, "GET", &url, None).await?;
@@ -1774,7 +1845,7 @@ impl GmailClient {
     }
 
     /// Download one attachment's raw bytes by its Gmail `attachmentId` (from
-    /// `get_message_full`'s attachments list) — AMUX-3354/autodesk.
+    /// `get_message_full`'s attachments list) — AMUX-3354/proseware.
     pub async fn get_attachment(
         &self,
         account: &str,
@@ -1913,6 +1984,13 @@ impl GmailClient {
                 "unread": lids.contains(&"UNREAD"),
                 "labels": lids,
                 "internal_date": internal_date(msg),
+                // Files on the message, for the Email tab's reader. `_data`
+                // (a small part's inline bytes) is dropped: the reader fetches
+                // by attachment_id, and the bytes would bloat every thread.
+                "attachments": collect_attachments(&payload).into_iter().map(|mut a| {
+                    if let Some(o) = a.as_object_mut() { o.remove("_data"); }
+                    a
+                }).collect::<Vec<_>>(),
             }));
         }
         for uid in unread_ids {
@@ -2517,7 +2595,7 @@ pub fn attachment_kind(mime: &str, size: i64, inline: bool) -> &'static str {
 /// a non-empty `filename`). Each entry names the filename, mime type, size and
 /// the Gmail `attachmentId` (fetchable at
 /// `/messages/{id}/attachments/{attachmentId}`). Used by the read-one endpoint
-/// (AMUX-3354/autodesk): a snippet-only read hid attachments entirely.
+/// (AMUX-3354/proseware): a snippet-only read hid attachments entirely.
 pub fn collect_attachments(payload: &Value) -> Vec<Value> {
     fn header(node: &Value, name: &str) -> String {
         node.get("headers")
@@ -2539,7 +2617,7 @@ pub fn collect_attachments(payload: &Value) -> Vec<Value> {
         if !filename.is_empty() {
             // `filename` is set on INLINE images too (signature logos, cid: images
             // in the HTML), so "has a filename" is not "is a real attachment"
-            // (autodesk, AMUX-3354: 9 of 13 parts were one repeated inline logo).
+            // (proseware, AMUX-3354: 9 of 13 parts were one repeated inline logo).
             // Inline iff Content-Disposition says so, or it is absent but the part
             // carries a Content-ID the HTML body references.
             let disp = header(node, "Content-Disposition").to_lowercase();
@@ -2596,6 +2674,20 @@ pub fn email_log(home: &Path, mut record: Value) {
         if let Some(t) = crate::api::trace::current() {
             record["trace_id"] = json!(t.trace_id);
             record["span_id"] = json!(t.span_id);
+        }
+    }
+    // Who was behind the request, where they were, and whether the owner's
+    // credential came through a worker (api/attribution.rs). The address stays
+    // in the ledger: workers read this log.
+    if let Some(w) = crate::api::attribution::current() {
+        if let Some(d) = w.client.as_ref().map(|c| c.device.as_str()).filter(|d| !d.is_empty()) {
+            record["client"] = json!({ "device": d });
+        }
+        record["by_verified"] = json!(w.principal.actor != "anonymous");
+        if w.principal.actor == "owner" {
+            if let Some(c) = &w.principal.claimed {
+                record["decided_through"] = json!(c);
+            }
         }
     }
     let mut write = || -> std::io::Result<()> {
@@ -2977,7 +3069,7 @@ mod tests {
 
         // THE REAL SIGNATURE, not a convenient one (owner, 2026-08-24:
         // "formatting wasn't retained"). Lifted from the sent MIME of the
-        // primis reply — Gmail's editor puts an inline style on EVERY break,
+        // wingtip reply — Gmail's editor puts an inline style on EVERY break,
         // and the old `<\s*br\s*/?>` matched none of them, so they fell through
         // to the tag stripper and were deleted.
         //
@@ -3026,15 +3118,15 @@ mod tests {
     #[test]
     fn address_parsing_handles_quoted_names_and_lists() {
         assert_eq!(
-            parse_addresses(r#""Howard, Mark" <mhoward@lucihub.com>, jane@x.co, Bob <bob@y.z>"#),
-            vec!["mhoward@lucihub.com", "jane@x.co", "bob@y.z"]
+            parse_addresses(r#""Howard, Mark" <mhoward@example.com>, jane@x.co, Bob <bob@y.z>"#),
+            vec!["mhoward@example.com", "jane@x.co", "bob@y.z"]
         );
         assert_eq!(parse_addresses(""), Vec::<String>::new());
     }
 
     /// Structure must survive a client that strips CSS (owner, 2026-08-25).
     ///
-    /// THE SPECIMEN: the welcome email to siripuru.v@media.net rendered as a
+    /// THE SPECIMEN: the welcome email to v.reddy@example.com rendered as a
     /// wall of text — "adtech-platform-docs You work in adtech", breaks lost
     /// mid-sentence — while its MIME was correct: 11 blank-line breaks in
     /// text/plain and `pre-wrap` with raw newlines in the HTML, both read back
@@ -3342,7 +3434,7 @@ mod tests {
     fn inline_phone_photos_are_content_and_small_logos_are_signature() {
         // John Goodman's iPhone email: 9 inline JPEG photos, ~150 KB each.
         assert_eq!(attachment_kind("image/jpeg", 157_757, true), "content");
-        // The Nissan Outlook spacer: an 823-byte inline JPEG.
+        // The Fourthcoffee Outlook spacer: an 823-byte inline JPEG.
         assert_eq!(attachment_kind("image/jpeg", 823, true), "signature");
         assert_eq!(attachment_kind("application/pdf", 900, true), "content");
         assert_eq!(
@@ -3438,6 +3530,8 @@ mod tests {
     #[test]
     fn non_ascii_subject_is_rfc2047_encoded() {
         assert_eq!(encode_header_value("plain"), "plain");
+        assert_eq!(encode_header_value("a\r\nBcc: x@y.z"), "a  Bcc: x@y.z");
+        assert_eq!(one_line("x@y.z\nBcc: q@r.s"), "x@y.z Bcc: q@r.s");
         let enc = encode_header_value("héllo");
         assert!(
             enc.starts_with("=?utf-8?b?") && enc.ends_with("?="),
@@ -4830,3 +4924,7 @@ mod gmail_rate_limit_tests {
         assert!(!GmailClient::should_retry_upstream(403, &forbidden, 0));
     }
 }
+
+/// The Email tab's conversation view and thread writes (Gmail's shape).
+#[path = "gmail_mailbox.rs"]
+pub mod mailbox;

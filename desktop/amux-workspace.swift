@@ -776,6 +776,7 @@ extension AppDelegate {
     }
 
     func sendGlobe(_ combo: String) {
+        if GlobalDictation.shared.amuxKey(combo) { dlog("verdict=globe_key combo=\(combo) result=dictbar"); return }
         // A quiet test copy has no key window: its shown page stands in.
         // A running take owns 🌐, wherever focus has gone since.
         guard let c = NativeDictation.shared.owner ?? focusedPage() ?? (desktopTestMode ? controllers.first(where: { isShown($0) }) : nil) else { return }
@@ -1262,6 +1263,55 @@ extension AppDelegate {
         case "/hide": NSApp.hide(nil)
         // Workspaces > Freeze Workspace, and the menu and close paths it guards.
         case "/freeze": if isFrozen != (q.first { $0.name == "on" }?.value != "0") { toggleFreeze(nil) }
+        // Window > Workspaces and Connection, or the Dock menu's copies (?from=dock):
+        // opens them as AppKit does (update, then the probe), logs every row once
+        // the probe answers, and ?choose=<title> picks one as a click does
+        // (switch-menu-e2e.py).
+        case "/switch-menus":
+            let dock = q.first { $0.name == "from" }?.value == "dock"
+            let choose = q.first { $0.name == "choose" }?.value
+            var ws = layoutsMenu, cn = connectionsMenu
+            if dock, let m = applicationDockMenu(NSApp) {
+                ws = m.items.first { $0.title == "Workspaces" }?.submenu ?? ws
+                cn = m.items.first { $0.title == "Connection" }?.submenu ?? cn
+            } else {
+                menuNeedsUpdate(ws); menuNeedsUpdate(cn)
+            }
+            let src = dock ? "dock" : "window_menu"
+            let report = { (menu: NSMenu) -> String in
+                menu.items.filter { !$0.isSeparatorItem }.map { "\($0.title):\($0.state == .on ? 1 : 0):\($0.isEnabled ? 1 : 0)" }.joined(separator: "|")
+            }
+            let finish = {
+                dlog("verdict=test_switch_menu source=\(src) menu=workspaces items=\(report(ws))")
+                dlog("verdict=test_switch_menu source=\(src) menu=connection items=\(report(cn))")
+                guard let t = choose else { return }
+                for m in [ws, cn] { if let i = m.items.firstIndex(where: { $0.title == t && $0.isEnabled }) { m.performActionForItem(at: i); return } }
+                dlog("verdict=test_switch_menu_choose_missing title=\(t)")
+            }
+            connectionsProbedAt = .distantPast
+            if connectionsProbing { finish() } else {
+                probeConnections { [weak self] in
+                    guard let self = self else { return }
+                    self.fillConnectionsMenu(cn, source: src)
+                    finish()
+                }
+            }
+        // File, Dock and menu bar item > New Worker (new-worker-menu-e2e.py): logs
+        // each menu's submenu and ?from=file|dock|status&choose=<title> picks one as a click does.
+        case "/new-worker-menus":
+            let file = NSApp.mainMenu?.items.first { $0.submenu?.title == "File" }?.submenu
+            let menus: [(String, NSMenu?)] = [("file", file), ("dock", applicationDockMenu(NSApp)), ("status", menuBar?.newWorkerMenuForTest())]
+            var chosen = false
+            for (src, m) in menus {
+                let sub = m?.items.first { $0.title == "New Worker" }?.submenu
+                dlog("verdict=test_new_worker_menu source=\(src) items=\(sub.map { $0.items.map { "\($0.title):\($0.isEnabled ? 1 : 0)" }.joined(separator: "|") } ?? "missing")")
+                if let sub = sub, !chosen, q.first(where: { $0.name == "from" })?.value == src,
+                   let t = q.first(where: { $0.name == "choose" })?.value, let i = sub.items.firstIndex(where: { $0.title == t }) {
+                    sub.performActionForItem(at: i); chosen = true
+                }
+            }
+        // A link's right-click menu (amux-linkmenu.swift, link-context-menu-e2e.py).
+        case "/link-menu": linkMenuTestHook(q)
         case "/menu-move-tab": arrangeTarget?.moveTabToNewWindow(NSMenuItem())
         case "/close-tab": arrangeTarget?.performClose(nil)
         case "/new-window": newWindow(nil)
@@ -1293,6 +1343,12 @@ extension AppDelegate {
             if val("attach_window") == "1" { qa.attachWindow.state = .on }
             if val("attach_selection") == "1" { qa.attachSelection.state = .on }
             if val("send") == "1" { qa.send(nil) }
+        // The agent preview's controls: ?take_over=1 presses Take Over (or Hand
+        // Back), ?follow=1|0 ticks Follow, as a click on each does.
+        case "/agentview":
+            let val = { (k: String) in q.first { $0.name == k }?.value }
+            if val("take_over") == "1" { AgentWatch.shared.preview.takeOverPressed(nil) }
+            if let f = val("follow") { AgentWatch.shared.preview.followBox.state = f == "1" ? .on : .off; AgentWatch.shared.preview.followPressed(nil) }
         case "/status-menu":
             if let n = Int(q.first { $0.name == "needs" }?.value ?? "") {
                 let items = (0..<n).map { ["worker": "test-w\($0 + 1)", "key": "k\($0)", "question": "Approve step \($0 + 1)?"] }

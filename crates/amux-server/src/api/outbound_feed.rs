@@ -297,6 +297,11 @@ fn email_item(doc: &Value, id: &str, state: &str, decided: Option<f64>, links: &
             "size": Value::Null, "ok": false,
         })).collect::<Vec<_>>()).unwrap_or_default()
     }));
+    // What the worker wrote, when the approver changed it: `text` is what goes
+    // out, or went.
+    if let Some(d) = doc["owner_edit"]["draft"].as_str().or_else(|| doc["review"]["draft"].as_str()).filter(|d| d.trim() != body.trim()) {
+        m.insert("draft_text".into(), json!(d));
+    }
     if let Some(at) = doc["scheduled"]["send_at"].as_f64() {
         m.insert("scheduled_at".into(), json!(at));
     }
@@ -327,7 +332,8 @@ fn email_item(doc: &Value, id: &str, state: &str, decided: Option<f64>, links: &
 fn browser_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out: &mut Vec<Value>) {
     let Ok(mut st) = conn.prepare(
         "SELECT id, worker, channel, action, account, recipient, target_url, host, body, state, created_at, decided_at,
-                done_at, result_url, result_note, window_until, decision_note, send_at, draft_body
+                done_at, result_url, result_note, window_until, decision_note, send_at, draft_body, decided_by,
+                CASE WHEN json_valid(context) THEN json_object('attachments', json_extract(context, '$.attachments'), 'links', json_extract(context, '$.links')) END
          FROM outbound_requests WHERE ?2 = '' OR worker = ?2 ORDER BY (state='held') DESC, id DESC LIMIT ?1",
     ) else {
         return;
@@ -337,10 +343,10 @@ fn browser_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out
             r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?,
             r.get::<_, String>(8)?, r.get::<_, String>(9)?, r.get::<_, i64>(10)?, r.get::<_, Option<i64>>(11)?,
             r.get::<_, Option<i64>>(12)?, r.get::<_, String>(13)?, r.get::<_, String>(14)?, r.get::<_, Option<i64>>(15)?,
-            r.get::<_, String>(16)?, r.get::<_, Option<i64>>(17)?, r.get::<_, String>(18)?))
+            r.get::<_, String>(16)?, r.get::<_, Option<i64>>(17)?, (r.get::<_, String>(18)?, r.get::<_, String>(19)?), r.get::<_, Option<String>>(20)?))
     });
     let Ok(rows) = rows else { return };
-    for (id, worker, channel, action, account, to, target, host, body, st_, created, decided, done, url, note, window, dnote, send_at, draft) in rows.flatten() {
+    for (id, worker, channel, action, account, to, target, host, body, st_, created, decided, done, url, note, window, dnote, send_at, (draft, decided_by), extra) in rows.flatten() {
         let label = crate::api::outbound::id_label(id);
         let state = browser_state(&st_);
         let mut m = item("outbound", &label, &channel, state, &worker, created as f64, &body, links);
@@ -350,11 +356,17 @@ fn browser_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out
             m.insert("withdrawn_by".into(), json!(worker));
             m.insert("outcome".into(), json!("withdrawn"));
         }
+        m.insert("recorded_by".into(), json!(decided_by));
         m.insert("action".into(), json!(action));
         m.insert("account".into(), json!(account));
         m.insert("to".into(), json!(to));
         m.insert("target".into(), json!(target));
         m.insert("host".into(), json!(host));
+        // The files and links the worker filed with it (OUT-42: the owner was
+        // asked to approve a reply whose files the list never showed).
+        let extra: Value = extra.and_then(|e| serde_json::from_str(&e).ok()).unwrap_or(Value::Null);
+        m.insert("attachments".into(), json!(crate::api::outbound_files::for_feed(&crate::api::outbound_files::of(&extra))));
+        m.insert("links".into(), extra.get("links").filter(|l| l.is_array()).cloned().unwrap_or_else(|| json!([])));
         if let Some(d) = decided {
             m.insert("decided_at".into(), json!(d));
         }
@@ -434,7 +446,7 @@ fn crm_blocked(unsub: bool, bounced: bool, status: &str, voice: &str) -> String 
 /// Outbound tab filtered to CRM touches (the CRM tab's Outbound entry) shows
 /// these, and the CRM tab's badge (crm summary `outbound_needs`) counts the
 /// same drafted outward touches.
-fn crm_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out: &mut Vec<Value>, totals: &mut Totals, crm: &mut Totals) {
+fn crm_items(conn: &Connection, accounts: &[String], w: &str, links: &HashMap<String, Value>, out: &mut Vec<Value>, totals: &mut Totals, crm: &mut Totals) {
     if let Ok(mut st) = conn.prepare("SELECT status, action, COUNT(*) FROM crm_touches WHERE deleted IS NULL AND (?1 = '' OR assignee = ?1) GROUP BY status, action") {
         if let Ok(rows) = st.query_map([w], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) {
             for (status, action, n) in rows.flatten() {
@@ -449,7 +461,8 @@ fn crm_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out: &m
         "SELECT t.id, t.assignee, t.channel, t.action, t.body, t.status, t.created, t.approved_at, t.done_at, t.result,
                 t.result_url, t.target_url, t.sequence, t.step, COALESCE(t.voice_check,''), COALESCE(c.name,''),
                 COALESCE(c.email,''), COALESCE(c.linkedin,''), c.unsubscribed_at IS NOT NULL, c.bounced_at IS NOT NULL,
-                COALESCE(c.status,''), COALESCE(a.name,''), COALESCE(t.mailbox,''), COALESCE(t.contact_id,'')
+                COALESCE(c.status,''), COALESCE(a.name,''), COALESCE(t.mailbox,''), COALESCE(t.contact_id,''), COALESCE(t.approved_by,''),
+                COALESCE((SELECT e.before FROM crm_voice_examples e WHERE e.touch_id=t.id AND e.kind='owner_edit' ORDER BY e.id LIMIT 1),'')
          FROM crm_touches t LEFT JOIN crm_contacts c ON c.id=t.contact_id LEFT JOIN crm_accounts a ON a.id=t.account_id
          WHERE t.deleted IS NULL AND t.status <> 'planned' AND (?2 = '' OR t.assignee = ?2)
          ORDER BY (t.status='drafted') DESC, CASE WHEN t.status='drafted' THEN t.rowid END ASC, t.updated DESC LIMIT ?1",
@@ -462,13 +475,14 @@ fn crm_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out: &m
             (r.get::<_, i64>(6)?, r.get::<_, Option<i64>>(7)?, r.get::<_, Option<i64>>(8)?, r.get::<_, String>(9)?, r.get::<_, String>(10)?, r.get::<_, String>(11)?),
             (r.get::<_, String>(12)?, r.get::<_, i64>(13)?, r.get::<_, String>(14)?, r.get::<_, String>(15)?, r.get::<_, String>(16)?, r.get::<_, String>(17)?),
             (r.get::<_, bool>(18)?, r.get::<_, bool>(19)?, r.get::<_, String>(20)?, r.get::<_, String>(21)?, r.get::<_, String>(22)?, r.get::<_, String>(23)?),
+            (r.get::<_, String>(24)?, r.get::<_, String>(25)?),
         ))
     });
     // Waiting drafts in the order they were written, so ties in `created`
     // (one second) keep that order through the feed's stable sort below.
     let Ok(rows) = rows else { return };
     let mut decided = 0usize;
-    for ((id, worker, channel, action, body, status), (created, approved, done, result, url, target), (seq, step, voice, name, email, linkedin), (unsub, bounced, cstatus, account, mailbox, contact_id)) in rows.flatten() {
+    for ((id, worker, channel, action, body, status), (created, approved, done, result, url, target), (seq, step, voice, name, email, linkedin), (unsub, bounced, cstatus, account, mailbox, contact_id), (approved_by, first_draft)) in rows.flatten() {
         if !crate::api::crm_outbound::outward(&action) {
             continue;
         }
@@ -506,6 +520,14 @@ fn crm_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out: &m
                     _ => format!("one of {} (picked when it sends)", pool.join(", ")),
                 }
             };
+            // A ONE-OFF email has no pool: offer the owner's connected accounts
+            // (owner, 2026-12-21: the address was missing from the card).
+            let from = if from.is_empty() && seq.is_empty() && state == "needs" && !accounts.is_empty() {
+                m.insert("from_options".into(), json!(accounts));
+                crate::api::crm_mailboxes::one_off_from(conn, &id, accounts).unwrap_or_default()
+            } else {
+                from
+            };
             if !from.is_empty() {
                 if !mailbox.is_empty() {
                     m.insert("connector_label".into(), json!(format!("Gmail, from {mailbox}")));
@@ -516,6 +538,11 @@ fn crm_items(conn: &Connection, w: &str, links: &HashMap<String, Value>, out: &m
         m.insert("reason".into(), json!(if seq.is_empty() { "a one-off CRM touch".to_string() } else { format!("step {step} of sequence {seq}") }));
         // The person and the sequence step, so the Outbound tab can open the
         // person in the CRM and say where the touch sits.
+        m.insert("recorded_by".into(), json!(approved_by));
+        if !first_draft.trim().is_empty() && first_draft.trim() != body.trim() {
+            let d = first_draft.strip_prefix("Subject:").and_then(|b| b.split_once('\n')).filter(|_| channel == "email").map(|(_, r)| r.trim_start()).unwrap_or(&first_draft);
+            m.insert("draft_text".into(), json!(d));
+        }
         m.insert("contact_id".into(), json!(contact_id));
         m.insert("sequence".into(), json!(seq));
         m.insert("step".into(), json!(step));
@@ -843,7 +870,7 @@ pub fn build(conn: &Connection, home: &Path, q: &FeedQuery) -> Value {
     table_totals(conn, w, &mut totals);
     browser_items(conn, w, &links, &mut items);
     let mut crm_totals = Totals::new();
-    crm_items(conn, w, &links, &mut items, &mut totals, &mut crm_totals);
+    crm_items(conn, &crate::integrations::email::connected_accounts_in(home), w, &links, &mut items, &mut totals, &mut crm_totals);
     // A sequence's drafts wait as ONE item for its approval, and the ones its
     // approval covers read scheduled (api/crm_seq_approval.rs).
     crate::api::crm_seq_approval::fold_feed(conn, w, &mut items, &mut totals, &mut crm_totals);
@@ -889,6 +916,8 @@ pub fn build(conn: &Connection, home: &Path, q: &FeedQuery) -> Value {
         };
         it["crm"] = crm;
     }
+    // Who asked, edited, approved and sent each one (attribution.rs).
+    crate::api::attribution::annotate(conn, home, &mut items);
     json!({
         "items": items, "counts": counts, "channels": channels, "states": STATES,
         "kinds": {"crm": {"counts": crm_counts, "n_considered": crm_totals.values().sum::<u64>()}},
@@ -957,7 +986,7 @@ mod tests {
 
     #[test]
     fn the_first_address_is_read_from_a_named_list() {
-        assert_eq!(first_email("Max <Max@EGYM.com>, d@egym.com").as_deref(), Some("max@egym.com"));
+        assert_eq!(first_email("Max <Max@TREYRESEARCH.com>, d@treyresearch.com").as_deref(), Some("max@treyresearch.com"));
         assert_eq!(first_email("@rio_longacre"), None);
     }
 
@@ -1047,6 +1076,8 @@ mod tests {
         c.execute_batch(
             "INSERT INTO crm_contacts (id, name, email, linkedin, created, updated) VALUES ('p1', 'Tiffani I', 'ti@elf.com', 'linkedin.com/in/ti', 1, 1);
              INSERT INTO crm_sequences (id, name, created, updated, mailboxes) VALUES ('SEQ-50', 'brand', 1, 1, '[\"a@mxp.co\",\"b@mxp.co\"]');
+             INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, created, updated)
+               VALUES ('TCH-123', 'p1', 'email', 'email', 'Subject: a note\nHi', 'brand', 'drafted', 103, 103);
              INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, mailbox, created, updated, seq_hold)
                VALUES ('TCH-120', 'p1', 'email', 'email', 'Subject: 27 videos\nHi', 'brand', 'drafted', 'SEQ-50', 1, 'owner@usemixpeek.com', 100, 100, 1);
              INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated, seq_hold)
@@ -1055,9 +1086,16 @@ mod tests {
                VALUES ('TCH-122', 'p1', 'linkedin', 'connect', 'Hi', 'brand', 'drafted', 'SEQ-50', 2, 102, 102, 1);",
         )
         .unwrap();
+        std::fs::create_dir_all(tmp.path().join("gmail-tokens")).unwrap();
+        for a in ["info@mxp.com", "me@mxp.com"] {
+            std::fs::write(tmp.path().join("gmail-tokens").join(format!("{a}.json")), "{}").unwrap();
+        }
         let v = build(&c, tmp.path(), &FeedQuery::default());
         let items = v["items"].as_array().unwrap();
         let by = |id: &str| items.iter().find(|i| i["kind"] == "crm" && i["id"] == id).cloned().unwrap();
+        // One-off: the owner picks from the connected accounts; nothing is assumed.
+        assert_eq!((by("TCH-123")["from_options"].clone(), by("TCH-123")["account"].clone()), (json!(["info@mxp.com", "me@mxp.com"]), json!("")));
+        assert!(by("TCH-121")["from_options"].is_null(), "a sequence sends from its own inboxes");
         let assigned = by("TCH-120");
         assert_eq!(assigned["account"], "owner@usemixpeek.com", "{assigned}");
         assert_eq!(assigned["connector_label"], "Gmail, from owner@usemixpeek.com");
@@ -1267,7 +1305,7 @@ mod tests {
         let c = conn();
         let tmp = tempfile::tempdir().unwrap();
         c.execute_batch(
-            "INSERT INTO crm_contacts (id, name, email, created, updated) VALUES ('c1', 'James', 'james@hatz.ai', 1, 1);
+            "INSERT INTO crm_contacts (id, name, email, created, updated) VALUES ('c1', 'James', 'james@example.com', 1, 1);
              INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated, approved_at, done_at)
                VALUES ('TCH-1', 'c1', 'email', 'email', 'hi', 'gtm', 'done', 'SEQ-1', 1, 10, 20, 15, 20);
              INSERT INTO crm_touches (id, contact_id, channel, action, body, assignee, status, sequence, step, created, updated)
@@ -1275,7 +1313,7 @@ mod tests {
         ).unwrap();
         let dir = crate::api::email_approval::approvals_dir(tmp.path());
         let doc = |id: &str, touch: &str| json!({"id": id, "session": "gtm", "endpoint": "send", "created": 12.0,
-            "preview": {"to": "james@hatz.ai", "from": "owner@mixpeek.com", "subject": "the piece"},
+            "preview": {"to": "james@example.com", "from": "owner@mixpeek.com", "subject": "the piece"},
             "payload": {"body": "hi", "from": "owner@mixpeek.com", "crm_touch_id": touch}});
         std::fs::write(dir.join("apr_00000000000000a1.approved.json"), doc("apr_00000000000000a1", "TCH-1").to_string()).unwrap();
         // A held email for the next step is its own decision and stays a row.
@@ -1359,7 +1397,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = crate::api::email_approval::approvals_dir(tmp.path());
         let doc = json!({"id": "apr_00000000000000aa", "session": "gtm-engine", "endpoint": "reply", "created": now(),
-            "preview": {"to": "max@egym.com", "from": "owner@mixpeek.com", "subject": "Re: call", "body": "short", "reply_all": true,
+            "preview": {"to": "max@example.com", "from": "owner@mixpeek.com", "subject": "Re: call", "body": "short", "reply_all": true,
                 "outbound": {"reason": "answering his question", "parent": {"author": "Max", "text": "where is it live?"}}},
             "payload": {"body": "the whole body", "reply_all": true}});
         std::fs::write(dir.join("apr_00000000000000aa.json"), doc.to_string()).unwrap();

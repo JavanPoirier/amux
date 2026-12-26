@@ -21,6 +21,43 @@ script message handlers (`amuxPane`, `amuxWindowLabel`, `amuxNotify`, `amuxZoom`
   A microphone plugged in or unplugged shows a toast saying whether dictation uses it
   (`MicWatch`, `window._dictMicsChanged`); `amux://test/mics?add=|remove=|default=` fakes one
   (`mic-change-e2e.py`).
+- Dictation in any app (`amux-dictbar.swift`) has its own section on This Mac: the key you hold
+  (fn, Right ⌥ or Right ⌘), a start/stop shortcut checked against macOS's and amux's keys, and
+  muting other sound. A take writes what it changes (sound, the Globe key's action, an Electron
+  app's AXManualAccessibility) to `<config>-dictation-restore-<bundle id>.json` first, and the next
+  launch puts back what a crash left. A test copy changes none of these on the Mac: files stand in
+  (`AMUX_DESKTOP_TEST_AUDIO_OUT`, `AMUX_DESKTOP_TEST_FN_USAGE`; `dictbar-keys-e2e.py`).
+  At release the bar sends the words, with the target app's context (only the kinds Dictation
+  settings allow), to `POST /api/dictation/clean` and pastes the answer within 800 ms
+  (`AMUX_DICTATION_CLEAN_BUDGET_MS`), else the words as heard; the final pass and the language
+  come from the same settings. A test copy reads `AMUX_DESKTOP_TEST_CONTEXT`, never the owner's
+  apps (`dictbar-clean-e2e.py`, which needs a server with that route in `AMUX_E2E_SERVER_BIN`).
+  The words are then fitted to the text at the caret (`dictJoin`: space, first capital, full stop;
+  read on the Mac, never sent; terminals skipped). The clipboard hands them over on request, so the
+  log says whether the app took them (`global_dictation_paste_taken` / `_not_taken`), and the bar
+  offers to copy when it did not. "press enter" said last presses Return after that, off by default.
+  Command mode: a take begun with ⌃ held over selected text is an instruction for that text; the
+  bar sends it and the selection to `POST /api/dictation/command` and pastes the answer over the
+  selection, or pastes nothing when the server cannot. A test copy stands in for ⌃ and the
+  selection with `amux://test/dictbar?op=command&selection=` (`dictbar-command-e2e.py`).
+- **The dictation bar runs on every macOS the app does.** From macOS 26 the Mac hears the take
+  (`DictationTake`); below it, or with no on-device recognizer, `RelayTake`
+  (`amux-dictation-relay.swift`) records it and the server's words are pasted, only into the app
+  it was spoken to. A silent take is never sent, because a speech model invents words for silence.
+  Look and states follow Athena: a small capsule at rest, bars while it listens, ✕ and ✓ when
+  hands-free, a turning ring while words are on their way. If another app holds 🌐 (Wispr Flow,
+  Athena), the bar says so once a day. Test: `desktop/test/dictbar-relay-e2e.py`.
+- **One dictation, amux included.** With amux in front the bar still runs the take: the page only
+  says which box, worker and context is meant (`amuxDictBar`, `window._dictBarAim`) and types the
+  words at its caret (`window._dictBarInsert`; ⌘V when that says `paste`). The words go to the app
+  and box in front when the take **ends**. The page's own pill is for browsers and older apps, and
+  the Dictation tab's microphone. Test: `dictbar-amux-e2e.py`, page side `e2e/dictation-bar.spec.ts`.
+- **The bar also starts recordings** (owner, 2026-12-24: Athena's Dictate and Start Notetaker, "but
+  add another"). Under the pointer it opens into Notetaker, Dictate and Record Screen
+  (`dictBarButtons`), Dictate in the middle so a quick click on the resting pill never records.
+  What each says and does is `DictBarRecording`: one meeting is one recording, so Record Screen
+  adds the picture to one that runs, and a recording that began with the screen
+  (`screenLedRecording`) stops whole. Test: `dictbar-buttons-e2e.py`, tones and a drawn picture.
 - An agent's build is **Amux Dev** (`com.amux.desktop.dev`, no `amux://` handler, never a
   login item), a separate app from the owner's Amux. A test copy (`AMUX_DESKTOP_TEST=1`) is
   quiet: no Dock icon or menu bar, it never comes to the front or posts a notification, and
@@ -65,6 +102,23 @@ script message handlers (`amuxPane`, `amuxWindowLabel`, `amuxNotify`, `amuxZoom`
   window shows the app's own page (`verdict=settings_window_shown source=app reason=`).
   `mac-settings-e2e.py` proves it; `amux://test/settings-action` sends one action and
   `amux://test/js-pane?in=settings` runs script in the window.
+- File, the Dock menu and the menu bar item have New Worker > Home Work (one task)… and
+  Permanent Worker…, the dashboard's two kinds. Each calls app.js `_handleDeeplink('#new=work|worker')`
+  in the window in front: Home > Work with its box focused, or the New worker dialog
+  (`verdict=new_worker_opened kind= source=file|dock|status_menu`). `new-worker-menu-e2e.py`
+  proves it through `amux://test/new-worker-menus?from=&choose=`.
+- Window > Workspaces and Window > Connection, and the same two in the Dock menu, switch the
+  saved workspace (`openLayout`) or point the window in front at a saved server (`connect(to:in:)`,
+  as the connect page does). Both rebuild as they open; opening Connection probes each server's
+  `/health` and greys out one that does not answer, with the reason. Rows come from
+  `amux-switchmenu.swift` (`test/switchmenu-test.swift`); each switch logs
+  `verdict=workspace_switch|connection_switch source=window_menu|dock|shortcut target=`.
+  `switch-menu-e2e.py` proves it through `amux://test/switch-menus?from=dock&choose=`.
+- Right-click on a link to this amux server shows Open Link in New Tab, in New Window and in Split
+  View at the top of the menu, in place of WebKit's own New Window item (`amux-linkmenu.swift`;
+  the page posts the href over `amuxLinkMenu`). A link elsewhere keeps WebKit's menu, since the
+  app opens it in the browser (`verdict=link_menu_shown|link_menu_external|link_menu_opened mode=`).
+  `link-context-menu-e2e.py` proves it through `amux://test/link-menu?choose=`.
 - Settings' zoom row (+, − and Reset) puts every tab of the amux window it belongs to (the one
   Arrange acts on) at the level; other windows follow View > Zoom All Windows, and Reset reaches
   them all (`zoomFromSettings`, `verdict=settings_zoom_window ... n_considered= reached=`).

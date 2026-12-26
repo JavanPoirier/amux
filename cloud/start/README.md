@@ -10,7 +10,8 @@ control-plane server and no database. Each customer gets a standalone amux serve
 | Deploy | `deploy.sh live` or `deploy.sh test` |
 | Server image | the newest Hetzner snapshot labelled `amux-golden` (`cloud/control/build_image.py --ref <sha>`) |
 | End-to-end test | `e2e.mjs` (see below) |
-| Offline tests | `node cloud/start/test-credits.mjs` (credits, concierge, abuse cases) and `node cloud/start/test-worker.mjs`: the real module against fake Hetzner, Cloudflare and Stripe, with injected faults |
+| Accounts (off) | `account.mjs`, tested by `test-account.mjs`; see Accounts below |
+| Offline tests | `node cloud/start/test-worker.mjs`: the real module against fake Hetzner, Cloudflare and Stripe, with injected faults |
 
 Flow: the page hashes the password in the browser (scrypt, the door's format) and posts plan,
 name, email and hash to `/api/checkout`. Stripe Checkout takes payment. On
@@ -90,48 +91,6 @@ older than 14 days. **Off unless the Worker runs with `NUDGES=on`** (`NUDGES=on 
 live`; a deploy without it turns them off again). Held nudges are logged as `nudge.held`. Every
 nudge says to reply "stop"; when someone does, set the label `amux-nudge-off=1` on their server.
 
-## AI credits
-
-A customer pays for the server monthly and buys AI credit up front ($10 to $250). Codex workers spend
-it at OpenAI's price with no markup; card processing (4.5% + $0.30) is its own line at checkout. At zero,
-workers pause. Nothing is ever charged automatically. `credits.mjs` holds the ledger and the proxy.
-
-**Claude is not sold this way.** Anthropic's terms for hosted Claude Code say the host may not "pay for,
-resell, or intermediate Claude usage" for its users unless agreed otherwise
-(https://code.claude.com/docs/en/legal-and-compliance, read 2026-12-18). Claude workers use the
-customer's own account or key.
-
-How it stays safe:
-
-| Risk | What stops it |
-|---|---|
-| Spending more than was paid | Each call's highest possible cost is held before it is sent, in one transactional ledger per customer (a Durable Object). No hold, no call. |
-| Using credit before paying | Credit is added only by a signed Stripe webhook (or the cron reading Stripe) for a payment marked paid, once per payment. Cards only, so nothing settles days later. |
-| Stolen cards and disputes | 3-D Secure is asked for on every top-up. A new account can add $100 in 7 days and spend $50 a day for its first 30 days. A refund takes its credit back; a dispute or fraud warning also freezes the account. |
-| Our key leaking | It is in the Worker's secrets. A server gets a token that can spend only its own balance, and it dies with the subscription. |
-| Our bill running away | `HOUSE_DAY_USD` is a ceiling on every customer together (100 live, 5 test). Reaching it pauses credits and emails hello@amux.io. |
-| Reaching other customers' data | Requests may not name stored files, responses, containers or prompts, and nothing is stored at OpenAI. |
-| A free server for ever | Promotion codes are off (`PROMO_CODES=on` at deploy turns them on) and an order with nothing paid gets no server. A failed monthly payment is emailed on day one and ends the server after 7 days; `overdue_ok=1` on the subscription exempts it. |
-
-When a server ends, unused purchased credit is refunded to the card by itself; the processing fee is not.
-
-Prices are in `PRICES` (`credits.mjs`), whole nano-dollars per token. When OpenAI changes one or adds a
-model, change it there, run `node cloud/start/test-credits.mjs` and deploy. Compare the ledger with the
-bill in the OpenAI dashboard: every call is also logged as `ai.call` with its cost.
-
-On the server, `crates/amux-server/src/api/ai_credits.rs` points Codex at the credits while Codex has no
-key or ChatGPT sign-in of its own, and Settings > AI credits shows the balance and the switch.
-
-`deploy.sh` reads `AMUX_CLOUD_OPENAI_KEY` (a project of its own, with a budget, is best), else
-`OPENAI_API_KEY`.
-
-## Concierge servers
-
-https://cloud.amux.io/admin, for the addresses in `AMUX_CLOUD_ADMIN_EMAILS` (default hello@amux.io). It
-emails a one-time sign-in link. From there: create a server (no Stripe, the customer is not emailed, the
-password is shown once), set the AI included each month, pause AI, and delete a server with or without a
-30-day snapshot. Included AI stops at the limit and renews on the 1st (UTC). Code: `admin.mjs`.
-
 ## Moving a local amux in
 
 The customer is the server's owner (`AMUX_WEB_USERS` entry marked `owner`, no member token), so
@@ -145,6 +104,21 @@ amux import amux-*.amuxmove.json --to https://<slug>.amux.io --user <email>   # 
 The password comes from `AMUX_IMPORT_PASSWORD` or a prompt, never argv. Import adds rows and
 never overwrites; teammates (org members) are refused with 403. Format and rules:
 `docs/design/cloud-self-service.md` section 7.1, `crates/amux-server/src/api/move_bundle.rs`.
+
+## Accounts (off)
+
+`account.mjs` is one sign-in for a customer's amux Cloud: an emailed code, or Google, GitHub or Apple
+where their keys are in `server.env`. `/account` lists the servers of the signed-in address, each opened
+with the same two-minute link the iOS app uses. It is also the OpenID Connect provider a server can use
+for its members (that server's Settings, Workspace access, Single sign-on), so a member has one account
+for the server and for the apps on it. Built on Better Auth, with its data in Cloudflare D1.
+
+**Off unless the deploy runs with `ACCOUNTS=on`**; a deploy without it turns it off again. Off, the
+module is not uploaded and no path changes. Signup passwords keep working either way. Live customers
+are not moved onto it without the owner's word. Tested offline only so far (`test-account.mjs`): it has
+not run on Cloudflare, so the first deploy is `ACCOUNTS=on cloud/start/deploy.sh test`.
+
+This replaces decision D5 (Clerk) in `docs/design/cloud-self-service.md`.
 
 ## Testing it
 

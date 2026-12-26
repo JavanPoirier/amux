@@ -141,15 +141,15 @@ pub static PANE_CAPTURE_LAST_TIMEOUT_DETAIL: std::sync::Mutex<Option<serde_json:
 /// Option and the status derivation treats an absent pane as "no contradicting
 /// evidence" — which is why bounding is safe here and would not be if the pane
 /// were load-bearing for a decision.
-fn capture_pane_bounded(pt: &str, lane: &str) -> Option<String> {
+pub(crate) fn capture_pane_bounded(pt: &str, lane: &str) -> Option<String> {
     // THE CHOKE POINT FOR EVERY PANE READ, which is why suppression belongs
     // here rather than at the three call sites.
     //
     // `SUPPRESS_FLEET_FOR_TEST` used to cover only `python_fleet_sessions`, the
     // env-file enumeration, so a unit test could still scrape the machine's
     // real tmux. `legacy_sessions_http_serializes_sticky_runtime_board_truth`
-    // inserts a fixture worker named `tubescience` with backend_ref
-    // `amux-tubescience`, which is the live TubeScience lane's actual session
+    // inserts a fixture worker named `tailspin` with backend_ref
+    // `amux-tailspin`, which is the live Tailspin lane's actual session
     // name on this box, so the test's verdict was whatever that lane happened
     // to be doing. It failed on 2026-09-15 with status "waiting" instead of
     // "unattributed", carrying the real pane verbatim
@@ -212,7 +212,7 @@ fn probe_budget() -> std::time::Duration {
 /// deadlocks as soon as either pipe fills, then misreports amux's unread pipe
 /// as a stalled tmux server (AMUX-4203). The deadline also covers pipe EOF:
 /// a descendant can keep a pipe open after the direct child has exited.
-fn run_bounded_output(
+pub(crate) fn run_bounded_output(
     mut cmd: std::process::Command,
     budget: std::time::Duration,
     lane: &str,
@@ -386,7 +386,7 @@ pub(crate) struct OwnerBlock {
 /// sources and the "a working lane does not flip" rule are pinned by a test.
 ///
 /// A goal-loop stamp wins even over `active`: the loop IS activity, which is
-/// how tubescience-parity read `active` for 27 minutes. Without a stamp only
+/// how tailspin-parity read `active` for 27 minutes. Without a stamp only
 /// an IDLE lane flips: a working lane with an unrelated needsyou card is
 /// working, and a picker, quota wait or error is its own, more specific state.
 pub(crate) fn owner_block_projection(
@@ -707,6 +707,16 @@ impl ListSnapshot {
     /// and the registry must still match, so an old list is never served.
     fn answers(&self, store: &std::sync::Weak<crate::db::Store>, asked: u64, registry: impl FnOnce() -> Option<u64>) -> bool {
         self.store.ptr_eq(store) && !self.json.is_empty() && self.epoch >= asked && registry().is_some_and(|f| self.registry == f)
+    }
+
+    /// Due for a rebuild, and still able to answer until it is done.
+    ///
+    /// `stamp` is kept: it says when this list's build began, and
+    /// [`invalidate_if_built_before`] compares it with a projection's newest
+    /// write. Zeroing it made that check drop the list anyway.
+    fn mark_stale(&mut self) {
+        self.published = 0.0;
+        self.build_s = 0.0;
     }
 }
 
@@ -1103,7 +1113,7 @@ fn web_repo_url(remote: &str) -> Option<String> {
 }
 
 /// How long a Tasks git read may run before it reports unmeasured.
-const TASK_GIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const TASK_GIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// (sha, unix s, subject, MSG ids cited)
 type TaskCommit = (String, i64, String, Vec<String>);
@@ -1139,7 +1149,7 @@ fn commits_during(repo: &std::path::Path, session: &str, since: f64, until: f64)
 }
 
 /// The worker's repository: its worktree or dir, at the repo's top level.
-fn worker_repo(session: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn worker_repo(session: &str) -> Option<std::path::PathBuf> {
     let env = crate::api::session_verbs::parse_env(session);
     let dir = ["CC_WORKTREE_PATH", "CC_DIR"].iter().filter_map(|k| env.get(k)).map(|v| v.trim_matches('\'').trim_matches('"').to_string())
         .find(|d| !d.is_empty() && std::path::Path::new(d).is_dir())?;
@@ -1466,7 +1476,7 @@ pub(crate) fn own_turn_stop(events: &[(f64, String, String)], asked_at: f64, nex
 }
 
 /// Find a Claude Code transcript by its session id under ~/.claude/projects.
-fn transcript_for(session_id: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn transcript_for(session_id: &str) -> Option<std::path::PathBuf> {
     if session_id.is_empty() || session_id.contains('/') {
         return None;
     }
@@ -1614,6 +1624,14 @@ fn owner_requests_one(state: &AppState, session: String, days: f64) -> Value {
         None => json!({"measured": false, "n_considered": 0, "session": session, "days": days, "computing": true,
             "why_unmeasured": "not computed since the server started; computing now, ask again in a few seconds"}),
     }
+}
+
+/// The ledger for one worker computed now, for a caller that needs it fresh
+/// (the hourly request rollup). None when the compute failed.
+pub(crate) async fn owner_requests_now(state: AppState, session: String, days: f64) -> Option<Value> {
+    let key = format!("{session}|{days}");
+    let _ = compute_owner_requests(state, session, days, key.clone()).await;
+    OWNER_REQUESTS_CACHE.lock().ok().and_then(|c| c.get(&key).filter(|(at, _)| at.elapsed().as_secs() < 60).map(|(_, v)| v.clone()))
 }
 
 /// Compute the answer and cache it. Split from the handler so an expired
@@ -2264,6 +2282,21 @@ pub fn invalidate_sessions_cache() {
         "the cached worker list was dropped; the next reader waits for a full build");
 }
 
+/// A worker's description changed by itself: rebuild the list, and keep serving
+/// the last one meanwhile.
+///
+/// A description decides nothing about who may see or message a worker, so the
+/// old list is only out of date. On 2026-12-21 the description job dropped the
+/// list a minute after a restart; the rebuild took over a minute on a loaded
+/// Mac and raced a change, and every client got nothing until it was done.
+pub fn mark_sessions_list_stale() {
+    if let Ok(mut c) = build_array_cache().lock() {
+        c.mark_stale();
+    }
+    tracing::info!(target: "amux::sessions", measured = true, n_considered = 1, verdict = "sessions_list_marked_stale",
+        "the cached worker list is due for a rebuild and answers until then");
+}
+
 /// Invalidate status/model/token evidence without erasing the last safe fleet
 /// snapshot.
 ///
@@ -2345,6 +2378,23 @@ fn sessions_with_all_panes_dead(stdout: &str) -> std::collections::BTreeSet<Stri
         .collect()
 }
 
+/// What one worker's probe asks of each pane beside the session listing's fields.
+const LANE_PANE_FIELDS: &str = ":#{pane_dead}:#{pane_pid}:#{pane_current_command}";
+
+/// One worker's combined answer as the three listings the fleet probes print:
+/// `name:activity:created:window`, `name:dead` and `name:pid:command`.
+fn split_lane_probe(stdout: &str) -> (String, String, String) {
+    let (mut listing, mut dead, mut pid) = (String::new(), String::new(), String::new());
+    for l in stdout.lines() {
+        let f: Vec<&str> = l.trim().splitn(7, ':').collect();
+        let [name, activity, created, window, is_dead, pane_pid, command] = f[..] else { continue };
+        listing.push_str(&format!("{name}:{activity}:{created}:{window}\n"));
+        dead.push_str(&format!("{name}:{is_dead}\n"));
+        pid.push_str(&format!("{name}:{pane_pid}:{command}\n"));
+    }
+    (listing, dead, pid)
+}
+
 /// One `tmux list-sessions` line -> (name, last-painted, created).
 ///
 /// Pulled out of `load` so the ACTIVITY RULE is testable without a tmux
@@ -2388,7 +2438,7 @@ fn pane_root_key(tmux_session: &str) -> String {
 }
 
 /// One background job a Claude lane started: a Bash-tool shell under its
-/// `claude` process (MSG-99658: tubescience-parity read idle for 16 minutes
+/// `claude` process (MSG-99658: tailspin-parity read idle for 16 minutes
 /// while `bash etl_rest2.sh` ran for 1h02m, and the status said nothing about
 /// it). `waiting` is a watch loop (`until`/`while` … `sleep`, `sleep N`,
 /// `tail -f`), which only waits for something else; anything else is work,
@@ -2441,7 +2491,9 @@ fn watch_pgrep_pattern(cmd: &str) -> Option<String> {
 /// kin). af2ae34c5 counted from the lanes' own shells only and said "0 now"
 /// beside two running gates. A loop past 30 minutes with matches still
 /// running logs wait_loop_on_shared_pattern.
-fn recount_waits(jobs: &mut BTreeMap<String, Vec<BackgroundJob>>, all_args: &str) {
+fn recount_waits(jobs: &mut BTreeMap<String, Vec<BackgroundJob>>, all_args: &str) -> Vec<HeldWaitLoop> {
+    let mut held = Vec::new();
+    let bucket = crate::log_dedupe::hour_bucket(crate::config::now_f64());
     let procs: Vec<(&str, &str)> = all_args.lines()
         .filter_map(|l| l.trim_start().split_once(char::is_whitespace).map(|(pid, a)| (pid, a.trim())))
         .filter(|(_, a)| !a.is_empty())
@@ -2456,28 +2508,102 @@ fn recount_waits(jobs: &mut BTreeMap<String, Vec<BackgroundJob>>, all_args: &str
             // waited 7.5-8.3 h with no tiles_round.py running, each kept alive
             // by the others' shells. decb2790b left those shells out and read
             // "0 now" beside them.
-            let hits: Vec<&str> = procs.iter()
+            let hits: Vec<(&str, &str)> = procs.iter()
                 .filter(|(pid, a)| *pid != j.pid && a.contains(w.pattern.as_str()) && !a.starts_with("pgrep") && !a.contains("/pgrep "))
-                .map(|(_, a)| *a)
+                .copied()
+                .collect();
+            let loop_pids: Vec<String> = hits.iter()
+                .filter(|(_, a)| a.contains("eval '") && a.contains("pgrep"))
+                .map(|(pid, _)| pid.to_string())
                 .collect();
             w.matching_now = hits.len();
-            w.other_loops = hits.iter().filter(|a| a.contains("eval '") && a.contains("pgrep")).count();
+            w.other_loops = loop_pids.len();
             j.label = if w.other_loops > 0 {
                 format!("waiting until no {} runs ({} now, {} of them wait loops like this one)", w.pattern, w.matching_now, w.other_loops)
             } else {
                 format!("waiting until no {} runs ({} now)", w.pattern, w.matching_now)
             };
+            // Once when a loop is first seen in this state and once an hour
+            // after (#572): this runs on every session listing, and it wrote
+            // about 5,200 lines for three workers in one day.
+            let log_now = || crate::log_dedupe::first_this_bucket(&format!("wait-loop:{session}:{}", j.pid), bucket);
             if j.elapsed_s > 300 && w.matching_now > 0 && w.matching_now == w.other_loops {
+                held.push(HeldWaitLoop {
+                    session: session.clone(),
+                    pid: j.pid.clone(),
+                    pattern: w.pattern.clone(),
+                    waited_s: j.elapsed_s,
+                    other_loop_pids: loop_pids,
+                });
+                if !log_now() { continue; }
                 tracing::warn!(session = %session, pid = %j.pid, pattern = %w.pattern, loops = w.other_loops,
                     waited_s = j.elapsed_s, measured = true, n_considered = procs.len(), verdict = "wait_loops_hold_each_other",
                     "wait loops on one pattern are keeping each other alive: each pgrep sees the others' shells, and nothing else matches, so none of them will end");
-            } else if j.elapsed_s > 1800 && w.matching_now > 0 {
+            } else if j.elapsed_s > 1800 && w.matching_now > 0 && log_now() {
                 tracing::warn!(session = %session, pid = %j.pid, pattern = %w.pattern, matching_now = w.matching_now,
                     waited_s = j.elapsed_s, measured = true, n_considered = procs.len(), verdict = "wait_loop_on_shared_pattern",
                     "a worker's wait loop is waiting for a process pattern to vanish machine-wide, and it is still running; other lanes may keep it alive for good");
             }
         }
     }
+    held
+}
+
+/// A wait loop that can never finish (#572): every process its pgrep sees is
+/// another wait loop on the same pattern, so none of them will end.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HeldWaitLoop {
+    pub session: String,
+    pub pid: String,
+    pub pattern: String,
+    pub waited_s: i64,
+    /// The other loops' shell pids that keep this one alive.
+    pub other_loop_pids: Vec<String>,
+}
+
+/// Held loops found by the latest listing, waiting for the steering driver to
+/// tell their worker (`notify_held_wait_loops`). Keyed by worker; a newer
+/// listing replaces what an older one found.
+static HELD_WAIT_LOOPS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Vec<HeldWaitLoop>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+fn note_held_wait_loops(held: Vec<HeldWaitLoop>) {
+    if held.is_empty() {
+        return;
+    }
+    let mut by_session: BTreeMap<String, Vec<HeldWaitLoop>> = BTreeMap::new();
+    for h in held {
+        by_session.entry(h.session.clone()).or_default().push(h);
+    }
+    if let Ok(mut pending) = HELD_WAIT_LOOPS.lock() {
+        pending.extend(by_session);
+    }
+}
+
+/// Take every held loop noted since the last call, by worker.
+pub(crate) fn take_held_wait_loops() -> BTreeMap<String, Vec<HeldWaitLoop>> {
+    HELD_WAIT_LOOPS.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default()
+}
+
+/// The one message a worker gets about its held loops, and the stable id that
+/// keeps it to one: the same set of loops is never reported twice.
+pub(crate) fn held_wait_loop_notice(session: &str, loops: &[HeldWaitLoop]) -> Option<(String, String)> {
+    if loops.is_empty() {
+        return None;
+    }
+    let mut pids: Vec<&str> = loops.iter().map(|h| h.pid.as_str()).collect();
+    pids.sort_unstable();
+    let id = format!("wait-loop-held:{session}:{}", pids.join(","));
+    let mut text = String::from("[amux] A wait loop you started can never finish:\n");
+    for h in loops {
+        let others = if h.other_loop_pids.is_empty() { "-".to_string() } else { h.other_loop_pids.join(", ") };
+        text.push_str(&format!(
+            "- pid {}: `pgrep {}` has waited {:.1}h. The only processes matching it are other wait loops on the same pattern (pids {}); nothing you are waiting for is running.\n",
+            h.pid, h.pattern, h.waited_s as f64 / 3600.0, others
+        ));
+    }
+    text.push_str("Each loop's pgrep sees the others' shells, so none of them ends. Wait on a process id (`while kill -0 <pid>`) or a finish marker file instead. amux leaves ending the loop to you.");
+    Some((id, text))
 }
 
 /// session -> the pids of the Bash-tool shells directly under its `claude`.
@@ -2847,7 +2973,7 @@ pub struct FleetSignals {
     /// A lane's Stop hook fires when the MAIN turn ends, so a lane whose
     /// background agents are still working reports `idle` — correctly, about
     /// the main turn, and misleadingly about the lane. Measured 2026-08-11:
-    /// primis read `idle` while a subagent had written 20 seconds earlier.
+    /// wingtip read `idle` while a subagent had written 20 seconds earlier.
     ///
     /// This is the structured answer to that, not a pane marker: it is durable,
     /// survives a lane that is not painting, and does not break when Claude
@@ -2958,15 +3084,27 @@ impl FleetSignals {
         let mut lsc = std::process::Command::new("tmux");
         let format = "#{session_name}:#{session_activity}:#{session_created}:#{window_activity}";
         if let Some(name) = lane {
+            // One worker: its pane's own facts come in the same answer. Two more tmux calls
+            // asked for them, and each is a process start that a send waited for.
             let pt = Self::lane_probe_target(name);
-            lsc.args(["display-message", "-p", "-t", &pt, format]);
+            lsc.args(["list-panes", "-t", &pt, "-F", &format!("{format}{LANE_PANE_FIELDS}")]);
         } else {
             lsc.args(["list-sessions", "-F", format]);
         }
         lsc.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let tmux_out = run_bounded_output(lsc, probe_budget(), "list-sessions").ok_or(());
+        let mut tmux_out = run_bounded_output(lsc, probe_budget(), "list-sessions").ok_or(());
+        let lane_pane = match &mut tmux_out {
+            Ok(o) if lane.is_some() && o.status.success() => {
+                let (listing, dead, pid) = split_lane_probe(&String::from_utf8_lossy(&o.stdout));
+                o.stdout = listing.into_bytes();
+                Some((dead, pid))
+            }
+            _ => None,
+        };
         match &tmux_out {
+            // One worker with no terminal is a stopped worker, not a lost fleet.
+            Ok(o) if lane.is_some() && String::from_utf8_lossy(&o.stderr).contains("can't find session") => {}
             Ok(o) if !o.status.success() => tracing::warn!(
                 status = %o.status,
                 stderr = %String::from_utf8_lossy(&o.stderr).trim(),
@@ -3004,20 +3142,11 @@ impl FleetSignals {
         // entirely an artifact. A liveness filter that can empty the fleet is
         // worse than the bug it fixes.
         // BOUNDED (AF-301) — was a bare `.output()`.
-        let all_panes_dead = {
+        let all_panes_dead = if lane.is_some() {
+            lane_pane.as_ref().map(|(dead, _)| sessions_with_all_panes_dead(dead)).unwrap_or_default()
+        } else {
             let mut c = std::process::Command::new("tmux");
-            if let Some(name) = lane {
-                let pt = Self::lane_probe_target(name);
-                c.args([
-                    "list-panes",
-                    "-t",
-                    &pt,
-                    "-F",
-                    "#{session_name}:#{pane_dead}",
-                ]);
-            } else {
-                c.args(["list-panes", "-a", "-F", "#{session_name}:#{pane_dead}"]);
-            }
+            c.args(["list-panes", "-a", "-F", "#{session_name}:#{pane_dead}"]);
             c.stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null());
             run_bounded(c, probe_budget(), "list-panes/dead")
@@ -3064,25 +3193,11 @@ impl FleetSignals {
         let mut background_jobs: BTreeMap<String, Vec<BackgroundJob>> = BTreeMap::new();
         let mut provider_children_measured = false;
         // BOUNDED (AF-301) — was a bare `.output()`.
-        let panes_probe = {
+        let panes_probe = if lane.is_some() {
+            lane_pane.map(|(_, pid)| pid)
+        } else {
             let mut c = std::process::Command::new("tmux");
-            if let Some(name) = lane {
-                let pt = Self::lane_probe_target(name);
-                c.args([
-                    "list-panes",
-                    "-t",
-                    &pt,
-                    "-F",
-                    "#{session_name}:#{pane_pid}:#{pane_current_command}",
-                ]);
-            } else {
-                c.args([
-                    "list-panes",
-                    "-a",
-                    "-F",
-                    "#{session_name}:#{pane_pid}:#{pane_current_command}",
-                ]);
-            }
+            c.args(["list-panes", "-a", "-F", "#{session_name}:#{pane_pid}:#{pane_current_command}"]);
             c.stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null());
             run_bounded(c, probe_budget(), "list-panes/pids")
@@ -3209,7 +3324,7 @@ impl FleetSignals {
                                     .stdout(std::process::Stdio::piped())
                                     .stderr(std::process::Stdio::null());
                                 if let Some(all_args) = run_bounded(all, probe_budget(), "ps/wait-patterns") {
-                                    recount_waits(&mut background_jobs, &all_args);
+                                    note_held_wait_loops(recount_waits(&mut background_jobs, &all_args));
                                 }
                             }
                             // A shell running a script is work even while that
@@ -3354,6 +3469,7 @@ impl FleetSignals {
             })
             .map(str::to_string)
             .collect();
+        running.extend(super::iterm2::running_workers(&amux_home(), lane));
         FleetSignals {
             hookless_workers,
             activity,
@@ -3606,7 +3722,7 @@ impl FleetSignals {
         // or tool result — an xhigh-effort THINKING subagent can go minutes
         // between writes while very much working. Gating on the 60s window read
         // a lane whose subagent was "still thinking with xhigh effort" as IDLE
-        // while it was visibly crunching (primis, 2026-08-13: header IDLE over a
+        // while it was visibly crunching (wingtip, 2026-08-13: header IDLE over a
         // "✻ Crunching… still thinking" pane with 2 live agents). Use a window
         // sized to the subagent write cadence, not the pane's. idle -> active is
         // one-way, so the worst case of a generous window is a bounded LATE
@@ -4634,61 +4750,59 @@ pub(crate) fn is_chrome_line(cl: &str) -> bool {
     distinct.len() <= 2
 }
 
-/// Python's preview pair (amux-server.py:20224-20316): the scalar is the
-/// last non-blank RAW line, sliced to 120 chars THEN stripped (that order is
-/// Python's); `preview_lines` is an ARRAY of up to 5 intelligible lines —
-/// the SPA calls `.map()` on it (app.js:2602), so the previous line COUNT
-/// failed its `&& s.preview_lines.length` check and previews silently never
-/// rendered on the Rust side (AMUX-2588).
+/// What is above an agent's input box. The box and what is under it (the account's
+/// status line, key hints, the list of subagents) are on every screen and say
+/// nothing of the work; they were up to three of a card's five lines.
+fn above_composer<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
+    let text = |l: &str| strip_ansi(l).trim().to_string();
+    let from = lines.len().saturating_sub(16);
+    let at = (from..lines.len()).rev().find(|&i| {
+        let l = text(lines[i]);
+        // Claude Code's box is under a rule. Codex's has none, and is near the end.
+        (l.starts_with('\u{276f}') && i > 0 && text(lines[i - 1]).starts_with("\u{2500}\u{2500}\u{2500}"))
+            || (l.starts_with('\u{203a}') && lines.len() - i <= 5)
+    });
+    &lines[..at.unwrap_or(lines.len())]
+}
+
+/// A line the CLI prints about itself: its spinner, its key hints, a bare timer.
+fn is_cli_note(cl: &str) -> bool {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^[^\w\s(] \p{Lu}[\p{L}-]+(\x{2026}|\.\.\.| for \d)",                    // a spinner, or "Cooked for 2m"
+            r"|^\(?ctrl\+\w.*\)?$",                                                    // "(ctrl+b twice to run in background)"
+            r"|^(\x{23bf}\s*)?(\x{2026}|\.\.\.)?\s*(\+\d+ lines\s*)?\([^()]*(ctrl\+|timeout|\d+s)[^()]*\)$", // "+109 lines (ctrl+o to expand)", "(45s)"
+            r"|^(\x{23bf}\s*)?(Shell cwd was reset to |Running\x{2026}|Waiting\x{2026}|Referenced file |Skills restored )",
+            r"|^(\x{23bf}\s*|\x{2514}\s*)?Tip: |^\x{2237} Compacted |Update installed .*restart",
+            r"|esc to interrupt",
+        )).expect("cli note regex")
+    }).is_match(cl)
+}
+
+/// A card's preview: its last line of work (`preview`, up to 120 chars), and up to 5
+/// lines of it (`preview_lines`, an ARRAY: the page calls `.map()` on it, AMUX-2588),
+/// with how many there were. A screen with only the CLI's own notes shows those.
 fn preview_of(raw: &str) -> (String, Vec<String>, usize) {
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    let preview = lines
-        .iter()
-        .rev()
-        .map(|l| strip_ansi(&chars_truncate(l, 120)))
-        .find(|cl| {
-            let lower = cl.to_lowercase();
-            let n = cl.chars().count();
-            if n <= 2 {
-                return false;
-            }
-            if cl.contains("\u{23f5}\u{23f5}")
-                || lower.contains("bypass permissions")
-                || lower.contains("plan mode")
-                || cl.starts_with('\u{276f}')
-            {
-                return false;
-            }
-            let alnum = cl
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == ' ')
-                .count();
-            n <= 3 || (alnum as f64) / (n as f64) >= 0.3
-        })
-        .unwrap_or_default();
-    let mut intelligible: Vec<String> = Vec::new();
-    for l in &lines {
-        let cl = strip_ansi(l).trim().to_string();
-        if is_chrome_line(&cl) {
-            continue;
-        }
-        intelligible.push(strip_elapsed_suffix(&chars_truncate(&cl, 200)));
-    }
-    let total = intelligible.len();
-    let preview_lines: Vec<String> = if intelligible.is_empty() {
-        // Fallback: last few non-empty stripped lines (spinner/tool output).
-        let start = lines.len().saturating_sub(8);
-        let cleaned: Vec<String> = lines[start..]
-            .iter()
-            .map(|l| strip_elapsed_suffix(&chars_truncate(strip_ansi(l).trim(), 200)))
-            .filter(|l| !l.is_empty())
-            .collect();
-        let s = cleaned.len().saturating_sub(5);
-        cleaned[s..].to_vec()
+    let clean = |l: &&str| strip_ansi(l).trim().to_string();
+    let kept: Vec<String> = above_composer(&lines).iter().map(clean).filter(|cl| !is_chrome_line(cl)).collect();
+    let work: Vec<&String> = kept.iter().filter(|cl| !is_cli_note(cl)).collect();
+    let shown: Vec<String> = if work.is_empty() { kept.iter().collect() } else { work }
+        .into_iter()
+        .map(|l| strip_elapsed_suffix(&chars_truncate(l, 200)))
+        .collect();
+    let total = shown.len();
+    let last5 = |v: Vec<String>| v[v.len().saturating_sub(5)..].to_vec();
+    let preview_lines = if shown.is_empty() {
+        last5(lines.iter().map(|l| strip_elapsed_suffix(&chars_truncate(&clean(l), 200))).filter(|l| !l.is_empty()).collect())
     } else {
-        let s = intelligible.len().saturating_sub(5);
-        intelligible[s..].to_vec()
+        last5(shown)
     };
+    let preview = preview_lines.last().filter(|l| l.chars().any(char::is_alphanumeric) && !l.contains('\u{23f5}'));
+    // On a line of its own the terminal's bullet or branch mark means nothing.
+    let preview = preview.map(|l| chars_truncate(l.trim_start_matches(['\u{23fa}', '\u{23bf}', '\u{2514}', '\u{2022}', ' ']), 120)).unwrap_or_default();
     (preview, preview_lines, total)
 }
 
@@ -4840,6 +4954,53 @@ fn model_may_run_on(model: &str, provider: &str) -> bool {
 fn model_change_first_sight(name: &str, at: i64) -> bool {
     static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, i64)>>> = std::sync::OnceLock::new();
     SEEN.get_or_init(Default::default).lock().map(|mut s| s.insert((name.to_string(), at))).unwrap_or(false)
+}
+
+/// The model a worker is running now, decided as its card decides it: a current
+/// self-report, unless a confirmed switch is newer; else that confirmed switch;
+/// else the model its transcript names. With the source, for the log line.
+/// The Chat tab answers on this (owner, 2026-12-19: "make sure amux chat uses
+/// the workers' model"), so it cannot disagree with the model on the card.
+pub(crate) fn running_model(
+    conn: &rusqlite::Connection,
+    name: &str,
+    provider: &str,
+) -> Option<(String, &'static str)> {
+    let meta = serde_json::Value::Object(crate::api::session_verbs::load_meta(name));
+    let confirmed = confirmed_active_model(&meta, provider);
+    let confirmed_at = meta["active_model_confirmed_at"].as_i64().unwrap_or(0);
+    let reports: serde_json::Value = conn
+        .query_row("SELECT value FROM prefs WHERE key='session_reports'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if let Some(rep) = reports.get(name) {
+        let ts = rep["ts"].as_f64().unwrap_or(0.0);
+        let started: f64 = conn
+            .query_row(
+                "SELECT MAX(ts) FROM session_events WHERE type='session.started' AND session=?1",
+                rusqlite::params![name],
+                |r| r.get::<_, Option<f64>>(0),
+            )
+            .ok()
+            .flatten()
+            .unwrap_or(0.0);
+        let started = crate::api::native_status::launch_started_at(name, started);
+        let current = report_applies(rep["state"].as_str().unwrap_or(""), ts, started, crate::config::now_f64());
+        let older_than_switch = !confirmed.is_empty() && (ts as i64) < confirmed_at;
+        if current && !older_than_switch {
+            if let Some(m) = rep["model"].as_str().filter(|m| !m.is_empty() && model_may_run_on(m, provider)) {
+                return Some((m.to_string(), "self-report"));
+            }
+        }
+    }
+    if !confirmed.is_empty() {
+        return Some((confirmed, "confirmed-switch"));
+    }
+    crate::api::session_verbs::transcript_evidence(name)
+        .0
+        .filter(|m| model_may_run_on(m, provider))
+        .map(|m| (m, "transcript"))
 }
 
 fn confirmed_active_model(meta: &serde_json::Value, provider: &str) -> String {
@@ -5303,6 +5464,74 @@ pub(crate) fn pending_status_report(name: &str) -> Option<String> {
     status_reports().lock().ok()?.get(name).map(|(_, state)| state.clone())
 }
 
+// A PROVIDER THAT SAYS IT STARTED IS RUNNING, WHATEVER THE LAST SNAPSHOT SAW
+// (2026-12-24). amux-research's SessionStart was applied at 15:11:19, but the
+// snapshot readers got had sampled tmux at 15:11:01, before the CLI was up,
+// and the next one published at 15:14:33 (builds of 54 s and 109 s at load
+// 154). For those three minutes the worker read running=false with the start
+// failure of a launch that had already been superseded, and every status
+// report was ignored because `lay_status_report` leaves a stopped row alone.
+// A SessionStart only fires from a live provider, so one newer than the
+// snapshot's build start marks the row running; a SessionEnd withdraws it, and
+// the next build retires it either way.
+fn provider_starts() -> &'static std::sync::Mutex<std::collections::HashMap<String, f64>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, f64>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// Record a provider lifecycle edge the native status hook just applied.
+pub fn note_provider_lifecycle(name: &str, event: &str, ts: f64) {
+    let Ok(mut s) = provider_starts().lock() else { return };
+    match event {
+        "SessionStart" => {
+            s.insert(name.to_string(), ts);
+        }
+        "SessionEnd" => {
+            s.remove(name);
+        }
+        _ => {}
+    }
+}
+
+/// A row the snapshot read as stopped, whose provider has since reported
+/// SessionStart. Returns whether it changed.
+fn lay_provider_start(row: &mut Value, ts: f64) -> bool {
+    if row["running"] == true {
+        return false;
+    }
+    let name = row["name"].as_str().unwrap_or("").to_string();
+    let had_failure = !row["start_failure"].is_null();
+    row["running"] = json!(true);
+    row["start_failure"] = Value::Null;
+    row["idle_stopped_at"] = json!(0);
+    row["idle_stop_reason"] = Value::Null;
+    row["status"] = json!("idle");
+    row["agent_state"] = json!("idle");
+    row["status_authority"] = json!("authoritative");
+    if row["status_evidence"]["projection"].is_object() {
+        row["status_evidence"]["projection"]["process_state"] = json!("running");
+    }
+    // Once per start, not once per read: this runs on every list read.
+    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = std::sync::OnceLock::new();
+    let first = SAID
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut m| m.insert(name.clone(), ts.to_bits()) != Some(ts.to_bits()))
+        .unwrap_or(false);
+    if first {
+        let verdict = if had_failure { "start_failure_cleared_by_session_start" } else { "sessions_running_from_session_start" };
+        tracing::info!(target: "amux::sessions", session = %name, session_start_at = ts, had_failure,
+            measured = true, n_considered = 1, verdict,
+            "a SessionStart newer than the served snapshot marked a worker it read as stopped running");
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn pending_provider_start(name: &str) -> Option<f64> {
+    provider_starts().lock().ok()?.get(name).copied()
+}
+
 fn apply_status_reports(json: String) -> String {
     let built_at = build_array_cache().lock().map(|c| c.stamp).unwrap_or(0.0);
     let pending: Vec<(String, (f64, String))> = {
@@ -5310,14 +5539,22 @@ fn apply_status_reports(json: String) -> String {
         r.retain(|_, (ts, _)| *ts >= built_at);
         r.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     };
-    if pending.is_empty() {
+    let starts: Vec<(String, f64)> = {
+        let Ok(mut s) = provider_starts().lock() else { return json };
+        s.retain(|_, ts| *ts >= built_at);
+        s.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    };
+    if pending.is_empty() && starts.is_empty() {
         return json;
     }
     let Ok(mut rows) = serde_json::from_str::<Vec<Value>>(&json) else { return json };
     let mut flipped = 0usize;
     for row in rows.iter_mut() {
-        let name = row["name"].as_str().unwrap_or("");
-        if let Some((_, (ts, state))) = pending.iter().find(|(n, _)| n == name) {
+        let name = row["name"].as_str().unwrap_or("").to_string();
+        if let Some((_, ts)) = starts.iter().find(|(n, _)| *n == name) {
+            flipped += lay_provider_start(row, *ts) as usize;
+        }
+        if let Some((_, (ts, state))) = pending.iter().find(|(n, _)| *n == name) {
             flipped += lay_status_report(row, state, *ts) as usize;
         }
     }
@@ -6200,7 +6437,7 @@ fn dashboard_slim(body: &str) -> String {
 /// carries a server-verified worker/session header (the `amux` CLI stamps it);
 /// the owner's dashboard is a browser and sends neither. Same owner-vs-peer
 /// split the send guard uses (empty origin = owner).
-fn caller_is_peer(headers: &axum::http::HeaderMap) -> bool {
+pub(crate) fn caller_is_peer(headers: &axum::http::HeaderMap) -> bool {
     if crate::api::org::is_verified_local_member(headers) {
         return false;
     }
@@ -6648,7 +6885,32 @@ pub async fn create_session_legacy(
         )
             .into_response();
     }
+    // The pane id was once dropped here, so the worker had no link to the pane
+    // and its first message launched a fresh agent in tmux instead.
+    let iterm2_pane = s("iterm2_session_id");
+    let mut iterm2_dir = String::new();
+    if requested_provider == "iterm2" {
+        let refused = if iterm2_pane.is_empty() {
+            Some((StatusCode::BAD_REQUEST, "iterm2_session_id is required: pick an open iTerm2 pane"))
+        } else {
+            match super::iterm2::open_panes().await {
+                None => Some((StatusCode::SERVICE_UNAVAILABLE, "iTerm2 did not answer; check that it is running and amux has Automation access to it")),
+                Some(mut open) => match open.remove(&iterm2_pane) {
+                    Some(dir) => { iterm2_dir = dir; None }
+                    None => Some((StatusCode::CONFLICT, "that iTerm2 pane is closed; reopen the dialog and pick an open one")),
+                },
+            }
+        };
+        if let Some((status, why)) = refused {
+            tracing::warn!(worker = %name, why, measured = true, n_considered = 1,
+                verdict = "iterm2_connect_refused", "an iTerm2 pane was not connected");
+            return (status, Json(json!({"error": why}))).into_response();
+        }
+    }
     let mut dir = requested_work_dir(&s("dir"));
+    if dir.is_empty() {
+        dir = iterm2_dir;  // the pane's own folder; empty for every other provider
+    }
     if dir.is_empty()
         && descriptor.project_dir != amux_core::worker_type::Requirement::Required
     {
@@ -6706,6 +6968,9 @@ pub async fn create_session_legacy(
     }
     if provider != "claude" {
         pairs.push(("CC_PROVIDER", provider.clone()));
+    }
+    if provider == "iterm2" {
+        pairs.push((super::iterm2::ENV_KEY, iterm2_pane));
     }
     if !cc_model.is_empty() {
         pairs.push(("CC_MODEL", cc_model.clone()));
@@ -6814,6 +7079,15 @@ pub async fn create_session_legacy(
     if body.get("retire_when_done").and_then(serde_json::Value::as_bool) == Some(true) {
         pairs.push((crate::runtime_jobs::board_drive::RETIRE_WHEN_DONE_KEY, "1".to_string()));
     }
+    let work_title = s("work_title");
+    if !work_title.is_empty() {
+        pairs.push((crate::api::work::WORK_KEY, "1".to_string()));
+        pairs.push((crate::api::work::TITLE_KEY, work_title));
+        let work_for = s("work_for");
+        if !work_for.is_empty() {
+            pairs.push((crate::api::work::FOR_KEY, work_for));
+        }
+    }
     if let Err(e) = write_env_file(&path, &pairs) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6821,6 +7095,11 @@ pub async fn create_session_legacy(
         )
             .into_response();
     }
+    // The person it is for, proven by this request (attribution.rs). `creator`
+    // above is a device name the page typed; it never said who.
+    let made = crate::api::attribution::origin();
+    crate::api::session_verbs::update_meta(&name, &[("created_by", made.clone())]);
+    crate::api::attribution::note(&_state.store, "worker", &name, "created", made["by"].as_str().unwrap_or(""), None).await;
     // The worker now exists on disk; the cached list must not outlive that
     // fact (AMUX-2960). Without this the creator's own next fetch — the
     // dashboard reloading after its Create dialog, the worker-card-counts
@@ -6863,7 +7142,14 @@ pub async fn create_session_legacy(
         let n = name.clone();
         let p = prompt.clone();
         let a = author.clone();
+        let open_with_prompt = !p.is_empty() && provider == "claude" && !s("work_title").is_empty();
         tokio::spawn(async move {
+            if open_with_prompt {
+                let (ok, detail) = crate::api::session_verbs::start_with_prompt(&st, &n, &p, &a).await;
+                tracing::info!(session = %n, ok, %detail, measured = true, n_considered = 1, verdict = "work_opened_with_prompt",
+                    "a Work terminal was started on its task");
+                return;
+            }
             if !p.is_empty() {
                 // The owner's first instruction. Queued durably before the
                 // start, so a failed start keeps it; a failed QUEUE was
@@ -6877,7 +7163,8 @@ pub async fn create_session_legacy(
                         "the create-time prompt was not accepted into durable delivery");
                 }
             }
-            let (ok, detail) = crate::api::session_verbs::start_session_as("api-create", &st, &n, "", false).await;
+            // Retried while tmux is stalled; an ordinary failure still answers at once.
+            let (ok, detail) = crate::api::session_verbs::start_until_tmux_answers("api-create", &st, &n, "").await;
             if ok {
                 tracing::info!(session = %n, measured = true, n_considered = 1,
                     verdict = "created_worker_autostarted", "worker started on create");
@@ -6920,6 +7207,7 @@ pub async fn create_session_legacy(
             "worker_type": worker_type,
             "renderer": descriptor.renderer,
             "creator": creator,
+            "created_by": crate::api::attribution::made_by(&made, "", ""),
             "running": false,
             "starting": autostart,
             "archived": false,
@@ -7411,10 +7699,18 @@ pub(super) fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::V
                 env.get("CC_BACKEND").map(String::as_str),
             ),
         }));
+        // Set here: the literal above is at the macro's recursion limit.
+        if let Some(row) = out.last_mut() {
+            row["lifecycle_pending"] = json!(crate::api::lifecycle_turns::pending(&name));
+        }
         // Set apart from the literal above: that macro is at its recursion limit.
         if let Some(row) = out.last_mut() {
             row["model_confirmed_at"] = if confirmed_model.is_empty() { serde_json::Value::Null } else { meta["active_model_confirmed_at"].clone() };
             row["model_change"] = meta[crate::api::session_verbs::MODEL_CHANGE_KEY].clone();
+            // Whether the board may type into this worker (start, nudge,
+            // remind). Off by default since 2026-11-03, which leaves pickup,
+            // continue and drain inert; the Board tab warns when they are on.
+            row["board_steers"] = serde_json::Value::Bool(crate::api::board_lifecycle::board_steers(&name));
         }
         // The worker's Claude Code /goal, measured or why not (the same
         // goal_status record the goal keeper reads). Set after the literal:
@@ -7449,8 +7745,26 @@ pub(super) fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::V
         }
         // Outside the literal above, which sits at json!'s recursion limit.
         if let Some(row) = out.last_mut() {
+            row["created_by"] = crate::api::attribution::made_by(&meta["created_by"],
+                env.get("CC_CREATOR").map(|v| v.as_str()).unwrap_or(""), env.get("CC_SPAWNED_BY").map(|v| v.as_str()).unwrap_or(""));
+            row["work"] = json!(env.get(crate::api::work::WORK_KEY).is_some_and(|v| v == "1"));
+            row["work_title"] = json!(env.get(crate::api::work::TITLE_KEY).cloned().unwrap_or_default());
+            if row["work"] == json!(true) {
+                // Its detached lands in flight: Home reads "Landing", not "Finished".
+                row["landing"] = json!(crate::api::work::landing_count(&crate::config::amux_home(), &name));
+            }
+            if row["work"] == json!(true) && row["running"] != json!(true) {
+                // Why its last start failed; empty once one works.
+                row["start_error"] = crate::api::session_verbs::load_meta(&name).get("start_error").cloned().unwrap_or(json!(""));
+            }
+            row["work_for"] = json!(env.get(crate::api::work::FOR_KEY).cloned().unwrap_or_default());
             row["worker_type"] = json!(worker_type);
             row["renderer"] = json!(worker_type.descriptor().renderer);
+            // Why a stopped worker is stopped: amux's idle stop (it wakes on a
+            // message), or a start that failed and said why.
+            row["idle_stopped_at"] = if is_running { json!(0) } else { json!(meta["idle_stopped_at"].as_i64().unwrap_or(0)) };
+            row["idle_stop_reason"] = if is_running { serde_json::Value::Null } else { meta["idle_stop_reason"].clone() };
+            row["start_failure"] = if is_running { serde_json::Value::Null } else { meta["start_failure"].clone() };
             row["auto_continue_raw"] = json!(crate::api::session_verbs::auto_continue_on(
                 crate::api::session_verbs::scoped_setting_in(&home, &name, crate::api::session_verbs::BOARD_CONTINUE_KEY)
                     .or_else(|| crate::api::session_verbs::scoped_setting_in(&home, &name, "CC_AUTO_CONTINUE")).as_deref()));
@@ -7590,6 +7904,9 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
             "running": live > 0,
             "archived": archived,
             "lifecycle": lifecycle,
+            // A pause or resume still running, for every device, not only the one
+            // that pressed it.
+            "lifecycle_pending": crate::api::lifecycle_turns::pending(&name),
             "provider": provider,
             "goal": if provider == "claude" { crate::runtime_jobs::goal_keeper::goal_payload(&name) } else { serde_json::Value::Null },
             "worker_type": worker_type,
@@ -7630,9 +7947,13 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
         .iter()
         .filter_map(|v| v["name"].as_str().map(|s| s.to_lowercase()))
         .collect();
-    for s in python_fleet_sessions(&signals) {
-        if let Some(n) = s["name"].as_str() {
+    for mut s in python_fleet_sessions(&signals) {
+        if let Some(n) = s["name"].as_str().map(str::to_string) {
             if !rust_names.contains(&n.to_lowercase()) {
+                // Home says when a terminal finished; last_activity is only when it was last sent something.
+                if s["work"] == json!(true) {
+                    s["work_ended_at"] = json!(crate::api::work::turn_ended_at(&crate::api::native_status::history(conn, &n)));
+                }
                 out.push(s);
             }
         }
@@ -8261,7 +8582,7 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
     // WHERE A REQUESTED MODEL/PROVIDER CHANGE STANDS (owner, 12-11). The
     // PATCH recorded `model_change`; here it meets what the worker is seen
     // running. Seen on it: applied. Still waiting past the turn-end hold, or
-    // started since without it: failed, logged once as
+    // started since without it: failed (idle_reaper goes on trying), logged once as
     // verdict=model_change_not_applied so a sweep catches it.
     for v in out.iter_mut() {
         let Some(name) = v["name"].as_str().map(str::to_string) else { continue };
@@ -8281,7 +8602,7 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
         let started = signals.started.get(&name).copied().unwrap_or(0.0) as i64;
         let (new_state, why) = if !active.is_empty() && model_matches(&active, &want) {
             ("applied", format!("seen running {active}"))
-        } else if st == "turn_end" && age > 35 * 60 {
+        } else if st == "turn_end" && age > 86_400 {
             ("failed", format!("still not on {want} {} minutes after the request", age / 60))
         } else if st == "next_start" && started > at && !active.is_empty() && age > 120 {
             ("failed", format!("started since the request but runs {active}, not {want}"))
@@ -8532,7 +8853,7 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
 
     // NEEDS INPUT (AMUX-5277). The owner, 2026-09-27: "amux should've understood
     // this and intervened or indicated via status" and "there should've been a
-    // status indicator so i can see clearly". tubescience-parity read `active`
+    // status indicator so i can see clearly". tailspin-parity read `active`
     // for 27 minutes while every turn ended on "The only thing left is TP-37:
     // sign in once at ...". A lane blocked on its own needsyou card reads
     // `waiting` / `owner`, with the card and the one-line ask.
@@ -8878,35 +9199,35 @@ pub(crate) mod tests {
     #[test]
     fn owner_block_projection_flips_blocked_lanes_and_leaves_working_ones() {
         let mut needsyou: BTreeMap<String, (String, String, i64)> = BTreeMap::new();
-        needsyou.insert("TP-37".into(), ("tubescience-parity".into(), "Sign in once at the semantic-search URL?".into(), 100));
-        needsyou.insert("TP-12".into(), ("tubescience-parity".into(), "older ask".into(), 50));
+        needsyou.insert("TP-37".into(), ("tailspin-parity".into(), "Sign in once at the semantic-search URL?".into(), 100));
+        needsyou.insert("TP-12".into(), ("tailspin-parity".into(), "older ask".into(), 50));
         needsyou.insert("GS-9".into(), ("gs-4".into(), "gs ask".into(), 10));
         let none = OwnerStamp { since: 0, card: "", ask: "" };
         let loop_stamp = OwnerStamp { since: 1_790_000_000, card: "TP-37", ask: "The only thing left is TP-37: sign in once" };
         // The incident: a goal-looping lane reads `active`; the stamp flips it.
-        let b = owner_block_projection("active", true, &loop_stamp, "tubescience-parity", &[], &needsyou, false).unwrap();
+        let b = owner_block_projection("active", true, &loop_stamp, "tailspin-parity", &[], &needsyou, false).unwrap();
         assert_eq!((b.card.as_str(), b.source), ("TP-37", "goal_loop"));
         assert!(b.ask.contains("sign in once"));
         // A working lane with its own needsyou card, no stamp: stays working.
-        assert_eq!(owner_block_projection("active", true, &none, "tubescience-parity", &["TP-37".into()], &needsyou, false), None);
+        assert_eq!(owner_block_projection("active", true, &none, "tailspin-parity", &["TP-37".into()], &needsyou, false), None);
         // Idle and the latest turn MENTIONS another lane's card: does not flip
         // (2026-09-27: amux-meta-helper read "Needs input · SP-1067", studio-plg's card).
         assert_eq!(owner_block_projection("idle", true, &none, "helper", &["GS-9".into()], &needsyou, false), None);
         // Idle and the latest turn names its OWN card: flips as named.
-        let b = owner_block_projection("idle", true, &none, "tubescience-parity", &["TP-12".into()], &needsyou, false).unwrap();
+        let b = owner_block_projection("idle", true, &none, "tailspin-parity", &["TP-12".into()], &needsyou, false).unwrap();
         assert_eq!((b.card.as_str(), b.source), ("TP-12", "named"));
         // Idle with its own card: the most recently updated one.
-        let b = owner_block_projection("idle", true, &none, "tubescience-parity", &[], &needsyou, false).unwrap();
+        let b = owner_block_projection("idle", true, &none, "tailspin-parity", &[], &needsyou, false).unwrap();
         assert_eq!((b.card.as_str(), b.source, b.ask.as_str()), ("TP-37", "linked", "Sign in once at the semantic-search URL?"));
         // An idle lane with no needsyou card of its own, a stopped lane, and the
         // more specific states never flip.
         assert_eq!(owner_block_projection("idle", true, &none, "backend", &[], &needsyou, false), None);
-        assert_eq!(owner_block_projection("idle", false, &loop_stamp, "tubescience-parity", &[], &needsyou, false), None);
+        assert_eq!(owner_block_projection("idle", false, &loop_stamp, "tailspin-parity", &[], &needsyou, false), None);
         for st in ["rate_limited", "api_error", "error", "blocked", "starting"] {
-            assert_eq!(owner_block_projection(st, true, &loop_stamp, "tubescience-parity", &[], &needsyou, false), None, "{st}");
+            assert_eq!(owner_block_projection(st, true, &loop_stamp, "tailspin-parity", &[], &needsyou, false), None, "{st}");
         }
         // A picker (waiting/user_input) keeps its own reason unless the loop fired.
-        assert_eq!(owner_block_projection("waiting", true, &none, "tubescience-parity", &[], &needsyou, false), None);
+        assert_eq!(owner_block_projection("waiting", true, &none, "tailspin-parity", &[], &needsyou, false), None);
     }
 
     /// AMUX-4703. The flag was a one-way switch and the pane read ignored it.
@@ -8932,7 +9253,7 @@ pub(crate) mod tests {
             // still scraped the machine's real tmux and inherited whatever a
             // live lane of the same name was doing.
             assert_eq!(
-                capture_pane_bounded(&pane_target("amux-tubescience"), "tubescience"),
+                capture_pane_bounded(&pane_target("amux-tailspin"), "tailspin"),
                 None,
                 "a suppressed pane read must not reach the host's tmux"
             );
@@ -9594,7 +9915,7 @@ pub(crate) mod tests {
         ] {
             assert!(
                 !cardless_event_allowed(&invalid),
-                "Primis's substantive CARDLESS TURN shape must be rejected: {invalid}"
+                "Wingtip's substantive CARDLESS TURN shape must be rejected: {invalid}"
             );
         }
     }
@@ -9704,7 +10025,7 @@ pub(crate) mod tests {
     /// AMUX-2904. A lane's Stop hook fires when the MAIN turn ends, so a lane
     /// whose background agents are still working self-reports `idle` —
     /// correctly about the turn, misleadingly about the lane. Measured
-    /// 2026-08-11: primis read `idle` with a subagent write 20s old.
+    /// 2026-08-11: wingtip read `idle` with a subagent write 20s old.
     ///
     /// One-way, like the pane contradiction beside it: idle -> active only, so
     /// a missed signal is a late correction and never a false "busy".
@@ -9714,13 +10035,13 @@ pub(crate) mod tests {
         sig.now = 1_000_000.0;
         // CONTROL FIRST: with no subagent activity the lane stays idle, or the
         // assertion below proves nothing.
-        assert!(!sig.subagents_working("primis"));
+        assert!(!sig.subagents_working("wingtip"));
 
         // A recent write contradicts `idle`.
         sig.subagent_activity
-            .insert("primis".into(), sig.now - 20.0);
+            .insert("wingtip".into(), sig.now - 20.0);
         assert!(
-            sig.subagents_working("primis"),
+            sig.subagents_working("wingtip"),
             "a 20s-old subagent write must contradict idle"
         );
 
@@ -9730,24 +10051,24 @@ pub(crate) mod tests {
         // 60s contradiction_window that used to gate this — the lane read IDLE
         // while crunching. It must now read as working (subagent cadence window).
         sig.subagent_activity
-            .insert("primis".into(), sig.now - 90.0);
+            .insert("wingtip".into(), sig.now - 90.0);
         assert!(
-            sig.subagents_working("primis"),
+            sig.subagents_working("wingtip"),
             "a 90s-old subagent write (a thinking agent between writes) must still contradict idle"
         );
 
         // Stale activity does NOT. An agent that finished an hour ago is not
         // evidence the lane is busy now — the window is generous, not unbounded.
         sig.subagent_activity
-            .insert("primis".into(), sig.now - 86_400.0);
+            .insert("wingtip".into(), sig.now - 86_400.0);
         assert!(
-            !sig.subagents_working("primis"),
+            !sig.subagents_working("wingtip"),
             "stale subagent activity must not pin a lane active"
         );
 
         // Scoped per lane.
         sig.subagent_activity.insert("other".into(), sig.now - 5.0);
-        assert!(!sig.subagents_working("primis"));
+        assert!(!sig.subagents_working("wingtip"));
         assert!(sig.subagents_working("other"));
     }
 
@@ -9760,31 +10081,31 @@ pub(crate) mod tests {
         let mut sig = signals();
         sig.now = 1_000_000.0;
         // CONTROL: no report, no mtime -> not working, or nothing below proves out.
-        assert!(!sig.subagents_working("primis"));
+        assert!(!sig.subagents_working("wingtip"));
 
         // A live count with NO transcript activity at all still reads working —
         // exactly what the mtime window missed.
         sig.reports = serde_json::json!({
-            "primis": {"state": "idle", "subagents": {
+            "wingtip": {"state": "idle", "subagents": {
                 "count": 2, "live_ids": ["explore-1", "explore-2"], "ts": sig.now - 5.0
             }}
         });
         assert!(
-            sig.subagents_working("primis"),
+            sig.subagents_working("wingtip"),
             "a reported live count must contradict idle even with a silent transcript"
         );
         assert_eq!(
-            sig.reported_subagent_ids("primis"),
+            sig.reported_subagent_ids("wingtip"),
             Some(vec!["explore-1".into(), "explore-2".into()]),
             "the identities behind the count must survive into status diagnostics"
         );
 
         // Count back to 0 with no mtime -> not working (the count invents nothing).
         sig.reports = serde_json::json!({
-            "primis": {"subagents": {"count": 0, "ts": sig.now - 5.0}}
+            "wingtip": {"subagents": {"count": 0, "ts": sig.now - 5.0}}
         });
         assert!(
-            !sig.subagents_working("primis"),
+            !sig.subagents_working("wingtip"),
             "count 0 with no mtime must read idle"
         );
 
@@ -10003,6 +10324,30 @@ pub(crate) mod tests {
         assert!(!lay_status_report(&mut r, "active", 100.0));
     }
 
+    /// amux-research, 2026-12-24: the served snapshot sampled tmux before the
+    /// CLI was up and carried an earlier launch's start failure for three
+    /// minutes after SessionStart. A SessionStart newer than the snapshot
+    /// clears the failure and reads running; a SessionEnd withdraws it.
+    #[test]
+    fn a_session_start_after_a_start_failure_clears_it_and_reads_running() {
+        let name = "sstart-overlay-probe";
+        let stale = json!([{"name": name, "running": false, "status": "", "start_failure":
+            {"code": "other", "message": "shell command receipt timed out: setup_running"},
+            "idle_stopped_at": 0, "status_evidence": {"projection": {"process_state": "absent"}}}]).to_string();
+        // Newer than any snapshot this process could have built.
+        let ts = chrono::Utc::now().timestamp() as f64 + 86_400.0;
+        note_provider_lifecycle(name, "SessionStart", ts);
+        let rows: Vec<Value> = serde_json::from_str(&apply_status_reports(stale.clone())).unwrap();
+        assert_eq!(rows[0]["running"], true, "{}", rows[0]);
+        assert!(rows[0]["start_failure"].is_null(), "{}", rows[0]);
+        assert_eq!(rows[0]["status"], "idle");
+        assert_eq!(rows[0]["status_evidence"]["projection"]["process_state"], "running");
+        note_provider_lifecycle(name, "SessionEnd", ts + 1.0);
+        let rows: Vec<Value> = serde_json::from_str(&apply_status_reports(stale)).unwrap();
+        assert_eq!(rows[0]["running"], false, "a SessionEnd withdraws the start");
+        assert!(!rows[0]["start_failure"].is_null());
+    }
+
     #[test]
     fn status_blank_when_not_running() {
         let s = signals();
@@ -10079,7 +10424,7 @@ pub(crate) mod tests {
         // report is the D1 authority and this is the report/repaint race.
         //
         // This control used to use a 4h-OLD idle report and expect "idle".
-        // That pinned the exact defect the owner hit live on tubescience
+        // That pinned the exact defect the owner hit live on tailspin
         // (2026-08-11): a stale idle outranking a visible AskUserQuestion
         // picker, with him pressing Enter into a lane nothing had flagged as
         // waiting. The waiting-contradiction now lets the pane show through
@@ -10255,6 +10600,23 @@ pub(crate) mod tests {
             lines,
             vec!["Doing the work", "Implemented the fix in board.rs"]
         );
+    }
+
+    /// Real screens of 2026-12-25: half of each card's five lines were the CLI's own.
+    #[test]
+    fn preview_lines_are_the_work_and_not_the_clis_notes() {
+        let foot = "────────────────\n\u{276f}\u{a0}whats the status\n────────────────\n  joinmixpeek · wk 8%\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n  ⏺ main\n  ◯ general-purpose  Dry-running lane tmp arm\n";
+        let (preview, lines, total) = preview_of(&format!(
+            "⏺ The role now asks for a shared secret.\n⏺ Bash(cargo test -p amux-server)\n  ⎿  test result: ok. 58 passed\n     … +109 lines (ctrl+o to expand)\n  ⎿  Shell cwd was reset to /Users/me/dev\n     (45s · timeout 10m)\n     (ctrl+b twice to run in background)\n✻ Imagining… (7m 38s · ↓ 7.1k tokens)\n{foot}"));
+        assert_eq!(lines, ["⏺ The role now asks for a shared secret.", "⏺ Bash(cargo test -p amux-server)", "⎿  test result: ok. 58 passed"]);
+        assert_eq!((preview.as_str(), total), ("test result: ok. 58 passed", 3));
+        // Finished: the answer, not how long it took. A question stays whole.
+        let (_, lines, _) = preview_of(&format!("⏺ Should I raise the limit?\n  1. Yes, to 2 nodes (45s cold start)\n✻ Cooked for 2m 57s · done 9:55 AM\n{foot}"));
+        assert_eq!(lines, ["⏺ Should I raise the limit?", "1. Yes, to 2 nodes (45s cold start)"]);
+        // Only its own notes: better than nothing.
+        assert_eq!(preview_of(&format!("✻ Imagining… (3s)\n{foot}")).1.len(), 1);
+        let (_, lines, _) = preview_of("• Ran the build\n• Handling picker (32m 03s • esc to interrupt) · /ps to view\n  └ Tip: Switch models with /model.\n› Ask Codex to do anything\n  GPT-6.3 Astra max · ~/dev\n  ← for agents · ? for shortcuts\n");
+        assert_eq!(lines, ["• Ran the build"]);
     }
 
     #[test]
@@ -10688,20 +11050,20 @@ Claude usage limit reached. Your limit will reset at 3pm.
         assert_ne!(ex["decided_by"], json!("codex_rollout"));
     }
 
-    /// Primis live acceptance, 2026-09-08: the parent Codex turn had stopped
+    /// Wingtip live acceptance, 2026-09-08: the parent Codex turn had stopped
     /// producing provider events 56 minutes earlier and both named subagents
     /// were historical, but Codex kept repainting `Working (11h 27m)`. Pane
     /// mtime and churn therefore looked fresh forever. The worker is active
     /// only with a bounded rollout heartbeat or a process below native Codex.
     #[test]
     fn stale_codex_parent_and_historical_children_cannot_hold_working() {
-        let lane = "primis";
+        let lane = "wingtip";
         let frame = "\
 • Interacted with `/root/video_media_hydration_fix`
 • Interacted with `/root/cache_invalidation_root`
 • Working (11h 27m • esc to interrupt)
 › Ask Codex to do anything
-  gpt-6-astra xhigh · ~/Dev/mixpeek/customers/primis";
+  gpt-6-astra xhigh · ~/Dev/mixpeek/customers/wingtip";
         let mut s = signals();
         s.running.insert(format!("amux-{lane}"));
         s.started.insert(lane.into(), s.now - 12.0 * 3600.0);
@@ -10908,7 +11270,7 @@ Claude usage limit reached. Your limit will reset at 3pm.
 
     #[test]
     fn codex_tool_child_is_resolved_below_provider_not_from_provider_existence() {
-        let roots = vec![("primis".to_string(), "100".to_string())];
+        let roots = vec![("wingtip".to_string(), "100".to_string())];
         let idle = "100 1 S bash\n110 100 S node\n120 110 S /opt/codex\n";
         assert!(sessions_with_codex_tool_children(&roots, idle).is_empty());
         let sleeping_helper = format!("{idle}125 120 S mcp-server\n");
@@ -10916,7 +11278,7 @@ Claude usage limit reached. Your limit will reset at 3pm.
         let active = format!("{sleeping_helper}130 120 S cargo\n131 130 R rustc\n");
         assert_eq!(
             sessions_with_codex_tool_children(&roots, &active),
-            BTreeSet::from(["primis".to_string()])
+            BTreeSet::from(["wingtip".to_string()])
         );
     }
 
@@ -10978,7 +11340,7 @@ Claude usage limit reached. Your limit will reset at 3pm.
 
     // ── AMUX-3896: a FRESH idle claim is falsifiable too ────────────────────
     //
-    // The owner, 2026-08-29 22:54: "tubescience worker says idle but its not". That
+    // The owner, 2026-08-29 22:54: "tailspin worker says idle but its not". That
     // lane's own status-explain history holds the derivation: status=idle,
     // decided_by=report, a stop-hook `idle` 8.8s old, over a pane with a spinner
     // and 20 distinct content frames. It read idle for 49s while generating,
@@ -11049,7 +11411,7 @@ Claude usage limit reached. Your limit will reset at 3pm.
     /// pair, because yielding to a background agent ends the main turn and
     /// fires the stop hook while the agent keeps running.
     ///
-    /// The owner, 2026-08-30: tubescience read IDLE with its pane on "Waiting for 1
+    /// The owner, 2026-08-30: tailspin read IDLE with its pane on "Waiting for 1
     /// background agent to finish". The pane is deliberately IDLE_WITH_AGENTS
     /// here — no spinner, nothing for a string rule to find, which is what such
     /// a lane actually looks like once the main loop stops generating. The
@@ -11152,11 +11514,11 @@ Claude usage limit reached. Your limit will reset at 3pm.
 
     #[test]
     fn a_final_prompt_after_background_wait_does_not_override_idle() {
-        // ATE-45 live Primis acceptance, including the provider's retained
+        // ATE-45 live Wingtip acceptance, including the provider's retained
         // agent-count footer. The capture-shell card is attached later in
         // build_array and never participates in this derivation; its presence
         // cannot turn a terminal pane back into runtime work.
-        let lane = "ate45-primis-complete";
+        let lane = "ate45-wingtip-complete";
         let mut s = fresh_idle_lane(lane, 4.0);
         s.reports[lane]["subagents"] = json!({"count": 0, "live_ids": []});
         s.panes.insert(
@@ -11305,7 +11667,7 @@ CLAUDE-POSTFIX-COMPLETE
                 "active",
                 9.0,
                 true,
-                "tubescience — genuinely mid-turn, must stay held",
+                "tailspin — genuinely mid-turn, must stay held",
             ),
             // THE CELLS THAT ISOLATE `stale_active` FROM THE TRUST WINDOW.
             // Every measured lane above is also past the 1800s active window,
@@ -12134,6 +12496,22 @@ Checked, nothing of mine was at risk, no action needed from you.
     }
 
     #[test]
+    fn a_stale_list_is_rebuilt_and_answers_until_then() {
+        let store: std::sync::Weak<crate::db::Store> = std::sync::Weak::new();
+        let mut c = ListSnapshot {
+            store: store.clone(), stamp: 100.0, json: "[1]".into(), epoch: 4, runtime_epoch: 0,
+            registry: 9, published: 100.0, build_s: 4.0,
+        };
+        assert!(snapshot_fresh(101.0, c.published, c.build_s, 2.0));
+        c.mark_stale();
+        assert!(!snapshot_fresh(101.0, c.published, c.build_s, 2.0), "the next reader starts a rebuild");
+        assert!(c.answers(&store, 4, || Some(9)), "and is answered from the last list");
+        assert!(!c.answers(&store, 5, || Some(9)), "a structural change still refuses it");
+        assert!(!c.answers(&store, 4, || Some(8)), "so does a worker added or removed");
+        assert_eq!(c.stamp, 100.0, "the build time stays, so a projection written before it keeps the list");
+    }
+
+    #[test]
     fn a_snapshot_stays_fresh_for_as_long_as_it_took_to_build() {
         // A quick build: the TTL governs.
         assert!(snapshot_fresh(101.5, 100.0, 0.3, 2.0));
@@ -12159,12 +12537,12 @@ Checked, nothing of mine was at risk, no action needed from you.
 
     #[test]
     fn process_tree_results_are_keyed_by_worker_name_not_tmux_session() {
-        assert_eq!(super::pane_root_key("amux-tubescience-parity"), "tubescience-parity");
+        assert_eq!(super::pane_root_key("amux-tailspin-parity"), "tailspin-parity");
         assert_eq!(super::pane_root_key("amux-amux-helper"), "amux-helper");
         assert_eq!(super::pane_root_key("plain"), "plain");
     }
 
-    /// MSG-99658: tubescience-parity read idle while `bash etl_rest2.sh` ran
+    /// MSG-99658: tailspin-parity read idle while `bash etl_rest2.sh` ran
     /// for 1h02m. Its shell's children were `sleep` between writes, so it read
     /// exactly like a watch loop. The command line tells them apart, and the
     /// session row now names each job with its age.
@@ -12234,11 +12612,23 @@ Checked, nothing of mine was at risk, no action needed from you.
         let a = wrap("while pgrep -f tiles_round.py >/dev/null; do sleep 30; done");
         let two: std::collections::BTreeMap<String, Vec<String>> = [("msp".to_string(), vec!["501".to_string(), "502".to_string()])].into();
         let mut held = super::background_jobs_from_ps(&two, &format!("501 8:00:00 {a}\n502 7:30:00 {a}\n"));
-        super::recount_waits(&mut held, &format!("501 {a}\n502 {a}\n503 pgrep -f tiles_round.py\n"));
+        let stuck = super::recount_waits(&mut held, &format!("501 {a}\n502 {a}\n503 pgrep -f tiles_round.py\n"));
         for j in &held["msp"] {
             assert_eq!(j.waits_on.as_ref().map(|w| (w.matching_now, w.other_loops)), Some((1, 1)), "{}", j.pid);
             assert_eq!(j.label, "waiting until no tiles_round.py runs (1 now, 1 of them wait loops like this one)");
         }
+        // #572: the held loops come back to be told to their worker, each
+        // naming the loop that holds it, in one message with a stable id.
+        assert_eq!(stuck.iter().map(|h| (h.pid.as_str(), h.other_loop_pids.clone())).collect::<Vec<_>>(),
+            vec![("501", vec!["502".to_string()]), ("502", vec!["501".to_string()])]);
+        let (id, text) = super::held_wait_loop_notice("msp", &stuck).unwrap();
+        assert_eq!(id, "wait-loop-held:msp:501,502");
+        assert!(text.contains("pid 501") && text.contains("pid 502") && text.contains("8.0h") && text.contains("tiles_round.py"), "{text}");
+        assert!(text.contains("kill -0") && text.contains("leaves ending the loop to you"), "{text}");
+        // A loop with a real process behind it is waiting for something: no message.
+        let mut live = super::background_jobs_from_ps(&two, &format!("501 8:00:00 {a}\n502 7:30:00 {a}\n"));
+        let told = super::recount_waits(&mut live, &format!("501 {a}\n502 {a}\n601 python3 tiles_round.py\n"));
+        assert!(told.is_empty(), "{told:?}");
         assert_eq!(j.label, "waiting until no land_gate.py runs (2 now)");
         assert_eq!(super::watch_pgrep_pattern("until ! pgrep -f 'cargo test'; do sleep 5; done").as_deref(), Some("cargo test"));
         assert_eq!(super::watch_pgrep_pattern("while pgrep -x node>/dev/null; do sleep 5; done").as_deref(), Some("node"));
@@ -12283,6 +12673,16 @@ Checked, nothing of mine was at risk, no action needed from you.
         let (status, ex) = s.derive_status_explain("x", true);
         assert_eq!(ex["provider_background_working"], serde_json::json!(true), "{ex}");
         assert_ne!(status, "idle", "background shells are work: {ex}");
+        assert_eq!(ex["projection"]["authority"], "inferred", "the footer alone is a screen reading: {ex}");
+        // The process table shows the job: the status rests on a probe, not a guess.
+        s.background_jobs.insert("x".into(), vec![BackgroundJob { pid: "1".into(), label: "watch.sh".into(), elapsed_s: 4_000, waiting: false, waits_on: None }]);
+        let (_, ex) = s.derive_status_explain("x", true);
+        assert_eq!(ex["projection"]["authority"], "corroborated", "{ex}");
+        assert_eq!(ex["projection"]["activity"], "background_shell", "{ex}");
+        // A job that only waits does not corroborate work.
+        s.background_jobs.insert("x".into(), vec![BackgroundJob { pid: "1".into(), label: "watch.sh".into(), elapsed_s: 4_000, waiting: true, waits_on: None }]);
+        assert_eq!(s.derive_status_explain("x", true).1["projection"]["authority"], "inferred");
+        s.background_jobs.remove("x");
         // Without the marker the lane stays idle: this is the control.
         s.panes.insert("x".into(), "earlier output\n\u{276f}\u{a0}\n  \u{23f5}\u{23f5} bypass permissions on\n".into());
         assert_eq!(s.derive_status_explain("x", true).0, "idle");
@@ -13244,5 +13644,20 @@ mod sessions_body_memo_tests {
         let (b3, e3) = sessions_body_etag(r#"[{"name":"w","status":"active"}]"#.to_string(), true);
         assert_ne!(e1, e3, "a changed list gets a new validator");
         assert!(b3.contains("active"));
+    }
+}
+
+#[cfg(test)]
+mod lane_probe_tests {
+    use super::*;
+
+    #[test]
+    fn one_answer_reads_as_the_three_listings() {
+        let (listing, dead, pid) = split_lane_probe("amux-w:100:50:120:1:41:bash\namux-w:100:50:120:0:42:claude: x\n");
+        assert_eq!(parse_list_sessions_line(listing.lines().next().unwrap()), Some(("amux-w", Some(120), Some(50))));
+        assert!(sessions_with_all_panes_dead(&dead).is_empty(), "one live pane keeps the worker live");
+        assert_eq!(pid, "amux-w:41:bash\namux-w:42:claude: x\n");
+        assert_eq!(sessions_with_all_panes_dead(&split_lane_probe("amux-w:1:1:1:1:41:bash").1).len(), 1);
+        assert_eq!(split_lane_probe("can't find pane"), Default::default());
     }
 }

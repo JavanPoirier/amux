@@ -49,9 +49,11 @@ accepted). To forget an accepted name, delete baseline.json and rebaseline.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+import urllib.request
 import signal
 import sqlite3
 import subprocess
@@ -67,7 +69,18 @@ STATE = Path(
     )
 ).expanduser()
 DB = Path(os.environ.get("NETWORK_WATCH_DB", "~/.amux/amux.db")).expanduser()
+# The request log moved to amux-history.db when the append-only tables were split out
+# of the live database on 2026-12-25 (scripts/split-history-db.py; the server ATTACHes it,
+# cb9ee1501). Reading only amux.db then failed every run with "no such table". The
+# watch reads whichever of the two holds the table, history first, and names it.
+HISTORY_DB = Path(
+    os.environ.get("NETWORK_WATCH_HISTORY_DB", str(DB.with_name("amux-history.db")))
+).expanduser()
 TAILSCALE = os.environ.get("NETWORK_WATCH_TAILSCALE", "tailscale")
+# Listing every TCP socket walks every process. With ~100 listening processes on this
+# host (2026-12-25) one lsof took 18 to 41 s at load 1/core, user time 0.05 s: it waits,
+# it does not compute. The 30 s default failed the watch; the time is printed per run.
+LSOF_TIMEOUT = int(os.environ.get("NETWORK_WATCH_LSOF_TIMEOUT", "120"))
 AMUX = os.environ.get("NETWORK_WATCH_AMUX", "amux")
 # Per client per run window. A dashboard with a stale token polls a few 401s an
 # hour (measured 2026-11-04: 154 in 7 days from the owner's laptop), a guesser
@@ -164,10 +177,49 @@ def per_destination(cmd: str) -> bool:
     return cmd in PER_DESTINATION or cmd.startswith("git-remot")
 
 
+# GitHub's front ends, judged per destination for git and the tools it runs
+# (see the block above). 140.82.112.0/20 is GitHub's own ASN. In 2026 GitHub
+# moved github.com onto Azure, so the git/web front ends also answer from Azure:
+# verified 12-22, github.com resolves into 40.121.125.0/24, the cert there is
+# CN=github.com, and api.github.com/meta lists /28s inside it under git/web.
+# codeload stays on 140.82.x. --rebaseline refreshes GITHUB_NETS from meta and
+# caches it in the baseline (github_nets); this static set is the offline
+# fallback and what an older baseline without that key uses, so the fix holds
+# even before a rebaseline runs.
+STATIC_GITHUB_NETS = ("140.82.112.0/20", "40.121.125.0/24")
+GITHUB_META_KEYS = ("git", "web", "api", "hooks", "packages")
+
+
+def _nets(cidrs) -> list:
+    out = []
+    for c in cidrs:
+        try:
+            out.append(ipaddress.ip_network(str(c), strict=False))
+        except ValueError:
+            pass
+    return out
+
+
+GITHUB_NETS = _nets(STATIC_GITHUB_NETS)  # replaced at runtime from the baseline
+
+
+def github_nets_from_meta() -> list[str]:
+    """GitHub's published IPv4 front-end CIDRs from api.github.com/meta, or []."""
+    try:
+        with urllib.request.urlopen("https://api.github.com/meta", timeout=10) as r:
+            d = json.load(r)
+    except Exception:
+        return []
+    cidrs = {c for k in GITHUB_META_KEYS for c in (d.get(k) or []) if ":" not in str(c)}
+    return sorted(cidrs)
+
+
 def is_github(addr: str) -> bool:
-    # 140.82.112.0/20, GitHub's git and API front ends (api.github.com/meta).
-    m = re.match(r"140\.82\.(\d+)\.\d+$", addr.strip("[]"))
-    return bool(m) and 112 <= int(m.group(1)) <= 127
+    try:
+        ip = ipaddress.ip_address(addr.strip("[]"))
+    except ValueError:
+        return False
+    return any(ip in n for n in GITHUB_NETS)
 
 
 def split_hostport(s: str) -> tuple[str, str]:
@@ -237,7 +289,8 @@ def is_app_bundle(path: str) -> bool:
 
 
 def collect() -> dict:
-    listen = parse_lsof(run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]))
+    t0 = time.monotonic()
+    listen = parse_lsof(run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], timeout=LSOF_TIMEOUT))
     if not listen:
         # amux itself listens, so an empty answer means lsof saw nothing.
         raise CouldNotRun("lsof returned no listeners")
@@ -246,7 +299,8 @@ def collect() -> dict:
         host, port = split_hostport(r["name"])
         if not is_loopback(host.strip("[]")):
             wide.append({**r, "host": host, "port": port})
-    est = parse_lsof(run(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED", "-F", "pcn"]))
+    est = parse_lsof(run(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED", "-F", "pcn"], timeout=LSOF_TIMEOUT))
+    lsof_s = time.monotonic() - t0
     egress: dict[str, set[str]] = {}
     paths: dict[int, str] = {}
     for r in est:
@@ -279,6 +333,7 @@ def collect() -> dict:
     serving = serve not in ("", "{}", "null")
     fw = run(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"]).strip()
     return {
+        "lsof_s": lsof_s,
         "wide": wide,
         "egress": egress,
         "peers": peers,
@@ -288,11 +343,33 @@ def collect() -> dict:
     }
 
 
+def request_log_db() -> Path:
+    """The database that holds _amux_request_log: the history database after the split,
+    the live one before it. Refuses, naming every file it read, when neither has it."""
+    tried = []
+    for db in dict.fromkeys((HISTORY_DB, DB)):
+        if not db.exists():
+            tried.append(f"{db} (missing)")
+            continue
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+            hit = con.execute(
+                "select 1 from sqlite_master where type='table' and name='_amux_request_log'"
+            ).fetchone()
+            con.close()
+        except sqlite3.Error as exc:
+            tried.append(f"{db} ({exc})")
+            continue
+        if hit:
+            return db
+        tried.append(f"{db} (no table)")
+    raise CouldNotRun("request log not found: " + "; ".join(tried))
+
+
 def requests_since(since: float, peer_ips: set[str]) -> dict:
-    if not DB.exists():
-        raise CouldNotRun(f"request log not found: {DB}")
+    db = request_log_db()
     try:
-        con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
         rows = con.execute(
             "select coalesce(client_ip,''), count(*), sum(status in (401,403)), max(ts) "
             "from _amux_request_log where ts > ? group by 1",
@@ -302,7 +379,7 @@ def requests_since(since: float, peer_ips: set[str]) -> dict:
         con.close()
     except sqlite3.Error as exc:
         raise CouldNotRun(f"request log: {exc}") from exc
-    return {"clients": rows, "newest": newest or since, "peer_ips": peer_ips}
+    return {"clients": rows, "newest": newest or since, "peer_ips": peer_ips, "db": db.name}
 
 
 def evaluate(snap: dict, base: dict, reqs: dict) -> list[dict]:
@@ -411,6 +488,7 @@ def baseline_of(snap: dict) -> dict:
         "peers": sorted(snap["peers"]),
         "egress": sorted(snap["egress"]),
         "firewall": snap["firewall"],
+        "github_nets": sorted(set(STATIC_GITHUB_NETS) | set(github_nets_from_meta())),
     }
 
 
@@ -423,6 +501,9 @@ def rebaselined(old: dict | None, snap: dict) -> dict:
         new["listeners"] = sorted({tuple(x) for x in old.get("listeners", [])}
                                   | set(new["listeners"]))
         new["egress"] = sorted(set(old.get("egress", [])) | set(new["egress"]))
+        # Keep any GitHub blocks already cached, so a rebaseline whose meta
+        # fetch failed does not drop them back to the static set.
+        new["github_nets"] = sorted(set(old.get("github_nets", [])) | set(new["github_nets"]))
     return new
 
 
@@ -460,14 +541,16 @@ def main() -> int:
     first = base is None or "--rebaseline" in sys.argv
     if first:
         base = rebaselined(base, snap)
+    global GITHUB_NETS
+    GITHUB_NETS = _nets(base.get("github_nets") or STATIC_GITHUB_NETS)
     rows = evaluate(snap, base, reqs)
     fresh = [r for r in rows if r["key"] not in seen]
     if do_fix and not dry:
         fix(fresh)
     print(
         f"{len(snap['wide'])} wide listeners, {len(snap['peers'])} tailnet nodes, "
-        f"{len(snap['egress'])} processes with public egress, firewall {snap['firewall']}, "
-        f"{len(reqs['clients'])} clients in the request window, "
+        f"{len(snap['egress'])} processes with public egress (lsof {snap.get('lsof_s', 0):.0f}s), firewall {snap['firewall']}, "
+        f"{len(reqs['clients'])} clients in the request window ({reqs['db']}), "
         f"{len(rows)} anomalies, {len(fresh)} unseen" + (" (baseline recorded)" if first else "")
     )
     for r in fresh:

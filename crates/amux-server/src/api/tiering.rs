@@ -26,6 +26,10 @@
 //!   indexers and `grep -r`) and does not count at all.
 //! - **Writes recall at once.** A write means active work, and a spinning disk
 //!   is slow for it.
+//! - **A recall never fills the Mac.** Below `pressure_free_pct` free, a folder
+//!   over a twentieth of the free space stays on the drive unless a person asks
+//!   for it back; its path works there. One model downloaded into an 80 GB cache
+//!   recalled all of it and took the disk from 189 GB to 102 GB (2026-12-23).
 //! - **Hysteresis.** A folder that just came back stays at least
 //!   `residency_hours` before it may move out again, so nothing ping-pongs.
 //! - **Capacity watermarks.** Below `pressure_free_pct` free on the Mac, the
@@ -630,19 +634,136 @@ fn rsync(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Make `to` an exact copy of `from`.
+/// A file with at least this much of its length unallocated is copied with its
+/// holes. Below it, rsync filling them in costs less than a second copy step.
+const SPARSE_MIN_HOLE: u64 = 64 << 20;
+/// A file this long is copied by `cp` even with no holes. macOS's rsync maps
+/// the whole source file, so its resident size is the bytes sent so far.
+const CP_MIN_LEN: u64 = 1 << 30;
+/// In the name of the file `cp` writes, before it is renamed into place.
+const SPARSE_TMP: &str = ".amux-sparse-";
+
+fn cp_wanted(len: u64, on_disk: u64) -> bool {
+    len >= CP_MIN_LEN || len.saturating_sub(on_disk) >= SPARSE_MIN_HOLE
+}
+
+/// (length, bytes on disk) of a regular file `cp` should copy, not rsync.
+/// A hard-linked file is left to rsync, whose -H keeps the links together.
+fn cp_file(md: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let on_disk = md.blocks().saturating_mul(512);
+    (md.is_file() && md.nlink() == 1 && cp_wanted(md.len(), on_disk)).then_some((md.len(), on_disk))
+}
+
+/// Copy the sparse and the very large files under `from` with `cp`, which keeps
+/// holes and holds 4 MB, before rsync runs. macOS's rsync has no sparse mode: a VM disk of 6.8G on disk and
+/// 60G long was copied as 60G (2026-12-21), so a move freeing 59G wrote 150G,
+/// and moving one back would have cost the Mac its full length. That rsync also
+/// held one resident byte for each byte sent (8,641 MB at 8,631 MB), which read
+/// as a 23.8G process family. rsync then sees
+/// the same size and time and sends nothing, so its check still decides whether
+/// the copy is right. A file `cp` cannot copy is left to rsync.
+fn copy_large_files(from: &Path, to: &Path, only_newer: bool) -> usize {
+    let mut copied = 0;
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(rel) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(from.join(&rel)) else { continue };
+        for e in entries.flatten() {
+            let (Ok(md), rel) = (e.metadata(), rel.join(e.file_name())) else { continue };
+            if md.is_dir() {
+                dirs.push(rel);
+                continue;
+            }
+            let Some((len, on_disk)) = cp_file(&md) else { continue };
+            let dest = to.join(&rel);
+            if let (Ok(d), Ok(src_t)) = (std::fs::symlink_metadata(&dest), md.modified()) {
+                let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let dest_t = d.modified().map(secs).unwrap_or(0);
+                if (d.len() == len && dest_t == secs(src_t)) || (only_newer && dest_t >= secs(src_t)) || !d.is_file() {
+                    continue;
+                }
+            }
+            match copy_with_holes(&e.path(), &dest) {
+                Ok(()) => {
+                    copied += 1;
+                    tracing::info!(path = %e.path().display(), len, on_disk, measured = true, n_considered = 1,
+                        verdict = "tier_cp_copied", "tiering: copied a sparse or large file with cp");
+                }
+                Err(error) => tracing::warn!(path = %e.path().display(), len, on_disk, %error, measured = true, n_considered = 1,
+                    verdict = "tier_cp_failed", "tiering: cp could not copy a sparse or large file; rsync copies it at full length"),
+            }
+        }
+    }
+    copied
+}
+
+/// `cp` to a name of its own beside `dest`, then rename. A restart leaves `cp`
+/// running: its pid is recorded like rsync's, so the resumed op stops it, and
+/// the partial file has a name nothing else uses until `--delete` removes it.
+fn copy_with_holes(src: &Path, dest: &Path) -> Result<(), String> {
+    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else { return Err("no parent folder".into()) };
+    std::fs::create_dir_all(parent).map_err(|e| io("create", parent, e))?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = parent.join(format!(".{}{SPARSE_TMP}{nanos}", name.to_string_lossy()));
+    let mut cmd = Command::new("cp");
+    cmd.arg("-p");
+    if cfg!(target_os = "linux") {
+        cmd.arg("--sparse=always");
+    }
+    cmd.arg(src).arg(&tmp).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    let out = cmd.spawn().and_then(|child| {
+        rsync_watch(Some(child.id()));
+        let waited = child.wait_with_output();
+        rsync_watch(None);
+        waited
+    });
+    let done = out.map_err(|e| format!("cp: {e}")).and_then(|o| {
+        if !o.status.success() {
+            return Err(format!("cp exited {}: {}", o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stderr).trim()));
+        }
+        std::fs::rename(&tmp, dest).map_err(|e| io("rename to", dest, e))
+    });
+    if done.is_err() {
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!(target: "amux::tiering", measured = true,
+                n_considered = 1, path = %tmp.display(), error = %e, verdict = "tier_cp_tmp_left",
+                "a failed copy's partial file could not be removed; the next pass replaces it"),
+            _ => {}
+        }
+    }
+    done
+}
+
+/// SOCKETS AND PIPES STAY BEHIND. They hold no data, and a folder moves only
+/// when nothing is open in it, so their programs are gone. Copying one fails
+/// once the destination path is long ("mkstempsock: Invalid argument"): eleven
+/// tmux sockets left by a test run kept 26 GB, 63 days old, on a Mac disk under
+/// its floor, given up on after five tries (2026-12-23).
+const NO_SOCKETS: &str = "--no-specials";
+/// What rsync prints for each one it leaves; not a difference.
+const SKIPPED: &str = "skipping non-regular file";
+
+/// Make `to` an exact copy of `from`, its sockets and pipes aside.
 fn mirror(from: &Path, to: &Path) -> Result<(), String> {
-    rsync(&["-aH", "--delete", &slash(from), &slash(to)]).map(|_| ())
+    copy_large_files(from, to, false);
+    let out = rsync(&["-aH", NO_SOCKETS, "--delete", &slash(from), &slash(to)])?;
+    let left = out.lines().filter(|l| l.starts_with(SKIPPED)).count();
+    if left > 0 {
+        tracing::info!(path = %from.display(), left, measured = true, n_considered = left, verdict = "tier_sockets_left",
+            "tiering: sockets or pipes with no program behind them were not copied");
+    }
+    Ok(())
 }
 
 /// Copy what `to` lacks, never deleting and never replacing a newer file.
 fn merge_newer(from: &Path, to: &Path) -> Result<(), String> {
-    rsync(&["-aH", "--update", &slash(from), &slash(to)]).map(|_| ())
+    copy_large_files(from, to, true);
+    rsync(&["-aH", NO_SOCKETS, "--update", &slash(from), &slash(to)]).map(|_| ())
 }
 
 fn differs(from: &Path, to: &Path) -> Result<bool, String> {
-    let o = rsync(&["-aHn", "--delete", "--itemize-changes", &slash(from), &slash(to)])?;
-    Ok(o.lines().any(|l| !l.trim().is_empty()))
+    let o = rsync(&["-aHn", NO_SOCKETS, "--delete", "--itemize-changes", &slash(from), &slash(to)])?;
+    Ok(o.lines().any(|l| !l.trim().is_empty() && !l.starts_with(SKIPPED)))
 }
 
 fn copy_verified(from: &Path, to: &Path) -> Result<(), String> {
@@ -670,14 +791,17 @@ fn io(what: &str, p: &Path, e: std::io::Error) -> String {
 
 // ── a copy left behind by a re-exec ─────────────────────────────────────────
 
-/// Is `pid` an rsync working on `dest`? Reads the command line, so a pid reused
+/// Is `pid` an rsync working on `dest`, or our `cp` writing under it? Reads the command line, so a pid reused
 /// by anything else, or a sibling folder whose name starts the same, is a no.
 /// A dead child still unreaped has lost its arguments and reads as a no too.
 fn is_rsync_for(pid: u32, dest: &str) -> Result<bool, String> {
     let out = Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output().map_err(|e| format!("ps: {e}"))?;
     let line = String::from_utf8_lossy(&out.stdout);
-    let is_rsync = line.split_whitespace().next().is_some_and(|c| Path::new(c).file_name().is_some_and(|n| n == "rsync"));
-    Ok(is_rsync && line.split_whitespace().any(|a| a.trim_end_matches('/') == dest.trim_end_matches('/')))
+    let is = |name: &str| line.split_whitespace().next().is_some_and(|c| Path::new(c).file_name().is_some_and(|n| n == name));
+    if is("cp") {
+        return Ok(line.contains(&format!(" {}/", dest.trim_end_matches('/'))) && line.contains(SPARSE_TMP));
+    }
+    Ok(is("rsync") && line.split_whitespace().any(|a| a.trim_end_matches('/') == dest.trim_end_matches('/')))
 }
 
 /// Stop that exact pid if it is still an rsync on `dest`: SIGTERM, then SIGKILL.
@@ -869,6 +993,42 @@ pub(crate) fn schedule_refusal(path: &str, used: &Result<ScheduleUse, String>) -
 }
 
 /// `None` when the folder may move to the cold drive; otherwise (class, why).
+/// Whether the workers can read `dir`, asked where they run: a job of the
+/// fleet's tmux server. macOS gives a removable drive to an app, and tmux has
+/// that access through whatever started it, while this server has its own. On
+/// 2026-12-23 every worker was refused the drive for at least an hour (cause not
+/// known), and this server, which still could read it, went on moving their
+/// folders there. None when the
+/// question could not be asked: no tmux server means no worker to cut off.
+pub(crate) fn workers_can_read(tmux: &[&str], dir: &Path) -> Option<bool> {
+    let answer = tempfile::Builder::new().prefix("amux-tier-probe").tempdir().ok()?;
+    let file = answer.path().join("rc");
+    let q = |p: &Path| super::session_verbs::sh_quote(&p.to_string_lossy());
+    // Nothing on stdout: tmux would show it over the pane somebody is reading.
+    let job = format!("ls {} >/dev/null 2>&1; echo $? > {}", q(dir), q(&file));
+    let mut child = Command::new("tmux").args(tmux).args(["run-shell", &job])
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .spawn().ok()?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        if child.try_wait().ok()?.is_some() {
+            return std::fs::read_to_string(&file).ok()?.trim().parse::<i32>().ok().map(|rc| rc == 0);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+/// Why nothing goes to the drive while the workers are refused it, a move a
+/// person asks for included.
+fn cut_off_refusal(readable: Option<bool>) -> Option<(String, String)> {
+    (readable == Some(false)).then(|| ("workers_cannot_read".into(),
+        "macOS refuses the workers this drive, so a folder moved there is lost to them; give tmux Full Disk Access in \
+         System Settings, Privacy & Security".into()))
+}
+
 async fn gate_to_hdd(f: &Folder, cold_root: &Path, owners: &reclaim_owner::Owners) -> Option<(String, String)> {
     let src = PathBuf::from(&f.path);
     if rsync_bin().is_none() {
@@ -1021,13 +1181,38 @@ fn cold_read_blocked(limit: Duration, pending: &'static AtomicBool, read: impl F
     }
 }
 
+/// The last tick's answer from `cold_root_blocked`, for the status read: a drive
+/// that is mounted and reports free space can still hang every listing
+/// (2026-12-25, after a restart: the status read "available" for hours while
+/// every reader of a tiered folder hung).
+static COLD_BLOCKED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 async fn cold_root_blocked(cold_root: &Path) -> Option<String> {
     static PENDING: AtomicBool = AtomicBool::new(false);
     if cold_root.as_os_str().is_empty() {
         return None;
     }
     let root = cold_root.to_path_buf();
-    tokio::task::spawn_blocking(move || cold_read_blocked(COLD_READ_LIMIT, &PENDING, move || std::fs::read_dir(&root).map(|_| ()))).await.unwrap_or(None)
+    let why = tokio::task::spawn_blocking(move || cold_read_blocked(COLD_READ_LIMIT, &PENDING, move || std::fs::read_dir(&root).map(|_| ())))
+        .await
+        .unwrap_or(None);
+    if let Ok(mut last) = COLD_BLOCKED.lock() {
+        last.clone_from(&why);
+    }
+    why
+}
+
+/// What to tell the owner about a blocked read. A refused read is a macOS
+/// permission; a read that never returns is the drive itself.
+fn cold_read_hung(why: &str) -> bool {
+    why.contains("did not return") || why.contains("has not returned")
+}
+fn cold_blocked_note(cold_root: &Path, why: &str) -> String {
+    if cold_read_hung(why) {
+        format!("cannot read {}: {why}. The drive is not answering: every folder on it hangs whoever reads it. Unplug it and plug it back in, or restart it", cold_root.display())
+    } else {
+        format!("cannot read {}: {why}. In System Settings, Privacy & Security, give amux-server-rs Full Disk Access", cold_root.display())
+    }
 }
 
 /// The cold drive's volume when it is not connected; None when it is, or when
@@ -1061,6 +1246,44 @@ pub(crate) fn resume_online(c: &mut Config, now: i64) -> Option<(i64, usize)> {
         n += 1;
     }
     Some((away, n))
+}
+
+/// What the owner is told, once, when the cold drive disappears. Pure.
+pub(crate) fn drive_offline_text(vol: &Path, on_drive: usize) -> (String, String) {
+    let name = vol.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| vol.display().to_string());
+    let subject = format!("amux: {name} disconnected");
+    let body = format!(
+        "{} is not connected, so the {on_drive} folder(s) amux moved there cannot be opened and nothing more can move off the Mac's disk. \
+         The Mac's free space now only falls.\n\n\
+         To bring it back: unplug the drive's USB cable, then its power, wait 30 seconds, plug the power back in, wait 20 seconds, then plug the USB back in.\n\n\
+         Tiering resumes on its own once it mounts. You get this once per disconnect.",
+        vol.display()
+    );
+    (subject, body)
+}
+
+/// Tell the owner the cold drive is gone. Before this, a disconnect was one
+/// WARN line: on 2026-12-16 Bulk dropped at 20:13 and the owner heard about it
+/// three days later, when the Mac's disk reached the wall.
+async fn alert_drive_offline(vol: PathBuf, on_drive: usize) {
+    use crate::api::alerts::AlertChannels;
+    let Some(app) = STATE.get() else {
+        tracing::warn!(verdict = "tier_drive_offline_untold", measured = false, n_considered = 0,
+            "tiering: the cold drive is gone and the server state is not ready, so the owner was not told");
+        return;
+    };
+    let home = crate::config::amux_home();
+    let (subject, body) = drive_offline_text(&vol, on_drive);
+    let results = crate::push::send_all(app, &subject, &body, "", "tier-drive-offline", "/").await;
+    let push = crate::api::alerts::push_delivery_verdict(&results);
+    let email = match crate::api::alerts::owner_email_destination(&home) {
+        Some((to, _)) => crate::api::alerts::RealChannels.email(&to, &subject, &body).await,
+        None => (false, "no AMUX_OWNER_EMAIL and no connected Gmail account".into()),
+    };
+    let delivered = push.is_ok() || email.0;
+    tracing::warn!(volume = %vol.display(), on_drive, delivered, push = ?push, email = %email.1, measured = true, n_considered = 1,
+        verdict = if delivered { "tier_drive_offline_told" } else { "tier_drive_offline_untold" },
+        "tiering: {subject}");
 }
 
 fn ensure_cold_root(cold_root: &Path) -> Result<(), String> {
@@ -1412,8 +1635,12 @@ async fn tick_inner(trigger: &'static str) -> Option<TickReport> {
             c.last_tick = Some(saved);
             pause_offline(c, &w, now_secs())
         }) {
-            Ok(true) => tracing::warn!(volume = %vol.display(), on_drive = cfg.folders.iter().filter(|f| f.dest.is_some()).count(), measured = true, n_considered = cfg.folders.len(),
-                verdict = "tier_drive_offline", "tiering: the cold drive is not connected; paused until it is back"),
+            Ok(true) => {
+                let on_drive = cfg.folders.iter().filter(|f| f.dest.is_some()).count();
+                tracing::warn!(volume = %vol.display(), on_drive, measured = true, n_considered = cfg.folders.len(),
+                    verdict = "tier_drive_offline", "tiering: the cold drive is not connected; paused until it is back");
+                tokio::spawn(alert_drive_offline(vol.clone(), on_drive));
+            }
             Ok(false) => {}
             Err(e) => tracing::warn!(error = %e, verdict = "tier_state_write_failed", "tiering: could not record that the drive is away"),
         }
@@ -1438,7 +1665,7 @@ async fn tick_inner(trigger: &'static str) -> Option<TickReport> {
     let owners = reclaim_owner::Owners::probe().await;
     if let Some(why) = cold_root_blocked(&cold_root).await {
         tracing::warn!(cold_root = %cold_root.display(), why = %why, verdict = "tier_cold_root_blocked", "tiering: cannot read the cold drive, so nothing moves this tick");
-        rep.notes.push(format!("cannot read {}: {why}. In System Settings, Privacy & Security, give amux-server-rs Full Disk Access", cold_root.display()));
+        rep.notes.push(cold_blocked_note(&cold_root, &why));
         return Some(rep);
     }
     reap_orphans(&cfg, &cold_root, &mut rep).await;
@@ -1456,6 +1683,8 @@ async fn tick_inner(trigger: &'static str) -> Option<TickReport> {
     rep.pressure = pressure;
     let mut folders = cfg.folders.clone();
     folders.sort_by_key(|f| f.stats.as_ref().map(|s| s.last_used).unwrap_or(0));
+    // Asked once, by the first folder that would move.
+    let mut readable: Option<Option<bool>> = None;
     let mut walked = Duration::ZERO;
     let walk_budget = tick_walk_budget(STARTED.get_or_init(Instant::now).elapsed());
     for f in folders {
@@ -1522,9 +1751,26 @@ async fn tick_inner(trigger: &'static str) -> Option<TickReport> {
         let refusal = match kind {
             Kind::ToHdd => match schedule_refusal(&path, &scheduled) {
                 Some(r) => Some(r),
-                None => gate_to_hdd(&f, &cold_root, &owners).await,
+                None => match gate_to_hdd(&f, &cold_root, &owners).await {
+                    Some(r) => Some(r),
+                    None => {
+                        if readable.is_none() {
+                            let dir = cold_root.clone();
+                            let r = tokio::task::spawn_blocking(move || workers_can_read(&[], &dir)).await.ok().flatten();
+                            if r == Some(false) {
+                                tracing::warn!(dir = %cold_root.display(), measured = true, n_considered = 1, verdict = "tier_workers_cut_off",
+                                    "tiering: the workers cannot read the cold drive; nothing moves there");
+                            }
+                            readable = Some(r);
+                        }
+                        cut_off_refusal(readable.flatten())
+                    }
+                },
             },
-            Kind::ToMac => gate_to_mac(&f).await,
+            Kind::ToMac => match (pressure && !manual).then(|| recall_refusal(&f, mac_free)).flatten() {
+                Some(r) => Some(r),
+                None => gate_to_mac(&f).await,
+            },
         };
         if let Some((class, why)) = refusal {
             rep.refused += 1;
@@ -1602,6 +1848,16 @@ pub(crate) fn observe_reads(f: &mut Folder, st: &Stats, now: i64) -> Option<&'st
     }
     f.read_days.retain(|d| *d > day - 30);
     Some("read")
+}
+
+/// Why a folder is not brought back by itself while the Mac is short of space:
+/// it would take more than a twentieth of what is free.
+pub(crate) fn recall_refusal(f: &Folder, mac_free: u64) -> Option<(String, String)> {
+    let bytes = f.stats.as_ref()?.bytes;
+    (bytes > mac_free / 20).then(|| {
+        let gb = |b: u64| b as f64 / 1e9;
+        ("low_disk".into(), format!("it is {:.1} GB and this Mac has {:.0} GB free; it is used from the cold drive until there is room, or until you move it back", gb(bytes), gb(mac_free)))
+    })
 }
 
 /// What the policy wants for a folder with no op, or nothing.
@@ -1743,7 +1999,7 @@ fn clean_path(raw: &str) -> Result<PathBuf, String> {
     let s = s.trim_end_matches('/');
     let p = PathBuf::from(if s.is_empty() { "/" } else { s });
     if !p.is_absolute() {
-        return Err("give an absolute path, like ~/Dev/mixpeek/customers/primis".into());
+        return Err("give an absolute path, like ~/Dev/mixpeek/customers/wingtip".into());
     }
     if p.components().any(|c| c.as_os_str() == "..") {
         return Err("the path may not contain ..".into());
@@ -1793,9 +2049,15 @@ async fn status() -> Response {
         let probe = nearest_existing(&cold);
         let (free, total) = if available { df_bytes(&probe).unwrap_or((0, 0)) } else { (0, 0) };
         let dev = std::fs::metadata(&probe).ok().map(|m| m.dev());
+        // One read of the last tick's answer, so the two fields below never come from different ticks.
+        let cold_last = COLD_BLOCKED.lock().ok().and_then(|b| b.clone());
         json!({
             "path": cfg.cold_root,
             "available": available,
+            // The last tick's read of the drive, split by cause so the remedy is the right one:
+            // a hang needs a replug, a refusal needs Full Disk Access. Null when it read fine.
+            "not_answering": cold_last.clone().filter(|w| cold_read_hung(w)),
+            "read_refused": cold_last.filter(|w| !cold_read_hung(w)),
             "free": free, "total": total,
             "same_disk_as_mac": available && dev.is_some() && dev == home_dev,
         })
@@ -2200,6 +2462,89 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn cp_takes_large_and_sparse_files_and_leaves_the_rest_to_rsync() {
+        let (m, g) = (1u64 << 20, 1u64 << 30);
+        assert!(cp_wanted(60 * g, 7 * g), "a VM disk with holes");
+        assert!(cp_wanted(2 * g, 2 * g), "a large file with none");
+        assert!(cp_wanted(200 * m, m), "a small file that is mostly holes");
+        assert!(!cp_wanted(500 * m, 500 * m), "an ordinary file");
+        assert!(!cp_wanted(100 * m, 60 * m), "holes too small to matter");
+        assert!(!cp_wanted(4096, 8192), "more blocks than length");
+    }
+
+    /// A `cp` a restart left running is ours to stop; any other `cp` is not.
+    #[test]
+    fn a_leftover_sparse_copy_is_stopped_and_another_cp_is_not() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        // `cp` from a fifo nobody writes to stays running.
+        let fifo = t.path().join("fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let start = |to: PathBuf| Command::new("cp").arg(&fifo).arg(to).spawn().unwrap();
+        let (mut ours, mut other) = (start(dest.join(format!(".datadisk{SPARSE_TMP}1"))), start(t.path().join("elsewhere")));
+        let d = dest.to_string_lossy().to_string();
+        assert_eq!(stop_orphan_rsync(other.id(), &d), Ok(false));
+        assert!(other.try_wait().unwrap().is_none(), "the other cp still runs");
+        assert_eq!(stop_orphan_rsync(ours.id(), &d), Ok(true));
+        let _ = other.kill();
+        let _ = (other.wait(), ours.wait());
+    }
+
+    /// 6.8G of data in a 60G disk file was copied as 60G. Both directions keep
+    /// the holes, and rsync's own check agrees the copy is exact.
+    #[test]
+    fn a_sparse_file_is_moved_with_its_holes_both_ways() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let (src, dest, back) = (t.path().join("src"), t.path().join("dest"), t.path().join("back"));
+        std::fs::create_dir_all(src.join("vm")).unwrap();
+        let disk = src.join("vm/datadisk");
+        let mut f = std::fs::File::create(&disk).unwrap();
+        f.write_all(&[b'a'; 4096]).unwrap();
+        f.seek(SeekFrom::Start(200 << 20)).unwrap();
+        f.write_all(&[b'b'; 4096]).unwrap();
+        drop(f);
+        std::fs::write(src.join("plain"), "x").unwrap();
+        let on_disk = |p: &Path| std::fs::metadata(p).unwrap().blocks() * 512;
+        assert!(on_disk(&disk) < 8 << 20, "this filesystem keeps no holes, so the test proves nothing");
+
+        copy_verified(&src, &dest).unwrap();
+        copy_verified(&dest, &back).unwrap();
+        for root in [&dest, &back] {
+            let p = root.join("vm/datadisk");
+            assert!(on_disk(&p) < 8 << 20, "{} takes {} bytes on disk", p.display(), on_disk(&p));
+            assert_eq!(std::fs::read(&p).unwrap(), std::fs::read(&disk).unwrap());
+            assert_eq!(std::fs::read_dir(root.join("vm")).unwrap().count(), 1, "no temporary copy is left");
+            assert_eq!(std::fs::read_to_string(root.join("plain")).unwrap(), "x");
+        }
+        assert_eq!(copy_large_files(&src, &dest, false), 0, "a copy already there is not made again");
+
+        // `only_newer` never replaces a file changed since on the other side.
+        std::fs::write(dest.join("vm/datadisk"), "newer").unwrap();
+        assert_eq!(copy_large_files(&src, &dest, true), 0);
+        assert_eq!(std::fs::read_to_string(dest.join("vm/datadisk")).unwrap(), "newer");
+    }
+
+    /// The 2026-12-23 folder: old tmux sockets, and a destination path too long
+    /// to make one at. Everything else must arrive and the check must agree.
+    #[test]
+    fn a_folder_with_dead_sockets_still_moves() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("s");
+        std::fs::create_dir_all(src.join("tmux")).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(src.join("tmux/default")).unwrap());
+        std::fs::write(src.join("tmux/kept"), "x").unwrap();
+        let dest = t.path().join("d".repeat(120));
+        copy_verified(&src, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("tmux/kept")).unwrap(), "x");
+        assert!(!dest.join("tmux/default").exists(), "a socket is not data");
+        std::fs::write(src.join("tmux/late"), "y").unwrap();
+        assert!(differs(&src, &dest).unwrap(), "a file it lacks is still a difference");
+    }
+
     fn tree(root: &Path) {
         fs::create_dir_all(root.join("a/b")).unwrap();
         fs::write(root.join("a/b/data.bin"), vec![7u8; 4096]).unwrap();
@@ -2240,6 +2585,18 @@ mod tests {
 
     fn stats(now: i64, last_used: i64, newest_write: i64) -> Stats {
         Stats { bytes: 1, files: 10, last_used, measured_at: now, complete: true, newest_write, touched: 0, shared_bytes: 0 }
+    }
+
+    #[test]
+    fn a_drive_that_never_answers_is_not_called_a_permission() {
+        let root = Path::new("/Volumes/Bulk/amux/tier");
+        let hung = super::cold_blocked_note(root, "a read did not return within 10s");
+        assert!(hung.contains("not answering") && !hung.contains("Full Disk Access"), "{hung}");
+        assert!(super::cold_blocked_note(root, "an earlier read has not returned").contains("Unplug"));
+        assert!(super::cold_blocked_note(root, "Operation not permitted (os error 1)").contains("Full Disk Access"));
+        // The status fields split the same way: a refusal is never reported as a drive that is not answering.
+        assert!(super::cold_read_hung("a read did not return within 10s"));
+        assert!(!super::cold_read_hung("Operation not permitted (os error 1)"));
     }
 
     #[test]
@@ -2422,6 +2779,45 @@ mod tests {
         assert_eq!(policy(&f, &ctx(now)), None, "came back an hour ago");
         f.promoted_at = Some(now - 25 * 3600);
         assert_eq!(policy(&f, &ctx(now)), Some(Kind::ToHdd));
+    }
+
+    /// Asked through a real tmux server of the test's own.
+    #[test]
+    fn a_drive_the_workers_cannot_read_is_told_from_one_they_can() {
+        let Ok(v) = Command::new("tmux").arg("-V").output() else {
+            eprintln!("tmux is not installed; nothing was checked");
+            return;
+        };
+        // A socket path has about 100 bytes.
+        let t = tempfile::Builder::new().prefix("tp").tempdir_in("/tmp").unwrap();
+        let sock = t.path().join("s").to_string_lossy().to_string();
+        let at = ["-S", sock.as_str(), "-f", "/dev/null"];
+        // rmux has no server to be missing: it asks in a terminal of its own.
+        let unasked = if String::from_utf8_lossy(&v.stdout).contains("rmux") { Some(true) } else { None };
+        assert_eq!(workers_can_read(&at, t.path()), unasked, "with no terminal open");
+        assert!(Command::new("tmux").env_remove("TMUX").args(at).args(["new-session", "-d", "sleep 60"]).status().unwrap().success());
+        let open = t.path().join("it's open");
+        std::fs::create_dir(&open).unwrap();
+        let (yes, no) = (workers_can_read(&at, &open), workers_can_read(&at, &t.path().join("refused")));
+        let _ = Command::new("tmux").args(at).arg("kill-server").status();
+        assert_eq!((yes, no), (Some(true), Some(false)));
+        assert!(cut_off_refusal(no).is_some_and(|(c, _)| c == "workers_cannot_read"));
+        assert!(cut_off_refusal(yes).is_none() && cut_off_refusal(None).is_none());
+    }
+
+    #[test]
+    fn a_large_folder_is_not_recalled_onto_a_short_disk() {
+        let mut f = folder(Path::new("/x"), None);
+        f.stats = None;
+        assert_eq!(recall_refusal(&f, 0), None, "an unmeasured folder is the gate's to judge");
+        let mut st = stats(0, 0, 0);
+        st.bytes = 84 << 30;
+        f.stats = Some(st.clone());
+        let (class, why) = recall_refusal(&f, 189 << 30).expect("84 GB onto 189 GB free");
+        assert!(class == "low_disk" && why.contains("GB free"), "{why}");
+        st.bytes = 2 << 30;
+        f.stats = Some(st);
+        assert_eq!(recall_refusal(&f, 189 << 30), None, "a small one still comes back");
     }
 
     #[test]
@@ -2780,6 +3176,15 @@ mod tests {
         assert_eq!(remove_orphan(&cold, &dest), Ok(true));
         assert!(!dest.exists() && cold.exists());
         assert_eq!(remove_orphan(&cold, &dest), Ok(false), "already gone is fine");
+    }
+
+    #[test]
+    fn the_owner_is_told_which_drive_went_and_how_many_folders_it_held() {
+        let (subject, body) = drive_offline_text(Path::new("/Volumes/Bulk"), 2339);
+        assert_eq!(subject, "amux: Bulk disconnected");
+        assert!(body.contains("/Volumes/Bulk is not connected") && body.contains("2339 folder(s)"), "{body}");
+        assert!(body.contains("unplug") && body.contains("once per disconnect"), "{body}");
+        assert!(!body.contains('\u{2014}'), "no em dash in owner-facing text");
     }
 
     #[test]

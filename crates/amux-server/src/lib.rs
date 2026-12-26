@@ -126,6 +126,11 @@ pub mod push;
 pub mod reconciliation;
 pub mod runtime_jobs;
 pub mod search_firehose;
+pub mod spawn_guard;
+#[cfg(unix)]
+pub mod rmux;
+#[cfg(unix)]
+pub mod tool_host;
 pub(crate) mod macos_privacy;
 pub mod tls;
 
@@ -186,6 +191,7 @@ pub fn run() {
     // close-on-exec cleared, and every process spawned before adopt_or_bind
     // (gh, bash, pgrep from boot jobs) would otherwise hold port 8824.
     listener_handoff::seal_inherited();
+    crate::rmux::setup(&config::amux_home());
     let stack = worker_stack_bytes();
     let maintenance = tokio::runtime::Builder::new_multi_thread()
         .thread_name("amux-maintenance")
@@ -210,6 +216,28 @@ pub fn run() {
         .build()
         .expect("tokio runtime");
     rt.block_on(async_main());
+}
+
+/// When this machine started, from the kernel. None where it does not say.
+pub(crate) fn boot_time() -> Option<std::time::SystemTime> {
+    let s = sysinfo_boot_secs()?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
+}
+
+#[cfg(target_os = "macos")]
+fn sysinfo_boot_secs() -> Option<u64> {
+    // SAFETY: sysctlbyname fills a timeval of the size given.
+    unsafe {
+        let mut tv: libc::timeval = std::mem::zeroed();
+        let mut n = std::mem::size_of_val(&tv);
+        let ok = libc::sysctlbyname(c"kern.boottime".as_ptr(), (&mut tv as *mut libc::timeval).cast(), &mut n, std::ptr::null_mut(), 0) == 0;
+        (ok && tv.tv_sec > 0).then_some(tv.tv_sec as u64)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sysinfo_boot_secs() -> Option<u64> {
+    std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())
 }
 
 /// Store-backed [`opencode::structured::ConversationSink`] (AMUX-2613
@@ -343,6 +371,8 @@ async fn async_main() {
 
     // Config first: the log-file path below needs amux_home.
     let cfg = config::ServerConfig::from_process_env();
+    // Before any job that runs git exists.
+    api::customer_isolation::install_git(&config::amux_home());
 
     // Tracing tees to stdout AND ~/.amux/logs/server-rs.log (AMUX-2605):
     // the file is what GET /api/logs/raw tails — python parity, where the
@@ -593,6 +623,8 @@ async fn async_main() {
     // Governance PR 3: the secret a sign-in door or gateway returns for the
     // owner (loopback_trust.rs). Minted once, 0600; harmless where no door uses it.
     api::loopback_trust::init(&cfg.amux_home, cfg.env.get(api::loopback_trust::FRONT_DOOR_SECRET_ENV).map(String::as_str));
+    // Before any tmux server can be created: it inherits this.
+    api::health::raise_fd_limit();
     let state = api::AppState {
         store: store.clone(),
         started: Instant::now(),
@@ -687,6 +719,24 @@ async fn async_main() {
             crate::api::session_verbs::refresh_changed_worker_contexts(&state).await;
         });
     }
+    // App releases and lands this exec() cut off: put the last version back where
+    // one had already switched (api/app_release.rs), and settle a push.
+    {
+        let store = state.store.clone();
+        tokio::spawn(async move {
+            let home = crate::config::amux_home();
+            let releases = crate::api::app_release::recover(&store, &home).await;
+            // After recovery, so a version it ended is not started again.
+            crate::api::app_run::spawn(store.clone());
+            // Last: a land cut off in its push asks the remote what arrived.
+            let lands = crate::api::app_land::recover(&store, &home).await;
+            // An unread table already logged its own warning; it must not also read as a clean pass.
+            if let (Some(releases), Some(lands)) = (releases, lands) {
+                tracing::info!(releases, lands, measured = true, n_considered = releases + lands, verdict = "app_release_recovery_pass",
+                    "App releases and lands a restart cut off were looked for once");
+            }
+        });
+    }
     // Chat workers have no tmux to outlive this exec(): report turns it cut
     // off and resume their queued messages (api/chat_worker.rs).
     {
@@ -739,6 +789,7 @@ async fn async_main() {
     // repair at boot, then holds the line on a 20s sweep against an
     // expiring viewer lease.
     drop(runtime_jobs::pane_size::spawn());
+    drop(crate::rmux::spawn(state.clone()));
     // Phantom deletions in sparse worker worktrees (2026-09-30, gs12 workers).
     drop(runtime_jobs::worktree_hygiene::spawn());
     // AUTOFIX (AMUX-2681) — notice, file, hand off. Runs in the SERVER, on
@@ -760,6 +811,8 @@ async fn async_main() {
     drop(runtime_jobs::capture_reconcile::spawn(state.clone()));
     // AMUX-5240: one daily owner digest of pending outbound-email approvals.
     drop(runtime_jobs::email_approval_digest::spawn(state.clone()));
+    // Messages reminders: push a post back to the person who asked (Doron, 2026-12-22).
+    drop(api::conversations::reminders::spawn(state.clone()));
     drop(runtime_jobs::email_scheduled_send::spawn(state.clone()));
     drop(runtime_jobs::outbound_sender::spawn(state.clone()));
     // Expiring group membership (owner, 2026-12-08).
@@ -774,6 +827,9 @@ async fn async_main() {
     // when it was. This boot is that moment; tell the lanes whose commits it
     // carries. One-shot, deduped per (lane, sha), AMUX_DEPLOY_WAKE=0 to stop.
     runtime_jobs::deploy_wake::spawn(state.clone());
+    // GitHub #571: a restart ended every waiting `amux land` and nothing queued
+    // them again. One-shot: re-queue the recorded ones at their old places.
+    runtime_jobs::land_recover::spawn();
 
     // STORAGE RETENTION (AMUX-2700). Seven append-only tables and three cache
     // directories had no retention at all — not leaking, just working as
@@ -787,6 +843,10 @@ async fn async_main() {
     // Storage tiers: watched folders between the internal disk and a cold drive.
     drop(crate::api::tiering::spawn(state.clone()));
     crate::api::file_visits::spawn_seed(state.store.clone());
+    #[cfg(target_os = "macos")]
+    if let Err(error) = tool_host::install(&config::amux_home()) {
+        tracing::warn!(%error, verdict = "tool_group_install_failed", "builds and lands stay in the fleet's shared CPU group");
+    }
     drop(runtime_jobs::host_metrics::spawn(state.clone()));
     drop(runtime_jobs::clipboard::spawn(state.clone()));
     drop(runtime_jobs::trace_archive::spawn(state.clone()));
@@ -805,6 +865,12 @@ async fn async_main() {
     drop(runtime_jobs::recordings_transcribe::spawn(state.clone()));
     drop(runtime_jobs::recordings_live::spawn(state.clone()));
     drop(runtime_jobs::tailnet_watch::spawn());
+    // Optional tools: idles unless AMUX_TOOLS=1 (docs/design/external-tools.md).
+    drop(runtime_jobs::tools_sync::spawn());
+    // Where CI/CD can be cut, every hour (docs/design/pipeline-opportunities.md).
+    drop(api::opportunities::spawn(state.clone()));
+    // Signatures: finished PDFs, reminders, expiry and queued email.
+    drop(api::signatures::spawn(state.store.clone()));
     // Telegram long-poll (idles with no error when TELEGRAM_BOT_TOKEN is
     // unset — see runtime_jobs::telegram_poll's module doc for why polling,
     // not a webhook).
@@ -853,6 +919,10 @@ async fn async_main() {
             let (written, n) = crate::api::skills::install_shipped(&dir, crate::api::skills::SHIPPED_COMMANDS);
             tracing::info!(written, measured = true, n_considered = n, verdict = "shipped_skills_installed",
                 "installed or refreshed the skills amux ships (e.g. /amux-contribute)");
+            let (copied, removed, n) = crate::api::skills::mirror_skills_to_codex(
+                &crate::api::skills::claude_skills_dir(), &crate::api::skills::codex_skills_dir());
+            tracing::info!(copied, removed, measured = true, n_considered = n, verdict = "claude_skills_mirrored_to_codex",
+                "Codex workers have the skills in Claude Code's skills folder");
             let Ok(conn) = st.store.read() else { return };
             let (created, n) = crate::api::skills::materialize_missing(&conn, &dir);
             tracing::info!(created, measured = true, n_considered = n, verdict = "skill_command_files_reconciled",
@@ -906,6 +976,9 @@ async fn async_main() {
     drop(runtime_jobs::model_catalog_refresh::spawn());
     // Converse tab: delete voice conversations past AMUX_CONVERSE_RETENTION_DAYS.
     drop(runtime_jobs::converse_retention::spawn());
+    drop(runtime_jobs::versions_sweep::spawn());
+    // Converse tab: stop the sidecars of a call nobody ended.
+    drop(runtime_jobs::converse_sidecars::spawn());
 
     // THE SCHEDULE FIRING LOOP (AMUX-2647). `run_scheduler` existed, was
     // documented, was gated behind `AMUX_RS_SCHEDULER=1` — and had ZERO call
@@ -948,18 +1021,22 @@ async fn async_main() {
     let reaper_store = state.store.clone();
     // Read once at boot for the retired-Proxies note (MSG-95893).
     let proxies_store = state.store.clone();
+    let calls_state = state.clone();
     api::board_intake::initialize();
     api::history_ask::initialize();
     api::bluetooth::init_file();
     // After the helper model is installed: its first tick runs at once, and
     // spawned earlier it found no model and logged desc_refresh_no_model.
     drop(runtime_jobs::desc_refresh::spawn(state.clone()));
+    drop(runtime_jobs::request_rollup::spawn(state.clone()));
     drop(runtime_jobs::event_dispatch::spawn(state.clone()));
     drop(runtime_jobs::email_events::spawn(state.clone()));
     drop(runtime_jobs::linkedin_events::spawn(state.clone()));
+    drop(runtime_jobs::conversation_schedule::spawn(state.clone()));
     drop(runtime_jobs::crm_sender::spawn(state.clone()));
     drop(runtime_jobs::crm_watch::spawn(state.clone()));
     boot_watch::step("router");
+    let idle_state = state.clone();
     let app = api::router(state);
 
     // SNI dual-cert: Tailscale LE cert for the tailnet hostname, self-signed
@@ -1341,6 +1418,9 @@ async fn async_main() {
     // desktop; idle, exited, duplicate and unowned ones are removed by label.
     runtime_jobs::computer_reaper::spawn();
 
+    // STOP IDLE WORKERS, keeping their conversations (owner, 2026-12-20).
+    runtime_jobs::idle_reaper::spawn(idle_state);
+
     // REAP ORPHAN ZOMBIES (Mac RCA 2026-10-13: 616 unreaped children). A self-
     // exec keeps the pid, so the previous build's children are ours to wait on.
     runtime_jobs::zombie_reaper::spawn();
@@ -1353,6 +1433,9 @@ async fn async_main() {
     // when the claude-process count exceeds the ceiling. Neither the browser
     // reaper nor disk_watch covers these.
     drop(runtime_jobs::mac_health::spawn());
+
+    // Phone calls under way when the last process stopped (every deploy).
+    tokio::spawn(crate::api::calls_live::resume(calls_state));
 
     // AUTO-START THE CHATGPT APP RELAY when the owner published the connector
     // (AMUX-5396). `maybe_boot_start` owns that decision and returns what it

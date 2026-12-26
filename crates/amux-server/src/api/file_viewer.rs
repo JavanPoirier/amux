@@ -318,7 +318,7 @@ const PDF_MIME: &[(&str, &str)] = &[(".pdf", "application/pdf")];
 /// (py:68082-68093) had ONLY media + pdf and fell straight to octet-stream for
 /// these, so navigating the dashboard's file viewer to an HTML report (or .svg,
 /// .json, .csv) DOWNLOADED it and the page stayed about:blank instead of
-/// rendering (amax-gtm, 2026-08-13, Wexus deliverable). This is a native
+/// rendering (amax-gtm, 2026-08-13, Contoso deliverable). This is a native
 /// improvement over the deleted python contract, not a parity port. Code/markdown
 /// go out as text/plain so a direct navigation shows the SOURCE rather than
 /// letting a browser try to execute or reflow it; .html/.json/.csv get their
@@ -939,7 +939,15 @@ fn existing_is_text(p: &std::path::Path) -> bool {
     }
 }
 
+/// Whether the file at `p` may be edited as text: not a format that is bytes,
+/// and not a file whose bytes are not text.
+pub(crate) fn editable_as_text(p: &std::path::Path) -> bool {
+    !TEXT_UNWRITABLE_EXTS.contains(&py_suffix(p).as_str()) && existing_is_text(p)
+}
+
 async fn put_file(req: Request) -> Response {
+    let who = super::versions::actor(req.headers());
+    let who_did = super::doc_api::Who::from_headers(req.headers(), "save");
     let bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
         Ok(b) => b,
         Err(e) => return j(500, json!({"error": e.to_string()})),
@@ -964,13 +972,16 @@ async fn put_file(req: Request) -> Response {
     // only formats on BINARY_WRITABLE_EXTS may be written that way.
     let binary = body.get("content_base64").and_then(|v| v.as_str());
     if binary.is_some() {
-        if !BINARY_WRITABLE_EXTS.contains(&ext.as_str()) && !crate::api::tools::writable_exts().contains(&ext) {
+        let new_only = body.get("create_only").and_then(Value::as_bool) == Some(true);
+        if !BINARY_WRITABLE_EXTS.contains(&ext.as_str()) && !crate::api::tools::writable_exts().contains(&ext)
+            && !(new_only && crate::api::tools::exportable(&ext))
+        {
             return j(
                 400,
                 json!({"error": format!("binary content not writable for: {ext}")}),
             );
         }
-    } else if TEXT_UNWRITABLE_EXTS.contains(&ext.as_str()) || !existing_is_text(&p) {
+    } else if !editable_as_text(&p) {
         tracing::info!(path = %p.display(), ext = %ext, verdict = "file_text_write_refused_binary",
             measured = true, n_considered = 1, "text save refused: the file is binary");
         return j(
@@ -1018,6 +1029,15 @@ async fn put_file(req: Request) -> Response {
             }
         }
     }
+    // Keep what is on disk before replacing it (docs/design/universal-versioning.md).
+    super::versions::record_pre_image(&p);
+    let was = std::fs::read_to_string(&p).ok();
+    let new_text = body.get("content").and_then(Value::as_str).filter(|_| binary.is_none());
+    if let Some(text) = new_text {
+        // A save that named the version it edited was checked above: it had
+        // the newest text, so what it leaves out it deleted.
+        super::rt_y::expect_write(&p, text.as_bytes(), &who_did, body.get("expected_etag").and_then(Value::as_str).is_some());
+    }
     let written = match binary {
         Some(b64) => match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
             Ok(bytes) => write_atomic(&p, &bytes),
@@ -1032,10 +1052,16 @@ async fn put_file(req: Request) -> Response {
         }
     };
     match written {
-        Ok(()) => j(
-            200,
-            json!({"ok": true, "path": pystr(&p), "etag": current_etag(&p).unwrap_or_default()}),
-        ),
+        Ok(()) => {
+            super::rt::file_saved(&p, was, new_text, &who_did);
+            let version = super::versions::record_file(&p, &who, "viewer", None);
+            j(
+                200,
+                json!({"ok": true, "path": pystr(&p), "etag": current_etag(&p).unwrap_or_default(),
+                       "version_id": version.as_ref().map(|v| v.id), "version_seq": version.as_ref().map(|v| v.seq),
+                       "version_new": version.as_ref().map(|v| v.new)}),
+            )
+        }
         Err(e) => io_fail(&e),
     }
 }
@@ -1264,7 +1290,7 @@ pub(crate) fn stream_file(path: PathBuf, start: u64, length: u64) -> Body {
 /// `<base href="/api/file/raw-path/<its dir>/">`. Without a path-shaped URL a
 /// relative link ("page2.html", "img/x.png") resolved against the DASHBOARD's
 /// URL instead: on sandbox.amux.io it landed on the sign-in page, locally on
-/// the SPA (owner, /home/amux/mtp/index.html, 2026-10-07). Everything `raw`
+/// the SPA (owner, /home/amux/lakeshore/index.html, 2026-10-07). Everything `raw`
 /// enforces still applies: this rewrites the request and calls it.
 ///
 /// HTML answers carry `Content-Security-Policy: sandbox ...`, so a page opened
@@ -2652,7 +2678,7 @@ pub(crate) mod tests {
     #[test]
     fn raw_path_round_trips_paths_through_the_query() {
         use super::{pct_decode_path, pct_encode_query};
-        for p in ["/home/amux/mtp/index.html", "/a b/c+d%/\u{e9}.html", "/x/?#&=.html"] {
+        for p in ["/home/amux/lakeshore/index.html", "/a b/c+d%/\u{e9}.html", "/x/?#&=.html"] {
             let enc = pct_encode_query(p);
             let qs = crate::api::fs::parse_qs(&format!("path={enc}"));
             assert_eq!(qs.first().map(|(_, v)| v.as_str()), Some(p), "{enc}");

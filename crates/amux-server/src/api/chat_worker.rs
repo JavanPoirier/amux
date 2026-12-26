@@ -103,6 +103,27 @@ pub(crate) fn converse_key(worker: &str) -> String {
     format!("{worker}{CONVERSE_SUFFIX}")
 }
 
+/// CHAT SESSIONS (owner, 2026-12-20, MSG-159186: "It should not be workers ...
+/// It should just be chat sessions"). A conversation in the Chat tab is a lane
+/// of this engine keyed `<id>@thread`, with its record and state in
+/// `chat_threads.rs`. It belongs to no worker. docs/design/chat-sessions.md.
+pub(crate) const THREAD_SUFFIX: &str = "@thread";
+
+pub(crate) fn thread_key(id: &str) -> String {
+    format!("{id}{THREAD_SUFFIX}")
+}
+
+/// The chat id a lane key names, or None for any other key.
+pub(crate) fn thread_id(key: &str) -> Option<&str> {
+    key.strip_suffix(THREAD_SUFFIX).filter(|id| super::chat_threads::valid_id(id))
+}
+
+/// A lane that is not a worker: a worker's Chat tab or Converse sidecar, or a
+/// chat session. None of them has a launch record, fleet status or steering.
+pub(crate) fn is_side_lane(name: &str) -> bool {
+    companion_parent(name).is_some() || thread_id(name).is_some()
+}
+
 /// The worker a companion key (Chat tab or Converse sidecar) belongs to, or
 /// the name itself. For attributing a companion's sends to its worker.
 pub(crate) fn lane_owner(name: &str) -> &str {
@@ -137,6 +158,9 @@ fn companion_meta_path_for(key: &str) -> Option<std::path::PathBuf> {
 /// the same provider default as terminal launch; inheriting global config here
 /// can select a desktop-only model that a ChatGPT CLI account cannot use.
 fn parse_env(name: &str) -> super::session_verbs::EnvFile {
+    if let Some(id) = thread_id(name) {
+        return super::chat_threads::thread_env(id);
+    }
     let Some(worker) = companion_parent(name) else {
         return super::session_verbs::parse_env(name);
     };
@@ -170,6 +194,9 @@ fn parse_env(name: &str) -> super::session_verbs::EnvFile {
 
 /// A chat lane's meta: the worker meta, or a companion's own file.
 pub(crate) fn load_meta(name: &str) -> serde_json::Map<String, Value> {
+    if let Some(id) = thread_id(name) {
+        return super::chat_threads::load(id);
+    }
     let Some(path) = companion_meta_path_for(name) else {
         return super::session_verbs::load_meta(name);
     };
@@ -181,6 +208,10 @@ pub(crate) fn load_meta(name: &str) -> serde_json::Map<String, Value> {
 }
 
 fn update_meta(name: &str, updates: &[(&str, Value)]) {
+    // A chat session's state is in its own record, never in sessions/.
+    if let Some(id) = thread_id(name) {
+        return super::chat_threads::update(id, updates);
+    }
     let Some(path) = companion_meta_path_for(name) else {
         return super::session_verbs::update_meta(name, updates);
     };
@@ -266,7 +297,7 @@ pub(crate) async fn companion_route(
     // A PERSON IS NOT A LANE (sandbox, 2026-10-25). On a cloud server every
     // request from the signed-in owner carries `x-amux-session:
     // member:<email>`, so the rule above read the owner as automation, and
-    // automation may not start a stopped Chat tab: every message to mtp-demo's
+    // automation may not start a stopped Chat tab: every message to lakeshore-demo's
     // Chat tab was refused with "chat worker is not running". `person` is the
     // server-verified member actor, which no lane can forge.
     let from_owner = person || caller.trim().is_empty();
@@ -287,6 +318,10 @@ pub(crate) async fn companion_route(
             "error": format!("{key} is {worker}'s Chat tab and takes only its owner's messages; send to {worker} instead"),
             "code": "chat_tab_owner_only",
         }))).into_response();
+    }
+    if converse {
+        // The conversation's first question opens its sidecar (converse_session.rs).
+        super::converse_session::used(worker, body.get("conversation_id").and_then(Value::as_str).filter(|c| super::converse::valid_id(c)));
     }
     let id_for_turn = (!msg_id.is_empty()).then(|| msg_id.clone());
     let Dispatch::Handled((ok, message)) = ChatAdapter.deliver_with_id(state, &key, &text, origin, id_for_turn).await else {
@@ -319,6 +354,9 @@ pub(crate) async fn companion_route(
 /// Does this chat lane exist? A chat worker has an env file; a Chat tab
 /// exists whenever its worker does.
 pub(crate) fn lane_exists(name: &str) -> bool {
+    if let Some(id) = thread_id(name) {
+        return super::chat_threads::exists(id);
+    }
     match companion_parent(name) {
         Some(worker) => env_path(worker).exists(),
         None => super::session_verbs::valid_session_name(name) && env_path(name).exists(),
@@ -334,6 +372,63 @@ const TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 /// Chat tab on "responding…" with a message queued behind it, and the idle
 /// timeout would then have killed the loop along with the turn.
 const RESULT_EXIT_GRACE: Duration = Duration::from_secs(3);
+/// The same grace while a Claude turn's suggested next prompt is still due.
+/// Claude Code writes `prompt_suggestion` after `result` and exits right after
+/// it (measured 2026-12-23: 1.6 s after the result on haiku); a CLI that
+/// decides on none exits at once, so this only waits on one being written.
+const SUGGESTION_EXIT_GRACE: Duration = Duration::from_secs(10);
+
+// ── SUGGESTED NEXT MESSAGE (owner, 2026-12-23: "chat should have a suggested
+// next thing ... reliant on whatever the native model that is being used is").
+// docs/design/chat-next-suggestion.md. Claude: the CLI's own
+// `--prompt-suggestions`, the ghost text its terminal shows, so amux makes no
+// call. Codex has none: the same turn is asked to end with an `amux-next:`
+// line, which chat_stream::split_next cuts from the reply. Off with
+// AMUX_CHAT_SUGGESTIONS=0 at any scope.
+
+/// Whether suggestions are on for this chat (default on).
+fn suggestions_on(name: &str) -> bool {
+    let owner = companion_parent(name).unwrap_or(name);
+    let v = super::session_verbs::scoped_setting_in(&home(), owner, "AMUX_CHAT_SUGGESTIONS")
+        .or_else(|| std::env::var("AMUX_CHAT_SUGGESTIONS").ok())
+        .unwrap_or_default();
+    !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+}
+
+/// What a Codex turn is asked to add, appended to the prompt it reads.
+pub(crate) fn codex_next_instruction() -> String {
+    format!(
+        "\n\n(amux: end your reply with one final line `{} <the message I am most likely to send you next, \
+         under 15 words, in my voice>`. amux hides that line and offers it to me as a suggestion.)",
+        super::chat_stream::NEXT_MARKER
+    )
+}
+
+/// Does this Claude binary take `--prompt-suggestions`? Asked once per server
+/// process (its `--help`, through the turn's own prelude so PATH matches), as
+/// an older CLI refuses an unknown option and the turn would fail.
+static CLAUDE_SUGGESTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+async fn claude_takes_suggestions(prelude: &str) -> bool {
+    if let Some(v) = CLAUDE_SUGGESTS.get() {
+        return *v;
+    }
+    let script = format!("{prelude}{} --help", sh_quote(&provider_bin("claude")));
+    let probe = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new("bash").arg("-c").arg(&script).stdin(std::process::Stdio::null()).kill_on_drop(true).output(),
+    )
+    .await;
+    let (yes, why) = match probe {
+        Ok(Ok(o)) => (String::from_utf8_lossy(&o.stdout).contains("--prompt-suggestions"), "help read"),
+        Ok(Err(_)) => (false, "help could not run"),
+        Err(_) => (false, "help timed out"),
+    };
+    tracing::info!(supported = yes, why, measured = true, n_considered = 1,
+        verdict = if yes { "chat_suggestions_supported" } else { "chat_suggestions_unsupported" },
+        "whether the Claude CLI emits its own suggested next prompt in a chat turn");
+    *CLAUDE_SUGGESTS.get_or_init(|| yes)
+}
 /// How often a running turn re-asserts `active` (well under the 120s the
 /// status projection trusts a native report for).
 const HEARTBEAT: Duration = Duration::from_secs(45);
@@ -348,7 +443,7 @@ pub(crate) async fn deliver_delegate_result(state: &AppState, name: &str, text: 
     let lane = lane(name);
     let len = {
         let mut q = lane.queue.lock().unwrap();
-        q.push_back(Queued { text: text.to_string(), origin: "delegate".to_string(), msg_id: None });
+        q.push_back(Queued { text: text.to_string(), origin: "delegate".to_string(), msg_id: None, resent_turn: None, by: None });
         persist_queue(name, &q);
         q.len()
     };
@@ -421,6 +516,9 @@ impl ChatAdapter {
                 }
                 .to_string(),
                 msg_id: msg_id.filter(|m| !m.is_empty()),
+                resent_turn: None,
+                // The person who sent it, for a chat several people use.
+                by: super::attribution::current().map(|_| super::attribution::origin()),
             });
             persist_queue(name, &q);
             q.len() - 1
@@ -456,6 +554,15 @@ struct Queued {
     /// Absent on queues persisted before this field existed.
     #[serde(default)]
     msg_id: Option<String>,
+    /// Set when boot recovery re-sends a turn a restart cut off before its
+    /// provider started: the re-run keeps the turn id, so the user message is
+    /// not recorded twice, and a second loss is reported instead of re-sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resent_turn: Option<String>,
+    /// Who sent it (`attribution::origin`). Absent on queues persisted before
+    /// this field existed, and on what amux itself queues.
+    #[serde(default)]
+    by: Option<Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -623,9 +730,9 @@ async fn report_state(state: &AppState, name: &str, st: &str, event: &str, turn:
 /// `extra` keys (tool name, model, conversation id) ride along the way a
 /// provider hook's payload would carry them.
 async fn report_state_with(state: &AppState, name: &str, st: &str, event: &str, turn: &str, extra: Value) {
-    // A Chat tab is not a worker: it has no fleet status of its own, and its
-    // live state reaches the tab through the chat stream.
-    if companion_parent(name).is_some() {
+    // A Chat tab (or a chat session) is not a worker: it has no fleet status
+    // of its own, and its live state reaches the tab through the chat stream.
+    if is_side_lane(name) {
         return;
     }
     let meta = load_meta(name);
@@ -673,7 +780,7 @@ impl ExecutionAdapter for ChatAdapter {
             return Dispatch::Handled((false, format!("chat worker dir {dir}: {e}")));
         }
         let provider = provider_of(name);
-        if companion_parent(name).is_some() {
+        if is_side_lane(name) {
             // No launch record, no session.started event and no steering
             // sweep: those belong to workers.
             update_meta(
@@ -849,8 +956,11 @@ async fn pump(state: AppState, name: String) {
             }
         }
     }
-    // The turn boundary: the same trigger an idle hook report fires.
-    super::session_verbs::steer_deliver_for_session(&state, &name).await;
+    // The turn boundary: the same trigger an idle hook report fires. A chat
+    // session takes no steering: nothing but the owner sends to it.
+    if thread_id(&name).is_none() {
+        super::session_verbs::steer_deliver_for_session(&state, &name).await;
+    }
 }
 
 /// What one provider invocation produced: the same assembly the stream
@@ -976,7 +1086,12 @@ fn turn_args(provider: &str, flags: &str, cc_model: &str, conv: &str, fresh: boo
     // With only Bash(amux:*) a pipe through grep and any read of a log was
     // refused, so the companion could not look things up. Reading cannot
     // change anything, so Read, Grep and Glob are allowed as well.
-    a.extend(["--allowedTools".into(), "Read,Grep,Glob".into()]);
+    // THE WEB TOO (owner, 2026-12-22, a Chat tab chat asked "where do companies
+    // like exa get their data from?" answered "I couldn't run a web search
+    // (permission wasn't granted)"). Looking something up on the web changes
+    // nothing here either, and the read-only delegate already has both
+    // (chat_delegate.rs CLAUDE_READ_TOOLS).
+    a.extend(["--allowedTools".into(), "Read,Grep,Glob,WebSearch,WebFetch".into()]);
     a.extend(["--add-dir".into(), home().join("logs").to_string_lossy().into_owned()]);
     // Files the owner attaches in the Chat tab are saved under the amux
     // uploads folder, outside the worker's directory, so a headless turn was
@@ -1002,7 +1117,7 @@ pub(crate) fn provider_bin(provider: &str) -> String {
 }
 
 async fn run_turn(state: &AppState, name: &str, lane: &Lane, q: Queued) {
-    let turn_id = ulid::Ulid::new().to_string();
+    let turn_id = q.resent_turn.clone().unwrap_or_else(|| ulid::Ulid::new().to_string());
     let started = std::time::Instant::now();
     let provider = provider_of(name);
     lane.interrupt.store(false, Ordering::SeqCst);
@@ -1010,7 +1125,7 @@ async fn run_turn(state: &AppState, name: &str, lane: &Lane, q: Queued) {
         state,
         name,
         CHAT_EVENT,
-        Some(json!({"role": "user", "text": q.text, "turn_id": turn_id, "origin": q.origin, "msg_id": q.msg_id})),
+        Some(json!({"role": "user", "text": q.text, "turn_id": turn_id, "origin": q.origin, "msg_id": q.msg_id, "by": q.by})),
         Some(format!("chat:{turn_id}:user")),
         SOURCE,
     )
@@ -1018,6 +1133,7 @@ async fn run_turn(state: &AppState, name: &str, lane: &Lane, q: Queued) {
     let waiting = lane.queue.lock().unwrap().len();
     lane.publish_with_queue(json!({
         "type": "user", "turn_id": turn_id, "text": q.text, "origin": q.origin, "msg_id": q.msg_id,
+        "by": q.by.as_ref().map(|b| super::attribution::made_by(b, "", "")),
         "ts": crate::config::now_f64(), "waiting": waiting,
     }));
     update_meta(
@@ -1034,6 +1150,10 @@ async fn run_turn(state: &AppState, name: &str, lane: &Lane, q: Queued) {
             // Where a Messages post asked to be answered (`amux post '<conv>'`),
             // kept whole: the text above is cut to 300 characters.
             ("chat_inflight_post", json!(reply_target(&q.text))),
+            // The whole message, so a restart that cuts this turn off before
+            // its provider starts can send it again (recover). The queue file
+            // held these same bytes until a moment ago.
+            ("chat_inflight_item", serde_json::to_value(&q).unwrap_or(Value::Null)),
         ],
     );
     report_state(state, name, "active", "UserPromptSubmit", &turn_id).await;
@@ -1124,6 +1244,7 @@ async fn finish_turn(
     // kept and marked, and the worker goes idle rather than error.
     let error = if interrupted { None } else { a.error.clone() };
     let limited = a.limited();
+    let garbled = if error.is_none() && !interrupted { garbled_reason(&a.text) } else { None };
     let tools: Vec<&str> = a.tools.iter().map(|t| t.name.as_str()).collect();
     let msg = json!({
         "role": "assistant",
@@ -1142,7 +1263,17 @@ async fn finish_turn(
         "error": error,
         "interrupted": interrupted,
         "conversation_id": out.conversation_id,
+        // Shown as chips above the composer (app.js _chatSuggestHtml). None after
+        // a noise reply: they would continue a conversation that is being left.
+        "suggestions": if error.is_none() && !interrupted && garbled.is_none() { json!(a.suggestions) } else { json!([]) },
+        "suggestion_source": a.suggestion_source,
+        "garbled": garbled,
     });
+    let produced = !a.suggestions.is_empty() && error.is_none() && !interrupted;
+    tracing::info!(session = %name, turn = %turn_id, provider, count = a.suggestions.len(),
+        source = %a.suggestion_source, measured = true, n_considered = 1,
+        verdict = if produced { "chat_suggestion_produced" } else if error.is_some() || interrupted { "chat_suggestion_dropped" } else { "chat_suggestion_missing" },
+        "suggested next message for a finished chat turn");
     emit_event(
         state,
         name,
@@ -1172,6 +1303,7 @@ async fn finish_turn(
             ("chat_inflight_pgid", json!(0)),
             ("chat_inflight_provider", json!("")),
             ("chat_inflight_started", json!(0)),
+            ("chat_inflight_item", Value::Null),
         ],
     );
     // Removed only after the reply is persisted and the marker cleared, so a
@@ -1185,6 +1317,9 @@ async fn finish_turn(
         TurnFiles::new(&turn_id, attempt).remove();
     }
     lane.publish(json!({"type": "done", "turn_id": turn_id, "message": msg}));
+    if let Some(id) = thread_id(name) {
+        super::chat_threads::turn_finished(id, &msg, error.as_deref());
+    }
     match &error {
         None => tracing::info!(session = %name, turn = %turn_id, duration_ms,
             chars = a.text.len(), tools = a.tools.len(), interrupted, measured = true,
@@ -1194,13 +1329,21 @@ async fn finish_turn(
             limited, measured = true, n_considered = 1, verdict = "chat_turn_failed", "chat turn failed"),
     }
     // A companion that ran no tool and SAYS it did not check skipped the
-    // escalation ladder (primis@chat, 2026-10-06: asked why a mention had no
+    // escalation ladder (wingtip@chat, 2026-10-06: asked why a mention had no
     // Wikidata item, it answered from general knowledge with tools=0 and
     // "I haven't checked the worker's output"). Counted so a sweep can see it.
     if error.is_none() && !interrupted && a.tools.is_empty() && reply_admits_unchecked(&a.text) {
         tracing::warn!(session = %name, turn = %turn_id, measured = true, n_considered = 1,
             verdict = "companion_answered_unchecked",
             "chat companion answered without a tool call and said it had not checked; the escalation ladder was skipped");
+    }
+    if let Some(ref reason) = garbled {
+        tracing::warn!(session = %name, turn = %turn_id, model = %out.model, reason = %reason,
+            chars = a.text.len(), measured = true, n_considered = 1,
+            conversation = %out.conversation_id, verdict = "chat_turn_garbled",
+            "the reply reads as noise; the next turn starts a new conversation");
+        // Resuming replays the noise to the model: on 2026-12-23 the resent question got more of it.
+        fresh_conversation(name);
     }
     // Turn end: the same edge a provider Stop hook reports, carrying the
     // conversation id so turn-end features (owner-ask, promise nudge) can
@@ -1333,7 +1476,8 @@ pub(crate) async fn companion_prompt_for(state: &AppState, lane: &str, worker: &
              `amux peek {worker}` shows its terminal, `amux info {worker}` its configuration, `amux board ls` \
              the board, and you can read files in its directory and in ~/.amux/logs (Read, Grep, Glob). To direct the work, send the worker an \
              instruction with `amux send {worker} --stdin` and tell the owner what you sent. Leave edits in \
-             its checkout to the worker unless the owner asks you to make them.\n\n"
+             its checkout to the worker unless the owner asks you to make them. Form: {}\n\n",
+            super::chat_threads::RICH_ANSWERS
         ));
     }
     let running = super::session_verbs::is_running(worker).await;
@@ -1511,7 +1655,7 @@ pub(crate) async fn companion_prompt_for(state: &AppState, lane: &str, worker: &
     }
     if !carried.is_empty() {
         out.push_str("- this is a new conversation; the Chat tab's last exchanges, oldest first:\n");
-        for m in &carried {
+        for m in carried.iter().filter(|m| m.get("garbled").is_none_or(Value::is_null)) {
             let who = if m.get("role").and_then(Value::as_str) == Some("assistant") { "you" } else { "owner" };
             let t = m.get("text").and_then(Value::as_str).unwrap_or("").trim();
             out.push_str(&format!("  {who}: {}\n", clip(t, 1200)));
@@ -1758,12 +1902,91 @@ mod unchecked_reply_tests {
 
     #[test]
     fn an_admission_of_not_checking_is_detected() {
-        // The 2026-10-06 primis@chat reply, verbatim fragment.
+        // The 2026-10-06 wingtip@chat reply, verbatim fragment.
         assert!(reply_admits_unchecked(
             "I haven't checked the worker's output or searched Wikidata, so I can't tell you which parents exist."
         ));
         assert!(reply_admits_unchecked("I haven\u{2019}t checked its log."));
         assert!(!reply_admits_unchecked("The worker's lookup returned no item for that label."));
+    }
+}
+
+/// Why a reply reads as noise rather than language, or `None`.
+///
+/// Measured over 2,344 stored replies (2026-12-23): the two garbled ones had 2-4% function words,
+/// 35% words of 14+ letters and letter runs of 463 and 1,404; no other reply was under 18%
+/// function words or had a letter run over 4. Code is skipped, and the word check needs both
+/// signals, so a table of names or a language missing from the list does not trip it.
+fn garbled_reason(text: &str) -> Option<String> {
+    const MAX_LETTER_RUN: usize = 60;
+    const MIN_WORDS: usize = 40;
+    const LONG_WORD: usize = 14;
+    const FUNCTION_WORDS: &[&str] = &[
+        "the", "a", "an", "and", "or", "of", "to", "in", "is", "it", "that", "for", "on", "with", "as", "this", "be",
+        "are", "was", "not", "you", "i", "we", "by", "at", "from", "have", "has", "can", "if", "no", "so", "but", "do",
+        "your", "all", "will", "its", "de", "la", "el", "que", "y", "en", "los", "un", "una", "por", "con", "para", "es",
+        "le", "les", "des", "et", "du", "une", "est", "pas", "der", "die", "das", "und", "ist", "nicht", "ein", "eine",
+        "zu", "mit", "auf", "il", "di", "e", "che", "non", "per", "o", "da", "em", "se", "os", "um",
+    ];
+    let prose: String = text.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+    let (mut prev, mut run, mut longest) = ('\0', 0usize, 0usize);
+    for c in prose.chars() {
+        run = if c.is_alphabetic() && c == prev { run + 1 } else { usize::from(c.is_alphabetic()) };
+        prev = c;
+        longest = longest.max(run);
+    }
+    if longest >= MAX_LETTER_RUN {
+        return Some(format!("one letter repeated {longest} times"));
+    }
+    let words: Vec<String> = prose
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '\u{2019}')))
+        .collect();
+    if words.len() < MIN_WORDS {
+        return None;
+    }
+    let share = |n: usize| n * 100 / words.len();
+    let function = share(words.iter().filter(|w| FUNCTION_WORDS.contains(&w.as_str())).count());
+    let long = share(words.iter().filter(|w| w.chars().count() >= LONG_WORD).count());
+    (function < 10 && long > 15).then(|| format!("{function}% common words, {long}% very long ones"))
+}
+
+#[cfg(test)]
+mod garbled_tests {
+    use super::garbled_reason;
+
+    const REAL: &str = include_str!("../../tests/fixtures/garbled_reply.txt");
+
+    #[test]
+    fn the_reply_the_owner_saw_is_garbled() {
+        assert!(garbled_reason(REAL).unwrap().contains("one letter repeated"));
+    }
+
+    #[test]
+    fn its_word_salad_is_caught_without_the_letter_run() {
+        let mut out = String::new();
+        let (mut prev, mut run) = ('\0', 0);
+        for c in REAL.chars() {
+            run = if c == prev { run + 1 } else { 1 };
+            prev = c;
+            if run <= 3 {
+                out.push(c);
+            }
+        }
+        assert!(garbled_reason(&out).unwrap().contains("common words"));
+    }
+
+    #[test]
+    fn ordinary_replies_are_not_garbled() {
+        let english = "The worker finished the export and the card is on the board. ".repeat(8);
+        let code = format!("Here is the padding you asked for:\n```\n{}\n```\n", "x".repeat(400));
+        let rule = format!("Totals\n{}\nAll good.", "=".repeat(300));
+        let names = "Mixpeek Vercel Render Railway Supabase Postgres ".repeat(10);
+        let german = "Die Krankenversicherungsbeitr\u{e4}ge und das Beschaffungsverfahren sind nicht mit der Rechnung zu bezahlen. ".repeat(8);
+        for t in [english.as_str(), &code, &rule, &names, &german, "ok", ""] {
+            assert_eq!(garbled_reason(t), None, "{t:.60}");
+        }
     }
 }
 
@@ -1861,6 +2084,18 @@ async fn execute(
             measured = true, n_considered = 1, verdict = "chat_model_terminal_default",
             "Codex chat uses the terminal provider default instead of global desktop configuration");
     }
+    let flags = follow_running_model(state, name, provider, flags);
+    let flags = if thread_id(name).is_some() {
+        let yolo = state.store.read_async(|c| Ok(super::prefs::yolo_default(c))).await.unwrap_or_else(|error| {
+            tracing::warn!(session = %name, %error, measured = false, n_considered = 0, verdict = "chat_yolo_default_unread",
+                "the tool-approval default could not be read; this chat turn runs without it");
+            false
+        });
+        super::chat_threads::tool_flags(&flags, yolo)
+    } else {
+        flags
+    };
+    let asked_model = model_flag(&flags);
     let mut args = turn_args(provider, &flags, &cc_model, &conv, fresh);
     // Binding rules, composed at every turn (AH-233). A Chat tab is part of its
     // worker, so it runs under the worker's rules.
@@ -1881,6 +2116,12 @@ async fn execute(
             &super::session_verbs::headless_turn_prelude(worker, provider, &work_dir),
             name,
         ),
+        // A chat session: the global scope (the owner's account and
+        // environment), its own identity, and auto-memory off like a Chat tab.
+        None if thread_id(name).is_some() => companion_prelude(
+            &super::session_verbs::headless_turn_prelude(name, provider, &work_dir),
+            name,
+        ),
         None => super::session_verbs::headless_turn_prelude(name, provider, &work_dir),
     };
     // Vault secrets: a Chat tab runs with its worker's, resolved at every turn
@@ -1898,12 +2139,29 @@ async fn execute(
     // The companion context is computed before the spawn: the prompt reaches
     // the provider through the turn's stdin file.
     let companion_of = cfg.get_or("CC_COMPANION_OF", "").trim().to_string();
-    let text: String = if companion_of.is_empty() {
+    let mut text: String = if let Some(id) = thread_id(name) {
+        super::chat_threads::turn_prompt(id, fresh, text)
+    } else if companion_of.is_empty() {
         text.to_string()
     } else {
         companion_prompt_for(state, name, &companion_of, fresh, text).await
     };
+    if suggestions_on(name) {
+        if provider == "codex" {
+            text.push_str(&codex_next_instruction());
+        } else if claude_takes_suggestions(&prelude).await {
+            args.extend(["--prompt-suggestions".to_string(), "true".to_string()]);
+        }
+    }
+    if let Some(why) = super::customer_isolation::unsealed_refusal(name, "a chat") {
+        lane.publish(json!({"type": "error", "turn_id": turn_id, "text": why}));
+        return TurnOutcome::failed(turn_id, why);
+    }
     let files = TurnFiles::new(turn_id, u32::from(force_fresh));
+    // Recorded BEFORE the spawn: a restart can only find this turn's files if
+    // it knows their name, and the provider's output file is created by the
+    // launcher, so a stem with no `out` file means the provider never started.
+    update_meta(name, &[("chat_inflight_files", json!(files.stem.to_string_lossy()))]);
     let pgid = match spawn_detached(&files, &prelude, provider, &args, &work_dir, &text, &vault_env).await {
         Ok(p) => p,
         Err(why) => {
@@ -1916,12 +2174,50 @@ async fn execute(
     update_meta(
         name,
         &[
-            ("chat_inflight_files", json!(files.stem.to_string_lossy())),
             ("chat_inflight_pgid", json!(pgid)),
             ("chat_inflight_provider", json!(provider)),
         ],
     );
-    follow_turn(state, name, provider, lane, turn_id, &files, pgid).await
+    let mut out = follow_turn(state, name, provider, lane, turn_id, &files, pgid).await;
+    // Codex's stream does not name its model: record the one it was asked to
+    // run, so every Chat reply says which model wrote it.
+    if out.model.is_empty() {
+        out.model = asked_model.unwrap_or_default();
+    }
+    out
+}
+
+/// A Chat tab answers on the model its worker is running NOW (owner,
+/// 2026-12-19: "make sure amux chat uses the workers' model"). The launch flags
+/// say what the worker was started on; a `/model` typed in its terminal, or a
+/// switch, changes what it runs, and the card shows that. So the running model
+/// wins, decided as the card decides it (`sessions_legacy::running_model`).
+/// An owner-set AMUX_CHAT_MODEL still wins over both. Logs
+/// `chat_model_follows_running_worker` when it differs from the flags.
+fn follow_running_model(state: &AppState, name: &str, provider: &str, flags: String) -> String {
+    let Some(worker) = companion_parent(name) else { return flags };
+    if super::session_verbs::scoped_setting_in(&home(), worker, "AMUX_CHAT_MODEL").is_some_and(|m| !m.trim().is_empty()) {
+        return flags;
+    }
+    let running = state.store.read().ok().and_then(|c| super::sessions_legacy::running_model(&c, worker, provider));
+    let out = flags_for_running(&flags, running.as_ref().map(|(m, _)| m.as_str()));
+    if out != flags {
+        tracing::info!(session = %name, worker, model = %running.as_ref().map(|r| r.0.as_str()).unwrap_or(""),
+            source = running.as_ref().map(|r| r.1).unwrap_or(""), configured = %model_flag(&flags).unwrap_or_default(),
+            measured = true, n_considered = 1, verdict = "chat_model_follows_running_worker",
+            "the Chat tab answers on the model its worker is running, not the one it was launched with");
+    }
+    out
+}
+
+/// The worker's flags with its running model in place of the launch one.
+fn flags_for_running(flags: &str, running: Option<&str>) -> String {
+    match running.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) if model_flag(flags).as_deref() != Some(m) => {
+            format!("{} --model {m}", without_model(flags)).trim().to_string()
+        }
+        _ => flags.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2113,8 +2409,14 @@ async fn follow_turn(
                     draining = true;
                     continue;
                 }
+                // A Claude turn's suggestion is written after its result.
+                let grace = if provider != "codex" && !parser.suggestion_seen && CLAUDE_SUGGESTS.get() == Some(&true) {
+                    SUGGESTION_EXIT_GRACE
+                } else {
+                    RESULT_EXIT_GRACE
+                };
                 if parser.turn_ended
-                    && ended_at.get_or_insert_with(std::time::Instant::now).elapsed() >= RESULT_EXIT_GRACE
+                    && ended_at.get_or_insert_with(std::time::Instant::now).elapsed() >= grace
                 {
                     // The reply is complete. The process group is left alone:
                     // what keeps it alive is work the turn started on purpose.
@@ -2237,6 +2539,38 @@ async fn reattach_turn(state: &AppState, name: &str, turn_id: &str, files: TurnF
         verdict = "chat_turn_resumed", "a chat turn that outlived a server restart finished and was recorded");
 }
 
+/// The in-flight message to send again after a restart, when there is one to
+/// send: recorded by this version (`chat_inflight_item`), for this turn, and
+/// not itself a re-send (one automatic retry, then the error).
+fn resend_item(meta: &serde_json::Map<String, Value>, turn: &str) -> Option<Queued> {
+    if turn.is_empty() {
+        return None;
+    }
+    let mut item: Queued = serde_json::from_value(meta.get("chat_inflight_item")?.clone()).ok()?;
+    if item.resent_turn.is_some() || item.text.trim().is_empty() {
+        return None;
+    }
+    item.resent_turn = Some(turn.to_string());
+    Some(item)
+}
+
+fn clear_inflight(name: &str) {
+    update_meta(
+        name,
+        &[
+            ("chat_inflight_turn", json!("")),
+            ("chat_inflight_origin", json!("")),
+            ("chat_inflight_text", json!("")),
+            ("chat_inflight_post", json!("")),
+            ("chat_inflight_files", json!("")),
+            ("chat_inflight_pgid", json!(0)),
+            ("chat_inflight_provider", json!("")),
+            ("chat_inflight_started", json!(0)),
+            ("chat_inflight_item", Value::Null),
+        ],
+    );
+}
+
 /// Boot recovery for one chat worker (see the durability note above).
 ///
 /// A turn marked in flight by a previous process is NOT re-run: its tools may
@@ -2276,6 +2610,29 @@ pub async fn recover(state: &AppState, name: &str) -> (usize, usize) {
             finished = files.path("exit").exists(), measured = true, n_considered = 1,
             verdict = "chat_turn_reattached",
             "a chat turn outlived a server restart; re-attaching to it instead of reporting it lost");
+    } else if let Some(item) = resend_item(&meta, &turn) {
+        // The restart came before the provider started (no turn files, or no
+        // output file: the launcher creates it), so nothing of this turn ran
+        // and sending it again cannot repeat a tool call. Owner, 2026-12-23,
+        // on "The amux server restarted during this turn, so the reply was
+        // lost. Send the message again to retry.": "should have auto re-sent".
+        // Once only: a second loss of the same turn is reported below.
+        if !stem.is_empty() {
+            TurnFiles::from_stem(&stem).remove();
+        }
+        let reason = if stem.is_empty() { "no_turn_files_recorded" } else { "turn_output_missing" };
+        // Idempotent: a crash between this queue write and clear_inflight
+        // leaves the item in meta, and the next boot must not queue it again.
+        let mut q = load_queue(name);
+        let queued = q.iter().any(|x| x.resent_turn.as_deref() == Some(turn.as_str()));
+        if !queued {
+            q.insert(0, item);
+            persist_queue(name, &q.into_iter().collect::<VecDeque<_>>());
+        }
+        clear_inflight(name);
+        tracing::warn!(session = %name, turn = %turn, reason, already_queued = queued, measured = true, n_considered = 1,
+            verdict = "chat_turn_resent",
+            "a restart cut off a chat turn before its provider started; sending the message again");
     } else if !turn.is_empty() {
         let reason = if stem.is_empty() { "no_turn_files_recorded" } else { "turn_output_missing" };
         tracing::warn!(session = %name, turn = %turn, reason, measured = true, n_considered = 1,
@@ -2293,7 +2650,7 @@ pub async fn recover(state: &AppState, name: &str) -> (usize, usize) {
             .await;
         update_meta(
         name,
-        &[("chat_inflight_turn", json!("")), ("chat_inflight_origin", json!("")), ("chat_inflight_text", json!(""))],
+        &[("chat_inflight_turn", json!("")), ("chat_inflight_origin", json!("")), ("chat_inflight_text", json!("")), ("chat_inflight_item", Value::Null)],
     );
         report_state(state, name, "idle", "StopFailure", &turn).await;
         tracing::warn!(session = %name, turn = %turn, measured = true, n_considered = 1,
@@ -2439,6 +2796,13 @@ pub async fn recover_all(state: &AppState) -> (usize, usize, usize) {
             interrupted += i;
             resumed += r;
         }
+    }
+    // Chat sessions recover the same way: a turn outlives a restart.
+    for key in super::chat_threads::keys() {
+        workers += 1;
+        let (i, r) = recover(state, &key).await;
+        interrupted += i;
+        resumed += r;
     }
     let dir = home().join("sessions");
     let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -2743,6 +3107,7 @@ pub(crate) async fn terminal_start(state: &AppState, name: &str) -> (StatusCode,
             (owned, r)
         }
     };
+    let flags = follow_running_model(state, name, &provider, flags);
     let mut args = terminal_args(&provider, &flags, &cc_model, &conv, resumable);
     let isolated = super::session_verbs::env_flag_on(cfg.get("CC_ISOLATED"));
     let rules = super::session_verbs::worker_rules_args(name, &provider, isolated);
@@ -2766,7 +3131,11 @@ pub(crate) async fn terminal_start(state: &AppState, name: &str) -> (StatusCode,
                 verdict = "vault_delivery_failed", "vault: the Terminal tab opens without its worker's secrets (AMUX-5375)");
             Vec::new()
         });
-    if let Err(error) = super::session_verbs::chat_terminal_spawn(name, &work_dir, &prelude, &secrets, &launch).await {
+    let opened = match super::customer_isolation::unsealed_refusal(name, "a chat's terminal") {
+        Some(why) => Err(why),
+        None => super::session_verbs::chat_terminal_spawn(name, &work_dir, &prelude, &secrets, &launch).await,
+    };
+    if let Err(error) = opened {
         // Another open won the race to create the pane: that pane is the
         // terminal, so the claim stands.
         if super::session_verbs::chat_terminal_alive(name).await == Some(true) {
@@ -2861,6 +3230,9 @@ pub(crate) fn read_messages_conn(
                     .unwrap_or_else(|| json!({}));
                 v["id"] = json!(id);
                 v["ts"] = json!(ts);
+                if v["by"].is_object() {
+                    v["by"] = super::attribution::made_by(&v["by"], "", "");
+                }
                 v
             })
             .collect(),
@@ -2919,9 +3291,13 @@ pub(crate) async fn history_route(
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
     RawQuery(q): RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     if !lane_exists(&name) {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "unknown worker"}))).into_response();
+    }
+    if let Some(refusal) = super::chat_threads::refuse_lane(&name, &headers, false) {
+        return refusal;
     }
     let limit = qs_i64(&q, "limit").unwrap_or(200).clamp(1, 1000);
     let before = qs_i64(&q, "before");
@@ -2951,7 +3327,11 @@ pub(crate) async fn history_route(
     };
     let queue = queue_view(&lane.queue.lock().unwrap());
     let queued = queue.len();
-    let wt = super::worker_exec::worker_type_of(&name);
+    let wt = if thread_id(&name).is_some() {
+        WorkerTypeId::parse(WorkerTypeId::CHAT).unwrap_or_default()
+    } else {
+        super::worker_exec::worker_type_of(&name)
+    };
     Json(json!({
         "name": name,
         "worker_type": wt,
@@ -2988,6 +3368,9 @@ pub(crate) async fn stream_route(
 ) -> Response {
     if !lane_exists(&name) {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "unknown worker"}))).into_response();
+    }
+    if let Some(refusal) = super::chat_threads::refuse_lane(&name, &headers, false) {
+        return refusal;
     }
     let params = super::fs::parse_qs(q.as_deref().unwrap_or(""));
     // Last-Event-ID wins: on an automatic reconnect the browser sends the
@@ -3072,12 +3455,49 @@ fn sse_event(serialized: &str) -> Event {
 /// `POST /api/sessions/{name}/chat/interrupt`: stop the running turn and
 /// keep the worker (and its queue). The chat equivalent of pressing Escape in
 /// a terminal worker. The partial reply is kept and marked interrupted.
-pub(crate) async fn interrupt_route(AxumPath(name): AxumPath<String>) -> Response {
+pub(crate) async fn interrupt_route(AxumPath(name): AxumPath<String>, headers: axum::http::HeaderMap) -> Response {
     if !lane_exists(&name) {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "unknown worker"}))).into_response();
     }
+    if let Some(refusal) = super::chat_threads::refuse_lane(&name, &headers, true) {
+        return refusal;
+    }
     let (interrupted, detail) = interrupt_turn(&name);
     Json(json!({"ok": true, "interrupted": interrupted, "detail": detail})).into_response()
+}
+
+/// Is a turn running or queued on this chat lane?
+pub(crate) fn lane_busy(name: &str) -> bool {
+    let lane = lane(name);
+    lane.busy.load(Ordering::SeqCst) || !lane.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Stop a lane with nobody left to read it (a Converse conversation ended): drop what is queued,
+/// interrupt the running turn. True when there was one.
+pub(crate) fn stop_lane(name: &str) -> bool {
+    let dropped = std::mem::take(&mut *lane(name).queue.lock().unwrap_or_else(|e| e.into_inner())).len();
+    let (stopped, _) = interrupt_turn(name);
+    if dropped > 0 {
+        tracing::info!(session = %name, dropped, measured = true, n_considered = dropped, verdict = "chat_lane_queue_dropped",
+            "questions still queued when their conversation ended were dropped");
+    }
+    stopped
+}
+
+/// The lane's next turn starts a new provider conversation; its transcript stays.
+pub(crate) fn fresh_conversation(name: &str) {
+    update_meta(name, &[("chat_conversation_id", json!("")), ("cc_conversation_id", json!("")), ("chat_codex_thread", json!(""))]);
+}
+
+/// What converse_session.rs keeps on the Converse sidecar's own meta.
+pub(crate) fn converse_meta(worker: &str, updates: &[(&str, Value)]) {
+    update_meta(&converse_key(worker), updates);
+}
+
+/// Every worker whose Converse sidecar has been used.
+pub(crate) fn converse_workers() -> Vec<String> {
+    std::fs::read_dir(companions_dir()).into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".converse.meta.json")).map(str::to_string)).collect()
 }
 
 /// Signal the running turn's provider; the turn ends as `interrupted`.
@@ -3148,6 +3568,38 @@ mod tests {
 
     /// The owner, 2026-10-08: "make sure a chat in a worker uses the same model
     /// that the worker has".
+    #[test]
+    fn a_chat_tab_follows_the_model_its_worker_runs_now() {
+        let home = tempfile::tempdir().unwrap();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        std::fs::write(home.path().join("sessions/w.env"), "CC_FLAGS=\"--dangerously-skip-permissions --model claude-opus-5-5\"\n").unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE session_events (id INTEGER PRIMARY KEY, ts REAL, session TEXT, type TEXT, data TEXT);").unwrap();
+        let report = |model: &str, ts: f64| {
+            let v = json!({"w": {"state": "idle", "ts": ts, "model": model}}).to_string();
+            conn.execute("INSERT OR REPLACE INTO prefs (key, value) VALUES ('session_reports', ?1)", [v]).unwrap();
+        };
+        let now = crate::config::now_f64();
+        let running = |c: &rusqlite::Connection| crate::api::sessions_legacy::running_model(c, "w", "claude");
+        // The owner typed /model in the terminal: the worker reports Fable.
+        report("claude-fable-5-2", now);
+        assert_eq!(running(&conn), Some(("claude-fable-5-2".into(), "self-report")));
+        let flags = parse_env(&companion_key("w")).get_or("CC_FLAGS", "").to_string();
+        assert_eq!(flags_for_running(&flags, Some("claude-fable-5-2")),
+            "--dangerously-skip-permissions --model claude-fable-5-2", "the Chat tab runs what the worker runs");
+        assert_eq!(flags_for_running(&flags, None), flags, "nothing reported: the launch model");
+        assert_eq!(flags_for_running(&flags, Some("claude-opus-5-5")), flags);
+        // Another vendor's model is never taken for this provider.
+        report("gpt-6.3-astra", now);
+        assert_eq!(running(&conn), None);
+        // A report from before the worker last started describes its previous life.
+        report("claude-fable-5-2", now - 600.0);
+        conn.execute("INSERT INTO session_events (ts, session, type) VALUES (?1, 'w', 'session.started')", [now - 60.0]).unwrap();
+        assert_eq!(running(&conn), None);
+    }
+
     #[test]
     fn a_chat_tab_runs_its_workers_model() {
         let home = tempfile::tempdir().unwrap();
@@ -3259,7 +3711,7 @@ mod tests {
             "the harness CLI must be usable from a headless turn"
         );
         assert!(
-            fresh.windows(2).any(|w| w == ["--allowedTools", "Read,Grep,Glob"]),
+            fresh.windows(2).any(|w| w == ["--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"]),
             "read-only tools let the companion look things up"
         );
         let uploads = home().join("uploads").to_string_lossy().into_owned();
@@ -3485,7 +3937,7 @@ mod companion_tests {
     }
 
     // Sandbox, 2026-10-25: every Chat tab message the signed-in owner sent to
-    // mtp-demo was refused with "chat worker is not running", because the
+    // lakeshore-demo was refused with "chat worker is not running", because the
     // member's session header made the send look like a lane's.
     #[tokio::test]
     async fn a_signed_in_member_starts_a_stopped_chat_tab_and_a_lane_does_not() {
@@ -3536,9 +3988,11 @@ mod companion_tests {
             c.execute("INSERT INTO cmd_history (text,type,session,ts,origin) VALUES ('peer says the writer stays up','direct',?1,?2,'some-peer')", rusqlite::params![w, now_ms])?;
             c.execute("INSERT INTO session_events (ts,session,type,data,source) VALUES (1.0,?1,?2,'{\"role\":\"user\",\"text\":\"is scale to zero core?\"}','t')", rusqlite::params![key, CHAT_EVENT])?;
             c.execute("INSERT INTO session_events (ts,session,type,data,source) VALUES (2.0,?1,?2,'{\"role\":\"assistant\",\"text\":\"Yes, per spec line 65.\"}','t')", rusqlite::params![key, CHAT_EVENT])?;
+            c.execute("INSERT INTO session_events (ts,session,type,data,source) VALUES (3.0,?1,?2,'{\"role\":\"assistant\",\"text\":\"filgraangwa pooledcka\",\"garbled\":\"2% common words\"}','t')", rusqlite::params![key, CHAT_EVENT])?;
             Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
         }).unwrap();
         let fresh = companion_prompt(&state, w, true, "is it core?").await;
+        assert!(!fresh.contains("pooledcka"), "a garbled reply is not handed to the next conversation: {fresh}");
         assert!(fresh.contains("- the owner's own words to this worker, newest first"), "{fresh}");
         assert!(fresh.contains("[terminal] no processing, use what you have"), "{fresh}");
         assert!(fresh.contains("[Chat tab] everything without HA scales to zero across Ray and MVS"), "{fresh}");

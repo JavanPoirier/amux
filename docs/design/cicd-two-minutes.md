@@ -428,3 +428,235 @@ e2e leg's server build uses the same directory.
 The after is not measured: no Rust land has run since this change. The next audit's `rust` p50 and
 the log's `rust_prebuild_secs` give it. Cost to watch: two target directories hold about 46 GB each
 once they diverge, against 147 GB free.
+
+## GitHub queue, 2026-12-23
+
+Owner request MSG-164523: apply a list of CI speed practices where they pay off here. Measured
+over the last 12 `checks` runs, 12 `rust` runs and 30 `gate` runs before the change.
+
+| finding | measured |
+|---|---|
+| `checks` had no concurrency group | 29 runs queued, 569 jobs waiting, on a plan that runs 20 |
+| the 20 s `gate` job waited behind them | queue p50 15 s, p95 785 s; one waited 46 min |
+| one `checks` step chained 20 scripts | 619 s, the floor of the whole workflow at any shard count |
+| shard timings were from November | the plan believed 1,176 s of work; it was 3,150 s |
+| a red shellcheck step skipped the six smoke tests after it | 12 of 12 runs |
+| doctests on every Rust push | 255 to 357 s to run 0 tests |
+| the selector's own test ran in no workflow | 3 of its 23 tests were red |
+
+Cancelling the 17 superseded runs that had not started cleared 14 of 15 waiting `gate` runs in
+about four minutes, which is the effect the concurrency group makes permanent.
+
+| `checks` | before | after (runs 51433935245, 51441616176) |
+|---|---|---|
+| jobs per run | 31 | 14 |
+| longest job | 639 s | 327 s |
+| runner time per run | 63 min | 58 min |
+
+The after runs were on a branch, before landing.
+
+**On main.** The change landed as 0b9437038 at 11:49 UTC on 2026-12-24.
+
+| on main | 24 h before | last 3 runs before | first 2 runs after |
+|---|---|---|---|
+| `checks`, push to verdict | p50 77 min, p95 150 min (82 runs) | 13.6 to 17.5 min | 5.6 and 6.0 min |
+| `checks`, wait for a first runner | p50 31 min, p95 69 min (99 runs) | not split out | 7 s |
+| `checks`, runner time | not split out | 66 to 69 min | 58 and 62 min |
+| `gate`, push to verdict | p50 13 min, p95 45 min (latest 99 runs) | 25 to 89 s | 37 and 53 s |
+
+Two runs is a small sample, on a quiet morning: the backlog had drained before the change landed,
+so the middle column is the fair comparison for run time. The concurrency group is for the busy
+hours, and those have not been measured yet. Main now holds at most one `checks` run going and one
+waiting, apart from reruns.
+
+**Next, by size:**
+
+1. On a critical host the land gate asks CI for its Rust verdict. By 23:20 on 2026-12-23,
+   `~/.amux/logs/land-gate.log` held 23 of those: 17 ended with no verdict in the hour allowed,
+   6 failed, none passed. The run waits for runners several times over (one waited 28 minutes to
+   start, 14 for a builder and 37 for its first test shard), and `test` is red on main, which the CI
+   path cannot tell from the change's own failure. The local path can: it calls that inherited.
+2. "a land through the merge queue (2/2)" is 247 s and is now the longest check. Splitting it lowers
+   the floor; adding shards does not.
+3. `test-build` is 1,374 s at p50 when the Rust inputs changed, then each test shard downloads the
+   archive for 180 to 220 s.
+
+The pre-commit hook's workspace cargo check was first on this list (one commit waited over four
+hours). a9134f87c fixed it: on a critical host that check is left to the land gate and CI.
+
+After adding or splitting a check, run `python3 scripts/ci-checks.py refresh` once main is green.
+
+## 2026-12-24, seventh audit: load wait 300 s to 60 s, and Rust off the Mac
+
+Audit: land gate p50 4549 s, p90 11126 s over 98 runs; slowest legs rust 3657 s, pool 1472 s,
+push_hooks 431 s, load_wait 300 s; push to live p50 106 s.
+
+**Load wait.** Over the last 24 h of `land_gate verdict=` lines in `~/.amux/logs/land-gate.log`:
+50 gates went to the CI line, 36 waited the full 300 s and ran anyway (`load_ran_anyway`), 9 found
+the host under the limit (`load_ok`), 6 skipped. The 36 waits are 10800 s that changed nothing,
+since the host sits at 3 to 4.7 load per core all day against a 2.0 limit. The default goes to 60 s
+(`AMUX_LAND_GATE_LOAD_WAIT_S` still overrides it). Expected after: the load_wait leg reads 60 s at
+p50 and each loaded gate is about 240 s shorter. The sixth audit's commit for the same change
+(0c165ecc0) never reached main; this one replaces it.
+
+**Rust, the slowest leg.** The owner moved land checks from the Hetzner pool (one 8-core box, 27
+min p50 a check, 19 of 39 failed) to Mixpeek's GKE runners (MSG-165468), so CI work there speeds
+both repositories. amux side: `scripts/land-runner/Dockerfile` and `land-runner-image.yml`; Mixpeek
+side: set `amux-land` in `ci/runner/gke/render.py` on a second `ci-eph-spot` node (c3d-standard-16
+spot, about 0.17 USD an hour while a check runs). mixpeek-dev, which earlier sections name, was
+deleted around 12-07 and is no longer an option. Before and after numbers for the pool leg go here
+once real checks have run on it.
+
+**The land queue (owner, 12:43: "Make sure this worker is responsible for optimizing cicd").** At
+12:41 local, 14 lands waited on gate slots. `land-gate-light` has one slot, and its holder had sat
+there since 11:53 at 0% CPU with 9 lands behind it; the holder before it held it 3690 s. Both were
+light gates (their changes compile nothing) whose tests went to CI, so each waited on GitHub for up to
+`CI_RUST_WAIT_S` while it kept the only light slot. Three fixes:
+
+- While a gate waits on CI it leaves `ci-wait-<ref>` in its slot (`slot_ci_wait`, logged
+  `verdict=land_gate_slot_ci_wait`). The light line doesn't count that slot as busy and opens one
+  more beside it (at most `AMUX_LAND_GATE_CI_WAIT_EXTRA_MAX`, 4 then, 24 since 12-25), so local work stays one light gate
+  at a time and a CI wait never blocks the line. `test-land-gate-slots.sh` checks both sides.
+- A CI run that completed without the awaited job ends the wait at once
+  (`run_ended_without_job`). Of the last 36 offloads, 20 read `no_conclusion` after 3635 to 5889 s.
+- The shared CI poller drops refs whose gate has died (`dropped_dead=` on `verdict=land_ci_poll`).
+  At 12:45 it was re-reading 14 refs, one for a run cancelled 15 h before.
+
+Before: the light slot held 3690 s and 50+ min by gates waiting on CI. After: to be measured on the
+next audit, from `land_gate_slot_wait` lines in the light line.
+
+## 2026-12-24, eighth audit (23:30Z): the before numbers for today's queue fixes
+
+Audit over the last 24 h: land gate p50 5270 s, p90 12804 s over 100 runs (43 passed, 4 under
+120 s); slowest legs rust 3695 s, pool 1588 s, push_hooks 321 s, load_wait 300 s; push to live
+p50 101 s, p90 414 s over 50 deploys. Almost every gate in that window started before these
+went live (f7d0b3064, about 22:15Z), so this is the BEFORE:
+
+- rust 3695 s. The CI offload's run fans out to about 25 jobs on GitHub-hosted runners; with
+  7 gates in the ci line, a job queued 500 to 1600 s before a 230 to 400 s run, so a run took
+  70 to 90 min, past CI_RUST_WAIT_S, and ended no_conclusion. 20 of 36 offloads read
+  no_conclusion only after 3635 to 5889 s. Fix: a completed run without the job ends the wait
+  at once (run_ended_without_job). Main was also red on five tests from 18:00Z (fixed
+  0a87ebdcc, 4cfe1e048, 4c3bf961c, ad124d791), and every offloaded land failed on them.
+- pool 1588 s, and the queue behind it. One runner, and a round batched only requests on one
+  base: 14 requests on 11 bases ran one 17 to 31 min check each, about 5 h. Fix: a round
+  stacks every request whose base main has moved past onto the newest base (f7d0b3064).
+  First cross-base round: 10 of 13 requests in one check (run 51682186014).
+- Slots held while waiting. A gate waiting on CI or the pool held a light or ci slot at 0% CPU
+  (the light slot 3690 s and 50+ min; two ci slots 3 h and 3.5 h). Fix: the gate marks its
+  slot while it waits and the line opens one more beside it, at most 4 (d3c079b9c, 48a5cad39,
+  f7d0b3064).
+- load_wait 300 s: the 60 s budget (18bee2caa) reached only gates started after it went live.
+- Capacity: the GKE amux-land set (Mixpeek 77e285338a3) installed at 22:14Z and was removed at
+  22:58Z, because it took a job while its node could not start (ci-eph-spot's live max is
+  still 1 until Mixpeek's 02:00Z release applies 2). SCHED-5798 reinstalls it then.
+
+AFTER: the next audit, from gates started after 22:15Z. Expect load_wait near 60 s, no
+ci-line slot held through a pool wait, and pool rounds deciding several lands each.
+
+## 2026-12-25, ninth audit (09:20Z): the pool's red rounds searched on one runner
+
+Audit over the last 24 h: land gate p50 6041 s, p90 24192 s over 74 runs (39 passed, 3 under
+120 s); slowest legs rust 2981 s, pool 1818 s, load_wait 300 s, push_hooks 211 s; push to live
+p50 279 s, p90 764 s over 50 deploys. This is the AFTER for the eighth audit's fixes, and the
+gates measured in it mostly started before them:
+
+- rust 3695 s to 2981 s. Every rust leg with a time is the per-gate rust.yml offload (14 of
+  25) or a local run under critical load (6); a gate that goes through the pool reads
+  rust_skipped and adds nothing. The leg is the slowest one only because the pool's legs are
+  not counted under it.
+- pool 1588 s to 1818 s per check, and the queue is the real cost: a gate's p50 is 6041 s
+  against 1818 s for the check it waits for. The cross-base batching worked (rounds of 9, 9,
+  11 and 10 lands), but each round was red and searched one probe at a time: probes=5 for
+  every round of 9 to 11 since 00:10Z, 25 to 30 min each, about 2.5 h a round, deciding 2,
+  4 and 2 lands. The GKE runner (back since 01:00Z, maxRunners 1) sat idle through every
+  search, because a round never had more than one check out.
+
+Fix: a red round's search runs one probe per runner at once (AMUX_LAND_GATE_POOL_PARALLEL,
+default 2). The first wave checks the tip and a split point together; each later wave
+checks two split points, so the search is base 3 instead of base 2. A green tip still clears
+the whole stack, whatever the split point read. Each round logs `waves=` and `parallel=`.
+For a red round of 9 to 11 lands that is 3 waves where it was 5 probes: about 90 min a
+round instead of 150. A green round is unchanged, apart from one extra check on the second
+runner.
+
+AFTER: the next audit, from `land_pool_round ... waves=` lines. Expect waves at most 3 for a
+red round of 12, and the gate p50 to fall with the queue.
+
+Landing that fix showed a second cost: the push checks' script tests block on one failed
+run. The change was refused three times, each by a different slow test cut under load
+(test-land-gate-turn-clock.py, then test-land-gate-slots.sh at rc=124), each green when run
+again on the same commit; each refusal cost a 15 min gate. Fix: a script test that fails on
+the pushed commit is run once more before it blocks, and one that passes then is named
+(`verdict=script_tests_flaky`) and does not block, as the gate already does for Rust and e2e.
+
+## 2026-12-25, the owner's P0: one check per land, on the next free runner
+
+BEFORE (measured 16:00Z, 12-25): 22 lands in 34 shells (each detached land has a wrapper and a
+child, so a process count reads about double, 57 `amux land` shells and 17 gates), 11 of 11 ci slots
+held, 6 waiting, 15 pool requests of which 5 belonged to dead gates, and one runner working. Every
+held slot had a live owner: nothing was orphaned. The eleven were all waiting on one batch round.
+
+- **The batch round was the queue.** One lock covered a whole round, and a red round bisects at about
+  25 min a probe: 45 checks decided 39 lands in 24 h. Over 36 h, 14 of 50 lands were red (0.28). At
+  that rate the expected checks per land are 1.0 alone, 0.88 for a batch of 2, 1.23 for a batch of 10;
+  batching ten only pays under about 0.1. So each land now has its own check. It starts when one of
+  AMUX_LAND_GATE_POOL_RUNNERS (4) is free, oldest first; the lock covers the choice alone; a claim
+  names a pid, so a dead gate's runner is reclaimed at the next choice and its cloud run cancelled.
+- **The runner quota.** The ci-runners namespace admitted 16 CPU and each runner asks 8, so of two GKE
+  sets one could run, from the Hetzner removal (15:00Z) to 16:19Z. Raised to 46 CPU (Mixpeek
+  2e03cd84086), and a check now fails when a set is added that the quota cannot admit.
+- **Waiting gates and slots.** A gate that waits on a runner opens a slot beside itself, up to 24.
+
+Signals: `land_pool_one id= result= waited_s= secs=`, `land_pool_claim_reclaimed`,
+`land_pool_run_cancelled`.
+
+## Metrics
+
+`scripts/cicd-audit.py` (every six hours, SCHED-4557) writes `~/.amux/cicd-audit/latest.json`. Its
+`metrics` object has one entry per figure, all of one shape:
+
+| Field | Meaning |
+|---|---|
+| `label`, `unit`, `definition`, `source` | what it is, `s`, `ratio`, `per_hour`, `count` or `usd`, and the records it is read from |
+| `measured`, `why_unmeasured` | false with a reason when the source was gone or gave no number |
+| `n_considered`, `n` | records in the window, and how many gave a number |
+| `p50`, `p90`, `p95`, `max` | for a distribution; null when unmeasured, so a 0 is always a measured 0 |
+| `value`, `count` | for a rate or a total; null when unmeasured |
+| `estimate` | true when the figure is derived from something near it instead of recorded |
+| `baseline` | the previous 7 days: `value`, `n`, and `covers_days`, since some logs are younger than that |
+| `regression` | `verdict`, `ratio`, `why` and the `threshold` in words |
+
+**The verdict.** The window's p50 (or value) against the previous 7 days, the window left out.
+`regressed` needs 1.25x or more, `improved` 0.80x or less, and both an absolute gap (10 s, 0.05 of a
+ratio, 0.25 an hour, 0.05 USD) and 5 records on each side. For lands per hour and the pass rate the
+directions swap. `improved` also needs half the records to have given a number. Anything short of
+that is `unmeasured` with a reason. Utilization, arrivals and batch size are `not_judged`.
+
+| Metrics | What they answer |
+|---|---|
+| `land_to_live` | the headline: start of the `amux land` that landed a commit to the first healthy build containing it, joined per commit through git ancestry |
+| `gate_to_live` | the same from the gate's start, for `git push` lands too (needs the pre-push line below) |
+| `land_total`, `main_to_live` | its two halves |
+| `line_wait.*` | the wait in each gate line, the runner pool, main's lease and main's local queue |
+| `gate`, `gate_unattributed` | a gate's own seconds, and the part no leg accounts for (legs overlap, so a lower bound) |
+| `run_queue`, `runner_provisioning`, `run_time`, `runner_utilization` | land.yml, from one GitHub call kept 10 minutes |
+| `pool_batch`, `pool_probes`, `pool_round_red_rate`, `pool_check_red_rate` | the pool's rounds |
+| `leg.*`, `rust_test`, `rust_build` | each leg, on the pool or here; `rust_build` is the rust leg minus nextest's Summary time |
+| `retry_rate`, `duplicate_land_rate`, `resubmit_rate`, `cancel_rate`, `gone_rate`, `gate_pass_rate` | work done more than once, or thrown away |
+| `arrivals_per_hour`, `landed_per_hour` | gates in, lands out |
+| `deploy.*` | the builder's stages |
+| `runner_cost_per_land`, `review_cost_per_land` | estimates: 0.17 USD per runner hour, and the review's list price |
+
+`holders` names who is in each line now, with worker, stage, age and last progress.
+`end_to_end_p50_s_estimate` is the old headline, land gate p50 plus push to live p50: two medians
+of two populations with no line wait in either. It stays for comparison.
+
+**What the first run corrected.** The `rust` leg was named slowest because only gates that skipped
+the runner pool had one. Legs are now ranked by total time, a pool gate's legs count under their own
+names, and `unattributed` leads: 620206 s of the day's gate time, against 70438 s for rust.
+
+**What it cannot see yet.** Most commits reach main by `git push` after a gate, so they have no
+`amux land` start: 129 of 153 on 12-25. A pool check's verdict carries no nextest summary, so
+compile and test seconds are split for 8 of 25 rust legs. A gate's slot wait is printed to its
+terminal and never logged, so the line waits are derived, from landed changes only.

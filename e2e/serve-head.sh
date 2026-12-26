@@ -52,7 +52,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.amux/rust-build-target}"
 _scrubbed=""
 for _k in ${!AMUX_@}; do
   case "$_k" in
-    AMUX_HOME|AMUX_RS_PORT|AMUX_RS_NO_LOOPBACK_BYPASS|AMUX_NO_SELF_ADOPT|AMUX_VAULT_KEYSTORE|AMUX_DASHBOARD_DIR|AMUX_GEMINI_BASE|AMUX_APP_PORTS|AMUX_HOME_DEFAULT|AMUX_CRM_MX_CHECK|AMUX_E2E_*) ;;
+    AMUX_HOME|AMUX_RS_PORT|AMUX_RS_NO_LOOPBACK_BYPASS|AMUX_NO_SELF_ADOPT|AMUX_VAULT_KEYSTORE|AMUX_DASHBOARD_DIR|AMUX_GEMINI_BASE|AMUX_OPENAI_BASE|AMUX_ELEVENLABS_BASE|AMUX_APP_PORTS|AMUX_HOME_DEFAULT|AMUX_CRM_MX_CHECK|AMUX_CHAT_CLAUDE_BIN|AMUX_START_MEM_GATE|AMUX_E2E_*) ;;
     *) unset "$_k"; _scrubbed="$_scrubbed $_k" ;;
   esac
 done
@@ -162,6 +162,14 @@ dirty="$(git -C "$REPO" status --porcelain -- crates/ Cargo.toml Cargo.lock 2>/d
 # AMUX_HOME, since amux never publishes a file inside its own folder.
 serve() {
   mkdir -p "$AMUX_HOME-user"
+  # CI's checkout belongs to another user and git trusts it only through the real home's
+  # safe.directory, so with this home git refused it and every repository read as "not a
+  # repository" (create-worktree-optout, red on main from 5523597af to edba20a4d).
+  # Two runs can share this home, so a failed write (the config is locked) warns
+  # instead of stopping the server.
+  HOME="$AMUX_HOME-user" git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$REPO" \
+    || HOME="$AMUX_HOME-user" git config --global --add safe.directory "$REPO" \
+    || echo "[e2e] could not mark $REPO safe for git in $AMUX_HOME-user (verdict=e2e_safe_directory_unset)" >&2
   echo "[e2e] HOME: $AMUX_HOME-user for the server and its workers (verdict=e2e_home_private)."
   HOME="$AMUX_HOME-user" exec "$1"
 }

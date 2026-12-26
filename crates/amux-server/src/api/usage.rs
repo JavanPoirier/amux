@@ -320,11 +320,21 @@ type AccountFn =
 /// (no process, no credential): it keys the route's cache, so a switch shows at once.
 type LoginFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// Every Claude login other than the server's own, each probed (owner,
+/// 2026-12-18: the Teams and personal profiles share one provider and must be
+/// told apart). See `usage_profiles`.
+type ProfilesFn = Arc<
+    dyn Fn(Vec<String>) -> Pin<Box<dyn Future<Output = super::usage_profiles::ClaudeProfiles> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 struct UsageProbes {
     claude: ProbeFn,
     claude_account: AccountFn,
     login: LoginFn,
+    profiles: ProfilesFn,
     codex: ProviderProbeFn,
     gemini: ProviderProbeFn,
 }
@@ -393,6 +403,7 @@ pub fn routes() -> Router<AppState> {
         claude: Arc::new(|| Box::pin(probe_usage_raw())),
         claude_account: Arc::new(|| Box::pin(probe_claude_account())),
         login: Arc::new(claude_login_account),
+        profiles: Arc::new(|hidden| Box::pin(super::usage_profiles::read_profiles(hidden))),
         codex: Arc::new(|| Box::pin(probe_codex_usage())),
         gemini: Arc::new(|| Box::pin(probe_gemini_usage())),
     })
@@ -415,6 +426,7 @@ pub fn routes_with(probe: ProbeFn) -> Router<AppState> {
         claude: probe,
         claude_account: Arc::new(|| Box::pin(async { None })),
         login: Arc::new(|| None),
+        profiles: Arc::new(|_| Box::pin(async { Default::default() })),
         codex: unavailable("Codex"),
         gemini: unavailable("Gemini"),
     })
@@ -424,6 +436,8 @@ fn routes_with_probes(probes: UsageProbes) -> Router<AppState> {
     Router::new()
         .route("/", axum::routing::get(get_usage))
         .route("/attribution", axum::routing::get(get_attribution))
+        // Sessions amux did not start (opt-in pref `outside_sessions`).
+        .route("/outside", axum::routing::get(super::outside_sessions::list))
         // AMUX-4584: the same numbers as markdown, deterministic, for MDAI.
         .route("/report.md", axum::routing::get(get_usage_report_md))
         // Per-account Claude usage history for the account rotator (0129).
@@ -432,6 +446,8 @@ fn routes_with_probes(probes: UsageProbes) -> Router<AppState> {
             "/accounts/readings",
             axum::routing::post(super::usage_accounts::post_reading),
         )
+        // The owner's names and hides for Claude profiles (usage_profiles).
+        .route("/profiles", axum::routing::post(post_profile_choice))
         .route(
             "/accounts/pin",
             axum::routing::get(super::usage_accounts::get_pin).post(super::usage_accounts::post_pin),
@@ -457,7 +473,11 @@ async fn get_usage(
     // Claude accounts changed no credential's presence, so the settings row kept the
     // previous account until the TTL ran out (owner, 2026-12-16).
     let login = (probes.login)();
-    let creds = format!("{}|claude={}", credential_stamp(), login.as_deref().unwrap_or("-"));
+    // The owner's profile names and hides. Hiding changes which folders are
+    // probed, so it is part of the cache key; a name is applied per response.
+    let choices = state.store.read().map(|c| super::usage_profiles::load_choices(&c)).unwrap_or_default();
+    let hidden = super::usage_profiles::hidden_dirs(&choices);
+    let creds = format!("{}|claude={}|hidden={}", credential_stamp(), login.as_deref().unwrap_or("-"), hidden.join(":"));
     let fresh = matches!((&c.data, c.at), (Some(_), Some(at)) if at.elapsed() < ttl)
         && c.creds.as_deref() == Some(creds.as_str());
     if !fresh && c.data.is_some() {
@@ -470,13 +490,26 @@ async fn get_usage(
     }
     if !fresh {
         c.creds = Some(creds);
-        let (claude, claude_account, codex, gemini) = tokio::join!(
+        let (claude, claude_account, codex, gemini, profiles) = tokio::join!(
             (probes.claude)(),
             (probes.claude_account)(),
             (probes.codex)(),
-            (probes.gemini)()
+            (probes.gemini)(),
+            (probes.profiles)(hidden.clone())
         );
         let mut shaped = shape_all_providers(claude, codex, gemini);
+        add_profile_rows(&mut shaped, &profiles);
+        for p in &profiles.others {
+            // A fresh reading only (exact_body), stamped with when it was observed.
+            if let (Some(account), Some(_)) = (&p.account, p.probe.exact_body()) {
+                let mut env = shape_probe(p.probe.clone());
+                env["account_email"] = json!(account);
+                if let Some(reading) = super::usage_accounts::reading_from_usage(&env) {
+                    let state = state.clone();
+                    tokio::spawn(async move { super::usage_accounts::record_logged(&state, reading).await });
+                }
+            }
+        }
         // `claude auth status` is the authority; the config file answers when it times out.
         if let Some(email) = claude_account.or_else(|| login.clone()) {
             // Stored on the envelope so the stale fallback below serves the
@@ -559,12 +592,153 @@ async fn get_usage(
     }
     // Keep the provider row's age/recovery metadata alongside its own numbers.
     let claude = shape_claude_provider(&body);
+    let own_profile = body.get("claude_profile").cloned();
     if let Some(providers) = body.get_mut("providers").and_then(Value::as_array_mut) {
         if let Some(row) = providers.iter_mut().find(|p| p["id"] == "claude") {
             *row = claude;
+            // Which profile the server's own row is, once there is more than one.
+            if let Some(Value::Object(own)) = own_profile {
+                for (k, v) in own {
+                    row[k] = v.clone();
+                }
+            }
         }
     }
+    super::usage_profiles::apply_choices(&mut body, &choices);
     Json(body).into_response()
+}
+
+/// Put one row per extra Claude profile right after the `claude` row, and
+/// record on the envelope what the `claude` row itself is. `profile_count`
+/// says how many Claude logins were looked at, so "one Claude row" reads as
+/// measured rather than as a scan that never ran.
+fn add_profile_rows(shaped: &mut Value, profiles: &super::usage_profiles::ClaudeProfiles) {
+    use super::usage_profiles::{default_profile, shape_row};
+    let rows: Vec<Value> = profiles
+        .others
+        .iter()
+        .map(|p| shape_row(p, shape_probe, shape_claude_provider))
+        .collect();
+    if let Some(providers) = shaped.get_mut("providers").and_then(Value::as_array_mut) {
+        let at = providers.iter().position(|p| p["id"] == "claude").map_or(providers.len(), |i| i + 1);
+        for (i, row) in rows.into_iter().enumerate() {
+            providers.insert(at + i, row);
+        }
+        let count = providers.len();
+        shaped["provider_count"] = json!(count);
+    }
+    shaped["claude_profile_count"] = json!(1 + profiles.others.len());
+    shaped["claude_profiles_skipped"] = json!(profiles.truncated);
+    shaped["claude_profiles_hidden"] = json!(profiles
+        .hidden
+        .iter()
+        .map(|h| json!({
+            "config_dir": h.config_dir,
+            "account": h.account,
+            "profile": super::usage_profiles::profile_name(&h.config_dir),
+        }))
+        .collect::<Vec<_>>());
+    if let Some(own) = default_profile(profiles) {
+        shaped["claude_profile"] = own;
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ProfileChoiceBody {
+    config_dir: String,
+    /// A new name; `null` or empty goes back to the folder name. Absent keeps it.
+    #[serde(default, deserialize_with = "some_value")]
+    name: Option<Option<String>>,
+    hidden: Option<bool>,
+}
+
+fn some_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Ok(Some(serde::Deserialize::deserialize(d)?))
+}
+
+/// POST /api/usage/profiles — rename a Claude profile or hide it from the
+/// usage list (owner, 2026-12-22). The folder stays discovered; a hidden one
+/// is listed under `claude_profiles_hidden` and is no longer probed. The
+/// server's own folder can be renamed but not hidden: it is the `claude` row
+/// the rest of Settings reads. Owner only; `/api/prefs` refuses the key.
+async fn post_profile_choice(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<ProfileChoiceBody>,
+) -> Response {
+    use super::usage_profiles::{clean_name, dir_key, own_dir, parse_choices, PREF_KEY};
+    // The owner's view of their own quota: a worker that could hide a profile
+    // would also stop it being probed (amux-trial-sync review, 2026-12-22).
+    if !super::standing_approvals::is_owner_request(&headers) {
+        tracing::warn!(target: "amux::usage_probe", provider = "claude", verdict = "profile_choice_refused_not_owner",
+            measured = true, n_considered = 1, config_dir = %body.config_dir,
+            "a Claude profile rename or hide came from a worker or an unproven caller; refused");
+        return (StatusCode::FORBIDDEN, Json(json!({"code": "owner_only",
+            "error": "owner_only: only the owner renames or hides a Claude profile"}))).into_response();
+    }
+    let dir = dir_key(&body.config_dir);
+    if dir.is_empty() || !dir.starts_with('/') {
+        return (StatusCode::BAD_REQUEST, Json(json!({"code": "config_dir_required",
+            "error": "config_dir must be the profile's absolute folder"}))).into_response();
+    }
+    if body.hidden == Some(true) {
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let own = own_dir(&home, std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref());
+        let own = dir_key(&own.to_string_lossy());
+        if dir == own || dir == dir_key(&home.join(".claude").to_string_lossy()) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"code": "default_profile_not_hideable",
+                "error": "the server's own Claude login cannot be hidden; rename it instead"}))).into_response();
+        }
+    }
+    let saved = Arc::new(std::sync::Mutex::new(super::usage_profiles::ProfileChoice::default()));
+    let out = saved.clone();
+    let shown_dir = dir.clone();
+    let result = state
+        .store
+        .write_async(move |conn| {
+            let raw: Option<String> =
+                conn.query_row("SELECT value FROM prefs WHERE key = ?1", [PREF_KEY], |r| r.get(0)).ok();
+            let mut choices = parse_choices(raw.as_deref());
+            let mut choice = choices.remove(&dir).unwrap_or_default();
+            if let Some(name) = body.name {
+                choice.name = name.as_deref().and_then(clean_name);
+            }
+            if let Some(hidden) = body.hidden {
+                choice.hidden = hidden;
+            }
+            if !choice.is_empty() {
+                choices.insert(dir.clone(), choice.clone());
+            }
+            let value = serde_json::to_string(&choices).unwrap_or_else(|_| "{}".into());
+            conn.execute(
+                "INSERT INTO prefs (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+                rusqlite::params![PREF_KEY, value],
+            )?;
+            tracing::info!(target: "amux::usage_probe", provider = "claude", verdict = "profile_choice_saved",
+                measured = true, n_considered = choices.len(), config_dir = %dir, name = ?choice.name,
+                hidden = choice.hidden, "a Claude profile was renamed or hidden");
+            Ok(crate::db::WriteOutcome {
+                applied: true,
+                events: vec![crate::db::PendingEvent {
+                    entity_type: amux_core::revision::EntityType::Other("pref".into()),
+                    entity_id: PREF_KEY.into(),
+                    mutation: amux_core::revision::MutationKind::Updated,
+                    payload: None,
+                }],
+            })
+            .inspect(|_| {
+                if let Ok(mut o) = out.lock() {
+                    *o = choice;
+                }
+            })
+        })
+        .await;
+    let choice = saved.lock().map(|c| c.clone()).unwrap_or_default();
+    let dir = shown_dir;
+    match result {
+        Ok(_) => Json(json!({"ok": true, "config_dir": dir, "name": choice.name, "hidden": choice.hidden})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
 }
 
 /// Read Codex's supported account/rateLimits/read and account/read JSON-RPC
@@ -1317,6 +1491,10 @@ pub(crate) fn attribution(conn: &rusqlite::Connection, hours: i64) -> anyhow::Re
         // "A schedule fired" is actionable only when it names WHICH schedule,
         // and "a peer messaged" only when it names the lane. One schedule
         // accounted for 134 turns in 24h here and was invisible without this.
+        // null, never an empty list, where it could not be worked out: the rest of the page does not depend on it.
+        let people = by_person(conn, cutoff, &super::attribution::recorded_human)
+            .map_err(|e| tracing::warn!(error = %e, measured = false, verdict = "spend_by_person_failed", "spend by person was not worked out"))
+            .ok();
         let mut top = stmt_top(conn, cutoff)?;
         top.truncate(10);
 
@@ -1328,6 +1506,7 @@ pub(crate) fn attribution(conn: &rusqlite::Connection, hours: i64) -> anyhow::Re
                 (bg_usd / total_usd * 1000.0).round() / 10.0
             } else { 0.0 },
             "by_source": sources,
+            "by_person": people,
             "top_origins": top,
             // Proof the window filtered. Equal counts mean the cutoff matched
             // everything and the numbers below are the whole table, not a window.
@@ -1750,6 +1929,37 @@ fn trigger_label(t: &str) -> &'static str {
 }
 
 /// The named offenders inside the background bucket.
+/// Spend by person: the turns they started themselves, and beside them what ran without them on the workers they
+/// created (a schedule, a peer, a nudge). A turn is counted once, and one that leads to nobody is counted as nobody's,
+/// so the rows add up to the total.
+fn by_person(conn: &rusqlite::Connection, cutoff: i64, human_of: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Vec<Value>> {
+    let mut stmt = conn.prepare(&format!(
+        "WITH lg AS (SELECT ts, session, cost_usd FROM token_ledger WHERE ts > ?1), {PROMPT_SOURCE_SRC} \
+         SELECT CASE WHEN {PROMPT_SOURCE_TRIG} LIKE 'steer:%' THEN '' \
+                     WHEN h.source_kind = 'owner' THEN 'owner' \
+                     WHEN h.source_kind = 'member' THEN 'member:' || lower(replace(COALESCE(h.source_ref,''),'member:','')) ELSE '' END, \
+                src.session, SUM(src.cost_usd), COUNT(*) \
+         FROM src LEFT JOIN cmd_history h ON h.id = src.c_id GROUP BY 1,2"
+    ))?;
+    let rows = stmt.query_map([cutoff], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)?)))?;
+    let mut humans: std::collections::HashMap<String, String> = Default::default();
+    let mut out: std::collections::BTreeMap<String, (f64, i64, f64, i64)> = Default::default();
+    for row in rows {
+        let (who, session, usd, turns) = row?;
+        let own = !who.is_empty();
+        let who = if own { who } else { humans.entry(session.clone()).or_insert_with(|| human_of(&session).unwrap_or_default()).clone() };
+        let e = out.entry(who).or_default();
+        if own { e.0 += usd; e.1 += turns } else { e.2 += usd; e.3 += turns }
+    }
+    let cents = |x: f64| (x * 100.0).round() / 100.0;
+    let mut v: Vec<Value> = out.into_iter().map(|(who, (a, at, b, bt))| json!({
+        "person": who, "name": if who.is_empty() { "Nobody recorded".into() } else { super::attribution::label(&who) },
+        "own_usd": cents(a), "own_turns": at, "background_usd": cents(b), "background_turns": bt, "cost_usd": cents(a + b),
+    })).collect();
+    v.sort_by(|x, y| y["cost_usd"].as_f64().partial_cmp(&x["cost_usd"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(v)
+}
+
 fn stmt_top(conn: &rusqlite::Connection, cutoff: i64) -> anyhow::Result<Vec<Value>> {
     let mut stmt = conn.prepare(
         &format!(
@@ -1959,6 +2169,32 @@ mod tests {
                 "exec codex app-server --stdio --disable remote_control"
             ]
         );
+    }
+
+    #[test]
+    fn spend_is_counted_once_for_the_person_it_leads_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::db::Store::open(&dir.path().join("p.db")).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        store.write(move |c| {
+            for col in ["source_kind", "source_ref"] {
+                let _ = c.execute(&format!("ALTER TABLE cmd_history ADD COLUMN {col} TEXT"), []);
+            }
+            for (lane, t, kind, who, ago, usd) in [
+                ("a", "user", "owner", "owner", 300, 1.0), ("a", "user", "member", "Dana@x.example", 200, 2.0), ("a", "schedule", "schedule", "SCHED-1", 100, 4.0),
+                ("b", "chat", "member", "dana@x.example", 300, 8.0), ("b", "session", "worker", "a", 100, 16.0),
+            ] {
+                c.execute("INSERT INTO cmd_history (text,type,session,ts,origin,source_kind,source_ref) VALUES ('p',?1,?2,?3,'',?4,?5)", rusqlite::params![t, lane, (now - ago) * 1000, kind, who])?;
+                c.execute("INSERT INTO token_ledger (ts,session,conversation,model,input,cache_read,cache_write,output,cost_usd,task) VALUES (?1,?2,'c','m',1,0,0,1,?3,'')", rusqlite::params![now - ago + 10, lane, usd])?;
+            }
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        let v = by_person(&store.read().unwrap(), now - 3600, &|w| (w == "a").then(|| "owner".to_string())).unwrap();
+        let row = |p: &str| v.iter().find(|r| r["person"] == p).unwrap_or_else(|| panic!("{p}: {v:?}")).clone();
+        assert_eq!((row("member:dana@x.example")["own_usd"].clone(), row("member:dana@x.example")["background_usd"].clone()), (json!(10.0), json!(0.0)));
+        assert_eq!((row("owner")["own_usd"].clone(), row("owner")["background_usd"].clone()), (json!(1.0), json!(4.0)), "a schedule on the owner's worker");
+        assert_eq!((row("")["background_usd"].clone(), row("")["name"].clone()), (json!(16.0), json!("Nobody recorded")), "never a guess");
+        assert_eq!(v.iter().map(|r| r["cost_usd"].as_f64().unwrap()).sum::<f64>(), 31.0, "the rows are the total");
     }
 
     /// AMUX-3544. Spend is attributed to WHY the turn happened, and the window
@@ -2483,6 +2719,7 @@ mod tests {
             claude: probe,
             claude_account: Arc::new(|| Box::pin(async { Some("b@example.com".to_string()) })),
             login: Arc::new(|| None),
+            profiles: Arc::new(|_| Box::pin(async { Default::default() })),
             codex: unavailable.clone(),
             gemini: unavailable,
         }));
@@ -2494,6 +2731,191 @@ mod tests {
             .find(|p| p["id"] == "claude")
             .unwrap();
         assert_eq!(claude["account"], "b@example.com");
+    }
+
+    /// Two Claude profiles (personal in ~/.claude, Teams in ~/.claude-team):
+    /// each gets its own row, through the real handler, right after the
+    /// server's own, and each says which login and how many workers it is.
+    /// One profile leaves the `claude` row exactly as it was.
+    #[tokio::test]
+    async fn each_claude_profile_gets_its_own_usage_row() {
+        use super::super::usage_profiles::{ClaudeProfiles, ProfileReading};
+        let unavailable: ProviderProbeFn = Arc::new(|| {
+            Box::pin(async { ProviderProbe::Unavailable { cause: "test", reason: "test".into() } })
+        });
+        let mut team_body = live_shaped_body();
+        team_body["limits"][0]["percent"] = json!(91.0);
+        let profiles = ClaudeProfiles {
+            default_dir: "/Users/x/.claude".into(),
+            default_workers: Some(33),
+            others: vec![ProfileReading {
+                config_dir: "/Users/x/.claude-team".into(),
+                account: Some("me@team.example".into()),
+                organization: Some("Team Org".into()),
+                workers: Some(17),
+                probe: UsageProbe::Ok(team_body),
+            }],
+            truncated: 0,
+            hidden: vec![],
+        };
+        let (probe, _) = probe_sequence(vec![UsageProbe::Ok(live_shaped_body())]);
+        let app = app_routes(routes_with_probes(UsageProbes {
+            claude: probe,
+            claude_account: Arc::new(|| Box::pin(async { Some("me@personal.example".to_string()) })),
+            login: Arc::new(|| None),
+            profiles: Arc::new(move |_| {
+                let p = profiles.clone();
+                Box::pin(async move { p })
+            }),
+            codex: unavailable.clone(),
+            gemini: unavailable,
+        }));
+        let (_, body) = get(&app).await;
+        let rows = body["providers"].as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|p| p["id"].as_str().unwrap()).collect();
+        let at = ids.iter().position(|i| *i == "claude").unwrap();
+        let team_id = format!("claude:{}", crate::provider::claude::keychain_service_for("/Users/x/.claude-team").rsplit('-').next().unwrap());
+        assert_eq!(ids.get(at + 1).copied(), Some(team_id.as_str()), "the team row follows the claude row: {ids:?}");
+        let own = &rows[at];
+        let team = &rows[at + 1];
+        assert_eq!((own["profile"].as_str(), own["workers"].as_u64()), (Some("default"), Some(33)));
+        assert_eq!(own["label"], "Claude · default");
+        assert_eq!(own["account"], "me@personal.example");
+        assert_eq!(team["label"], "Claude · team");
+        assert_eq!(team["account"], "me@team.example");
+        assert_eq!(team["organization"], "Team Org");
+        assert_eq!(team["workers"], 17);
+        assert_eq!(team["available"], true);
+        assert_eq!(team["windows"][0]["used_percent"], 91.0, "the team row carries the team's numbers");
+        assert_eq!(own["windows"][0]["used_percent"], 34.4, "the default row keeps its own");
+        assert_eq!(body["claude_profile_count"], 2);
+        assert_eq!(body["provider_count"], json!(rows.len()));
+    }
+
+    /// Rename and hide through the real routes: a name shows on the next read
+    /// without a probe; a hide stops the folder being probed, drops its row
+    /// and lists it to be shown again; the server's own login cannot be hidden.
+    #[tokio::test]
+    async fn a_profile_can_be_renamed_and_hidden_and_shown_again() {
+        use super::super::usage_profiles::{ClaudeProfiles, HiddenProfile, ProfileReading};
+        // A host with no owner credential: a request with no worker header is the owner.
+        let _owner = crate::api::human_proof::test_override::set(crate::api::human_proof::Mode::parse(None), false);
+        let team = "/Users/x/.claude-team".to_string();
+        let asked: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+        let seen = asked.clone();
+        let team_dir = team.clone();
+        let profiles: ProfilesFn = Arc::new(move |hidden: Vec<String>| {
+            seen.lock().unwrap().push(hidden.clone());
+            let team = team_dir.clone();
+            Box::pin(async move {
+                let reading = ProfileReading {
+                    config_dir: team.clone(),
+                    account: Some("me@team.example".into()),
+                    organization: None,
+                    workers: Some(2),
+                    probe: UsageProbe::Ok(live_shaped_body()),
+                };
+                let is_hidden = hidden.contains(&team);
+                ClaudeProfiles {
+                    default_dir: "/Users/x/.claude".into(),
+                    default_workers: Some(1),
+                    others: if is_hidden { vec![] } else { vec![reading] },
+                    truncated: 0,
+                    hidden: if is_hidden {
+                        vec![HiddenProfile { config_dir: team, account: Some("me@team.example".into()) }]
+                    } else {
+                        vec![]
+                    },
+                }
+            })
+        });
+        let unavailable: ProviderProbeFn = Arc::new(|| {
+            Box::pin(async { ProviderProbe::Unavailable { cause: "test", reason: "test".into() } })
+        });
+        let (probe, _) = probe_sequence(vec![UsageProbe::Ok(live_shaped_body()); 4]);
+        let app = app_routes(routes_with_probes(UsageProbes {
+            claude: probe,
+            claude_account: Arc::new(|| Box::pin(async { None })),
+            login: Arc::new(|| None),
+            profiles,
+            codex: unavailable.clone(),
+            gemini: unavailable,
+        }));
+        let post_as = |worker: Option<&'static str>, body: Value| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri("/api/usage/profiles")
+                    .header("content-type", "application/json");
+                if let Some(w) = worker {
+                    req = req.header("x-amux-session", w);
+                }
+                let res = app
+                    .oneshot(
+                        req.body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+        let post = |body: Value| post_as(None, body);
+        let label_of = |body: &Value, dir: &str| {
+            body["providers"].as_array().unwrap().iter().find(|p| p["config_dir"] == dir).map(|p| p["label"].clone())
+        };
+
+        let (_, body) = get(&app).await;
+        assert_eq!(label_of(&body, &team), Some(json!("Claude · team")));
+
+        // A worker cannot hide or rename the owner's profiles.
+        let (status, err) = post_as(Some("some-worker"), json!({"config_dir": team, "hidden": true})).await;
+        assert_eq!((status, err["code"].as_str()), (StatusCode::FORBIDDEN, Some("owner_only")));
+        let (_, body) = get(&app).await;
+        assert_eq!(label_of(&body, &team), Some(json!("Claude · team")), "the refused hide changed nothing");
+
+        let (status, saved) = post(json!({"config_dir": format!("{team}/"), "name": "  Watrfall "})).await;
+        assert_eq!((status, saved["name"].as_str()), (StatusCode::OK, Some("Watrfall")));
+        let (_, body) = get(&app).await;
+        assert_eq!(label_of(&body, &team), Some(json!("Claude · Watrfall")), "a rename shows at once: {body}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "a rename needs no new probe");
+        let row = body["providers"].as_array().unwrap().iter().find(|p| p["config_dir"] == team.as_str()).unwrap();
+        assert_eq!((row["folder_profile"].as_str(), row["renamed"].as_bool()), (Some("team"), Some(true)));
+
+        let (status, _) = post(json!({"config_dir": team, "hidden": true})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, body) = get(&app).await;
+        assert_eq!(asked.lock().unwrap().last().cloned(), Some(vec![team.clone()]), "the hidden folder is passed to discovery");
+        assert_eq!(label_of(&body, &team), None, "a hidden profile has no row");
+        assert_eq!(body["claude_profiles_hidden"][0]["profile"], "Watrfall", "it is listed, under its name: {body}");
+        let own = body["providers"].as_array().unwrap().iter().find(|p| p["id"] == "claude").unwrap();
+        assert_eq!(own["profile"], "default", "the own row still says which login it is");
+
+        // Unhide and clear the name: the stored choice goes away entirely.
+        post(json!({"config_dir": team, "hidden": false, "name": null})).await;
+        let (_, body) = get(&app).await;
+        assert_eq!(label_of(&body, &team), Some(json!("Claude · team")));
+        assert_eq!(body["claude_profiles_hidden"], json!([]));
+
+        let home = std::env::var("HOME").unwrap_or_default();
+        let (status, err) = post(json!({"config_dir": format!("{home}/.claude"), "hidden": true})).await;
+        assert_eq!((status, err["code"].as_str()), (StatusCode::BAD_REQUEST, Some("default_profile_not_hideable")));
+        let (status, _) = post(json!({"config_dir": "relative/dir", "name": "x"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn one_claude_profile_leaves_the_claude_row_unchanged() {
+        let (probe, _) = probe_sequence(vec![UsageProbe::Ok(live_shaped_body())]);
+        let app = app_routes(routes_with(probe));
+        let (_, body) = get(&app).await;
+        let own = body["providers"].as_array().unwrap().iter().find(|p| p["id"] == "claude").unwrap().clone();
+        assert_eq!(own["label"], "Claude");
+        assert!(own.get("profile").is_none());
+        assert_eq!(body["claude_profile_count"], 1, "the scan is reported even when it found nothing extra");
     }
 
     /// A live probe of the signed-in account lands in the per-account history
@@ -2513,6 +2935,7 @@ mod tests {
             claude: probe,
             claude_account: Arc::new(|| Box::pin(async { Some("b@example.com".to_string()) })),
             login: Arc::new(|| None),
+            profiles: Arc::new(|_| Box::pin(async { Default::default() })),
             codex: unavailable.clone(),
             gemini: unavailable,
         }));
@@ -2812,6 +3235,7 @@ mod tests {
                 Box::pin(async move { Some(a) })
             }),
             login: Arc::new(move || Some(l.lock().unwrap().clone())),
+            profiles: Arc::new(|_| Box::pin(async { Default::default() })),
             codex: unavailable.clone(),
             gemini: unavailable,
         }))
@@ -2930,6 +3354,7 @@ mod tests {
             claude,
             claude_account: Arc::new(|| Box::pin(async { None })),
             login: Arc::new(|| None),
+            profiles: Arc::new(|_| Box::pin(async { Default::default() })),
             codex,
             gemini: Arc::new(|| {
                 Box::pin(async {

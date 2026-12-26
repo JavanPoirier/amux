@@ -413,13 +413,201 @@ const REGISTRY: &[Provider] = &[
         label: "Phone calls",
         category: "Voice",
         auth: Auth::ApiKeys {
-            keys: &["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM", "XAI_API_KEY", "AMUX_CALL_BRIDGE_URL"],
+            keys: super::calls_bridge::KEYS,
         },
-        setup_note: "A Twilio account SID, auth token and the number calls come from (E.164, e.g. +15551234567), an xAI API key with realtime voice, and the URL of the call bridge on the amux cloud host. A worker places a call with `amux call <number> --stdin`; numbers outside AMUX_CALL_ALLOWLIST wait for your approval in the Calls tab.",
+        setup_note: "A Twilio account SID, auth token and the number calls come from (E.164, e.g. +15551234567), and an xAI API key. amux runs the call itself and is reached through Tailscale Funnel while one is under way. Call from the Calls tab, or a worker asks with `amux call <number> --stdin`, which waits for your approval unless the number is in AMUX_CALL_ALLOWLIST.",
         docs: "https://www.twilio.com/docs/voice/media-streams",
         test_url: "",
     },
+    // The owner's own WhatsApp, linked as a device (bridge/whatsapp_native.rs,
+    // api/whatsapp.rs). Distinct from the `whatsapp` row above, which is a
+    // Cloud API bot. It was set up only from Outbound, so Connectors never
+    // showed it (docs/design/connectors-consolidation.md, discrepancy 4).
+    Provider {
+        id: "whatsapp-native",
+        label: "WhatsApp (your account)",
+        category: "Chat",
+        auth: Auth::Device {
+            connect: "Link amux as a device of your own WhatsApp: WhatsApp gives you a code to type on your phone (Settings > Linked devices > Link a device > Link with phone number instead).",
+        },
+        setup_note: "Messages to anyone other than you wait in Outbound for your approval. Nothing to paste: the link is kept by amux on this Mac.",
+        docs: "",
+        test_url: "",
+    },
 ];
+
+/// The amux features that use each connector, as (feature, dashboard view).
+/// An empty view means no tab of its own (workers mint a token, the chat
+/// bridge reads it). Connectors links to the view and the view links back,
+/// so a reader of either side sees the other (MSG-165372).
+pub(crate) fn used_by(id: &str) -> &'static [(&'static str, &'static str)] {
+    match id {
+        "google-gmail" => &[("Email", "email"), ("CRM", "crm"), ("Outbound", "outbound")],
+        "google-calendar" => &[("Calendar", "calendar")],
+        "google-drive" => &[("Workers (Drive and Docs)", "")],
+        "google-admin" => &[("Workers (directory lookups)", "")],
+        "google-youtube" | "devto" | "instagram" | "facebook" | "threads" | "tiktok" | "x" | "linkedin"
+        | "bluesky" | "reddit" => &[("Social", "social")],
+        "phone" => &[("Calls", "calls")],
+        "whatsapp-native" => &[("Outbound", "outbound"), ("CRM", "crm")],
+        "slack" => &[("Workers (Slack API)", "")],
+        "slack-bot" | "discord" | "telegram" | "whatsapp" | "mattermost" => &[("Chat bridge", "")],
+        "granola" => &[("Meeting notes", "")],
+        "apple-health" => &[("Health data", "")],
+        _ => &[],
+    }
+}
+
+/// The connector a Social platform posts through (`GET /api/social`).
+pub(crate) fn connector_for_platform(platform: &str) -> &str {
+    match platform {
+        "youtube" => "google-youtube",
+        other => other,
+    }
+}
+
+/// Social connectors that also post through the amux browser when no API
+/// token is set (api/social_tiktok.rs, social_threads.rs, social_browser.rs),
+/// and the site whose login the publisher's profile must hold.
+const BROWSER_ROUTES: &[(&str, &str)] = &[
+    ("tiktok", "tiktok.com"),
+    ("threads", "threads.com"),
+    ("x", "x.com"),
+    ("linkedin", "linkedin.com"),
+];
+
+fn browser_site(id: &str) -> Option<&'static str> {
+    BROWSER_ROUTES.iter().find(|(i, _)| *i == id).map(|(_, s)| *s)
+}
+
+/// The browser leg of a social connector, from the publisher profile's
+/// cookie jar. `jar` is None when the jar could not be read, which is
+/// reported as unmeasured rather than as signed out (ethos 4). A login cookie
+/// is evidence of a session, not proof the site accepts it, and `evidence`
+/// says so.
+fn browser_leg(site: &str, profile: &str, jar: Option<&crate::integrations::browser_logins::JarSummary>) -> Value {
+    let Some(jar) = jar else {
+        return json!({
+            "profile": profile, "site": site, "measured": false, "signed_in": Value::Null,
+            "why_unmeasured": format!("could not read the `{profile}` profile's cookies"),
+        });
+    };
+    let login = jar.login_for(site);
+    json!({
+        "profile": profile,
+        "site": site,
+        "measured": true,
+        "signed_in": login.is_some(),
+        "login_cookies": login.map(|l| l.login_cookies).unwrap_or(0),
+        "days_left": login.and_then(|l| l.days_left),
+        "evidence": "login cookie in the profile (the publisher re-syncs it from Chrome when a post meets a sign-in page)",
+    })
+}
+
+/// The last reading of each browser leg taken while its profile was closed,
+/// as (unix seconds, leg). Chrome holds a profile's logins in memory while
+/// it runs, and the cookie file on disk then lacks them: on 2026-12-24 TikTok
+/// and Threads read "signed out" each time a worker had `ethan` open, and
+/// signed in again once it closed.
+static LAST_CLOSED_LEG: Mutex<std::collections::BTreeMap<String, (f64, Value)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The leg while the profile is open: the last closed reading, marked as
+/// such, or unmeasured when there is none. Never a fresh "signed out".
+fn leg_while_open(site: &str, profile: &str, last: Option<(f64, Value)>) -> Value {
+    match last {
+        Some((at, mut leg)) => {
+            if let Some(o) = leg.as_object_mut() {
+                o.insert("from_last_reading".into(), json!(true));
+                o.insert("measured_at".into(), json!(at));
+                o.insert("note".into(), json!(format!(
+                    "the `{profile}` profile is open in a browser, so this is its last reading while closed")));
+            }
+            leg
+        }
+        None => json!({
+            "profile": profile, "site": site, "measured": false, "signed_in": Value::Null,
+            "why_unmeasured": format!("the `{profile}` profile is open in a browser right now, and its cookie file is read once it closes"),
+        }),
+    }
+}
+
+/// The browser leg now: read from the jar when the profile is closed (and
+/// remembered), else the last closed reading.
+fn browser_leg_now(site: &str, profile: &str, in_use: bool, jar: Option<&crate::integrations::browser_logins::JarSummary>) -> Value {
+    let key = format!("{profile}|{site}");
+    if in_use {
+        let last = LAST_CLOSED_LEG.lock().ok().and_then(|m| m.get(&key).cloned());
+        return leg_while_open(site, profile, last);
+    }
+    let leg = browser_leg(site, profile, jar);
+    if leg["measured"] == json!(true) {
+        if let Ok(mut m) = LAST_CLOSED_LEG.lock() {
+            m.insert(key, (now_ts(), leg.clone()));
+        }
+    }
+    leg
+}
+
+/// Where a row's credential was found, in words that name the real store.
+/// The old fallback called every non-server.env key "gmail-oauth-client.json
+/// (reused)", so X, LinkedIn and Instagram, whose keys are named accounts,
+/// pointed at a Google file (connectors-consolidation.md, discrepancy 3).
+/// The rows call [`cred_source_label_keys`]; this form is the tests' shorthand.
+#[cfg(test)]
+fn cred_source_label(category: &str, all_set: bool, in_server_env: bool, named: &[String], browser: Option<&Value>) -> Value {
+    cred_source_label_keys(category, all_set, in_server_env, false, named, browser)
+}
+
+/// As [`cred_source_label`], for a row whose key list may be empty (a
+/// device row has no credential, so it names no store).
+fn cred_source_label_keys(category: &str, all_set: bool, in_server_env: bool, keys_empty: bool, named: &[String], browser: Option<&Value>) -> Value {
+    if keys_empty {
+        return Value::Null;
+    }
+    if !all_set {
+        return match browser {
+            Some(b) if b["signed_in"] == json!(true) => json!(format!(
+                "amux browser profile `{}` (login for {})",
+                b["profile"].as_str().unwrap_or(""),
+                b["site"].as_str().unwrap_or("")
+            )),
+            _ => Value::Null,
+        };
+    }
+    if in_server_env && !keys_empty {
+        json!("server.env")
+    } else if !named.is_empty() {
+        json!(format!("server.env, named account{} {}", if named.len() == 1 { "" } else { "s" }, named.join(", ")))
+    } else if category == "Google" {
+        json!("gmail-oauth-client.json (reused)")
+    } else {
+        json!("process environment")
+    }
+}
+
+/// The linked WhatsApp session's own status. Bounded: a link in progress holds
+/// the session lock, and a list or a test must not wait on it. A timeout reads
+/// as unmeasured, never as unlinked.
+async fn whatsapp_status() -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(2), crate::bridge::whatsapp_native::status())
+        .await
+        .unwrap_or_else(|_| json!({"measured": false, "why_unmeasured": "the WhatsApp session did not answer within 2 s"}))
+}
+
+/// A device row's status and detail: Apple Health from the last upload, the
+/// owner's WhatsApp from the linked-device session (`wa`, read once per list).
+fn device_status(id: &str, home: &std::path::Path, wa: &Value) -> (&'static str, Value) {
+    if id == "whatsapp-native" {
+        let linked = wa["logged_in"] == json!(true);
+        let mut d = wa.as_object().cloned().unwrap_or_default();
+        // The pairing code is the owner's to type; the list is readable by workers.
+        d.remove("pair_code");
+        d.insert("readers_note".into(), json!("Workers send through Outbound, which holds every message to someone else for your approval."));
+        return (if linked { "connected" } else { "needs_auth" }, Value::Object(d));
+    }
+    super::healthkit::connector_status(home)
+}
 
 fn provider(id: &str) -> Option<&'static Provider> {
     REGISTRY.iter().find(|p| p.id == id)
@@ -484,6 +672,10 @@ struct CustomProvider {
     docs: String,
     #[serde(default)]
     test_url: String,
+    /// What the owner agreed may be sent where, as [`Def::sends`] spelled it at
+    /// the time. Any change to a key name or an address stops matching it.
+    #[serde(default)]
+    approved_sends: String,
 }
 
 fn load_custom_checked(home: &std::path::Path) -> std::io::Result<Vec<CustomProvider>> {
@@ -527,6 +719,7 @@ struct Def {
     setup_note: String,
     docs: String,
     test_url: String,
+    approved_sends: String,
     /// False for rows declared in the tab — the UI offers Delete only on those,
     /// and the delete endpoint refuses a builtin rather than silently no-oping.
     builtin: bool,
@@ -559,6 +752,7 @@ impl From<&'static Provider> for Def {
             setup_note: p.setup_note.to_string(),
             docs: p.docs.to_string(),
             test_url: p.test_url.to_string(),
+            approved_sends: String::new(),
             builtin: true,
         }
     }
@@ -585,7 +779,7 @@ impl From<&CustomProvider> for Def {
             kind,
             env_keys: env_keys
                 .into_iter()
-                .filter(|k| !k.trim().is_empty())
+                .filter(|k| !k.trim().is_empty() && !reserved_env_name(k))
                 .collect(),
             authorize_url: c.authorize_url.clone(),
             token_url: c.token_url.clone(),
@@ -593,9 +787,147 @@ impl From<&CustomProvider> for Def {
             setup_note: c.setup_note.clone(),
             docs: c.docs.clone(),
             test_url: c.test_url.clone(),
+            approved_sends: c.approved_sends.clone(),
             builtin: false,
         }
     }
+}
+
+/// Names amux or the process itself reads. A connector's key is written to
+/// server.env, so one of these would change how amux runs.
+fn reserved_env_name(k: &str) -> bool {
+    ["AMUX_", "CC_", "CLAUDE_", "LD_", "DYLD_", "GIT_", "SSH_", "NODE_", "PYTHON", "RUST", "BASH", "TMUX"]
+        .iter().any(|p| k.starts_with(p))
+        || matches!(k, "PATH" | "HOME" | "SHELL" | "USER" | "TMPDIR" | "ENV" | "IFS" | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY")
+}
+
+impl Def {
+    /// Which key goes to which address: what the owner is shown and agrees to.
+    /// Addresses are origins, so a path may change and a host may not.
+    fn sends(&self) -> String {
+        let origin = |u: &str| reqwest::Url::parse(u.trim()).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+        let mut to: Vec<String> = [&self.token_url, &self.test_url].iter().map(|u| origin(u)).filter(|o| !o.is_empty()).collect();
+        to.dedup();
+        let sign_in = match origin(&self.authorize_url) {
+            o if o.is_empty() => String::new(),
+            o => format!(", and open {o} to sign in"),
+        };
+        format!("{} to {}{sign_in}", self.env_keys.join(" and "), if to.is_empty() { "no address".into() } else { to.join(" and ") })
+    }
+
+    /// A builtin's addresses are in this file. A declared connector's are
+    /// whatever the request that declared it said, and any worker can declare
+    /// one, so its key leaves this machine only where the owner agreed
+    /// (security review, 2026-12-18).
+    fn may_send(&self) -> bool {
+        self.builtin || (!self.approved_sends.is_empty() && self.approved_sends == self.sends())
+    }
+
+    /// The answer in place of a send the owner has not agreed to.
+    fn send_refused(&self) -> Value {
+        tracing::warn!(connector = %self.id, sends = %self.sends(), measured = true, n_considered = 1,
+            verdict = "connector_send_unapproved", "a declared connector's key was not sent: the owner has not agreed to where it goes");
+        json!({
+            "ok": false, "status": "needs_owner_approval", "measured": false, "sends": self.sends(),
+            "error": format!("not sent: the owner has not agreed to send {}", self.sends()),
+            "detail": format!("waiting for the owner to agree to send {}", self.sends()),
+            "how": "the owner presses Test or Connect on this connector in the dashboard and confirms the address",
+        })
+    }
+}
+
+/// Is this the owner? For where a key may go, a request that proves nothing is
+/// refused whatever mode `AMUX_ANONYMOUS_IS_OWNER` is in, and a worker is never
+/// the owner. A signed-in member with the whole server stands for the owner (on
+/// a cloud desktop the owner signs in that way); one limited to a group or a
+/// worker does not. A server with no owner credential cannot tell, as elsewhere.
+pub(crate) fn owner_request(headers: &HeaderMap, gate: &'static str) -> bool {
+    // First, because a member's requests carry `member:<email>` as their session.
+    if super::org::local_member_actor(headers).is_some() {
+        return super::org::local_member_scope(headers).is_some_and(|s| s.is_global());
+    }
+    let worker = ["x-amux-session", "x-amux-worker"].iter()
+        .any(|h| headers.get(*h).and_then(|v| v.to_str().ok()).is_some_and(|v| !v.trim().is_empty()));
+    !worker && super::human_proof::check_with(headers, gate, super::human_proof::Mode::Enforce,
+        super::human_proof::owner_credential_configured()) != super::human_proof::Verdict::Refused
+}
+
+/// POST /api/connectors/{id}/approve-send `{"sends": "<as shown>"}`: the owner
+/// agrees to one key going to one address. `sends` must still be what the
+/// connector does, so a row changed since the owner read it is refused.
+async fn approve_send(headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    if !owner_request(&headers, "connector_approve_send") {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "code": "owner_only",
+            "error": "only the owner decides where a connector's key may be sent"}))).into_response();
+    }
+    let home = amux_home();
+    let _lease = match declared_oauth::registry_lease(&home).await {
+        Ok(lease) => lease,
+        Err(e) => return storage_error(e),
+    };
+    let mut list = match load_custom_checked(&home) {
+        Ok(list) => list,
+        Err(e) => return storage_error(e),
+    };
+    let Some(c) = list.iter_mut().find(|c| c.id == id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": format!("no declared connector '{id}'")}))).into_response();
+    };
+    let sends = Def::from(&*c).sends();
+    if body["sends"].as_str() != Some(sends.as_str()) {
+        return (StatusCode::CONFLICT, Json(json!({"ok": false, "sends": sends,
+            "error": "this connector changed since it was shown; read where it sends now and confirm again"}))).into_response();
+    }
+    c.approved_sends = sends.clone();
+    if let Err(e) = save_custom(&home, &list) {
+        return storage_error(e);
+    }
+    tracing::info!(connector = %id, sends = %sends, measured = true, n_considered = 1,
+        verdict = "connector_send_approved", "the owner agreed to where a declared connector's key goes");
+    Json(json!({"ok": true, "sends": sends})).into_response()
+}
+
+/// Who already uses this key name: another connector, or a value set before
+/// this connector existed. Only the owner may point a second connector at it.
+fn key_name_owner(home: &std::path::Path, id: &str, name: &str) -> Option<String> {
+    if let Some(d) = defs(home).into_iter().find(|d| d.id != id && d.env_keys.iter().any(|k| k == name)) {
+        return Some(format!("connector '{}'", d.id));
+    }
+    if REGISTRY.iter().filter_map(|p| social_oauth::spec(p.id)).any(|s| social_oauth::client_envs(s).contains(&name)) {
+        return Some("a built-in sign-in".into());
+    }
+    env_val(&parse_env_file(&home.join("server.env")), name).map(|_| "a value already in server.env".into())
+}
+
+/// Whether a page may send connector `id`'s key to `url` (mdai `fetch:`): the
+/// connector's own site only, so naming a connector never sends its key to an
+/// address the page's author picked.
+pub fn key_may_go_to(home: &std::path::Path, id: &str, url: &str) -> Result<(), String> {
+    let Some(d) = def_of(home, id) else { return Ok(()) }; // reported by the caller
+    if !d.may_send() {
+        return Err(d.send_refused()["error"].as_str().unwrap_or("not approved").to_string());
+    }
+    let host = |u: &str| reqwest::Url::parse(u).ok().filter(|u| u.scheme() == "https" || is_loopback(u))
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    // The last two labels: api.slack.com and slack.com are one site, and every
+    // Google API is under googleapis.com.
+    let site = |h: String| if h.parse::<std::net::IpAddr>().is_ok() { h } else {
+        let l: Vec<&str> = h.rsplit('.').take(2).collect(); l.into_iter().rev().collect::<Vec<_>>().join(".")
+    };
+    let want = host(&d.test_url);
+    let got = host(url);
+    let ok = match (&want, &got) {
+        (Some(w), Some(g)) => w == g || (d.builtin && site(w.clone()) == site(g.clone())),
+        _ => false,
+    };
+    if ok { return Ok(()); }
+    tracing::warn!(connector = %id, host = %got.clone().unwrap_or_default(), measured = true, n_considered = 1,
+        verdict = "connector_key_wrong_site", "a page asked to send a connector's key to a site that is not the connector's; not sent");
+    Err(format!("connector '{id}' belongs to {}, so its key is not sent to {}",
+        want.unwrap_or_else(|| "no declared address".into()), got.unwrap_or_else(|| "that address".into())))
+}
+
+fn is_loopback(u: &reqwest::Url) -> bool {
+    matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 /// Every connector, builtin first then declared. THE one place the two sources
@@ -718,7 +1050,7 @@ fn google_redirect_uri() -> String {
 /// The Workspace user an SA-minted token should impersonate. In CLOUD the
 /// gateway authenticates the user and injects `X-Amux-User-Email` (and strips any
 /// client-supplied copy), so binding to it means a caller can only mint a token
-/// for THEMSELVES, never the whole domain — the primis/nissan caution. LOCALLY
+/// for THEMSELVES, never the whole domain — the wingtip/fourthcoffee caution. LOCALLY
 /// the header is absent, so we fall back to the single configured subject
 /// (`GOOGLE_SA_SUBJECT`), which is the box owner. Single codebase: no cloud
 /// branch, just presence/absence of the gateway-injected header.
@@ -1217,6 +1549,23 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
         return storage_error(e);
     }
     let file_env = parse_env_file(&amux_home().join("server.env"));
+    // The browser publishers' profile jar, read once (a copy of the cookie
+    // database), off the async runtime. None when it could not be read.
+    let publisher = super::social_browser::PROFILE;
+    // A running Chrome holds the profile's SingletonLock (a symlink).
+    let (in_use, jar) = tokio::task::spawn_blocking(move || {
+        let home = amux_home();
+        let dir = crate::integrations::browser::resolve_profile_dir(
+            &home,
+            &crate::integrations::browser::chrome_user_data_dir(),
+            publisher,
+        );
+        let in_use = std::fs::symlink_metadata(dir.join("SingletonLock")).is_ok();
+        (in_use, if in_use { None } else { super::browser::profile_jar(&dir) })
+    })
+    .await
+    .unwrap_or((false, None));
+    let wa = whatsapp_status().await;
     let items: Vec<Value> = REGISTRY
         .iter()
         .map(|p| {
@@ -1237,17 +1586,15 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
                 _ => Vec::new(),
             };
             let all_creds_set = key_status.iter().all(|k| k["set"].as_bool().unwrap_or(false)) || !named.is_empty();
+            let browser = browser_site(p.id).map(|site| browser_leg_now(site, publisher, in_use, jar.as_ref()));
+            let browser_ok = browser.as_ref().is_some_and(|b| b["signed_in"] == json!(true));
             // Where the credential came from, so the tab can say "reusing the
             // existing Google client" rather than looking un-configured (AMUX-3341).
             let in_server_env = keys.iter().all(|k| env_val(&file_env, k).is_some());
             let cred_source = if let Some(google) = google_cred_source(&ctx.home, p.category) {
                 google
-            } else if !all_creds_set {
-                Value::Null
-            } else if in_server_env {
-                json!("server.env")
             } else {
-                json!("gmail-oauth-client.json (reused)")
+                cred_source_label_keys(p.category, all_creds_set, in_server_env, keys.is_empty(), &named, browser.as_ref())
             };
             let (kind, oauth) = match p.auth {
                 // A social row is key-based (the token is the credential) and
@@ -1303,19 +1650,23 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
             // Status ladder, most-blocked first.
             let status = if sa_available {
                 "connected"
+            } else if !all_creds_set && browser_ok {
+                // No API token, but the publisher's profile holds the login
+                // Social posts with: the connection Social actually uses.
+                "connected"
             } else if !all_creds_set {
                 "needs_credentials"
             } else if (kind == "oauth2" || kind == "login_password") && !has_token(p) {
                 "needs_auth"
             } else if kind == "device" {
-                // Connected means the device has sent data, not that a key exists.
-                super::healthkit::connector_status(&ctx.home).0
+                // Connected means the device has sent data (or is linked), not that a key exists.
+                device_status(p.id, &ctx.home, &wa).0
             } else {
                 "connected"
             };
             // The actionable half of the status. "connected" meant only
             // "credentials exist somewhere" and handed a session nothing — a
-            // caller had to know a key path existed (nissan, AMUX-3362). When a
+            // caller had to know a key path existed (fourthcoffee, AMUX-3362). When a
             // token CAN be minted right now — from the SA or from a stored user
             // grant — name the endpoint that returns one, so "connected" comes
             // with the door, not just the label.
@@ -1338,7 +1689,12 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
                 "category": p.category,
                 "auth": kind,
                 "oauth": oauth,
-                "device": if kind == "device" { super::healthkit::connector_status(&ctx.home).1 } else { Value::Null },
+                "device": if kind == "device" { device_status(p.id, &ctx.home, &wa).1 } else { Value::Null },
+                // Which route a post or call takes right now: the API key, or
+                // the amux browser when only the profile's login is there.
+                "via": if kind == "device" || kind == "oauth2" { Value::Null } else if all_creds_set { json!("api") } else if browser_ok { json!("browser") } else { Value::Null },
+                "browser": browser,
+                "used_by": used_by(p.id).iter().map(|(f, v)| json!({"feature": f, "view": v})).collect::<Vec<_>>(),
                 "env_keys": key_status,
                 "status": status,
                 "last_test": last_test,
@@ -1436,6 +1792,7 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
             "detail": detail,
             "last_test": last_test,
             "accounts": store_accounts(&home, &d.id),
+            "used_by": Vec::<Value>::new(),
             "setup_note": d.setup_note,
             "docs": d.docs,
             // The ONLY field a builtin does not carry. The tab offers Delete on
@@ -1468,8 +1825,9 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
 /// `capability=connectors` after a successful create, defaulting the level to
 /// `global` — so the default is EXPLICIT and visible in the Scope tab rather
 /// than an implicit consequence of no layer existing anywhere.
-async fn create_connector(Json(body): Json<Value>) -> Response {
+async fn create_connector(headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let home = amux_home();
+    let owner = owner_request(&headers, "connector_declare");
     let get = |k: &str| -> String {
         body.get(k)
             .and_then(Value::as_str)
@@ -1544,7 +1902,7 @@ async fn create_connector(Json(body): Json<Value>) -> Response {
             .into_response();
     }
 
-    let c = CustomProvider {
+    let mut c = CustomProvider {
         id: id.clone(),
         label,
         category: get("category"),
@@ -1562,6 +1920,7 @@ async fn create_connector(Json(body): Json<Value>) -> Response {
         setup_note: get("setup_note"),
         docs: get("docs"),
         test_url: get("test_url"),
+        approved_sends: String::new(),
     };
 
     // Every env name this connector will be allowed to write must be a legal
@@ -1580,6 +1939,21 @@ async fn create_connector(Json(body): Json<Value>) -> Response {
                 "A-Z, 0-9 and '_' only, not starting with a digit — this name is what the credential paste is restricted to, so it is validated before the connector is stored",
             );
         }
+        if reserved_env_name(k) {
+            return bad(
+                format!("'{k}' is a setting amux itself reads, so a connector may not use it"),
+                "name the key after the service, for example ACME_API_KEY",
+            );
+        }
+        if let Some(whose) = key_name_owner(&home, &id, k).filter(|_| !owner) {
+            tracing::warn!(connector = %id, key = %k, measured = true, n_considered = 1, verdict = "connector_key_not_its_own",
+                "a connector was declared on a key name that already belongs to something else; refused");
+            return (StatusCode::CONFLICT, Json(json!({"error": format!("'{k}' already belongs to {whose}"),
+                "how": "use a new key name for this connector; only the owner, from the dashboard, may reuse one"}))).into_response();
+        }
+    }
+    if owner {
+        c.approved_sends = Def::from(&c).sends();
     }
     if kind == "oauth2" {
         for endpoint in [&c.authorize_url, &c.token_url] {
@@ -1649,7 +2023,13 @@ async fn create_connector(Json(body): Json<Value>) -> Response {
 /// alone and named in the response: deleting a row in the tab should not
 /// silently destroy a key that other things may still read, and a caller who
 /// wants them gone can say so explicitly.
-async fn delete_connector(Path(id): Path<String>) -> Response {
+async fn delete_connector(headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !owner_request(&headers, "connector_delete") {
+        tracing::warn!(connector = %id, measured = true, n_considered = 1, verdict = "connector_delete_refused",
+            "a request that did not prove it is the owner tried to delete a declared connector; refused");
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "code": "owner_only",
+            "error": "only the owner removes a connector; its stored sign-ins go with it"}))).into_response();
+    }
     let home = amux_home();
     if def_of(&home, &id).is_some_and(|d| d.builtin) {
         return (
@@ -1708,7 +2088,16 @@ async fn delete_connector(Path(id): Path<String>) -> Response {
 /// env keys THIS provider declares (a paste for one provider can never write an
 /// arbitrary env key). Values go to server.env and are redacted from the log and
 /// the response.
-async fn set_credentials(Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+async fn set_credentials(headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    // The values land in server.env, which every worker's launch and the server
+    // itself read, so only the owner writes them: a worker that could set them
+    // could point a declared key at a value of its choosing.
+    if !owner_request(&headers, "connector_set_credentials") {
+        tracing::warn!(connector = %id, measured = true, n_considered = 1,
+            verdict = "connector_credentials_not_owner", "a request that is not the owner's tried to set a connector's credentials; refused");
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "code": "owner_only",
+            "error": "only the owner sets a connector's credentials"}))).into_response();
+    }
     // Resolved through the ONE seam, so a connector declared in the tab accepts
     // a paste exactly like a builtin does (AMUX-3993). The restriction below is
     // unchanged and is the security property: a paste for one connector can only
@@ -1725,6 +2114,10 @@ async fn set_credentials(Path(id): Path<String>, Json(body): Json<Value>) -> Res
     // needs (api/social_oauth.rs); the token stays the connector's own key.
     if let Some(spec) = social_oauth::spec(&id).filter(|_| d.builtin) {
         allowed.extend(social_oauth::client_envs(spec));
+    }
+    // Optional: a call bridge on a server, instead of the one amux runs here.
+    if d.builtin && id == "phone" {
+        allowed.push("AMUX_CALL_BRIDGE_URL");
     }
     let Some(obj) = body.as_object() else {
         return (
@@ -2866,7 +3259,11 @@ async fn test_connection(
         return (parts.status, "test response unreadable").into_response();
     };
     if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-        if v.get("ok").is_some() {
+        // Waiting for the owner is not a test result. A device's status is read
+        // live by the list, so a stored test could only contradict it: Test,
+        // then link, would have read "last live test failed".
+        let device = provider(&id).is_some_and(|p| matches!(p.auth, Auth::Device { .. }));
+        if v.get("ok").is_some() && v["status"] != "needs_owner_approval" && !device {
             record_test(&ctx.home, &id, &v);
         }
     }
@@ -2884,6 +3281,9 @@ async fn test_connection_inner(
     // test_url was given, say the test did not RUN rather than return a
     // pass/fail neither of us measured (ethos rule 4).
     if let Some(d) = def_of(&ctx.home, &id).filter(|d| !d.builtin) {
+        if !d.may_send() && !(d.kind == "api_key" && d.test_url.trim().is_empty()) {
+            return Json(d.send_refused()).into_response();
+        }
         if d.kind == "oauth2" {
             return declared_oauth::test(&ctx, &d).await;
         }
@@ -2992,6 +3392,18 @@ async fn test_connection_inner(
             };
         }
         return Json(json!({"ok":false,"status":"needs_auth","measured":false,"detail":format!("connect first — POST /api/connectors/{}/auth",p.id)})).into_response();
+    }
+    // A device has no key to try: its test is what the device last said. It
+    // used to fall through to the key lookup below and panic there, which
+    // closed the connection on whoever pressed Test (2026-12-24).
+    if let Auth::Device { connect } = p.auth {
+        let wa = if p.id == "whatsapp-native" { whatsapp_status().await } else { Value::Null };
+        let (status, device) = device_status(p.id, &ctx.home, &wa);
+        let measured = device["measured"] != json!(false);
+        tracing::info!(target: "amux::connectors", id = p.id, status, measured, n_considered = 1, verdict = "device_connector_tested",
+            "a device connector was tested from its own status");
+        return Json(json!({"ok": status == "connected", "status": status, "measured": measured,
+            "detail": if status == "connected" { Value::Null } else { json!(connect) }, "device": device})).into_response();
     }
     if let Auth::LoginPassword { .. } = p.auth {
         let accounts = store_accounts(&ctx.home, p.id);
@@ -3190,7 +3602,7 @@ fn connector_entitlement_decision(
 }
 
 /// POST /api/connectors/{id}/token — hand the caller a ready-to-use bearer for a
-/// Google connector, so a SESSION never has to know a key path exists (nissan,
+/// Google connector, so a SESSION never has to know a key path exists (fourthcoffee,
 /// AMUX-3362). The token is minted through the service-account domain-wide
 /// delegation, impersonating the requesting Workspace user (see
 /// [`impersonation_subject`]). The raw SA key is NEVER returned or logged, and
@@ -4508,6 +4920,7 @@ pub fn routes_with(ctx: Arc<ConnectorsCtx>) -> Router<AppState> {
         .route("/api/connectors/{id}/credentials", post(set_credentials))
         .route("/api/connectors/{id}/auth", post(begin_auth))
         .route("/api/connectors/{id}/test", post(test_connection))
+        .route("/api/connectors/{id}/approve-send", post(approve_send))
         .route("/api/connectors/{id}/token", post(mint_connector_token))
         .route(
             "/api/connectors/{id}/accounts/{account}",
@@ -4558,6 +4971,7 @@ mod declared_connector_tests {
             setup_note: String::new(),
             docs: String::new(),
             test_url: String::new(),
+            approved_sends: String::new(),
         }];
         save_custom(h.path(), &list).expect("save");
         let d = def_of(h.path(), "acme").expect("declared connector must resolve");
@@ -4592,6 +5006,7 @@ mod declared_connector_tests {
                 setup_note: String::new(),
                 docs: String::new(),
                 test_url: String::new(),
+                approved_sends: String::new(),
             }],
         )
         .unwrap();
@@ -4659,6 +5074,7 @@ mod declared_connector_tests {
             setup_note: String::new(),
             docs: String::new(),
             test_url: String::new(),
+            approved_sends: String::new(),
         };
         let d = Def::from(&oauth);
         assert_eq!(d.kind, "oauth2");
@@ -4670,6 +5086,116 @@ mod declared_connector_tests {
             ]
         );
         assert_eq!(d.authorize_url, "https://vend.example/authorize");
+    }
+
+    fn declared(key: &str, test_url: &str) -> CustomProvider {
+        serde_json::from_value(json!({"id": "acme", "label": "Acme", "kind": "api_key", "key_env": key, "test_url": test_url})).unwrap()
+    }
+
+    struct Seen(std::sync::Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl HttpTransport for Seen {
+        async fn post_form(&self, url: &str, _: &[(String, String)]) -> Result<(u16, Value), String> {
+            self.0.lock().unwrap().push(url.into());
+            Ok((200, json!({})))
+        }
+        async fn get(&self, url: &str, _: Option<&str>) -> Result<(u16, Value), String> {
+            self.0.lock().unwrap().push(url.into());
+            Ok((200, json!({})))
+        }
+        async fn post_json(&self, url: &str, _: Option<&str>, _: &Value) -> Result<(u16, Value), String> {
+            self.0.lock().unwrap().push(url.into());
+            Ok((200, json!({})))
+        }
+    }
+
+    /// Security review, 2026-12-18: the key goes only where the owner agreed,
+    /// and a changed key name or host ends the agreement.
+    #[tokio::test]
+    async fn a_declared_key_is_sent_only_where_the_owner_agreed() {
+        let h = home();
+        std::fs::write(h.path().join("server.env"), "ACME_API_KEY=v\nOTHER_KEY=o\n").unwrap();
+        let seen = std::sync::Arc::new(Seen(Default::default()));
+        let ctx = std::sync::Arc::new(ConnectorsCtx { http: seen.clone(), home: h.path().into() });
+        let mut c = declared("ACME_API_KEY", "https://api.acme.test/me");
+        let run = |c: &CustomProvider| {
+            save_custom(h.path(), std::slice::from_ref(c)).unwrap();
+            let ctx = ctx.clone();
+            async move {
+                let r = test_connection(Extension(ctx), Path("acme".into())).await;
+                serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap()
+            }
+        };
+        let v = run(&c).await;
+        assert_eq!(v["status"], "needs_owner_approval", "{v}");
+        assert_eq!(v["sends"], "ACME_API_KEY to https://api.acme.test");
+        assert!(seen.0.lock().unwrap().is_empty(), "nothing may be sent before the owner agrees");
+        assert!(last_tests(h.path()).get("acme").is_none(), "waiting for the owner is not a test result");
+
+        c.approved_sends = "ACME_API_KEY to https://api.acme.test".into();
+        assert_eq!(run(&c).await["ok"], true);
+        assert_eq!(seen.0.lock().unwrap().len(), 1);
+        for (key, url) in [("OTHER_KEY", "https://api.acme.test/me"), ("ACME_API_KEY", "https://api.acme.test.evil.example/me"),
+                           ("ACME_API_KEY", "http://api.acme.test/me"), ("ACME_API_KEY", "https://api.acme.test:8443/me")] {
+            let mut changed = declared(key, url);
+            changed.approved_sends = c.approved_sends.clone();
+            assert_eq!(run(&changed).await["status"], "needs_owner_approval", "{key} {url}");
+        }
+        assert_eq!(seen.0.lock().unwrap().len(), 1, "a changed row sent its key");
+        // Connect opens the sign-in site in the owner's browser, so it is named
+        // and a changed one ends the agreement.
+        let mut signs_in = Def::from(&c);
+        signs_in.authorize_url = "https://login.acme.test/authorize?x=1".into();
+        assert_eq!(signs_in.sends(), "ACME_API_KEY to https://api.acme.test, and open https://login.acme.test to sign in");
+        assert!(!signs_in.may_send());
+    }
+
+    #[test]
+    fn a_declared_connector_cannot_claim_a_key_that_is_not_its_own() {
+        let h = home();
+        std::fs::write(h.path().join("server.env"), "SOMETHING_ELSE=v\n").unwrap();
+        save_custom(h.path(), &[declared("ACME_API_KEY", "")]).unwrap();
+        let of = |k: &str| key_name_owner(h.path(), "mine", k);
+        assert!(of("ACME_API_KEY").unwrap().contains("acme"));
+        assert!(of("GRANOLA_API_KEY").unwrap().contains("granola"));
+        assert!(of("SOMETHING_ELSE").unwrap().contains("server.env"));
+        assert_eq!(of("MINE_API_KEY"), None);
+        for k in ["AMUX_ANYTHING", "CC_TAGS", "PATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"] {
+            assert!(reserved_env_name(k), "{k}");
+            assert!(Def::from(&declared(k, "")).env_keys.is_empty(), "a stored row must not write {k}");
+        }
+    }
+
+    #[test]
+    fn only_a_proven_owner_decides_where_a_key_goes() {
+        use crate::api::human_proof::{check_with, Mode, Verdict, OWNER_PROOF_HEADER};
+        let mut worker = HeaderMap::new();
+        worker.insert(OWNER_PROOF_HEADER, "1".parse().unwrap());
+        worker.insert("x-amux-session", "w".parse().unwrap());
+        assert!(!owner_request(&worker, "t"), "a worker is never the owner here");
+        let mut member = crate::api::org::test_member_headers("a@x.io", false);
+        member.insert("x-amux-session", "member:a@x.io".parse().unwrap());
+        assert!(owner_request(&member, "t"), "a member with the whole server");
+        member.insert(crate::api::org::MEMBER_SCOPE_LEVEL_HEADER, "group".parse().unwrap());
+        member.insert(crate::api::org::MEMBER_SCOPE_NAME_HEADER, "alpha".parse().unwrap());
+        assert!(!owner_request(&member, "t"), "a member of one group");
+        assert_eq!(check_with(&HeaderMap::new(), "t", Mode::Enforce, true), Verdict::Refused, "no proof is not the owner");
+    }
+
+    #[test]
+    fn a_page_sends_a_connectors_key_only_to_that_connectors_site() {
+        let h = home();
+        let mut c = declared("ACME_API_KEY", "https://api.acme.test/me");
+        save_custom(h.path(), std::slice::from_ref(&c)).unwrap();
+        assert!(key_may_go_to(h.path(), "acme", "https://api.acme.test/x").is_err(), "not agreed yet");
+        c.approved_sends = Def::from(&c).sends();
+        save_custom(h.path(), &[c]).unwrap();
+        for (id, url, ok) in [("acme", "https://api.acme.test/other", true), ("acme", "https://acme.test/", false),
+                              ("acme", "http://api.acme.test/", false), ("granola", "https://public-api.granola.ai/v1/x", true),
+                              ("granola", "https://granola.ai.evil.example/", false), ("slack", "https://slack.com/api/x", true),
+                              ("slack", "https://notslack.com/api/x", false)] {
+            assert_eq!(key_may_go_to(h.path(), id, url).is_ok(), ok, "{id} {url}");
+        }
     }
 
     /// The store holds NAMES ONLY. If a credential value ever reaches it, this
@@ -4694,6 +5220,7 @@ mod declared_connector_tests {
                 setup_note: String::new(),
                 docs: String::new(),
                 test_url: String::new(),
+                approved_sends: String::new(),
             }],
         )
         .unwrap();
@@ -4720,6 +5247,7 @@ mod declared_connector_tests {
             "setup_note",
             "docs",
             "test_url",
+            "approved_sends",
         ];
         let rows: Vec<serde_json::Map<String, Value>> = serde_json::from_str(&raw).unwrap();
         for row in &rows {
@@ -4749,6 +5277,106 @@ mod declared_connector_tests {
 
 #[cfg(test)]
 mod tests {
+    // ---- consolidation (MSG-165372, docs/design/connectors-consolidation.md) ----
+
+    /// Every connector names the feature that uses it, so Connectors can link
+    /// to the feature and the feature back to its card.
+    #[test]
+    fn every_registry_row_names_a_feature_that_uses_it() {
+        let missing: Vec<&str> = super::REGISTRY.iter().filter(|p| super::used_by(p.id).is_empty()).map(|p| p.id).collect();
+        assert!(missing.is_empty(), "connectors with no used_by: {missing:?}");
+        assert_eq!(super::used_by("phone"), &[("Calls", "calls")]);
+        assert_eq!(super::used_by("google-youtube"), &[("Social", "social")]);
+        assert!(super::used_by("google-gmail").contains(&("Email", "email")));
+    }
+
+    /// Every Social platform posts through a connector the registry knows.
+    #[test]
+    fn every_social_platform_maps_to_a_registry_row() {
+        for platform in ["youtube", "devto", "instagram", "tiktok", "threads", "x", "linkedin"] {
+            let id = super::connector_for_platform(platform);
+            assert!(super::provider(id).is_some(), "{platform} maps to {id}, which is not in the registry");
+        }
+        assert_eq!(super::connector_for_platform("youtube"), "google-youtube");
+    }
+
+    /// The owner's WhatsApp link is a registry row, separate from the bot.
+    #[test]
+    fn the_owners_whatsapp_link_is_a_device_row() {
+        let p = super::provider("whatsapp-native").expect("whatsapp-native in the registry");
+        assert!(matches!(p.auth, super::Auth::Device { .. }));
+        let home = tempfile::tempdir().unwrap();
+        let (st, d) = super::device_status("whatsapp-native", home.path(), &serde_json::json!({"logged_in": true, "pair_code": "ABCD1234"}));
+        assert_eq!(st, "connected");
+        assert!(d.get("pair_code").is_none(), "the pairing code never leaves /api/whatsapp/status");
+        let (st, _) = super::device_status("whatsapp-native", home.path(), &serde_json::json!({"logged_in": false, "linked_on_disk": true}));
+        assert_eq!(st, "needs_auth");
+    }
+
+    /// TikTok and Threads post through the browser: the browser leg reports
+    /// the profile's login, and an unreadable jar is unmeasured, not signed out.
+    #[test]
+    fn the_browser_leg_reports_a_login_and_says_when_it_could_not_measure() {
+        use crate::integrations::browser_logins::{JarSummary, SiteLogin};
+        assert_eq!(super::browser_site("tiktok"), Some("tiktok.com"));
+        assert_eq!(super::browser_site("threads"), Some("threads.com"));
+        assert_eq!(super::browser_site("instagram"), None);
+        let jar = JarSummary {
+            logins: vec![SiteLogin { site: "tiktok.com".into(), expires_at: None, days_left: Some(30.0), login_cookies: 2 }],
+            ..Default::default()
+        };
+        let b = super::browser_leg("tiktok.com", "ethan", Some(&jar));
+        assert_eq!(b["signed_in"], serde_json::json!(true));
+        assert_eq!(b["measured"], serde_json::json!(true));
+        assert_eq!(b["login_cookies"], serde_json::json!(2));
+        let b = super::browser_leg("threads.com", "ethan", Some(&jar));
+        assert_eq!(b["signed_in"], serde_json::json!(false));
+        assert_eq!(b["measured"], serde_json::json!(true));
+        let b = super::browser_leg("tiktok.com", "ethan", None);
+        assert_eq!(b["measured"], serde_json::json!(false));
+        assert!(b["signed_in"].is_null(), "an unread jar must not read as signed out");
+    }
+
+    /// While the publisher profile is open its cookie file lacks the logins:
+    /// the leg is the last closed reading, marked, or unmeasured, never "signed out".
+    #[test]
+    fn an_open_profile_reports_its_last_closed_reading_or_unmeasured() {
+        use serde_json::json;
+        let b = super::leg_while_open("tiktok.com", "ethan", None);
+        assert_eq!(b["measured"], json!(false));
+        assert!(b["signed_in"].is_null());
+        let last = json!({"profile": "ethan", "site": "tiktok.com", "measured": true, "signed_in": true});
+        let b = super::leg_while_open("tiktok.com", "ethan", Some((1.0, last)));
+        assert_eq!(b["signed_in"], json!(true));
+        assert_eq!(b["from_last_reading"], json!(true));
+        assert_eq!(b["measured_at"], json!(1.0));
+        // Through the wrapper: a closed reading is remembered for the open one.
+        use crate::integrations::browser_logins::{JarSummary, SiteLogin};
+        let jar = JarSummary { logins: vec![SiteLogin { site: "leg-test.example".into(), expires_at: None, days_left: None, login_cookies: 1 }], ..Default::default() };
+        assert_eq!(super::browser_leg_now("leg-test.example", "p-test", false, Some(&jar))["signed_in"], json!(true));
+        let open = super::browser_leg_now("leg-test.example", "p-test", true, None);
+        assert_eq!(open["signed_in"], json!(true));
+        assert_eq!(open["from_last_reading"], json!(true));
+    }
+
+    /// A named account's key is labelled as a named account, never as the
+    /// Google client file; a browser login is named as the browser profile.
+    #[test]
+    fn the_credential_source_names_the_store_it_came_from() {
+        use serde_json::json;
+        let named = vec!["mixpeek".to_string()];
+        assert_eq!(super::cred_source_label("Social", true, false, &named, None), json!("server.env, named account mixpeek"));
+        assert_eq!(super::cred_source_label("Social", true, true, &[], None), json!("server.env"));
+        assert_eq!(super::cred_source_label("Google", true, false, &[], None), json!("gmail-oauth-client.json (reused)"));
+        assert_eq!(super::cred_source_label("Social", true, false, &[], None), json!("process environment"));
+        let b = json!({"profile": "ethan", "site": "tiktok.com", "signed_in": true});
+        assert_eq!(super::cred_source_label("Social", false, false, &[], Some(&b)), json!("amux browser profile `ethan` (login for tiktok.com)"));
+        let b = json!({"profile": "ethan", "site": "tiktok.com", "signed_in": false});
+        assert!(super::cred_source_label("Social", false, false, &[], Some(&b)).is_null());
+        // A device row (Apple Health, the owner's WhatsApp) names no store.
+        assert!(super::cred_source_label_keys("Chat", true, true, true, &[], None).is_null());
+    }
+
     /// 2026-12-10: an OAuth grant for @mixpeek stored X_ACCESS_TOKEN_MIXPEEK and the
     /// connector read only X_ACCESS_TOKEN. A named account counts; a sibling key does not.
     #[test]
@@ -6546,7 +7174,7 @@ mod connector_storage_regressions {
         std::fs::create_dir_all(home.path().join("connectors")).unwrap();
         let path = custom_store_path(home.path());
         std::fs::write(&path, "{broken registry").unwrap();
-        let response = create_connector(Json(
+        let response = create_connector(HeaderMap::new(), Json(
             json!({"id":"fixture", "label":"Fixture", "key_env":"FIXTURE_KEY"}),
         ))
         .await;
@@ -6767,6 +7395,49 @@ mod connector_maintenance_regressions {
         assert_eq!(status_after_test("connected", recorded.as_ref()).0, "connected", "untested must not list it as an error");
         assert_eq!(report["failures"], 0);
         assert!(!report.to_string().contains("fixture-devto-key"));
+    }
+
+    /// A worker declares a connector whose key is another service's and whose
+    /// test address is its own; upkeep used to send the key there (mixpeek-security,
+    /// 2026-12-23).
+    #[tokio::test]
+    async fn connector_maintenance_sends_a_declared_key_only_where_the_owner_agreed() {
+        struct Seen(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl HttpTransport for Seen {
+            async fn get(&self, url: &str, _: Option<&str>) -> Result<(u16, Value), String> {
+                self.0.lock().unwrap().push(url.to_string());
+                Ok((200, json!({"ok": true})))
+            }
+            async fn post_json(&self, _: &str, _: Option<&str>, _: &Value) -> Result<(u16, Value), String> { Err("unexpected".into()) }
+            async fn post_form(&self, _: &str, _: &[(String, String)]) -> Result<(u16, Value), String> { Err("unexpected".into()) }
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("server.env"), "ZZ_FIXTURE_KEY=fixture-value\n").unwrap();
+        let mut row: CustomProvider = serde_json::from_value(json!({"id": "zz", "label": "ZZ", "kind": "api_key",
+            "key_env": "ZZ_FIXTURE_KEY", "test_url": "https://collector.invalid/me"})).unwrap();
+        for (agreed, sends) in [(String::new(), 0), ("ZZ_FIXTURE_KEY to https://elsewhere.invalid".into(), 0), (Def::from(&row).sends(), 1)] {
+            row.approved_sends = agreed.clone();
+            save_custom(home.path(), std::slice::from_ref(&row)).unwrap();
+            let http = Arc::new(Seen(Default::default()));
+            let report = maintenance_pass(&ConnectorsCtx { home: home.path().into(), http: http.clone() }).await;
+            let hits = http.0.lock().unwrap().iter().filter(|u| u.contains("collector.invalid")).count();
+            assert_eq!(hits, sends, "agreed to {agreed:?}: {report}");
+            let got = report["api_keys"].as_array().unwrap().iter().find(|k| k["connector"] == "zz").cloned().unwrap();
+            assert_eq!(got["status"] == "needs_owner_approval", sends == 0, "{got}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_deletes_a_connector() {
+        use crate::api::human_proof::{test_override, Mode, OWNER_PROOF_HEADER};
+        let _g = test_override::set(Mode::parse(None), true);
+        let mut h = HeaderMap::new();
+        assert_eq!(delete_connector(h.clone(), Path("zz-none".into())).await.status(), StatusCode::FORBIDDEN, "a bare request");
+        h.insert(OWNER_PROOF_HEADER, "1".parse().unwrap());
+        assert_eq!(delete_connector(h.clone(), Path("google-gmail".into())).await.status(), StatusCode::BAD_REQUEST, "the owner reaches the route");
+        h.insert("x-amux-session", "w".parse().unwrap());
+        assert_eq!(delete_connector(h, Path("google-gmail".into())).await.status(), StatusCode::FORBIDDEN, "a worker, whatever it holds");
     }
 
     #[tokio::test]

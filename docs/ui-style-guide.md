@@ -23,10 +23,11 @@ names a color, size, radius, shadow or font; it names a token.
 
 Use the existing classes below. Extend a shared component at its source when a
 pattern recurs; do not copy a dialog's HTML/CSS and give it another independent theme.
-Do not replace the owner's original toolbar symbols with a different icon family.
+The toolbar's bell, search and settings are line icons (they were emoji until the owner's
+2026-12-22 ask for a more serious look).
 
-The brand (amux.io/brand) sets the defaults: graphite neutrals, one teal signal,
-IBM Plex Sans for the interface and IBM Plex Mono for code, Lucide icons. amux
+The brand sets the defaults: cool blue-gray neutrals, one blue accent (Athena-inspired),
+Inter for the interface and IBM Plex Mono for code, Lucide icons. amux
 Dark and amux Light are those palettes. Any other theme, built in or uploaded,
 sets the ground, surfaces, accent, categorical and terminal colors; text, lines
 and status colors (`THEME_KEPT` in app.js) always come from amux's palette for
@@ -34,6 +35,26 @@ the theme's base, so Failed reads red and text stays readable in every theme.
 Draw an icon with `_icon(name, cls, label)` (Lucide paths in `_LUCIDE`, stroke
 in the current color, `.ic-ok`/`.ic-warn`/`.ic-err`/`.ic-dim` for status); a
 status gets its own shape: circle-check, circle-alert, octagon-x.
+
+**Quiet by default** (owner, 2026-12-22: "way too colorful and playful, it needs to be
+more serious"; measured from Athena's web and Mac apps). `e2e/serious-look.spec.ts` holds it.
+
+- One accent. Everything else is text, dim text and hairlines. A worker's status is
+  the one coloured tag (`.status-badge`, owner, 2026-12-22): set `--dot` for the state and
+  the dot, word and 10% tint follow. Working green, waiting amber, blocked or limited red,
+  background and queued blue, review purple, idle grey.
+- A label chip is `--bg-inset` with `--dim` text. No coloured fill per kind. A worker
+  card is the exception: its group is an accent pill and its model a cyan tag.
+- 600 is the heaviest weight. Capitals only on small section headings and a worker card's
+  status, model and Isolated tags.
+- Every text colour reads at 4.5:1 or better on `--bg`, `--bg-inset` and `--card`, in both
+  themes. Never fade text with `opacity`, and never mix a text colour toward black or white:
+  use the token. A tint behind its own colour is 14% at most.
+- On a worker card the status, groups and model (`.card-key`) are the strongest thing after the
+  name (owner, 2026-12-22). An open card is parts with a rule between: the task, what the worker
+  is for, then labelled facts (`dl.card-facts`).
+- A closed worker card says who, how it is going and on what. The rest is in the open card.
+- No emoji as icons, and no counts on the global tabs.
 
 ## Tokens
 
@@ -146,10 +167,20 @@ layout comparison across themes.
 | Menu | Existing menu/trigger pair | Anchor to the trigger, fit the viewport, and remain dismissible. |
 | Folder listing | `_feCrumbsHtml`, `_feBuildRow`, `_feParentRow`, `_feEmptyRow`, `_feStatusText`; `.fe-breadcrumb`, `.fe-scroll`, `.fe-col-headers`, `.fe-status` | Every folder view (Files, the Split file panel, MDAI) renders through these, so rows, icons, sort, parent row and status match. Pass `openDir`/`openFile` to `_feBuildRow` for view-specific opening; never build a second table. |
 
+A screen or pane that is loading shows the amux loader, `_amuxLoader()` in `app.js` (`sm` 18px beside text, default 28px for a pane, `lg` 40px for a whole screen), with a few words that say what is loading. A button or a row keeps its small spinner.
+
 Terminal output, source editors, maps, and media have specialized content layouts.
 Their surrounding buttons, labels, menus and dialogs follow this contract. Terminal
 ANSI content can retain its dark surface in the light theme; that is a content requirement,
 not a second general-purpose theme.
+
+### A full-screen detail view on a phone
+
+A view that fills a phone's screen (an email, a card, a file, a schedule, a record drawer) folds its
+header the way the worker page does: a grip under the header, dragged up or tapped, swaps it for a slim
+bar with the name, Show controls and Close. Add one entry to `_DETAIL_HEADS` in `app.js` (its root, the
+last header element, its title, its close) and name what folds in `app.css`, DETAIL HEADERS. A drawer
+built as `.cx-drawer-wrap` calls `_detailHeadDrawer(el)`. `e2e/detail-focus-mobile.spec.ts` holds it.
 
 ## Verification and diagnostics
 

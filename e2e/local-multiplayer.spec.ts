@@ -24,7 +24,7 @@ async function openTeam(page: Page): Promise<void> {
     await page.click('#settings-btn');
   }
   await expect(menu).toHaveClass(/open/);
-  await page.locator('#settings-tabs [data-stab=account]').click();
+  await page.locator('#settings-menu [data-stab=account]:visible').first().click();
   await expect(page.locator('#settings-team-section')).toBeVisible();
 }
 
@@ -314,10 +314,11 @@ test('local invitee joins, shares work, uses worker APIs, appears in logs, and c
         { timeout: 5_000 },
       )
       .toBe(true);
-    // The board defaults to "Working now"; a human-owned unclaimed card is
-    // intentionally in Unowned, so select that real view before asserting the
-    // owner can see the invitee's card in the UI.
-    await owner.locator('.board-view-chip', { hasText: 'Unowned' }).click();
+    // A human-owned unclaimed card is in the Unowned view, which lives behind
+    // Display, so select that real view before asserting the owner can see the
+    // invitee's card in the UI.
+    await owner.locator('#board-display-btn').click();
+    await owner.locator('#board-display .board-view-chip', { hasText: 'Unowned' }).click();
     await expect(owner.locator('#board-view')).toContainText(title);
 
     // Observability is shared too: the owner can see which member performed

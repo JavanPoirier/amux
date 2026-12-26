@@ -49,11 +49,11 @@ for (const [label, w, h] of [['desktop', 1280, 800], ['phone', 375, 740]] as con
     expect(b.hits).toEqual([true, true, true, true]);
     // A browser has no app bridge: no This Mac tab, and the server's tabs are there.
     await expect(page.locator('#settings-tab-mac')).toBeHidden();
-    await expect(page.locator('.settings-tab-btn[data-stab="workers"]')).toBeVisible();
+    await expect(page.locator(w > 600 ? '.settings-sidebar-item[data-stab="workers"]' : '.settings-tab-btn[data-stab="workers"]')).toBeVisible();
     await page.screenshot({ path: test.info().outputPath(`settings-window-${w}.png`) });
 
     // Switching tabs, clicking inside, and what used to close the dropdown leave it open.
-    await page.locator('.settings-tab-btn[data-stab="workers"]').click();
+    await page.evaluate(() => (window as any)._settingsTab('workers'));
     expect((await box(page)).tab).toBe('workers');
     await page.locator('#stab-workers').click({ position: { x: 5, y: 5 } });
     await page.evaluate(() => (window as any).closeSettings());
@@ -64,7 +64,7 @@ for (const [label, w, h] of [['desktop', 1280, 800], ['phone', 375, 740]] as con
   });
 }
 
-test('a plain load keeps the gear dropdown, which closes on an outside click', async ({ page }) => {
+test('a plain load opens Settings from the gear as a full page, which its Back closes', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await load(page, '/');
   expect(await page.evaluate(() => (window as any)._settingsWindowMode())).toBe(false);
@@ -73,7 +73,7 @@ test('a plain load keeps the gear dropdown, which closes on an outside click', a
   await expect(page.locator('#settings-menu')).toHaveClass(/open/);
   const b = await box(page);
   expect(b.mode).toBe(false);
-  expect(b.width).toBeLessThan(b.vw / 2);
-  await page.evaluate(() => document.body.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+  expect(Math.abs(b.width - b.vw)).toBeLessThanOrEqual(1);
+  await page.locator('.settings-sidebar-back').click();
   await expect(page.locator('#settings-menu')).not.toHaveClass(/open/);
 });

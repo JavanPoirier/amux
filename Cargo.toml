@@ -5,7 +5,9 @@ members = [
     "crates/amux-server",
     "crates/amux-cli",
     "crates/amux-dashboard",
+    "crates/rmux",
 ]
+exclude = ["crates/rmux/vendor"]
 
 # Workspace-wide dependency versions: every crate inherits from here so the
 # whole system agrees on one version of each concern (RR-0001).
@@ -32,7 +34,7 @@ tokio = { version = "1", features = ["fs", "io-util", "io-std", "macros", "net",
 axum = { version = "0.8", features = ["http2", "ws"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rusqlite = { version = "0.42", features = ["bundled", "functions", "hooks", "limits", "fallible_uint"] }
+rusqlite = { version = "0.42", features = ["bundled", "functions", "hooks", "limits", "fallible_uint", "backup", "serialize"] }
 r2d2 = "0.8"
 thiserror = "2"
 anyhow = "1"
@@ -106,7 +108,8 @@ futures = "0.3"
 # protocol speaks JSON-RPC over a LOCAL ws:// endpoint — no TLS features
 # needed, and screenshot payloads (multi-MB base64 text frames) ride
 # tungstenite's default 64MB message cap.
-tokio-tungstenite = "0.24"
+# rustls: the Converse sideband attaches to OpenAI over wss (converse_sideband.rs).
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 
 [workspace.package]
 version = "0.1.0"

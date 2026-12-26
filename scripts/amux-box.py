@@ -16,6 +16,9 @@
     amux box quote --cpus 8 --ram-gb 32 [--gpu l4] [--ttl 4h] [--standard]
                                 (the machine types that fit, cheapest first, and the one to use)
     amux box receipts
+    amux box up NAME --provider gke --context CTX --namespace NS --image IMAGE ...
+    amux box up NAME --provider gke --target T | amux box targets | request | results | logs
+                                (a Kubernetes Job in a cluster you name: scripts/amux-box-gke.py)
 
 A box ends on whichever comes first:
   - its TTL, enforced by the cloud itself (GCP max-run-duration with termination action
@@ -194,7 +197,171 @@ def scope_env() -> dict:
     return _SCOPE["v"]
 
 
+# ── Places: the clouds a box can run in, by name (owner, 2026-12-25: "decide where it runs like if I have
+# a customer tenant gcp / aws it can be deployed there"). `<box dir>/places.json` maps a name to a provider
+# and that cloud's settings. `--place NAME` picks one; AMUX_BOX_PLACE (Scope tab) picks it for a worker, a
+# group or everyone.
+#
+# A place is whole. Inside one, a setting that says where a box runs or as whom comes from the place alone:
+# with AMUX_BOX_PROJECT set for everyone, a customer's place that left it out would have put their box in our
+# own project. Limits (the cap check, idle minutes, labels) still come from the scopes. ──
+WHERE = ("PROJECT", "ZONE", "ACCOUNT", "IMPERSONATE", "NETWORK", "SUBNET", "TAG", "RM_TAGS", "SERVICE_ACCOUNT", "IMAGE",
+         "GPU_IMAGE", "SNAPSHOT", "DISK_TYPE", "TAILSCALE_CLIENT_ID", "TAILSCALE_CLIENT_SECRET", "TAILSCALE_TAG")
+WHERE_PREFIX = ("AWS_", "MODAL_", "GKE_")
+NEEDS = {"gcp": ("AMUX_BOX_PROJECT",), "modal": (), "gke": (),
+         "aws": ("AMUX_BOX_AWS_ACCOUNT", "AMUX_BOX_AWS_REGION", "AMUX_BOX_AWS_SUBNET", "AMUX_BOX_AWS_SECURITY_GROUP",
+                 "AMUX_BOX_AWS_ENDPOINT", "AMUX_BOX_AWS_END_RULE")}
+_PLACE: dict = {}
+
+
+def places_file() -> Path:
+    return box_dir() / "places.json"
+
+
+def places() -> dict:
+    try:
+        d = json.loads(places_file().read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"amux box: {places_file()} is unreadable: {e}")
+    if not isinstance(d, dict) or not all(isinstance(v, dict) and v.get("provider") in NEEDS for v in d.values()):
+        raise SystemExit(f"amux box: {places_file()}: each place is an object with a provider ({', '.join(NEEDS)})")
+    return d
+
+
+def says_where(name: str) -> bool:
+    key = name.removeprefix("AMUX_BOX_")
+    return name.startswith("AMUX_BOX_") and (key == "PROVIDER" or key in WHERE or key.startswith(WHERE_PREFIX))
+
+
+def use_place(name: str, kept=None) -> dict:
+    """Everything after this reads its cloud from that place. `kept` is what a box's record saved, so a
+    box can be ended after its place was changed or removed."""
+    p = kept or places().get(name)
+    if not p:
+        raise SystemExit(f"amux box: no place named {name} in {places_file()} (places: {', '.join(sorted(places())) or 'none'})")
+    settings = {k: str(v) for k, v in (p.get("settings") or {}).items()}
+    odd = [k for k in settings if not says_where(k) or k == "AMUX_BOX_PROVIDER"]
+    missing = [k for k in NEEDS[p["provider"]] if not settings.get(k, "").strip()]
+    if odd or missing:
+        raise SystemExit(f"amux box: place {name}: " + "; ".join(filter(None, [
+            missing and "missing " + ", ".join(missing) + " (never taken from anywhere else)", odd and "not a place's to set: " + ", ".join(odd)])))
+    _PLACE.clear()
+    _PLACE.update(name=name, provider=p["provider"], settings=settings, title=p.get("title") or name,
+                  ours=p.get("ours") is True, keys={k: str(v) for k, v in (p.get("keys") or {}).items()})
+    if p["provider"] == "modal":   # which Modal workspace: a profile in ~/.modal.toml, never this shell's tokens
+        for k in ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_PROFILE", "MODAL_ENVIRONMENT"):
+            os.environ.pop(k, None)
+        for k in ("PROFILE", "ENVIRONMENT"):
+            if settings.get("AMUX_BOX_MODAL_" + k):
+                os.environ["MODAL_" + k] = settings["AMUX_BOX_MODAL_" + k]
+    return _PLACE
+
+
+def bound_place(lane: str) -> str:
+    """The place this worker's own settings, or its groups', name. That one is a rule: a customer's group
+    sends every box to the customer's cloud. A place named for everyone is only the default."""
+    home = Path(os.environ.get("AMUX_HOME") or Path.home() / ".amux")
+    if not lane or "/" in lane:
+        return ""
+    worker = _env_file(home / "sessions" / f"{lane}.env")
+    names = [worker.get("AMUX_BOX_PLACE", "")]
+    for g in (x.strip().lower() for x in worker.get("CC_TAGS", "").split(",")):
+        if g and "/" not in g and ".." not in g:
+            names.append(_env_file(home / "env" / f"{g}.env").get("AMUX_BOX_PLACE", ""))
+    names = list(dict.fromkeys(n for n in names if n))
+    if len(names) > 1 and not worker.get("AMUX_BOX_PLACE"):
+        raise SystemExit(f"amux box: {lane} is in groups that name different places ({', '.join(names)}); set AMUX_BOX_PLACE on the worker")
+    return names[0] if names else ""
+
+
+def choose_place(argv: list) -> list:
+    """Takes --place out of the command line and applies it, or the worker's, group's or global one."""
+    own = argv.index("--") if "--" in argv else len(argv)
+    want, owner, rest, i = "", "", [], 0
+    while i < len(argv):
+        x = argv[i]
+        if i < own and x == "--place" and i + 1 < len(argv):
+            want, i = argv[i + 1], i + 2
+            continue
+        if i < own and x.startswith("--place="):
+            want, i = x.split("=", 1)[1], i + 1
+            continue
+        if i < own and x == "--owner" and i + 1 < len(argv):
+            owner = argv[i + 1]
+        rest.append(x)
+        i += 1
+    if not rest or rest[0] not in ("up", "quote", "places", "request"):
+        return rest   # every other verb is about a box, whose record says where it is
+    if rest[0] == "places":
+        return rest + ([want] if want else [])
+    bound = {b for b in (bound_place(owner), bound_place(os.environ.get("AMUX_SESSION", "").strip())) if b}
+    flag = next((rest[i + 1] if x == "--provider" else x.split("=", 1)[1] for i, x in enumerate(rest)
+                 if (x == "--provider" and i + 1 < len(rest)) or x.startswith("--provider=")), "")
+    if len(bound) > 1 or (bound and want and want not in bound):
+        say(f"WARN verdict=box_place_refused bound={','.join(sorted(bound))} asked={want or '-'}")
+        raise SystemExit(f"amux box: this worker's boxes run in {' and '.join(sorted(bound))} (AMUX_BOX_PLACE on the worker or its group)")
+    name = want or next(iter(bound), "") or ("" if flag else env("AMUX_BOX_PLACE"))
+    if name:
+        p = use_place(name)
+        if flag and flag != p["provider"]:
+            raise SystemExit(f"amux box: place {name} is {p['provider']}, not {flag}")
+    return rest
+
+
+def cmd_places(a):
+    """The places, or one with what it is missing. --check asks that cloud who we are there."""
+    if a.aws_stack:
+        aws_helper().from_stack(sys.modules[__name__], a)
+    have = places()
+    rows = []
+    for name in ([a.name] if a.name else sorted(have)):
+        if name not in have:
+            raise SystemExit(f"amux box: no place named {name} in {places_file()}")
+        p = have[name]
+        row = {"name": name, "title": p.get("title") or name, "provider": p["provider"], "ours": p.get("ours") is True, "ok": None, "detail": ""}
+        try:
+            use_place(name)
+            row["where"] = where_line()
+            if a.check:
+                row["ok"], row["detail"] = check_place()
+        except (SystemExit, RuntimeError) as e:
+            row["ok"], row["detail"] = False, str(e)
+        rows.append(row)
+    if a.json:
+        say(json.dumps({"measured": True, "n_considered": len(rows), "checked": bool(a.check), "file": str(places_file()), "places": rows}))
+    for r in [] if a.json else rows:
+        say(f"{r['name']:<24} {r['provider']:<6} {r.get('where', ''):<40} " + {None: "not checked (--check)", True: "ok", False: "FAIL"}[r["ok"]] + (f": {r['detail']}" if r["detail"] else ""))
+    if not rows:
+        say(f"no places yet: describe one in {places_file()} (docs/design/amux-box.md, Places)")
+    return 0 if all(r["ok"] is not False for r in rows) else 1
+
+
+def where_line() -> str:
+    s = _PLACE["settings"]
+    return {"gcp": f"{s.get('AMUX_BOX_PROJECT', '')} {env('AMUX_BOX_ZONE', 'us-east1-b')}", "modal": s.get("AMUX_BOX_MODAL_ENVIRONMENT") or "modal",
+            "aws": f"{s.get('AMUX_BOX_AWS_ACCOUNT', '')} {s.get('AMUX_BOX_AWS_REGION', '')}", "gke": s.get("AMUX_BOX_GKE_TARGET", "")}[_PLACE["provider"]]
+
+
+def check_place():
+    kind = _PLACE["provider"]
+    if kind == "aws":
+        return aws_helper().check(sys.modules[__name__])
+    if kind == "gcp":
+        g = Gcloud()
+        ok = g.json(["compute", "zones", "describe", g.zone]) is not None
+        return ok, f"{g.project} {g.zone} answers" if ok else g.last_error
+    if kind == "modal":
+        r = subprocess.run(modal_python() + ["-c", "import modal; modal.App.lookup('amux-box', create_if_missing=True)"], capture_output=True, text=True, timeout=90)
+        return r.returncode == 0, "signed in" if r.returncode == 0 else r.stderr.strip()[-200:]
+    return None, "checked by `amux box targets` and each start"
+
+
 def env(name, default=""):
+    if _PLACE and says_where(name):
+        v = _PLACE["provider"] if name == "AMUX_BOX_PROVIDER" else _PLACE["settings"].get(name, "")
+        return v.strip() or (default.strip() if isinstance(default, str) else default)
     v = os.environ.get(name, "").strip()
     if v:
         return v
@@ -229,6 +396,19 @@ def parse_ttl(s: str) -> int:
     return secs
 
 
+def gcloud_error(stderr: str) -> str:
+    """gcloud's error, without the chatter before it. Under impersonation stderr opens with a
+    WARNING naming the account, so a clipped message read "... failed: WARNING" and hid the refusal
+    (box-contosolabs-decomp-app-fba2da, 2026-12-22). A permission refusal also says what else can
+    cause it: a deny policy beats every role, and gcloud words the two the same."""
+    e = " ".join(stderr.strip().split())
+    i = e.find("ERROR:")
+    e = e[i:] if i >= 0 else e
+    if re.search(r"Required '[^']+' permission|PERMISSION_DENIED", e):
+        e = "(a role is missing, or an IAM deny policy blocks it; a deny policy beats any role) " + e
+    return e
+
+
 class Gcloud:
     """Every cloud call goes through here, so --dry-run and the tests see the exact commands."""
 
@@ -259,12 +439,12 @@ class Gcloud:
             return ""
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
-            self.last_error = " ".join(r.stderr.strip().split())[:900]
+            self.last_error = gcloud_error(r.stderr)[:900]
         if check and r.returncode != 0:
             # Keep the head and the tail: a multi-zone refusal puts its reason first, and a 600-character
             # tail showed mxp-presales only "... failed: t in another" (2026-12-14).
-            e = " ".join(r.stderr.strip().split())
-            raise RuntimeError(f"{shlex.join(cmd[:6])}... failed: " + (e if len(e) <= 900 else e[:450] + " ... " + e[-450:]))
+            e = gcloud_error(r.stderr)
+            raise RuntimeError(f"gcloud {shlex.join(args[:3])} failed: " + (e if len(e) <= 900 else e[:450] + " ... " + e[-450:]))
         return r.stdout if r.returncode == 0 else None
 
     def json(self, args):
@@ -378,10 +558,15 @@ def load(box_id) -> dict:
     p = state_path(box_id)
     if not p.exists():
         raise SystemExit(f"amux box: no box {box_id} (amux box ls)")
-    return json.loads(p.read_text())
+    st = json.loads(p.read_text())
+    if st.get("place"):
+        use_place(st["place"]["name"], st["place"])
+    return st
 
 
 def save(st):
+    if _PLACE and "place" not in st:
+        st["place"] = {k: _PLACE[k] for k in ("name", "provider", "settings", "title", "ours", "keys")}
     p = state_path(st["id"])
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(st, indent=1))
@@ -424,7 +609,7 @@ def parse_grant(s: str):
                              "scoped to that resource; allowed project roles: " + ", ".join(ROLE_ALLOW))
         return {"kind": "role", "role": role}
     if kind == "secret" and rest:
-        # One Secret Manager secret, by name (owner via mxp-tubescience, 2026-12-14): the only other
+        # One Secret Manager secret, by name (owner via mxp-tailspin, 2026-12-14): the only other
         # route to a secret was a project role that reads every secret, which the role allowlist refuses.
         name, _, proj = rest.partition("@")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", name) or (proj and not re.fullmatch(r"[a-z][a-z0-9-]{4,29}", proj)):
@@ -560,6 +745,9 @@ def cmd_ui_relay(a):
     import selectors
     import threading
     st = load(a.id)
+    if is_aws(st):   # an SSH forward is all it takes; the Box tab stops this process when it is done
+        argv = forward_argv(None, st, int(a.port), int(env("AMUX_BOX_UI_REMOTE_PORT", "443")))
+        os.execvp(argv[0], argv)
     url = urllib.parse.urlparse(st.get("url") or "")
     if not url.hostname:
         raise SystemExit(f"amux box ui-relay: {a.id} has no Modal address")
@@ -634,6 +822,18 @@ def _quote_ttl(q: dict, ttl: str) -> dict:
 
 
 def cmd_quote(a):
+    if env("AMUX_BOX_PROVIDER") in ("aws", "modal"):
+        rows = []
+        for size in (("xs", "s", "m", "hm", "l") if a.all else (a.size,)):
+            if env("AMUX_BOX_PROVIDER") == "aws":
+                m = aws_helper().SIZES.get(size, size)
+                q = aws_helper().quote(sys.modules[__name__], m, not a.standard, int(env("AMUX_BOX_DISK_GB", "50")))
+            else:
+                cpu, mem = MODAL_SIZES.get(size, MODAL_SIZES["m"])
+                m, q = f"modal {cpu} CPU / {mem // 1024} GiB", modal_quote(cpu, mem, "")
+            rows.append({"machine": m, "size": size, "place": _PLACE.get("name", ""), **_quote_ttl(q, a.ttl)})
+        say(json.dumps({"sizes": rows} if a.all else rows[0]))
+        return
     g = Gcloud()
     if not g.project:
         raise SystemExit("amux box: set AMUX_BOX_PROJECT")
@@ -674,8 +874,11 @@ def cmd_quote(a):
 
 
 def cmd_up(a):
-    if (getattr(a, "provider", "") or env("AMUX_BOX_PROVIDER", "gcp")) == "modal":
+    provider = getattr(a, "provider", "") or env("AMUX_BOX_PROVIDER", "gcp")
+    if provider == "modal":
         return cmd_up_modal(a)
+    if provider == "aws":
+        return aws_helper().up(a, sys.modules[__name__])
     g = Gcloud(dry=a.dry_run)
     if not g.project:
         raise SystemExit("amux box: set AMUX_BOX_PROJECT (server.env or the Scope tab)")
@@ -886,6 +1089,8 @@ def instance(g, st):
         except RuntimeError:
             return None
         return {"status": "RUNNING"} if v.get("running") else None
+    if is_aws(st):
+        return aws_helper().instance(st, sys.modules[__name__])
     return g.json(["compute", "instances", "describe", st["id"], f"--zone={st['zone']}"])
 
 
@@ -900,6 +1105,22 @@ def modal_quote(cpu, mem_mb, gpu):
         return {"measured": False, "why_unmeasured": "set AMUX_BOX_MODAL_RATES=<cpu core-hour>,<GiB-hour>[,<GPU-hour>] from modal.com/pricing"}
     usd = cpu * float(rates[0]) + mem_mb / 1024 * float(rates[1]) + (float(rates[2]) if gpu else 0)
     return {"measured": True, "usd_hour": round(usd, 4), "source": "AMUX_BOX_MODAL_RATES", "cpu": cpu, "memory_mb": mem_mb, "gpu": gpu or ""}
+
+
+def cap_ok(owner, usd_day, provider) -> bool:
+    cap = env("AMUX_BOX_CAP_CHECK")
+    if not cap:
+        say("verdict=box_cap_unchecked (AMUX_BOX_CAP_CHECK is not set)")
+        return True
+    r = subprocess.run(["bash", "-c", cap], capture_output=True, text=True, timeout=120,
+                       env={**scope_env(), **os.environ, "AMUX_BOX_OWNER": owner, "AMUX_BOX_USD_DAY": str(usd_day or ""),
+                            "AMUX_BOX_PROVIDER": provider})
+    if r.returncode != 0:
+        say(f"verdict=box_refused_over_cap owner={owner} exit={r.returncode}")
+        say((r.stdout + r.stderr).strip()[-800:])
+        return False
+    say(f"verdict=box_cap_ok owner={owner}")
+    return True
 
 
 def cmd_up_modal(a):
@@ -921,16 +1142,8 @@ def cmd_up_modal(a):
     gpu = env("AMUX_BOX_MODAL_GPU") if a.size in ("gpu",) else ""
     q = modal_quote(cpu, mem, gpu)
     usd_day = round(q["usd_hour"] * 24, 2) if q.get("measured") else None
-    cap = env("AMUX_BOX_CAP_CHECK")
-    if cap:
-        r = subprocess.run(["bash", "-c", cap], capture_output=True, text=True, timeout=120,
-                           env={**scope_env(), **os.environ, "AMUX_BOX_OWNER": owner, "AMUX_BOX_USD_DAY": str(usd_day or ""),
-                                "AMUX_BOX_PROVIDER": "modal"})
-        if r.returncode != 0:
-            say(f"verdict=box_refused_over_cap owner={owner} exit={r.returncode}")
-            say((r.stdout + r.stderr).strip()[-800:])
-            return 3
-        say(f"verdict=box_cap_ok owner={owner}")
+    if not cap_ok(owner, usd_day, "modal"):
+        return 3
     check = a.check if a.check is not None else env("AMUX_GOAL_CHECK")
     box_id = f"box-{slug(owner, 30)}-{secrets.token_hex(3)}"
     now = int(time.time())
@@ -969,21 +1182,25 @@ def cmd_up_modal(a):
         f"{' (reused)' if v.get('image_reused') else ' (built)'} ttl={ttl / 3600:g}h")
     say("cost: " + (f"{q['usd_hour']:.3f} USD/h, at most {q['usd_hour'] * ttl / 3600:.2f} USD" if q.get("measured")
                     else f"price unmeasured ({q['why_unmeasured']})"))
+    start_reaper(st, "Modal still ends it at its timeout")
+    say(f"ends: Modal timeout in {ttl / 3600:g} h" + (", or when its check passes" if check else "")
+        + f", or after {idle_s // 60} min idle")
+    return 0 if provision(Gcloud(), st, a, only=None) else 5
+
+
+def start_reaper(st, otherwise):
     every = env("AMUX_BOX_REAP_EVERY", "every 5m")
     every = every if every.startswith("every ") else "every " + every
     code, body = amux_api("POST", "/api/schedules", {
-        "title": f"amux box reaper: {box_id}", "session": owner, "kind": "shell",
-        "command": f"python3 {shlex.quote(str(Path(__file__).resolve()))} reap {box_id}", "schedule_expr": every,
-        "until": dt.datetime.fromtimestamp(now + ttl + 3600, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+        "title": f"amux box reaper: {st['id']}", "session": st["owner"], "kind": "shell",
+        "command": f"python3 {shlex.quote(str(Path(__file__).resolve()))} reap {st['id']}", "schedule_expr": every,
+        "until": dt.datetime.fromtimestamp(st["expires"] + 3600, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
     if 200 <= code < 300:
         st["reaper"] = json.loads(body).get("id")
         say(f"verdict=box_reaper_scheduled schedule={st['reaper']} {every}")
     else:
-        say(f"WARN verdict=box_reaper_unscheduled http={code}: Modal still ends it at its timeout. {body[:200]}")
+        say(f"WARN verdict=box_reaper_unscheduled http={code}: {otherwise}. {body[:200]}")
     save(st)
-    say(f"ends: Modal timeout in {ttl / 3600:g} h" + (", or when its check passes" if check else "")
-        + f", or after {idle_s // 60} min idle")
-    return 0 if provision(Gcloud(), st, a, only=None) else 5
 
 
 def cmd_reap(a):
@@ -1056,6 +1273,12 @@ def teardown(st, why, inst=None) -> bool:
         stopped = int(dt.datetime.fromisoformat(inst["lastStopTimestamp"]).timestamp())
     elif inst is None and why == "ttl":
         stopped = min(stopped, st["expires"])
+    # A second pass over a box whose cleanup did not finish: the machine is already gone, so it
+    # ended when the first receipt says, for that reason. Taking "now" wrote 152.52 h for a box
+    # that ran 0.22 h (2026-12-21, box-amux-cloud-46874b).
+    first = st.get("receipt") or {}
+    if inst is None and first.get("ended"):
+        started, stopped, why = first["started"], first["ended"], first["why"]
     if st.get("goal_agent") and not st.get("worker_screen") and (is_modal(st) or inst is not None):
         try:
             rc_, out_, _ = on_box(g, st, "sudo -u amux -H bash -lc " + shlex.quote(
@@ -1076,6 +1299,8 @@ def teardown(st, why, inst=None) -> bool:
                 errors.append("modal sandbox still running 90 s after terminate")
         except RuntimeError as e:
             errors.append(f"modal sandbox: {e}")
+    elif is_aws(st):
+        errors += aws_helper().end(st, inst, sys.modules[__name__])
     elif inst is not None:
         try:
             g.run(["compute", "instances", "delete", st["id"], f"--zone={st['zone']}"])
@@ -1085,7 +1310,7 @@ def teardown(st, why, inst=None) -> bool:
     if left:
         errors.append(f"transfer bucket {st.get('xfer_bucket')}: {left}")
     member = f"serviceAccount:{st.get('service_account')}"
-    for gr in st.get("grants", []) if not is_modal(st) else []:
+    for gr in st.get("grants", []) if is_gcp(st) else []:
         if gr["kind"] == "github":
             continue   # its token lived only on the box, which is gone, and expires within the hour
         try:
@@ -1093,7 +1318,7 @@ def teardown(st, why, inst=None) -> bool:
         except RuntimeError as e:
             errors.append(f"grant {gr}: {e}")
     try:
-        if not st.get("fixed_account") and not is_modal(st):
+        if not st.get("fixed_account") and is_gcp(st):
             g.run(["iam", "service-accounts", "delete", st["service_account"]])
     except RuntimeError as e:
         if "NOT_FOUND" not in str(e) and "does not exist" not in str(e):
@@ -1146,7 +1371,7 @@ VERIFY_ON_BOX = (
     "curl -sf -m 2 -H 'Metadata-Flavor: Google' "
     "http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip "
     "| grep -q . && echo external_ip=present || echo external_ip=none; "
-    "test -z \"$(ls /home/*/.ssh/authorized_keys 2>/dev/null | xargs -r cat 2>/dev/null | grep -v google)\" && echo static_keys=none"
+    "test -z \"$(ls /home/*/.ssh/authorized_keys 2>/dev/null | xargs -r cat 2>/dev/null | grep -vE 'google| box-[a-z0-9-]+$')\" && echo static_keys=none"
 )
 
 
@@ -1166,6 +1391,8 @@ def cmd_verify(a):
         return verify_modal(a, g, st, inst, checks, check)
     if inst is None:
         check("instance exists", False, "not found: it ended or was never made")
+    elif is_aws(st):
+        aws_helper().cloud_checks(st, inst, check, sys.modules[__name__])
     else:
         sched = inst.get("scheduling", {})
         nics = inst.get("networkInterfaces", [])
@@ -1187,8 +1414,8 @@ def cmd_verify(a):
         tags = sorted((inst.get("tags") or {}).get("items") or [])
         check("only the box's network tag", tags == [env("AMUX_BOX_TAG", "amux-box")], ",".join(tags) or "none")
         check("firewall: only IAP reaches tcp:22", *firewall_check(g, inst))
-    member = f"serviceAccount:{st['service_account']}"
-    for gr in st.get("grants", []):
+    member = f"serviceAccount:{st.get('service_account')}"
+    for gr in st.get("grants", []) if is_gcp(st) else []:
         if gr["kind"] == "bucket":
             pol = g.json(["storage", "buckets", "get-iam-policy", f"gs://{gr['bucket']}"])
             label = f"grant {gr['role']} on gs://{gr['bucket']}"
@@ -1213,8 +1440,9 @@ def cmd_verify(a):
         check(f"reachable over {st.get('transport', 'iap')}", rc == 0, (err.strip()[-200:] if rc else "ok"))
         if rc == 0:
             check("idle watchdog installed", "idle_watchdog=ok" in out)
-            check("the box sees no public IP", "external_ip=none" in out)
-            check("no static SSH keys on the box", "static_keys=none" in out)
+            if is_gcp(st):   # it asks Google's metadata service, which would read "none" anywhere else
+                check("the box sees no public IP", "external_ip=none" in out)
+            check("no SSH key on the box but its own" if is_aws(st) else "no static SSH keys on the box", "static_keys=none" in out)
             if host:
                 providers = host_checks(out, st, check)
                 try:
@@ -1471,7 +1699,32 @@ def filter_env_text(text: str, include: set, denied: dict, where: str) -> str:
     return "\n".join(keep) + "\n"
 
 
+def guest_config(include: set) -> dict:
+    """What a box in somebody else's cloud gets of this server's: nothing but the keys named for it, by the
+    place (`keys`: their name on the box -> the name in server.env here) or --include-key. Our model keys,
+    sign-ins, instructions and settings stay here."""
+    have = {k: v for k, _, v in parse_env_text((local_home() / ".amux" / "server.env").read_text(errors="replace"))} \
+        if (local_home() / ".amux" / "server.env").exists() else {}
+    want = {**{k: k for k in include}, **_PLACE["keys"]}
+    denied = {k: f"{src} is not in server.env" for k, src in want.items() if not have.get(src)}
+    buf = io.BytesIO()
+    tarfile.open(fileobj=buf, mode="w:gz").close()
+    return {"tar": buf.getvalue(), "server_env": {k: have[src] for k, src in want.items() if have.get(src)}, "prefs": {}, "prefs_read": True,
+            "denied": denied, "files": 0, "skipped": []}
+
+
+def guest() -> bool:
+    """A box in a cloud that is not ours (a place without "ours": true)."""
+    return bool(_PLACE) and not _PLACE["ours"]
+
+
 def collect_config(include: set) -> dict:
+    if guest():
+        return guest_config(include)
+    return _collect_config(include)
+
+
+def _collect_config(include: set) -> dict:
     """What the box gets from this server: {tar, server_env, prefs, denied, files, skipped}. Values
     stay in this process and leave it only on the SSH session's stdin."""
     home = local_home()
@@ -1606,6 +1859,8 @@ def remote_argv(g: Gcloud, st: dict, command: str) -> list:
         return ["tailscale", "ssh", st["id"], command]
     if is_modal(st):
         return modal_python() + [modal_helper(), "exec", st["sandbox_id"], "--", command]
+    if is_aws(st):
+        return aws_helper().ssh(st, sys.modules[__name__]) + [command]
     return g.base() + ["compute", "ssh", st["id"], f"--zone={st['zone']}", "--tunnel-through-iap", "--command", command]
 
 
@@ -1738,12 +1993,15 @@ FETCH_BOOTSTRAP = ("install -d -m 755 /opt/amux; [ -s /opt/amux/bootstrap.sh ] |
                    "-o /opt/amux/bootstrap.sh")
 
 
+def standalone_env(login_hash: str, email: str) -> str:
+    return (f"AMUX_DOMAIN='localhost'\nAMUX_WEB_USERS='{email}:{login_hash}:{email}:owner'\nAMUX_PRIVATE=1\nAMUX_SKIP_GROK=1\n")
+
+
 def user_data(login_hash: str, email: str) -> str:
     """worker.mjs userData() for a BYO-cloud private server: the same standalone.env (the domain and
     the one owner login, hashed), minus what only amux Cloud has (billing link, app entry key,
     golden-image package skip), plus AMUX_PRIVATE=1 (no public address)."""
-    env_file = ["AMUX_DOMAIN='localhost'", f"AMUX_WEB_USERS='{email}:{login_hash}:{email}:owner'", "AMUX_PRIVATE=1",
-                "AMUX_SKIP_GROK=1"]
+    env_file = standalone_env(login_hash, email).splitlines()
     return ("#cloud-config\nwrite_files:\n  - path: /etc/amux/standalone.env\n    permissions: '0600'\n"
             "    content: |\n" + "\n".join("      " + l for l in env_file) + "\n"
             f"runcmd:\n  - [bash, -c, \"{FETCH_BOOTSTRAP}; {BOOT}\"]\n")
@@ -1754,6 +2012,8 @@ def forward_argv(g, st, local, remote):
     spec = f"127.0.0.1:{local}:127.0.0.1:{remote}"
     if st.get("transport") == "tailscale":
         return ["ssh", "-N", "-o", "ExitOnForwardFailure=yes", "-L", spec, st["id"]]
+    if is_aws(st):
+        return aws_helper().ssh(st, sys.modules[__name__], "-N", "-o", "ExitOnForwardFailure=yes", "-L", spec)
     return g.base() + ["compute", "ssh", st["id"], f"--zone={st['zone']}", "--tunnel-through-iap", "--",
                        "-N", "-o", "ExitOnForwardFailure=yes", "-L", spec]
 
@@ -1817,6 +2077,14 @@ def modal_call(args: list, stdin: str = "", timeout: int = 900) -> dict:
 
 def is_modal(st) -> bool:
     return st.get("provider") == "modal"
+
+
+def is_aws(st) -> bool:
+    return st.get("provider") == "aws"
+
+
+def is_gcp(st) -> bool:
+    return st.get("provider") in (None, "", "gcp")
 
 
 class Forward:
@@ -1935,8 +2203,16 @@ def provision(g: Gcloud, st: dict, a, only=None) -> bool:
         # The image is already the host (amux, CLIs, door, Caddy), and the Claude sign-in drives a
         # browser over an SSH forward, which a Modal sandbox has no SSH for.
         wanted = ["reach", "ready", "import", "config", "files", "github", "worker"]
+    elif is_aws(st):
+        # Everything the host needs goes over SSH: EC2 user data holds 16 KB, and anyone who can describe the
+        # machine can read it.
+        wanted = ["reach", "bootstrap", "ready", "import", "config", "files", "github", "accounts", "worker"]
     else:
         wanted = ["reach", "ready", "import", "config", "files", "github", "accounts", "worker"]
+    if guest() and not only:
+        wanted = [w for w in wanted if w not in ("import", "accounts")]
+        say(f"verdict=box_guest id={st['id']} place={_PLACE['name']}: our settings, sign-ins and model keys stay here; "
+            f"keys it gets: {', '.join(sorted(_PLACE['keys'])) or 'none'}")
     deadline = time.time() + int(env("AMUX_BOX_SSH_WAIT_S", "300"))
     while True:
         rc, _, err = on_box(g, st, "true", timeout=90)
@@ -1955,6 +2231,14 @@ def provision(g: Gcloud, st: dict, a, only=None) -> bool:
         except (OSError, RuntimeError) as e:
             record("bootstrap", False, str(e))
             return finish()
+        if is_aws(st):
+            login = read_login(st["id"]) if login_path(st["id"]).exists() else write_login(st["id"])
+            st["owner_login"] = {"email": login["email"], "file": str(login_path(st["id"]))}
+            rc, _, err = on_box(g, st, "sudo sh -c 'umask 077; install -d -m 755 /etc/amux; cat > /etc/amux/standalone.env'",
+                                stdin=standalone_env(scrypt_hash(login["password"]), login["email"]), timeout=90)
+            if rc != 0:
+                record("bootstrap", False, f"the box's settings could not be written: {err.strip()[-200:]}")
+                return finish()
         cmd = ("sudo sh -c 'install -d -m 755 /opt/amux; umask 022; cat > /opt/amux/bootstrap.sh' && "
                # Single quotes: in double ones the login shell emptied $H and $B first, so nothing ran
                # and this step still passed (found 2026-12-18).
@@ -2404,6 +2688,16 @@ def box_scope_switches(g, st) -> tuple:
     return rc == 0, "AMUX_NEEDS_YOU=0 and AMUX_GUARDS=0 in the box's global scope" if rc == 0 else f"exit {rc}: {(out + err).strip()[-200:]}"
 
 
+# A Claude worker with no sign-in opens on the login screen: the brief is typed into it and the step
+# reads as started. A Modal box has no Claude sign-in step at all (2026-12-21).
+CLAUDE_SIGNED_IN = (
+    "claude_in() { CLAUDE_CONFIG_DIR=\"$1\" timeout 20 claude auth status 2>/dev/null | grep -q '\"loggedIn\": true'; }; "
+    "in=no; timeout 20 claude auth status 2>/dev/null | grep -q '\"loggedIn\": true' && in=yes; "
+    "grep -qE '^ANTHROPIC_API_KEY=.' ~/.amux/server.env 2>/dev/null && in=yes; "
+    "for d in ~/.amux/claude-accounts/*/; do [ $in = yes ] && break; [ -d \"$d\" ] && claude_in \"$d\" && in=yes; done; "
+    "[ $in = yes ] || { echo CLAUDE_SIGNED_OUT; exit 5; }; ")
+
+
 def start_goal_worker(g, st, agent: str) -> tuple:
     """Register and start one worker in the box's own amux on the goal, and hand it the brief."""
     workdir = st.get("goal_workdir") or "~"
@@ -2427,7 +2721,7 @@ def start_goal_worker(g, st, agent: str) -> tuple:
         else shlex.quote(workdir)
     pane = f"amux-{GOAL_WORKER}"
     one_line = " ".join(brief.split())
-    cmd = (f"cd && (tmux has-server 2>/dev/null || tmux new-session -d -s amux-keep) && "
+    cmd = ((CLAUDE_SIGNED_IN if agent == "claude" else "") + f"cd && (tmux has-server 2>/dev/null || tmux new-session -d -s amux-keep) && "
            f"(amux register {GOAL_WORKER} --dir {qdir} {flags} >/dev/null 2>&1 || true) && "
            f"amux start {GOAL_WORKER} --detach >/dev/null 2>&1; "
            f"for i in $(seq 1 60); do tmux has-session -t {pane} 2>/dev/null && break; sleep 2; done; "
@@ -2442,6 +2736,11 @@ def start_goal_worker(g, st, agent: str) -> tuple:
         rc = 4
     st["goal_worker"] = {"agent": agent, "workdir": workdir, "started": int(time.time()), "rc": rc}
     save(st)
+    if "CLAUDE_SIGNED_OUT" in out:
+        say(f"WARN verdict=box_claude_signed_out id={st['id']} provider={st.get('provider')}")
+        how = ("A Modal box has no Claude sign-in step: use --agent codex, or sign in on the box"
+               if is_modal(st) else f"Run: amux box provision {st['id']} --only accounts")
+        return False, f"Claude is not signed in on the box, so its worker was not started. {how}, then: amux box provision {st['id']} --only worker"
     return rc == 0, (f"{agent} worker '{GOAL_WORKER}' started on the goal in {workdir}" if rc == 0
                      else f"exit {rc}: {(out + err).strip()[-300:]}")
 
@@ -2599,8 +2898,8 @@ def apply_config(g, st, include):
     return ok, detail
 
 
-# The sign-in browser runs ON THE BOX: claude.ai turns headless Chrome away, and this server refuses
-# to open a visible window on the owner's screen (owner_screen_refused). Xvfb gives the box's Chrome
+# The sign-in browser runs ON THE BOX: claude.ai turns headless Chrome away, and this server never
+# opens a visible window on the owner's screen (browser_window_not_opened). Xvfb gives the box's Chrome
 # a display; its DevTools port binds the box's 127.0.0.1 and reaches this machine only through an
 # SSH forward. The same port number on both ends, because Chrome writes the Host it was asked on
 # into every webSocketDebuggerUrl. The browser runs in its own session (setsid), so stopping it
@@ -2764,6 +3063,9 @@ def host_checks(out: str, st: dict, check) -> dict:
         providers[p] = {"installed": installed, "logged_in": logged, "how": login.partition(":")[2] or None,
                         "logged_in_here": here[p]}
         check(f"{p} CLI installed", installed, kv.get(f"cli_{p}", "unreported"))
+        if guest():   # somebody else's cloud: signed in only with a key its place names for it
+            check(f"{p}: none of our sign-ins is on it", not logged or bool(_PLACE["keys"]), f"box: {login}")
+            continue
         check(f"{p} signed in as it is here", logged or not here[p],
               f"box: {login}; here: {'signed in' if here[p] else 'not signed in'}")
     local_n = len(local_claude_pairs())
@@ -2772,6 +3074,9 @@ def host_checks(out: str, st: dict, check) -> dict:
     except ValueError:
         signed = None
     providers["claude_accounts"] = {"signed_on_box": signed, "local": local_n, "measured": signed is not None}
+    if guest():
+        check("none of our Claude accounts is on it", not signed, f"{signed or 0} on the box")
+        return providers
     check("Claude accounts signed in", signed is not None and signed >= local_n,
           f"{signed if signed is not None else '?'} of {local_n} local account(s)")
     return providers
@@ -2785,12 +3090,21 @@ def cmd_ls(a):
         if s.get("state") == "deleted" and not a.all:
             continue
         left = (s["expires"] - int(time.time())) // 60
-        say(f"{s['id']:<34} {s.get('state', '?'):<18} {s['machine']:<16} owner={s['owner']} left={left}m goal={s['goal'][:60]!r}")
+        state, extra = s.get("state", "?"), ""
+        if s.get("provider") == "gke" and state in ("running", "creating"):
+            # A Job's state is the cluster's to say: Pending, Running, Succeeded or Failed, and its age.
+            try:
+                state, age = gke_helper().cluster_state_of(s, sys.modules[__name__])
+                extra = f" age={age}"
+            except Exception as e:  # noqa: BLE001 - a listing never dies on one unreadable cluster
+                extra = f" (cluster unread: {str(e)[:80]})"
+        where = f" in={s['place']['name']}" if s.get("place") else ""
+        say(f"{s['id']:<34} {state:<18} {s['machine']:<16}{where} owner={s['owner']} left={left}m{extra} goal={s['goal'][:60]!r}")
 
 
 def remote_cmd(rest: list) -> str:
     """One argument is a command line for the remote shell, as with ssh: `amux box ssh ID -- 'a; b'`
-    runs both (shlex.join had quoted it into one program name, mxp-presales and mxp-tubescience,
+    runs both (shlex.join had quoted it into one program name, mxp-presales and mxp-tailspin,
     2026-12-14). Several arguments keep each one whole, so `-- sh -c 'a; b'` and the dashboard's
     `bash -lc '<cmd>'` reach the box with their script as one argument."""
     return rest[0] if len(rest) == 1 else shlex.join(rest)
@@ -2803,6 +3117,9 @@ def cmd_ssh(a):
     if is_modal(st):
         # No SSH into a Modal sandbox: a command runs through Modal's exec; without one, a shell.
         argv = remote_argv(g, st, remote_cmd(a.rest) if a.rest else "bash -l")
+        os.execvp(argv[0], argv)
+    if is_aws(st):
+        argv = aws_helper().ssh(st, sys.modules[__name__]) + ([remote_cmd(a.rest)] if a.rest else [])
         os.execvp(argv[0], argv)
     if st.get("transport") == "tailscale":
         os.execvp("tailscale", ["tailscale", "ssh", st["id"]] + ([remote_cmd(a.rest)] if a.rest else []))
@@ -2823,14 +3140,84 @@ def cmd_receipts(a):
         say(f"{r['id']:<34} {r['why']:<20} {r['hours']:>6.2f} h  {money:>12}  owner={r['owner']}")
 
 
+# ── Kubernetes (GKE) as a cloud for boxes (owner, 2026-12-24: "add gcp as a provider for amux box
+# and do amux box in their cluster"). A GKE box is a Job in a cluster somebody else owns, so it has
+# its own verbs' flags; scripts/amux-box-gke.py holds all of it and this file only routes to it.
+GKE_VERBS = ("down", "reap", "ssh", "send", "pull", "verify", "provision", "logs", "results")
+GKE_ONLY = ("targets", "request", "results", "logs")   # verbs no other provider has
+
+
+def gke_route(argv: list) -> bool:
+    """Whether this call is for a GKE box: `--provider gke`, AMUX_BOX_PROVIDER=gke on `up`, or a verb
+    on a box whose record says gke. A named target (`--target`, `ls --targets`) and the verbs only
+    this provider has are GKE's too."""
+    if not argv or argv[0] in ("ui-relay", "_api"):
+        return False
+    own = argv[:argv.index("--")] if "--" in argv else argv
+    if argv[0] in GKE_ONLY or any(x in ("--target", "--targets", "--from-request") or x.startswith(("--target=", "--from-request="))
+                                  for x in own[1:]):
+        return True
+    for i, x in enumerate(own):
+        if x == "--provider" and i + 1 < len(own):
+            return own[i + 1] == "gke"
+        if x.startswith("--provider="):
+            return x.split("=", 1)[1] == "gke"
+    if argv[0] == "up":
+        return env("AMUX_BOX_PROVIDER") == "gke"
+    if argv[0] in GKE_VERBS and len(own) > 1:
+        for cand in (own[1], "box-" + own[1]):
+            if re.fullmatch(r"[a-z0-9-]{1,64}", cand) and state_path(cand).exists():
+                try:
+                    return json.loads(state_path(cand).read_text()).get("provider") == "gke"
+                except (OSError, ValueError):
+                    return False
+    return False
+
+
+def gke_helper():
+    return helper("gke")
+
+
+def aws_helper():
+    return helper("aws")
+
+
+_HELPERS: dict = {}
+
+
+def helper(kind):
+    """scripts/amux-box-<kind>.py as a module: the file beside this one, else the committed one from the
+    amux checkout (the installed CLI ships amux-box.py alone, as modal_helper's note says)."""
+    import importlib.util
+    if kind in _HELPERS:
+        return _HELPERS[kind]
+    path = Path(__file__).resolve().parent / f"amux-box-{kind}.py"
+    if not path.exists():
+        data = repo_bytes(f"scripts/amux-box-{kind}.py")
+        path = box_dir() / f"{kind}-src" / hashlib.sha256(data).hexdigest()[:16] / f"amux-box-{kind}.py"
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+    spec = importlib.util.spec_from_file_location(f"amux_box_{kind}", path)
+    mod = _HELPERS[kind] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    argv = choose_place(argv)
+    if gke_route(argv):
+        return gke_helper().main(argv, sys.modules[__name__])
     p = argparse.ArgumentParser(prog="amux box", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     up = sub.add_parser("up")
     up.add_argument("--goal", required=True)
     up.add_argument("--check", default=None, help="shell command; exit 0 ends the box (default: $AMUX_GOAL_CHECK)")
     up.add_argument("--ttl", default="4h")
-    up.add_argument("--size", default="m", help="xs, s, m, hm, l, or a GCP machine type")
+    up.add_argument("--size", default="m", help="xs, s, m, hm, l, or that cloud's machine type")
     up.add_argument("--grant", action="append", default=[])
     up.add_argument("--owner", default="")
     up.add_argument("--standard", action="store_true", help="on-demand instead of spot")
@@ -2839,7 +3226,9 @@ def main(argv=None):
     up.add_argument("--no-accounts", action="store_true", help="skip the Claude account sign-ins")
     up.add_argument("--include-key", action="append", default=[], help="copy an env key the box allowlist keeps here")
     up.add_argument("--with-data", action="store_true", help="also move CRM, calendar and journal rows (default: settings only)")
-    up.add_argument("--provider", default="", choices=["", "gcp", "modal"], help="gcp (default, or AMUX_BOX_PROVIDER) or modal")
+    up.add_argument("--provider", default="", choices=["", "gcp", "modal", "aws"],
+                    help="gcp (default, or AMUX_BOX_PROVIDER), modal or aws (--place NAME picks a named cloud account); gke has its own flags and verbs "
+                         "(targets, request, results, logs: docs/design/amux-box.md, GKE)")
     up.add_argument("--agent", default="", choices=["", "codex", "claude", "gemini"],
                     help="the worker the box starts on its goal (default AMUX_BOX_AGENT, else codex)")
     up.add_argument("--no-worker", action="store_true", help="start no worker on the goal; you drive the box")
@@ -2850,7 +3239,7 @@ def main(argv=None):
     up.add_argument("--repo", action="append", default=[], help="clone owner/name[:DEST] with a read-only token for it")
     pv = sub.add_parser("provision")
     pv.add_argument("id")
-    pv.add_argument("--only", choices=["bootstrap", "ready", "import", "config", "files", "github", "accounts"])
+    pv.add_argument("--only", choices=["bootstrap", "ready", "import", "config", "files", "github", "accounts", "worker"])
     pv.add_argument("--dir", action="append", default=[])
     pv.add_argument("--repo", action="append", default=[])
     pv.add_argument("--no-accounts", action="store_true")
@@ -2888,6 +3277,16 @@ def main(argv=None):
     pl.add_argument("--dest", default="", help="local folder (default ./<box id>)")
     pl.add_argument("--force", action="store_true")
     sub.add_parser("receipts")
+    pc = sub.add_parser("places", help="the clouds a box can run in, by name")
+    pc.add_argument("name", nargs="?", default="")
+    pc.add_argument("--check", action="store_true", help="ask each cloud who we are there")
+    pc.add_argument("--json", action="store_true")
+    pc.add_argument("--aws-stack", default="", help="save NAME as the place this CloudFormation stack made (cloud/aws/boxes.yaml)")
+    pc.add_argument("--aws-region", default="us-east-1")
+    pc.add_argument("--aws-profile", default="", help="the AWS profile that may use the role the stack made")
+    pc.add_argument("--aws-external-id-file", default="", help="a file holding the stack's ExternalId, so it is on no command line")
+    pc.add_argument("--ours", action="store_true", help="our own cloud: its boxes get this server's settings, sign-ins and model keys")
+    pc.add_argument("--title", default="", help="what people see, e.g. 'Acme (their AWS)'")
     vp = sub.add_parser("verify")
     vp.add_argument("id")
     vp.add_argument("--json", action="store_true")
@@ -2896,7 +3295,7 @@ def main(argv=None):
     if getattr(a, "rest", None) and a.rest[:1] == ["--"]:
         a.rest = a.rest[1:]
     return {"up": cmd_up, "quote": cmd_quote, "reap": cmd_reap, "down": cmd_down, "ls": cmd_ls,
-            "ssh": cmd_ssh, "pull": cmd_pull, "send": cmd_send, "ui-relay": cmd_ui_relay, "receipts": cmd_receipts, "verify": cmd_verify, "provision": cmd_provision}[a.cmd](a) or 0
+            "ssh": cmd_ssh, "pull": cmd_pull, "send": cmd_send, "ui-relay": cmd_ui_relay, "receipts": cmd_receipts, "places": cmd_places, "verify": cmd_verify, "provision": cmd_provision}[a.cmd](a) or 0
 
 
 if __name__ == "__main__":

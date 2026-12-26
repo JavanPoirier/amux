@@ -231,7 +231,7 @@ function checkSeeded<P extends { name: string; use?: { storageState?: unknown } 
   return p;
 }
 
-export default defineConfig({
+const config = defineConfig({
   testDir: '.',
   globalTeardown: path.join(__dirname, 'global-teardown.ts'),
   reporter: process.env.AMUX_E2E_EVIDENCE_DIR
@@ -362,7 +362,8 @@ export default defineConfig({
     // above, seed included.
     ...(t.name === 'ios-safari' ? { timeout: 90_000 } : {}),
   })).map(checkSeeded),
-  webServer: TARGETS.map((t) => ({
+  // Only the servers this run uses: `--project=desktop` started all three.
+  webServer: TARGETS.filter((t) => !selected.length || selected.includes(t.name)).map((t) => ({
     // Builds from COMMITTED HEAD, not this shared working tree — a peer
     // mid-edit used to fail runs with a Rust error against JS-only changes,
     // and a red run caused by a stranger's half-saved file is
@@ -408,6 +409,10 @@ export default defineConfig({
       // the real billed API; a spec that needs an answer listens there
       // (e2e/transcription-settings.spec.ts). Nothing listening is a failure.
       AMUX_GEMINI_BASE: `http://127.0.0.1:${geminiStubPort(t.port)}`,
+      // The other speech-to-text providers (api/stt.rs) go to the same stub
+      // port, so a fallback from Gemini never reaches a billed API either.
+      AMUX_OPENAI_BASE: `http://127.0.0.1:${geminiStubPort(t.port)}/v1`,
+      AMUX_ELEVENLABS_BASE: `http://127.0.0.1:${geminiStubPort(t.port)}`,
       // An app's own port (static_files/app_ports.rs) comes from the gap
       // between this target and the next (10 apart). The default, the 32 after
       // the apps port, runs into the next target's server.
@@ -416,6 +421,15 @@ export default defineConfig({
       // a first cold email (api/crm_close.rs). Specs use made-up domains, so
       // the lookup is off here and the check reports measured: false.
       AMUX_CRM_MX_CHECK: '0',
+      // A chat turn (the Chat tab, a chat worker) runs this fake provider, so a
+      // spec can watch a real streamed reply without a model or an account.
+      AMUX_CHAT_CLAUDE_BIN: path.join(__dirname, 'fixtures/fake-claude-stream.py'),
+      // A busy test host must not refuse a spec's Start for memory.
+      AMUX_START_MEM_GATE: '0',
     },
   })),
 });
+// For a test that starts a server of its own (e2e/own-server.ts); workers inherit it.
+const first = [config.webServer].flat()[0];
+if (first && !process.env.AMUX_E2E_SERVER_ENV) process.env.AMUX_E2E_SERVER_ENV = JSON.stringify(first.env);
+export default config;

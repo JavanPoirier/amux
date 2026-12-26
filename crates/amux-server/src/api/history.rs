@@ -39,7 +39,7 @@ use super::AppState;
 use crate::db::{PendingEvent, WriteOutcome};
 use amux_core::revision::{EntityType, MutationKind};
 use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -1621,6 +1621,11 @@ struct MessageCardLink {
     session: String,
     card_id: String,
     reason: String,
+    /// Move a misfiled link: the card the message is linked to now. The move
+    /// happens only when it still is; both cards' logs record it with the
+    /// reason (AF-1969: intake had folded unrelated requests onto one card).
+    #[serde(default)]
+    replaces: Option<String>,
 }
 
 async fn link_card(
@@ -1662,6 +1667,7 @@ async fn link_card(
         reason.clone(),
         actor.clone(),
     );
+    let replaces = body.replaces.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned);
     let reply = Arc::new(Mutex::new(None));
     let reply_w = reply.clone();
     let result=state.store.write_async(move |conn| {
@@ -1672,8 +1678,31 @@ async fn link_card(
             None => (StatusCode::NOT_FOUND,json!({"error":"message not found","message_id":nid})),
             Some((actual,_)) if actual!=expected_session =>
                 (StatusCode::CONFLICT,json!({"error":"message session does not match the reviewed request","message_id":nid})),
+            Some((_,Some(existing))) if existing!=target && replaces.as_deref()==Some(existing.as_str()) => match bs::get_issue(conn,&target)? {
+                None => (StatusCode::NOT_FOUND,json!({"error":"card not found","card_id":target})),
+                Some(card) if card.archived!=0 =>
+                    (StatusCode::CONFLICT,json!({"error":"card must be unarchived; reconcile archived work through the board first","card_id":target})),
+                Some(mut card) => {
+                    conn.execute("UPDATE cmd_history SET card_id=?1,capture_pending=0 WHERE id=?2 AND card_id=?3",rusqlite::params![target,nid,existing])?;
+                    let by = if who.is_empty() {"api"} else {&who};
+                    let now = chrono::Local::now().format("%H:%M").to_string();
+                    card.log=Some(bs::append_log(card.log.as_deref(),&now,&format!("Original MSG-{nid} moved here from {existing} by {by}: {why}")));
+                    card.updated=chrono::Utc::now().timestamp(); card.rev+=1; card.version+=1;
+                    bs::save_patched(conn,&mut card)?;
+                    events.push(PendingEvent {entity_type:EntityType::Task,entity_id:card.id.clone(),mutation:MutationKind::Updated,payload:Some(card.snapshot())});
+                    if let Some(mut old) = bs::get_issue(conn,&existing)? {
+                        old.log=Some(bs::append_log(old.log.as_deref(),&now,&format!("MSG-{nid} moved to {target} by {by}: {why}")));
+                        old.updated=chrono::Utc::now().timestamp(); old.rev+=1; old.version+=1;
+                        bs::save_patched(conn,&mut old)?;
+                        events.push(PendingEvent {entity_type:EntityType::Task,entity_id:old.id.clone(),mutation:MutationKind::Updated,payload:Some(old.snapshot())});
+                    }
+                    events.push(ev(&nid.to_string(),MutationKind::Updated));
+                    tracing::info!(message_id=nid,from=%existing,to=%target,measured=true,n_considered=1,verdict="message_card_moved","a misfiled message link was moved to its own card");
+                    (StatusCode::OK,json!({"message_id":nid,"card_id":target,"moved_from":existing,"changed":true,"applied":true,"command_resent":false}))
+                }
+            },
             Some((_,Some(existing))) if existing!=target =>
-                (StatusCode::CONFLICT,json!({"error":"message already has a different card; reconcile that existing work first","message_id":nid,"card_id":existing})),
+                (StatusCode::CONFLICT,json!({"error":"message already has a different card; pass replaces with that card to move a misfiled link, or reconcile that existing work first","message_id":nid,"card_id":existing})),
             Some((_,Some(existing))) =>
                 (StatusCode::OK,json!({"message_id":nid,"card_id":existing,"changed":false,"applied":false,"command_resent":false})),
             Some((_,None)) => match bs::get_issue(conn,&target)? {
@@ -1733,7 +1762,7 @@ fn ts_or_now(v: Option<&Value>) -> i64 {
     js_int(v).unwrap_or_else(now_ms)
 }
 
-async fn append_history(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn append_history(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let text = body
         .get("text")
         .and_then(Value::as_str)
@@ -1763,6 +1792,34 @@ async fn append_history(State(state): State<AppState>, Json(body): Json<Value>) 
         .collect();
     // Pushed by an MCP client through this server's hop: its row, not the owner's.
     let (htype, origin) = super::mcp_lineage::history_stamp(&htype, origin);
+    // A row of type `user` with no origin is how the owner's own messages are
+    // stored, and readers (the accountability sweep among them) act on it as
+    // the owner's word. Only the owner writes one; a worker's row carries the
+    // worker as its origin, whatever the body says.
+    let (htype, origin) = if super::standing_approvals::is_owner_request(&headers) {
+        (htype, origin)
+    } else {
+        if htype == "user" {
+            tracing::warn!(target: "amux::auth", measured = true, n_considered = 1, verdict = "history_user_row_refused",
+                caller = %super::session_verbs::hdr_worker(&headers), session = %session,
+                "a caller that is not the owner tried to add a history row of type user; refused");
+            return err(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "only the owner adds a row of type user", "code": "owner_only" }),
+            );
+        }
+        let worker = super::session_verbs::hdr_worker(&headers);
+        let origin = if !worker.is_empty() {
+            worker
+        } else if origin.trim().is_empty() {
+            "unproven-caller".to_string()
+        } else {
+            // Kept for the reader, marked so it never passes for a worker's
+            // verified name.
+            format!("unproven-caller: {origin}").chars().take(80).collect()
+        };
+        (htype, origin)
+    };
     let (text, hits) = redact_secrets(&text);
     if hits > 0 {
         tracing::info!(
@@ -2205,6 +2262,33 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    /// AF-1969: a message intake folded onto an unrelated card moves to its
+    /// own card only when the caller names the card it is on now.
+    #[tokio::test]
+    async fn a_misfiled_link_moves_only_when_the_current_card_is_named() {
+        let (app, state, _dir) = app_with_state();
+        state.store.write(|conn| {
+            conn.execute("INSERT INTO cmd_history(id,text,type,session,ts,card_id) VALUES (1,'build the complaints feature','user','w',1000,'OLD-1')",[])?;
+            for id in ["OLD-1","NEW-1"] {
+                conn.execute("INSERT INTO issues(id,title,desc,status,session,creator,created,updated,owner_type,type) VALUES (?1,'t','d','todo','w','test',1,1,'agent','code')",[id])?;
+            }
+            Ok(WriteOutcome {applied:true,events:vec![]})
+        }).unwrap();
+        let (status, body) = send(&app, "PUT", "/api/history/1/card", Some(json!({"session":"w","card_id":"NEW-1","reason":"misfiled"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "without replaces a linked message stays put: {body}");
+        let (status, body) = send(&app, "PUT", "/api/history/1/card", Some(json!({"session":"w","card_id":"NEW-1","reason":"misfiled","replaces":"OTHER-9"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "naming the wrong current card moves nothing: {body}");
+        let (status, body) = send(&app, "PUT", "/api/history/1/card", Some(json!({"session":"w","card_id":"NEW-1","reason":"intake folded it onto OLD-1","replaces":"OLD-1"}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["moved_from"], "OLD-1");
+        let conn = state.store.read().unwrap();
+        let card: String = conn.query_row("SELECT card_id FROM cmd_history WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(card, "NEW-1");
+        let log = |id: &str| conn.query_row("SELECT log FROM issues WHERE id=?1", [id], |r| r.get::<_, String>(0)).unwrap();
+        assert!(log("NEW-1").contains("moved here from OLD-1"), "{}", log("NEW-1"));
+        assert!(log("OLD-1").contains("MSG-1 moved to NEW-1"), "{}", log("OLD-1"));
     }
 
     #[tokio::test]

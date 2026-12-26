@@ -985,6 +985,13 @@ pub async fn evaluate_all(state: &AppState) -> Vec<InvariantResult> {
     out.extend(checks::f64_survives_json_roundtrip(&f64_roundtrip_probes()));
     tm.mark(&out, "12. f64 JSON round trip");
 
+    // -- 13. does every kept version still have its content? (universal versioning)
+    let read = tokio::task::spawn_blocking(|| crate::api::versions::missing_blobs().map_err(|e| e.to_string()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    out.extend(checks::versions_rows_have_blobs(read));
+    tm.mark(&out, "13. version blobs present");
+
     tm.finish();
     out
 }
@@ -1991,7 +1998,6 @@ const INTAKE_STATE_SQL: &str = "CASE WHEN NOT json_valid(intake_result) THEN '' 
 
 fn measures_board_capture(session: &str, text: &str) -> bool {
     !session.is_empty()
-        && !crate::api::session_verbs::session_is_isolated(session)
         // Same gate the send path uses to queue capture at all
         // (session_verbs `capture_pending`): a worker with every board switch
         // off gets no capture and no intake verdict on the row (AMUX-6541).
@@ -5224,6 +5230,9 @@ mod tests {
         // so a panic here cannot leak a temp repo dir into every later test.
         let repo = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        // repo_dir() accepts only an amux checkout, which carries this file.
+        std::fs::create_dir_all(repo.path().join("crates/amux-server")).unwrap();
+        std::fs::write(repo.path().join("crates/amux-server/Cargo.toml"), "[package]\n").unwrap();
         std::fs::write(
             repo.path().join("frustrations.md"),
             // The header's own template is indented on purpose; entries start at

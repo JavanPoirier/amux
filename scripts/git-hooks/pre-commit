@@ -385,13 +385,11 @@ if [ -n "$STAGED_MIG" ]; then
     done
   done
   if [ -n "$_mig_bad" ]; then
-    _mig_max=$(printf '%s\n%s\n' "$_mig_index" "$_mig_origin" | sed -n 's#.*/\([0-9]\{4\}\)_.*#\1#p' | sort -n | tail -1)
-    _mig_next=$(printf '%04d' $((10#${_mig_max:-0} + 1)))
     echo "" >&2
     echo "amux: verdict=migration_number_taken: a staged migration reuses a version number" >&2
     printf "  %b" "$_mig_bad" | sed '/^  $/d' >&2
-    echo "  The next free number (index and origin/main) is $_mig_next. Rename the file," >&2
-    echo "  then set its version and name in crates/amux-server/src/db/migrate.rs." >&2
+    echo "  Name it by time instead: $(date -u +%Y%m%d%H%M%S)_<what>.sql, and drop its entry" >&2
+    echo "  from crates/amux-server/src/db/migrate.rs. A timestamped file registers itself." >&2
     echo "  origin/main is read as last fetched; run git fetch origin main if it is old." >&2
     exit 1
   fi
@@ -536,6 +534,25 @@ if [ "${AMUX_SKIP_RUST_GATE:-}" = "1" ] && echo "$STAGED" | grep -qE '^(crates/.
   echo "      Every other gate still ran. Use this only when lint-blame attributed the" >&2
   echo "      failure to another session's in-flight work; if your own staged files are" >&2
   echo "      in the offender list, this is a false green you are giving yourself." >&2
+# ON A CRITICAL HOST THE COMMIT DOES NOT WAIT FOR A WORKSPACE CLIPPY (2026-12-23,
+# docs/design/set-and-forget-landing.md). That day one commit of three Rust
+# files sat 45 min in this hook: safe-cargo yielded its clippy to land gates at
+# load 88 to 130. The land gate and CI's rust.yml run the same lints and block
+# the land on them, so the commit records the deferral and goes through.
+# AMUX_PRECOMMIT_RUST_AT_CRITICAL=run keeps the local run; AMUX_PRECOMMIT_PRESSURE
+# pins the reading (tests). An unreadable pressure runs the check as before.
+elif echo "$STAGED" | grep -qE '^(crates/.*\.rs|Cargo\.(toml|lock))$' \
+     && [ "${AMUX_PRECOMMIT_RUST_AT_CRITICAL:-defer}" != run ] \
+     && [ "${AMUX_PRECOMMIT_PRESSURE:-$(python3 -c 'import json,subprocess
+try:
+    r = subprocess.run(["amux", "resources", "--json"], capture_output=True, text=True, timeout=20)
+    p = json.loads(r.stdout).get("pressure") or {}
+    print(p.get("level", "") if p.get("measured") else "")
+except Exception:
+    print("")' 2>/dev/null)}" = critical ]; then
+  echo "amux: the host is critical, so this commit's cargo clippy is left to the land gate and CI, which block the land on it (verdict=precommit_rust_deferred_critical). AMUX_PRECOMMIT_RUST_AT_CRITICAL=run runs it here." >&2
+  mkdir -p "$HOME/.amux/logs" 2>/dev/null && printf '%s verdict=precommit_rust_deferred_critical session=%s files=%s\n' \
+    "$(date -u +%FT%TZ)" "${AMUX_SESSION:-?}" "$(echo "$STAGED" | grep -cE '^(crates/.*\.rs|Cargo\.(toml|lock))$')" >> "$HOME/.amux/logs/precommit.log" 2>/dev/null || true
 elif echo "$STAGED" | grep -qE '^(crates/.*\.rs|Cargo\.(toml|lock))$'; then
   # ONE SHARED TARGET DIR — and until now this hook was the single biggest
   # violator of the rule CLAUDE.md states for everyone else.

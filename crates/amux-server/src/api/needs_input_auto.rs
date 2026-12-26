@@ -600,7 +600,7 @@ pub fn category_of(item: &Value) -> String {
 /// reads like a production or customer change is scored as `prod_data`, so the
 /// owner's own `prod_data` switch decides it (off by default). 2026-10-02: the
 /// policy approved MO-4149 (disable a webhook in the owner's org), MO-4150
-/// (TubeScience ts-api replicas) and MO-4160 (promote through the TubeScience
+/// (Tailspin ts-api replicas) and MO-4160 (promote through the Tailspin
 /// production ring), all filed as "other". 2026-10-23: MF-4425, "May I set
 /// role=admin on the creating user in each of the 37 production orgs", was
 /// approved three times because no verb in the list wrote a role.
@@ -618,7 +618,7 @@ fn effective_category(item: &Value) -> String {
     let t = ask_text(item).to_ascii_lowercase();
     let hit = |re: &str| regex::Regex::new(re).map(|r| r.is_match(&t)).unwrap_or(false);
     let action = r"\b(disabl|delet|drop|purg|remov|migrat|mov|retir|backfill|overwrit|restor|promot|roll ?out|rollout|scal|replica|deploy|cut ?over|rotat|set|grant|revok|assign|writ|updat|chang|modif|elevat|demot|insert)\w*";
-    let target = r"\b(production|prod\b|prod plane|customer|tenant|tubescience|primis|live (data|plane|cluster)|your own org)";
+    let target = r"\b(production|prod\b|prod plane|customer|tenant|tailspin|wingtip|live (data|plane|cluster)|your own org)";
     if hit(action) && hit(target) {
         tracing::info!(target: "amux::needs_input_auto", verdict = "scored_as_prod_data",
             "an ask filed as other reads like a production or customer change");
@@ -1220,12 +1220,13 @@ pub fn send_back_text(card: &str, q: &str) -> String {
     let r = if card.is_empty() { String::new() } else { format!(" ({card})") };
     format!(
         "Sent back{r}: \"{q}\". This is yours to do; the owner's needs-input policy returns key, sign-in, grant \
-         and rotation asks to the worker. Reach it yourself down the ladder: 1) amux browser with a saved \
-         profile, 2) CDP into the owner's Chrome (/chrome-cdp, his sign-ins are live), 3) CUA (`amux computer`). \
+         and rotation asks to the worker. Reach it yourself: the browser first (`amux browser route start` with \
+         the profile `amux browser for <url>` names), then the computer (`amux browser route advance`, or \
+         `amux computer`). A CAPTCHA, a password or a 2-step prompt is the owner's. \
          Mint keys in the UI you reach and store them where the ask says; never print a secret. Rotate by \
          replacement: create the new one, move every consumer, verify, then revoke the old. Stop and re-file \
-         needsyou only if all three rungs fail, or the step spends money, reaches someone outside, or \
-         re-encrypts or migrates production data; say which rung failed and why. It will not be sent back twice."
+         needsyou only if both fail, or the step spends money, reaches someone outside, or \
+         re-encrypts or migrates production data; say what each one did and why it failed. It will not be sent back twice."
     )
 }
 
@@ -1240,8 +1241,8 @@ async fn send_back_item(acts: &dyn Actions, state: &AppState, item: &Value, dk: 
     let mut done = vec![send_or_paused(acts, state, worker, &send_back_text(card, &q), &format!("ni-back-{}", hash(dk))).await?];
     let stamp = chrono::Local::now().format("%b %d %H:%M");
     let note = format!(
-        "[{stamp}] Sent back to {worker} by {POLICY_ACTOR} (automated needs-input send-back, not the owner): do it through the access \
-         ladder (amux browser, CDP, CUA); re-file needsyou only with the rung that failed."
+        "[{stamp}] Sent back to {worker} by {POLICY_ACTOR} (automated needs-input send-back, not the owner): do it in the \
+         browser, then on the computer; re-file needsyou only with what each one did."
     );
     done.push(acts.card(state, card, &note, &format!("#ni-back-{}", hash(dk))).await?);
     Ok(done.join("; "))

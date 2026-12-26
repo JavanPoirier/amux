@@ -565,8 +565,19 @@ async fn every_builtin_connector_lifecycle_over_http_and_sigkill() {
         .collect();
     // Apple Health (Auth::Device, api/healthkit.rs) has its own flow below:
     // nothing is pasted or granted, the phone pushes. Listed, not in `ids`.
-    let inventory: Vec<&str> = std::iter::once("apple-health").chain(ids.iter().copied()).collect();
+    // The owner's own WhatsApp is a linked device too, read here unlinked;
+    // connectors.rs `the_owners_whatsapp_link_is_a_device_row` covers a linked one.
+    let inventory: Vec<&str> =
+        std::iter::once("apple-health").chain(ids.iter().copied()).chain(["whatsapp-native"]).collect();
     assert_eq!(actual, inventory, "inventory additions need flow coverage");
+    let whatsapp = list["connectors"].as_array().unwrap().iter().find(|c| c["id"] == "whatsapp-native").unwrap();
+    assert_eq!((whatsapp["auth"].as_str(), whatsapp["status"].as_str()), (Some("device"), Some("needs_auth")), "not linked: {whatsapp}");
+    assert!(whatsapp["device"].get("pair_code").is_none(), "the pairing code is not listed: {whatsapp}");
+    for (id, status) in [("whatsapp-native", "needs_auth"), ("apple-health", "needs_device")] {
+        let (code, v) = rig.post(&format!("/api/connectors/{id}/test"), json!({})).await;
+        assert_eq!((code, v["ok"].as_bool(), v["status"].as_str()), (200, Some(false), Some(status)), "{id}: {v}");
+        assert!(!v.to_string().contains("pair_code"), "{id}: {v}");
+    }
     let health_row = |list: &Value| list["connectors"].as_array().unwrap().iter().find(|c| c["id"] == "apple-health").unwrap().clone();
     let row = health_row(&list);
     assert_eq!((row["auth"].as_str(), row["status"].as_str()), (Some("device"), Some("needs_device")), "no upload yet: {row}");

@@ -1,6 +1,7 @@
 import {test,expect} from './fixtures';
 
 test('loaded fleet header controls stay visible and operable at phone widths',async({page},info)=>{
+  test.setTimeout(90_000);   // six widths, with a menu opened at each: 25 s on a calm Mac (2026-12-25)
   await page.addInitScript(()=>localStorage.setItem('amux_walkthrough_done','1'));
   await page.route(/\/api\/sessions(?:\?.*)?$/,r=>r.fulfill({json:Array.from({length:52},(_,i)=>({
     name:'header-fixture-'+i,running:true,status:'working',dir:'/workspace',provider:'codex',
@@ -28,9 +29,9 @@ test('loaded fleet header controls stay visible and operable at phone widths',as
     const tops=await page.locator('#cmdk-btn,#conn-status,#notif-btn,#rate-limit-pill,#add-btn,#settings-btn').evaluateAll(els=>els.map(e=>e.getBoundingClientRect().top));
     expect(Math.max(...tops)-Math.min(...tops)).toBeLessThanOrEqual(1);
     await page.locator('#settings-btn').click();await expect(page.locator('#settings-menu')).toBeVisible();
-    expect(await page.locator('#settings-menu').evaluate(e=>e.getBoundingClientRect().top)).toBeGreaterThanOrEqual((await page.locator('#settings-btn').boundingBox())!.y+44);
+    expect(await page.locator('#settings-menu').evaluate(e=>e.getBoundingClientRect().width)).toBe(width);
     await page.screenshot({path:info.outputPath('header-settings-'+width+'.png')});
-    await page.locator('#settings-btn').click();
+    await page.locator('#settings-close').click();
     await page.locator('#add-btn').click();await expect(page.locator('#add-menu')).toBeVisible();
     await page.locator('#add-btn').click();
   }

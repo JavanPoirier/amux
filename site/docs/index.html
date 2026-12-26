@@ -19,9 +19,6 @@
   <meta property="og:type" content="article">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css?v=20261212">
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"amux","item":"https://amux.io/"},{"@type":"ListItem","position":2,"name":"Documentation","item":"https://amux.io/docs/"}]}</script>
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"TechArticle","headline":"amux Documentation","description":"Complete documentation for amux — the self-hosted control plane for AI agents.","datePublished":"2026-04-24","dateModified":"2026-08-15","author":{"@type":"Organization","name":"amux","url":"https://amux.io/"},"publisher":{"@type":"Organization","name":"amux","logo":{"@type":"ImageObject","url":"https://amux.io/icon-512.png"}}}</script>
@@ -36,16 +33,18 @@
   [data-theme="light"] .docs-toc { background: var(--bg-2); }
   [data-theme="light"] .docs-toc a { color: var(--accent); }
   </style>
-  <link rel="stylesheet" href="/nav.css?v=20261212">
+  <link rel="stylesheet" href="/nav.css?v=20261224">
   <meta property="og:site_name" content="amux">
   <meta name="twitter:image" content="https://amux.io/og/docs.jpg">
   <meta name="twitter:title" content="Documentation — amux">
   <meta name="twitter:description" content="Complete documentation for amux — CLI reference, REST API, dashboard, board, sessions, notes, CRM, browser automation, scheduler.">
-  <script src="/site.js?v=20261212"></script>
+  <link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/site.js?v=20261224"></script>
+  <link rel="stylesheet" href="/stage.css?v=20261224">
 </head>
 <body>
   <header class="site-header">
-    <a class="logo" href="/">amux</a>
+    <a class="logo" href="/" aria-label="amux home"><svg class="logo-mark" viewBox="0 0 64 64" aria-hidden="true"><defs><mask id="amux-hdr-m"><rect width="64" height="64" fill="#fff"/><rect x="9.5" y="34" width="45" height="12" rx="6" fill="#000"/></mask></defs><path mask="url(#amux-hdr-m)" d="M32 9 L11 55 M32 9 L53 55" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="12" y="36.5" width="11" height="7" rx="3.5"/><rect x="26.5" y="36.5" width="11" height="7" rx="3.5"/><rect x="41" y="36.5" width="11" height="7" rx="3.5"/></svg>amux</a>
     <nav aria-label="Main">
       <details class="nav-drop" data-cta-loc="nav-solutions">
         <summary><span class="nd-label">solutions</span><span class="nd-sr">Menu</span><svg class="nd-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="nd-burger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
@@ -58,6 +57,7 @@
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
           <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
           <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
+          <a href="/solutions/law-firms/" data-cta-loc="nav-solutions-law-firms">Law firms</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
           <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
@@ -76,7 +76,8 @@
       <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
-  <main>
+  <main class="has-rail">
+    <aside class="rail"><div class="rail-in"><img class="rail-print" src="/art/prints/handoff-2.svg" width="1200" height="900" alt=""></div></aside>
     <div class="breadcrumb"><a href="/">amux</a> <span class="sep">&rsaquo;</span> <span>Documentation</span></div>
     <h1>Documentation</h1>
 <p class="subtitle">Everything you need to install, configure, and use amux.</p>
@@ -115,13 +116,12 @@
 <h3>Prerequisites</h3>
 <ul>
 <li><strong>macOS or Linux</strong></li>
-<li><strong>tmux 3.2+</strong> &mdash; <code>brew install tmux</code> (macOS) or <code>apt install tmux</code> (Linux)</li>
 <li><strong>At least one agent CLI</strong> &mdash; Claude Code, Codex, Gemini CLI or OpenCode, installed and signed in</li>
 </ul>
 
 <h3>Install</h3>
 
-<p><strong>One-line installer</strong> (macOS and Linux; asks before installing Rust or tmux, and sets amux up as an always-on service):</p>
+<p><strong>One-line installer</strong> (macOS and Linux; asks before installing anything, and sets amux up as an always-on service):</p>
 
 <pre><code>curl -fsSL https://amux.io/install.sh | bash</code></pre>
 
@@ -130,11 +130,32 @@
 <pre><code>git clone https://github.com/mixpeek/amux && cd amux
 ./install.sh</code></pre>
 
-<p>Source install symlinks <code>amux</code> and <code>amux-server-rs</code> to <code>/usr/local/bin</code>. Also installs a <code>cc</code> alias for convenience.</p>
+<p>Both put <code>amux</code> and <code>amux-server-rs</code> in <code>~/.local/bin</code>, add that folder to your PATH, and start the server (launchd on a Mac, systemd on Linux). The installer downloads the server built for your machine. If there is no build for it, it compiles amux instead, after asking for Rust and a C compiler; that takes 10 to 20 minutes and up to 11 GB of memory. At the end it prints what to do next.</p>
 
-<p>Verify the installation:</p>
+<p>Verify the installation in a new terminal:</p>
 
 <pre><code>amux --version</code></pre>
+
+<h3 id="mac-app">Mac app</h3>
+
+<p>The Mac app is a window onto an amux server, so install the server first (the command above, or <a href="/start/">amux Cloud</a>). On a Mac, the installer offers to add the app when it finishes. To add it yourself, paste this in Terminal:</p>
+
+<pre><code>curl -fsSL https://github.com/mixpeek/amux/releases/download/desktop-latest/Amux-macOS.zip -o /tmp/Amux-macOS.zip &amp;&amp; ditto -x -k /tmp/Amux-macOS.zip /Applications &amp;&amp; open /Applications/Amux.app</code></pre>
+
+<p>Or <a href="https://github.com/mixpeek/amux/releases/download/desktop-latest/Amux-macOS.dmg">download Amux-macOS.dmg</a>, open it and drag Amux to Applications. The app is not notarized by Apple yet, so macOS blocks the first open of a browser download: go to System Settings, Privacy &amp; Security, and click <strong>Open Anyway</strong>. The Terminal command avoids that step. It needs macOS 12 or later, on Apple silicon or Intel.</p>
+
+<p>It opens the server on this Mac by itself. For a server elsewhere, enter its address on the first screen.</p>
+
+<h3 id="phone">iPhone and iPad</h3>
+
+<ol>
+<li>Install amux on your computer first. The phone app is the remote control for it.</li>
+<li>Get <a href="https://apps.apple.com/us/app/amux-agent-multiplexer/id6760410435">amux from the App Store</a>.</li>
+<li>Enter your computer's address with <code>https://</code> and port 8824. On the same Wi-Fi that is its own name, like <code>https://my-mac.local:8824</code>. Away from home, use its name in <a href="https://github.com/mixpeek/amux/blob/main/docs/remote-access/tailscale.md">Tailscale</a>.</li>
+<li>Sign in once in the app, under Settings, Connection &amp; security. <a href="https://github.com/mixpeek/amux/tree/main/docs/remote-access">Remote access</a> shows each way to sign in, including one that needs no token.</li>
+</ol>
+
+<p>On amux Cloud, enter <code>https://yourname.amux.io</code>, or tap Continue with Apple.</p>
 
 <h3>Updating</h3>
 
@@ -820,7 +841,7 @@ AMUX_S3_REGION=us-east-2</code></pre>
 
 <h2 id="architecture">Architecture</h2>
 
-<p>amux is a single Rust binary (<code>amux-server-rs</code>) with SQLite storage. It needs only tmux 3.2+ and an agent CLI, and runs on macOS and Linux. The same binary runs locally and on amux Cloud.</p>
+<p>amux is a single Rust binary (<code>amux-server-rs</code>) with SQLite storage. It needs only an agent CLI, and runs on macOS and Linux. The same binary runs locally and on amux Cloud.</p>
 
 <ul>
 <li><strong>Server</strong> &mdash; Rust HTTP server, serves the dashboard + API</li>
@@ -848,7 +869,7 @@ AMUX_S3_REGION=us-east-2</code></pre>
 
 <div class="cta-box">
   <h3>Get started with amux</h3>
-  <p>Run parallel AI coding agents with a web dashboard, kanban board, and full REST API. Open source. Single file. Zero dependencies.</p>
+  <p>Run parallel AI coding agents with a web dashboard, kanban board, and full REST API. Source-available under MIT + Commons Clause. One Rust binary.</p>
   <pre><code>git clone https://github.com/mixpeek/amux && cd amux && ./install.sh
 amux register myproject --dir ~/Dev/myproject --yolo
 amux start myproject

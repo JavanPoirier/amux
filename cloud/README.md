@@ -221,6 +221,27 @@ amux-cloud -r <instance> <command>                   # another saved instance
 Saved instances live in `~/.amux/remotes/<name>.env` (mode 600; `amux-remote
 remotes` lists them). Test: `scripts/test-amux-cloud.sh`.
 
+These commands act as the instance's owner. To act as one person from its Team settings, name them:
+
+```bash
+amux remote -r sandbox --person ethan whoami                 # ethan@mixpeek.com
+amux remote -r sandbox --person ethan dm doron --stdin       # a direct message, in the thread they already have
+amux remote -r sandbox --person ethan curl /api/...          # any API call (-X POST, -d ...)
+```
+
+It uses that person's own member token, the one the sign-in door gives amux for them. The token is
+read on the box and stays there, so nothing new is stored on your machine, and removing the person
+in Team settings ends it. The SSH user must be able to read `/etc/amux-door/members` (root).
+
+`--person` is refused until the owner grants it, in the Scope tab, to a worker, a group or everyone:
+`AMUX_REMOTE_PERSON_GRANTS=ethan@sandbox.amux.io` (`<person>@<the box's host name>`, comma-separated
+for several; the nearest scope that sets it decides, so an empty value on a worker takes it away).
+A worker cannot set it through amux, and one put in the shell environment is ignored. `may_act_as` in
+`amux-remote` decides, and logs every answer to `~/.amux/logs/remote-person.log`. This holds for the
+command: someone with root SSH to the box can read the member tokens without it, and a worker that sets
+`AMUX_WORKER` to another worker's name is checked, and logged, as that worker.
+Test: `tests/amux-remote-person.sh`.
+
 ## The python that is still here, and why
 
 None of these ever imported the python server; all are stdlib HTTP clients.

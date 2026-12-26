@@ -21,9 +21,6 @@
   <meta name="twitter:title" content="AI Coding Agent Cost Calculator">
   <meta name="twitter:description" content="Interactive calculator: estimate your real AI coding agent costs. Max plan vs API keys, model routing savings, parallel fleet spend.">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css?v=20261212">
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"AI Coding Agent Cost Calculator","description":"Interactive calculator for estimating AI coding agent costs in 2026. Compare Max plans vs API keys, model routing savings, and parallel agent fleet spend.","url":"https://amux.io/tools/ai-agent-cost-calculator/","applicationCategory":"DeveloperApplication","operatingSystem":"Web","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"author":{"@type":"Organization","name":"amux","url":"https://amux.io/"}}</script>
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"amux","item":"https://amux.io/"},{"@type":"ListItem","position":2,"name":"Tools","item":"https://amux.io/tools/"},{"@type":"ListItem","position":3,"name":"AI Agent Cost Calculator","item":"https://amux.io/tools/ai-agent-cost-calculator/"}]}</script>
@@ -324,14 +321,16 @@
   .preset-btn:hover { border-color: var(--amber); color: var(--text); }
   .preset-btn.active { border-color: var(--amber); color: var(--text); background: oklch(0.82 0.17 85 / 0.1); }
 </style>
-  <link rel="stylesheet" href="/nav.css?v=20261212">
+  <link rel="stylesheet" href="/nav.css?v=20261224">
   <meta property="og:site_name" content="amux">
   <meta name="twitter:image" content="https://amux.io/og/tools-ai-agent-cost-calculator.jpg">
-  <script src="/site.js?v=20261212"></script>
+  <link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/site.js?v=20261224"></script>
+  <link rel="stylesheet" href="/stage.css?v=20261224">
 </head>
 <body>
   <header class="site-header">
-    <a class="logo" href="/">amux</a>
+    <a class="logo" href="/" aria-label="amux home"><svg class="logo-mark" viewBox="0 0 64 64" aria-hidden="true"><defs><mask id="amux-hdr-m"><rect width="64" height="64" fill="#fff"/><rect x="9.5" y="34" width="45" height="12" rx="6" fill="#000"/></mask></defs><path mask="url(#amux-hdr-m)" d="M32 9 L11 55 M32 9 L53 55" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="12" y="36.5" width="11" height="7" rx="3.5"/><rect x="26.5" y="36.5" width="11" height="7" rx="3.5"/><rect x="41" y="36.5" width="11" height="7" rx="3.5"/></svg>amux</a>
     <nav aria-label="Main">
       <details class="nav-drop" data-cta-loc="nav-solutions">
         <summary><span class="nd-label">solutions</span><span class="nd-sr">Menu</span><svg class="nd-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="nd-burger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
@@ -344,6 +343,7 @@
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
           <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
           <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
+          <a href="/solutions/law-firms/" data-cta-loc="nav-solutions-law-firms">Law firms</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
           <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
@@ -570,7 +570,7 @@
       <!-- CTA -->
       <div class="cta-box">
         <h3>Track real costs, not estimates</h3>
-        <p>This calculator gives you a projection. amux gives you the actual numbers &mdash; per-session token spend, daily cost breakdowns, and alerts when agents burn through your budget. Free, open-source, self-hosted.</p>
+        <p>This calculator gives you a projection. amux gives you the actual numbers &mdash; per-session token spend, daily cost breakdowns, and alerts when agents burn through your budget. Free to self-host, source-available.</p>
 <pre style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:14px 16px;font:13px/1.6 var(--mono);color:var(--text);overflow-x:auto;margin-bottom:16px;"><span style="color:var(--muted);"># Install and see real spend in 2 minutes</span>
 git clone https://github.com/mixpeek/amux && cd amux && ./install.sh
 amux register myproject --dir ~/Dev/myproject

@@ -18,7 +18,6 @@ const W = 'split-pane-w';
 async function boot(page: Page, bridge: boolean) {
   await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({ json: [{ name: W, running: true, status: 'idle', dir: DIR }] }));
   await page.route(/\/api\/sessions\/split-pane-w\/peek\?/, r => r.fulfill({ json: { name: W, live: 'see ' + FILE + ' for it\n', history: '' } }));
-  await page.route(/\/api\/sessions\/split-pane-w\/subagents$/, r => r.fulfill({ json: { session: W, subagents: [] } }));
   await page.addInitScript(([on, w]) => {
     localStorage.setItem('amux_walkthrough_done', '1');
     // A worker that had the old split open, Files beside the terminal.
@@ -111,7 +110,7 @@ test('a browser shows no Split button and never opens the old split, even a reme
 // naming the joined file.
 test('wrapped path: a path wrapped onto an indented line is one link with a split item', async ({ page }) => {
   await boot(page, true);
-  const head = DIR + '/customers/tubescience/stratrat/';
+  const head = DIR + '/customers/tailspin/stratrat/';
   const got = await page.evaluate(h => {
     const body = document.getElementById('peek-body')!;
     body.innerHTML = (window as any)._peekHtml('  Saved to\n  ' + h + '\n  BACKEND-GAP-2026-12-10.md\n');

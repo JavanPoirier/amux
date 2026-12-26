@@ -347,6 +347,12 @@ pub struct App {
 }
 
 impl App {
+    /// A pid the system names no app for: it quit or restarted, or macOS did
+    /// not answer. Nobody can approve it, since a grant needs an app's name.
+    pub fn unidentified(&self) -> bool {
+        self.pid.is_some() && self.bundle_id.is_empty() && self.name.is_empty()
+    }
+
     pub fn label(&self) -> String {
         match (self.name.is_empty(), self.bundle_id.is_empty()) {
             (false, false) => format!("{} ({})", self.name, self.bundle_id),
@@ -454,6 +460,87 @@ pub fn acts(tool: &str) -> bool {
             tool,
             "get_window_state" | "parse_visual_regions" | "run_steps"
         )
+}
+
+/// Does this call act, counting the steps of a run_steps?
+pub fn call_acts(tool: &str, args: &Value) -> bool {
+    acts(tool) || step_tools(args).iter().any(|t| acts(t))
+}
+
+/// The owner's live controls over computer use on this Mac (Athena's Follow
+/// and Take Over banner, research/athena-vs-amux-2026-12-20.md item 14):
+///
+/// - `taken_over`: the owner has the Mac. Every call that acts is refused
+///   with `owner_took_over` until the owner hands control back; reads still
+///   answer, so a worker can see what changed when it resumes.
+/// - `follow`: the Mac app brings the app a worker drives to the front, so
+///   the owner can watch it work. Off by default: it moves the owner's focus.
+///
+/// Kept in `<AMUX_HOME>/cua/control.json`, so the Mac app's panel and the
+/// dashboard's Computer tab read and set the same two switches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Control {
+    #[serde(default)]
+    pub taken_over: bool,
+    #[serde(default)]
+    pub follow: bool,
+    /// Unix ms of the last change, and who made it (the surface: mac, dashboard).
+    #[serde(default)]
+    pub changed_at: i64,
+    #[serde(default)]
+    pub changed_by: String,
+}
+
+pub fn control_path(home: &Path) -> PathBuf {
+    home.join("cua").join("control.json")
+}
+
+/// The switches now. A missing or unreadable file is both off: today's behaviour.
+pub fn control(home: &Path) -> Control {
+    std::fs::read_to_string(control_path(home))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Change one or both switches and log the verdict a sweep reads.
+pub fn set_control(home: &Path, taken_over: Option<bool>, follow: Option<bool>, by: &str) -> std::io::Result<Control> {
+    let mut c = control(home);
+    let before = c.clone();
+    if let Some(t) = taken_over {
+        c.taken_over = t;
+    }
+    if let Some(f) = follow {
+        c.follow = f;
+    }
+    c.changed_at = chrono::Utc::now().timestamp_millis();
+    c.changed_by = by.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-').take(32).collect();
+    let p = control_path(home);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&c).unwrap_or_default())?;
+    std::fs::rename(&tmp, &p)?;
+    if before.taken_over != c.taken_over {
+        tracing::warn!(by = %c.changed_by, measured = true, n_considered = 1,
+            verdict = if c.taken_over { "computer_mac_taken_over" } else { "computer_mac_handed_back" },
+            "[computer-mac] the owner {} the Mac", if c.taken_over { "took over" } else { "handed back" });
+    }
+    if before.follow != c.follow {
+        tracing::info!(by = %c.changed_by, follow = c.follow, measured = true, n_considered = 1,
+            verdict = "computer_mac_follow_set", "[computer-mac] follow mode changed");
+    }
+    Ok(c)
+}
+
+/// The refusal an acting call gets while the owner has the Mac.
+pub fn taken_over_refusal() -> Refusal {
+    Refusal {
+        code: "owner_took_over",
+        error: "the owner took over this Mac; nothing was sent".into(),
+        next: "wait for the owner to hand control back (the amux Mac app's panel or the worker's Computer tab), then read the window again before acting".into(),
+    }
 }
 
 /// A refusal the model can act on: what happened, that nothing was sent, what to do next.
@@ -618,6 +705,15 @@ pub fn decide(tool: &str, args: &Value, apps: &[App], policy: &Policy) -> Result
         });
     }
     for app in apps {
+        // Before the list, `*` included: an app with no name cannot be checked
+        // against BLOCKED either.
+        if app.unidentified() {
+            return Err(Refusal {
+                code: "app_unidentified",
+                error: format!("no running app answers to {}: it has quit or restarted since you read that pid. Nothing was sent.", app.label()),
+                next: "call list_windows (or list_apps) for the app's current pid and retry with it; launch_app opens an app that is not running. This is not a permission, so the owner was not asked".into(),
+            });
+        }
         if !policy.any_app {
             if let Some(why) = blocked(app) {
                 return Err(Refusal {
@@ -657,7 +753,21 @@ pub fn decide(tool: &str, args: &Value, apps: &[App], policy: &Policy) -> Result
 }
 
 /// Bundle id and name of a running process, from LaunchServices.
+/// A live process macOS did not name is asked about again: a busy Mac answers
+/// late, and an unnamed app is refused.
 pub async fn app_for_pid(pid: i64) -> App {
+    let mut app = look_up_pid(pid).await;
+    for _ in 0..2 {
+        if !app.unidentified() || !i32::try_from(pid).is_ok_and(|p| p > 0 && alive(p)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        app = look_up_pid(pid).await;
+    }
+    app
+}
+
+async fn look_up_pid(pid: i64) -> App {
     let field = |key: &'static str| async move {
         let out = tokio::process::Command::new("/usr/bin/lsappinfo")
             .args(["info", "-only", key, &pid.to_string()])
@@ -884,6 +994,9 @@ pub struct Job {
     pub id: String,
     pub tool: String,
     pub args: Value,
+    /// [`call_acts`], so the app refuses the same calls the gate does when
+    /// the owner takes over: one that acts, never a read.
+    pub acts: bool,
 }
 
 type Reply = tokio::sync::oneshot::Sender<Result<Value, String>>;
@@ -976,7 +1089,7 @@ impl Broker {
         self.queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(Job { id: id.clone(), tool: tool.to_string(), args: args.clone() });
+            .push_back(Job { id: id.clone(), tool: tool.to_string(), args: args.clone(), acts: call_acts(tool, args) });
         self.work.notify_one();
         let out = tokio::time::timeout(timeout, rx).await;
         // Whatever happened, this id is finished: a late reply finds no one.
@@ -1085,6 +1198,7 @@ mod broker_tests {
             let job = b.next(Duration::from_secs(5)).await.expect("a job");
             assert_eq!((job.tool.as_str(), &job.args), ("click", &json!({"pid": 7})));
             assert_eq!(job.id.len(), 32, "a random id");
+            assert_eq!(serde_json::to_value(&job).unwrap()["acts"], true, "the app reads this on Take Over");
             assert!(!b.reply("not-the-id", Ok(json!({}))), "a wrong id reaches no one");
             assert!(b.reply(&job.id, Ok(json!({"content": [{"type": "text", "text": "done"}]}))));
             job.id
@@ -1093,6 +1207,15 @@ mod broker_tests {
         assert_eq!(r["content"][0]["text"], "done");
         let id = app.await.unwrap();
         assert!(!b.reply(&id, Ok(json!({}))), "an answered id is finished");
+    }
+
+    #[test]
+    fn a_read_does_not_act_and_a_run_acts_when_a_step_does() {
+        assert!(call_acts("click", &json!({"pid": 1})));
+        assert!(!call_acts("get_window_state", &json!({"pid": 1, "window_id": 2})));
+        assert!(!call_acts("list_apps", &json!({})));
+        assert!(!call_acts("run_steps", &json!({"steps": [{"tool": "get_window_state", "args": {}}]})));
+        assert!(call_acts("run_steps", &json!({"steps": [{"tool": "get_window_state", "args": {}}, {"tool": "click", "args": {}}]})));
     }
 
     #[tokio::test]
@@ -1316,6 +1439,21 @@ mod tests {
         assert!(decide("click", &json!({"pid": 1}), &[s], &pol(&["*"])).is_ok());
     }
 
+    /// Athena restarted, its old pid named no app, and the owner got a card
+    /// to approve "pid 25895" for a worker that already had Athena
+    /// (owner, 2026-12-25: "this is an amux bug").
+    #[test]
+    fn a_pid_that_names_no_app_is_not_a_permission_question() {
+        let gone = App { pid: Some(25895), ..Default::default() };
+        let mut any = pol(&["*"]);
+        any.any_app = true;
+        for p in [pol(&[]), pol(&["com.example.app"]), pol(&["*"]), any] {
+            let r = decide("click", &json!({"pid": 25895}), std::slice::from_ref(&gone), &p).unwrap_err();
+            assert_eq!(r.code, "app_unidentified");
+            assert!(r.next.contains("list_windows") && !r.next.contains(APPS_KEY), "{}", r.next);
+        }
+    }
+
     #[test]
     fn blocked_apps_stay_blocked_even_when_listed_or_starred() {
         for (b, n) in [
@@ -1405,6 +1543,20 @@ mod tests {
         let mut p = pol(&["*"]);
         p.foreground = true;
         assert!(decide("click", &a, &s, &p).is_ok());
+    }
+
+    #[test]
+    fn take_over_and_follow_default_off_and_persist() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(control(d.path()), Control::default());
+        let c = set_control(d.path(), Some(true), None, "dashboard").unwrap();
+        assert!(c.taken_over && !c.follow);
+        assert_eq!(control(d.path()).changed_by, "dashboard");
+        let c = set_control(d.path(), None, Some(true), "mac").unwrap();
+        assert!(c.taken_over && c.follow, "one switch leaves the other alone");
+        let c = set_control(d.path(), Some(false), None, "mac").unwrap();
+        assert!(!c.taken_over && c.follow);
+        assert_eq!(taken_over_refusal().code, "owner_took_over");
     }
 
     #[test]

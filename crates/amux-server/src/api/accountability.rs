@@ -69,6 +69,26 @@ pub(crate) struct Rollup {
     pub unaccounted: Vec<Unaccounted>,
 }
 
+/// The first 80 characters of a message as one line that can sit inside quotes: the nudge
+/// types it into a worker's terminal, so a control character would be a keystroke and a
+/// quote would end the quotation.
+fn quotable(message: &str) -> String {
+    // A control character in a quoted message is how a nudge would have been
+    // split into a command of the sender's choosing; it is blanked and logged (A4).
+    // A double quote becoming a single one is formatting and is not logged.
+    // Line breaks are common in real messages, so they are an info line; any other
+    // control character has no business in a message and is a warning.
+    let head = || message.chars().take(80);
+    if head().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        tracing::warn!(verdict = "nudge_quote_control_chars_blanked", measured = true, n_considered = 1,
+            "a message quoted in an accountability nudge held control characters; they were blanked");
+    } else if head().any(char::is_control) {
+        tracing::info!(verdict = "nudge_quote_line_breaks_blanked", measured = true, n_considered = 1,
+            "a message quoted in an accountability nudge held line breaks; they were blanked");
+    }
+    message.chars().take(80).map(|c| if c.is_control() { ' ' } else if c == '"' { '\'' } else { c }).collect()
+}
+
 pub(crate) fn compute_rollup(conn: &Connection, since_h: u64) -> rusqlite::Result<Rollup> {
     let now_s = Utc::now().timestamp();
     let cutoff_s = now_s - (since_h as i64) * 3600;
@@ -105,7 +125,7 @@ pub(crate) fn compute_rollup(conn: &Connection, since_h: u64) -> rusqlite::Resul
         let ts: i64 = r.get(1)?;
         let card_id: Option<String> = r.get(2)?;
         let message: String = r.get(3)?;
-        let snippet: String = message.chars().take(80).collect::<String>().replace(['\n', '\r'], " ");
+        let snippet: String = quotable(&message);
         let e = rows.entry(session).or_default();
         e.msgs += 1;
         if card_id.as_deref().map(|c| !c.is_empty()).unwrap_or(false) {
@@ -127,7 +147,7 @@ pub(crate) fn compute_rollup(conn: &Connection, since_h: u64) -> rusqlite::Resul
             e.actionable += 1;
             if ts > e.latest_actionable_ts_ms {
                 e.latest_actionable_ts_ms = ts;
-                e.latest_actionable_snippet = message.chars().take(80).collect::<String>().replace(['\n', '\r'], " ");
+                e.latest_actionable_snippet = quotable(&message);
             }
         }
     }
@@ -441,6 +461,12 @@ mod tests {
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
         };
         (status, v)
+    }
+
+    #[test]
+    fn a_quoted_message_carries_no_keystrokes_and_cannot_close_its_quote() {
+        assert_eq!(quotable("a\u{1b}[A\u{3}b\nc\" d"), "a [A b c' d");
+        assert_eq!(quotable(&"é".repeat(90)).chars().count(), 80);
     }
 
     #[tokio::test]

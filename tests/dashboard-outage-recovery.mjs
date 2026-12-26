@@ -48,8 +48,8 @@ function fixture(names = [], shared = {}) {
   };
   const ctx = vm.createContext(sandbox);
   // Load production dependencies too: replay must execute, not fail on a stale fixture.
-  for (const name of ['_DELIVERY_STEAL_MS', '_LIFECYCLE_KEEP_MS', '_STORAGE_STEAL_MS', '_syncBannerShownAt', '_RECEIPT_TIMEOUT_MSG', '_geoFix', '_GEO_FIX_MAX_AGE_MS', '_OUTBOX_DECIDE_AFTER_MS', '_OUTBOX_STALE_SEND_MS', '_SYNC_STALL_MS', '_SYNC_LOCK_STEAL_MS', '_upqResetSinceOk', '_UPQ_DEAD_MS', '_UPQ_REPORT_EVERY_MS', '_upqEpisode', '_syncPhase', '_outboxOwned', '_outboxAckedMsgIds', '_OUTBOX_SETTLED_KEY']) vm.runInContext(declaration(name), ctx);
-  for (const name of ['_outboxDeliveryLock', '_lifecyclePress', '_outboxDropLifecycle', '_outboxSettleLifecycle', '_ageLabel', '_outboxStorageLock', '_syncSetPhase', '_syncLockRequest', '_upqTimeoutReport', '_upqReadOk', '_upqListBounded', '_syncBannerBeacon', '_sendContext', '_pendingStop', '_localStorageBytes', '_writeUserStorage', '_beaconGate', '_outboxDiagnostic', '_outboxAgeMs', '_outboxIsStalled', '_outboxAgeLabel', '_outboxNeedsAttention', '_localWriteNotice', '_localMessageRequest', '_validateMessageAcknowledgement', '_validateBoardAcknowledgement', '_readQueue', '_lockRequest', '_outboxLock', '_outboxSettledRead', '_outboxRestoreOwned', '_outboxOwnedMissing', '_mutateQueue', '_outboxViewsRefresh', '_outboxQueueable', '_outboxMessageId', '_outboxMessageProgress', '_outboxUncertainMessage', '_outboxConfirmMessage', '_queueOp', '_boundedMutationFetch', '_syncOneDraft', '_syncBackoffReset', '_scheduleSyncRetry', '_clearSyncTransientToast', '_outboxPermanentRefusal', '_runSyncBanner', 'runSyncBanner', ...names, '_outboxIsMessage', '_outboxNeedsDecision', '_outboxMarkDecision', '_outboxServerAnswered', '_outboxBlockedMessageDecision', '_outboxRearmUnreached', '_outboxSettleDecisions']) vm.runInContext(code(name), ctx);
+  for (const name of ['_DELIVERY_STEAL_MS', '_LIFECYCLE_KEEP_MS', '_BLANK_SEND_KEEP_MS', '_OUTBOX_MAX_RELEASES', '_STORAGE_STEAL_MS', '_syncBannerShownAt', '_RECEIPT_TIMEOUT_MSG', '_geoFix', '_GEO_FIX_MAX_AGE_MS', '_OUTBOX_DECIDE_AFTER_MS', '_OUTBOX_STALE_SEND_MS', '_SYNC_STALL_MS', '_SYNC_LOCK_STEAL_MS', '_upqResetSinceOk', '_UPQ_DEAD_MS', '_UPQ_REPORT_EVERY_MS', '_upqEpisode', '_syncPhase', '_outboxOwned', '_outboxAckedMsgIds', '_OUTBOX_SETTLED_KEY']) vm.runInContext(declaration(name), ctx);
+  for (const name of ['_outboxDeliveryLock', '_lifecyclePress', '_outboxBlankSend', '_outboxDropLifecycle', '_outboxSettleLifecycle', '_ageLabel', '_outboxStorageLock', '_syncSetPhase', '_syncLockRequest', '_upqTimeoutReport', '_upqReadOk', '_upqListBounded', '_syncBannerBeacon', '_sendContext', '_pendingStop', '_localStorageBytes', '_writeUserStorage', '_beaconGate', '_outboxDiagnostic', '_outboxAgeMs', '_outboxIsStalled', '_outboxAgeLabel', '_outboxNeedsAttention', '_localWriteNotice', '_localMessageRequest', '_validateMessageAcknowledgement', '_validateBoardAcknowledgement', '_readQueue', '_lockRequest', '_outboxLock', '_outboxSettledRead', '_outboxRestoreOwned', '_outboxOwnedMissing', '_mutateQueue', '_outboxViewsRefresh', '_outboxQueueable', '_outboxMessageId', '_outboxMessageProgress', '_outboxUncertainMessage', '_outboxConfirmMessage', '_queueOp', '_boundedMutationFetch', '_syncOneDraft', '_syncBackoffReset', '_scheduleSyncRetry', '_outboxNetworkError', '_clearSyncTransientToast', '_outboxPermanentRefusal', '_runSyncBanner', 'runSyncBanner', ...names, '_outboxIsMessage', '_outboxNeedsDecision', '_outboxMarkDecision', '_outboxServerAnswered', '_outboxBlockedMessageDecision', '_outboxRearmUnreached', '_outboxSettleDecisions']) vm.runInContext(code(name), ctx);
   return {ctx, stored, timers, timerDelays, element};
 }
 const patch = {method:'PATCH', body:'{"title":"saved","expect_rev":1}'};
@@ -75,7 +75,11 @@ test('500 and restart retain exact intent; a later acknowledged retry drains it'
   await first.ctx.runSyncBanner();
   const bytes = first.stored.get('amux_offline_queue');
   assert.equal(JSON.parse(bytes)[0].options.body, patch.body);
-  assert.match(first.ctx._writeError, /timed out/);
+  // A 500 is the server being busy: it waits quietly, costs no attempt, and
+  // raises no write error (owner, 2026-12-25: sync "should just continue until it succeeds").
+  assert.equal(first.ctx._writeError, '');
+  assert.equal(JSON.parse(bytes)[0].attempts || 0, 0);
+  assert.equal(first.element('sync-title-text').textContent, '0 synced, 1 waiting to send');
   const restarted = fixture(); restarted.ctx.offlineQueue = JSON.parse(bytes); restarted.stored.set('amux_offline_queue', bytes);
   await restarted.ctx.runSyncBanner();
   assert.equal(restarted.ctx.offlineQueue.length, 0);
@@ -396,7 +400,7 @@ test('a board poll during hydration cannot make stale controls look like user ed
     boardItems:[{id:'TASK-1', title:'Old snapshot', status:'todo'}],
     _bdReadSnapshot:() => new Promise(resolve => {finish = resolve;}),
     _bdDraftHasActiveEdits:() => false, _renderDetailStatusBtns() {}, _bdRenderHistory() {},
-    _bdRenderStatusBanner() {}, _bdRenderMeta() {}, _populateSessionSelect() {}, _bdConfigureGo() {},
+    _bdRenderStatusBanner() {}, _bdRenderMeta() {}, _bdDescFold() {}, _populateSessionSelect() {}, _bdConfigureGo() {},
     _beTagRenderChips() {}, _beTagInputUpdate() {}});
   element('bd-title').value = 'Old snapshot';
   const hydration = ctx._bdHydrate('TASK-1');
@@ -504,7 +508,7 @@ test('Send and Queue use durable local acceptance before any network attempt', a
   const {ctx, stored} = fixture(['_isLocallyQueued', 'doSend', 'steerSession']);
   let direct = 0;
   ctx._origFetch = async () => { direct++; return new Response('{"ok":true,"submitted":true,"id":"server-steer"}'); };
-  ctx.showSendingIndicator = () => {};
+  ctx.showSendingIndicator = () => {}; ctx._workWaking = () => {};
   ctx._stampSendTime = text => text;
   ctx._cloudEmail = ''; ctx._localMemberEmail = '';
   ctx.sessions = []; ctx.peekSession = null; ctx._steeringUpdateBadge = () => {}; ctx.render = () => {};
@@ -859,7 +863,7 @@ test('file reconnect checks only a confirmed durable receipt and retains failed 
   assert.doesNotMatch(element('sync-items').innerHTML, /sync-item done/);
   confirm(); await replay;
   assert.equal(rows.length, 1);
-  assert.equal(element('sync-title-text').textContent, '0 synced, 1 failed');
+  assert.equal(element('sync-title-text').textContent, '0 synced, 1 waiting to send');
   assert.ok(timers.size, 'an upload-only failure schedules an automatic retry');
   ctx._runUpload=async f => {f.path='/tmp/evidence.bin'; f.url='/api/upload/evidence.bin';};
   await ctx.runSyncBanner();
@@ -893,7 +897,7 @@ test('reconnect retries retain completed file checkmarks without uploading those
     _syncOneUpload:async () => {uploadsSent++; uploads=[];},
     _origFetch:async () => new Response('unavailable',{status:503})});
   await ctx.runSyncBanner();
-  assert.equal(element('sync-title-text').textContent,'1 synced, 1 failed');
+  assert.equal(element('sync-title-text').textContent,'1 synced, 1 waiting to send');
   ctx._origFetch=async () => new Response('{"id":"TASK-1"}');
   await ctx.runSyncBanner();
   assert.equal(element('sync-title-text').textContent,'2 synced');
@@ -948,7 +952,7 @@ test('successful sync clears stale offline feedback without hiding unrelated fai
 test('repeated Stop clicks across tabs retain one durable intent and one replay', async () => {
   const shared = sharedStorage();
   const a = fixture([], shared), b = fixture([], shared);
-  const url = '/api/sessions/tubescience/stop';
+  const url = '/api/sessions/tailspin/stop';
   await Promise.all([a.ctx._queueOp(url, {method:'POST'}), b.ctx._queueOp(url, {method:'POST'})]);
   assert.equal(JSON.parse(a.stored.get('amux_offline_queue')).length, 1);
   let calls = 0;
@@ -984,7 +988,7 @@ test('identity arriving after settings opened refreshes billing without another 
     fetch:async()=>({ok:true,status:200,json:async()=>({is_cloud:true,email:'owner@example.test',has_api_key:true})}),
     // _initIdentity calls these too (2aa72c6b6 added _cloudOfferInit); a missing
     // one throws inside its try and the billing refresh this test pins never runs.
-    _applyIdentityToSettings(){},_cloudOfferInit(){},_hdrSave(){},loadTeamSection(){},_loadGatewayOrgs(){},
+    _applyIdentityToSettings(){},_cloudOfferInit(){},_applyMemberLimit(){},_hdrSave(){},loadTeamSection(){},_loadGatewayOrgs(){},
     _loadCloudPlan(){calls.push('plan')},loadBillingSection(){calls.push('billing')}});
   vm.runInContext(code('_initIdentity'),ctx);await ctx._initIdentity();
   assert.deepEqual(calls,['plan','billing']);assert.equal(ctx._cloudEmail,'owner@example.test');
@@ -1167,4 +1171,39 @@ test('worker deletes already queued are dropped at load and the count is reporte
   await ctx._outboxDropAnswerNow();
   assert.deepEqual(ctx._readQueue().map(q => q.id), ['b1']);
   assert.ok(beacons.some(b => b.verdict === 'answer_now_dropped' && b.dropped === 2 && b.n_considered === 3), JSON.stringify(beacons));
+});
+
+// Owner, 2026-12-25: "offline sync needs to feel like magic it should just
+// continue until it succeeds". A phone that keeps failing with "Load failed"
+// for a long outage never gives up, never shows a failure, and sends the
+// change the first time the network answers.
+test('a long outage of "Load failed" never gives up or shows failed, and the next answer drains it', async () => {
+  const {ctx, element, timers} = fixture(); await enqueue(ctx);
+  const said = [];
+  ctx._outboxDiagnostic = (verdict, fields) => said.push({verdict, ...fields});
+  ctx._origFetch = async () => { throw new TypeError('Load failed'); };
+  for (let i = 0; i < 12; i++) await ctx.runSyncBanner();
+  assert.equal(ctx.offlineQueue.length, 1);
+  const q = ctx.offlineQueue[0];
+  assert.equal(q.attempts || 0, 0, 'a dropped connection costs no attempt');
+  assert.notEqual(q.state, 'blocked');
+  assert.equal(ctx._writeError, '');
+  assert.equal(element('sync-title-text').textContent, '0 synced, 1 waiting to send');
+  assert.doesNotMatch(element('sync-items').innerHTML, /sync-item failed/);
+  assert.match(element('sync-items').innerHTML, /sends when the connection is back/);
+  assert.ok(timers.size, 'a retry is scheduled');
+  assert.ok(said.some(d => d.verdict === 'outbox_waiting_for_connection' && d.misses >= 1), 'each waiting pass is logged');
+  ctx._origFetch = async () => new Response('{"id":"TASK-1"}', {status:200});
+  await ctx.runSyncBanner();
+  assert.equal(ctx.offlineQueue.length, 0);
+  assert.equal(element('sync-title-text').textContent, '1 synced');
+});
+
+test('a change that gave up on a dropped connection before this fix goes back in line and is sent', async () => {
+  const {ctx, element} = fixture(); await enqueue(ctx);
+  await ctx._mutateQueue(current => Object.assign(current[0], {state: 'blocked', attempts: 5, error: 'Gave up after 5 failed attempts', timestamp: Date.now()}));
+  ctx._origFetch = async () => new Response('{"id":"TASK-1"}', {status:200});
+  await ctx.runSyncBanner();
+  assert.equal(ctx.offlineQueue.length, 0, 'the old give-up is re-armed and delivered');
+  assert.equal(element('sync-title-text').textContent, '1 synced');
 });

@@ -25,7 +25,7 @@
 //! — an EDGE — and then had to add `_pickup_level_sweep` because the edge is
 //! fragile in exactly this process: it re-execs on every deploy, which clears
 //! the previous-status map, so an already-idle lane waits for a transition that
-//! may never come (primis: IDLE 142 minutes on 3 pickable todos, py:14308).
+//! may never come (wingtip: IDLE 142 minutes on 3 pickable todos, py:14308).
 //! Only the LEVEL sweep is ported. There is no edge to keep in step with it, so
 //! the asymmetry that let one half of the edge (advance) go unbackstopped for
 //! months (py:14326) cannot recur here.
@@ -852,6 +852,12 @@ pub trait Fleet: Send + Sync {
     fn active_child_work(&self, _lane: &str) -> bool {
         false
     }
+    /// Anything at all of its own still running: a subagent, a background
+    /// shell, even one amux reads as only waiting (a commit queued behind other
+    /// builds sleeps for half an hour). What ends a process asks this one.
+    fn any_background_work(&self, lane: &str) -> bool {
+        self.active_child_work(lane)
+    }
     /// A Claude lane whose own hook says its turn ENDED (`idle`), even though a
     /// background shell or agent keeps its derived status from reading idle.
     /// The same rule steering uses (`steer_background_turn_ended`): a paste is
@@ -1033,6 +1039,12 @@ impl Fleet for LiveFleet {
             let (_, explain) =
                 signals.derive_status_explain(lane, signals.agent_running(&format!("amux-{lane}")));
             explain["subagents_working"] == true || explain["provider_background_working"] == true
+        })
+    }
+    fn any_background_work(&self, lane: &str) -> bool {
+        self.signals.as_ref().is_none_or(|signals| {
+            let (_, ex) = signals.derive_status_explain(lane, signals.agent_running(&format!("amux-{lane}")));
+            explain_has_background_work(&ex)
         })
     }
     async fn start_for_dispatch(&self, lane: &str) -> Result<(), String> {
@@ -1434,6 +1446,7 @@ impl LiveFleet {
                      VALUES (?1, 'pickup', ?2, ?3, 'board-drive', 'queued', ?3)",
                     rusqlite::params![text, lane, at_ms],
                 );
+                crate::api::attribution::message_source(conn, conn.last_insert_rowid(), "system", "board-drive");
                 Ok(crate::db::WriteOutcome {
                     applied: true,
                     events: vec![],
@@ -1490,7 +1503,7 @@ mod drain_trigger_tests {
     ///
     /// THE CONTROL IS THE HALF THAT MATTERS. A term that simply silenced the
     /// nudge would pass a test that only checks the busy case, and would
-    /// re-open the bug this nudge exists for (tubescience: 51 backlog / 0 todo
+    /// re-open the bug this nudge exists for (tailspin: 51 backlog / 0 todo
     /// / 0 doing, idle forever because board-drive dispatches only `todo`).
     /// Both cells below are real observations from the same window.
     #[test]
@@ -1507,7 +1520,7 @@ mod drain_trigger_tests {
         // Same three original terms, zero activity: it MUST still fire.
         assert!(
             should_drain_nudge(0, 0, 51, 0),
-            "tubescience's 51-backlog/0-todo/0-doing case must still be nudged"
+            "tailspin's 51-backlog/0-todo/0-doing case must still be nudged"
         );
         // CONTROL 2 — this session's OTHER 2 nudges, which were correct: the
         // lane had 0 card events because it was waiting on a build. Those are
@@ -1884,6 +1897,28 @@ pub(crate) fn hand_off_isolated_cards(
 static UNROUTED_WARNED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, f64>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Lanes told that their queued cards will not be started, and when.
+static RECORDS_ONLY_WARNED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, f64>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Once per lane per six hours: the state is the owner's configuration, so it
+/// is reported, not nagged about every 60 s tick.
+const RECORDS_ONLY_WARN_EVERY_S: f64 = 6.0 * 3600.0;
+
+fn records_only_warn_due(last: Option<f64>, now: f64) -> bool {
+    last.is_none_or(|at| now - at >= RECORDS_ONLY_WARN_EVERY_S)
+}
+
+/// This lane's agent-owned Backlog cards: work it holds that no To Do count shows.
+fn queued_backlog_count(conn: &Connection, session: &str) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM issues WHERE session=?1 AND deleted IS NULL \
+         AND COALESCE(archived,0)=0 AND status='backlog' AND owner_type='agent'",
+        rusqlite::params![session],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
 async fn hand_off_isolated<F: Fleet>(state: &AppState, fleet: &F, lane: &str) {
     let home = crate::config::amux_home();
     let configured = crate::api::contract::lane_setting(&home, lane, "AMUX_ISOLATED_HANDOFF")
@@ -1939,6 +1974,25 @@ async fn hand_off_isolated<F: Fleet>(state: &AppState, fleet: &F, lane: &str) {
             measured = true, n_considered = ids.len(), verdict = "isolated_cards_handed_off",
             "board_drive: an isolated lane's untouched cards moved to a lane that can work them");
     }
+}
+
+/// The ids `eligible_todo_count` counts: what pickup would offer this lane
+/// now, before its per-card refusal guards. The drain view reads this so its
+/// `ready` agrees with the lease (summon-project, 2026-12-23: "NOTHING TO
+/// LEASE: no-eligible-card" printed beside "ready 2").
+pub(crate) fn dispatchable_todo_ids(conn: &Connection, session: &str, now: f64) -> std::collections::HashSet<String> {
+    let fresh_cut = pickup_fresh_cut(now);
+    let reclaim_cut = now - reclaim_cooldown_s();
+    let delegated = if delegated_only_pickup(session) {
+        " AND COALESCE(i.requested_by,'')<>'' AND i.requested_by<>?1"
+    } else {
+        ""
+    };
+    let sql = format!("SELECT i.id FROM issues i WHERE {dw}{delegated}", dw = dispatchable_where());
+    let Ok(mut st) = conn.prepare(&sql) else { return Default::default() };
+    st.query_map(rusqlite::params![session, fresh_cut, reclaim_cut], |r| r.get::<_, String>(0))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
 }
 
 fn eligible_todo_count(conn: &Connection, session: &str, now: f64) -> i64 {
@@ -2045,7 +2099,7 @@ pub(crate) fn deps_blocking(conn: &Connection, row: &bs::IssueRow) -> Vec<String
 /// at `verified` (`dependency_is_resolved`). So the operator reads "unfinished",
 /// opens the card, sees `done`, and concludes the parker is broken.
 ///
-/// Measured 2026-09-08, reported by `primis` (AF-610): PRIMI-220 twice and
+/// Measured 2026-09-08, reported by `wingtip` (AF-610): PRIMI-220 twice and
 /// PRIMI-221 once were parked within the same second as a satisfied 2/2 gate,
 /// naming PRIMI-219, which had been `done` since that morning. PRIMI-219 has NO
 /// `type`, and `core_item_type("")` falls through to `ItemType::Code`, for which
@@ -3570,9 +3624,11 @@ pub struct EphemeralReaperReport {
 /// The env key Intent sets on a worker it creates for one request.
 pub(crate) const RETIRE_WHEN_DONE_KEY: &str = "AMUX_RETIRE_WHEN_DONE";
 /// Hours a finished Intent worker sits idle before it is archived; scoped
-/// (worker > group > global), 0 keeps them.
+/// (worker > group > global). Unset or 0 keeps them: retirement is opt-in
+/// (owner, 2026-12-24: "if ur auto expiring or pausing workers on ur own
+/// don't. this should not be enabled by default it should be opt in").
 pub(crate) const RETIRE_IDLE_HOURS_KEY: &str = "AMUX_RETIRE_IDLE_HOURS";
-const RETIRE_IDLE_HOURS_DEFAULT: f64 = 24.0;
+const RETIRE_IDLE_HOURS_DEFAULT: f64 = 0.0;
 
 /// INTENT'S WORKERS RETIRE WHEN THEIR WORK IS DONE (owner, 2026-12-16:
 /// "Intent ... spins up bespoke workers and then the workers stay alive,
@@ -3580,7 +3636,7 @@ const RETIRE_IDLE_HOURS_DEFAULT: f64 = 24.0;
 /// A worker created with AMUX_RETIRE_WHEN_DONE=1 is archived (reversible:
 /// Restore) once nothing is left for it: no open card (todo, doing, needsyou,
 /// review), no enabled schedule, not in a turn, and no message to or from it
-/// for AMUX_RETIRE_IDLE_HOURS (default 24). Archiving keeps its log, cards and
+/// for AMUX_RETIRE_IDLE_HOURS (unset or 0, the default: never; opt-in since 2026-12-24). Archiving keeps its log, cards and
 /// files. Each decision logs intent_worker_retired / intent_worker_kept.
 /// An Intent worker's open work: (open cards, enabled schedules, newest
 /// message time in ms).
@@ -3598,6 +3654,25 @@ fn intent_worker_done(open: i64, scheds: i64, idle_h: f64, hours: f64) -> bool {
     open == 0 && scheds == 0 && idle_h >= hours
 }
 
+/// Any job of the worker's own, counting the ones that only wait. On 2026-12-22 a
+/// Work terminal was closed under a commit whose hook was queued for a build:
+/// its turn had ended and its one shell read as "only waiting".
+pub(crate) fn explain_has_background_work(ex: &serde_json::Value) -> bool {
+    ex["subagents_working"] == true || ex["provider_background_working"] == true || ex["background_shells_waiting"] == true
+        || ex["projection"]["background_jobs_total"].as_u64().unwrap_or(0) > 0
+}
+
+/// Minutes a shutdown may take before a terminal marked shut down but still
+/// running is taken for one that a server restart interrupted.
+const INTERRUPTED_CLOSE_SECS: u64 = 180;
+
+fn work_idle_hours(name: &str) -> f64 {
+    crate::environment::resolve(crate::environment::Scope::Lane(name), crate::api::work::IDLE_MINUTES_KEY)
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(crate::api::work::IDLE_MINUTES_DEFAULT) / 60.0
+}
+
 pub(crate) async fn retire_intent_workers<F: Fleet>(state: &AppState, fleet: &F) -> EphemeralReaperReport {
     let home = crate::config::amux_home();
     let mut report = EphemeralReaperReport { measured: true, ..Default::default() };
@@ -3607,19 +3682,39 @@ pub(crate) async fn retire_intent_workers<F: Fleet>(state: &AppState, fleet: &F)
         let file = entry.file_name().to_string_lossy().to_string();
         let Some(name) = file.strip_suffix(".env") else { continue };
         let env = crate::config::parse_env_file(&entry.path());
-        if env.get(RETIRE_WHEN_DONE_KEY).map(String::as_str) != Some("1") || env.get("CC_ARCHIVED").map(String::as_str) == Some("1") {
+        let work = env.get(crate::api::work::WORK_KEY).map(String::as_str) == Some("1");
+        if env.get("CC_ARCHIVED").map(String::as_str) == Some("1") {
+            let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d.as_secs() > INTERRUPTED_CLOSE_SECS);
+            if work && old && fleet.is_running(name).await {
+                let ok = crate::api::session_verbs::undo_interrupted_close(state, name).await;
+                tracing::warn!(session = %name, ok, measured = true, n_considered = 1, verdict = "work_interrupted_close_undone",
+                    "a Work terminal was marked shut down but is still running (its shutdown was cut short); it is open again");
+            }
+            continue;
+        }
+        if env.get(RETIRE_WHEN_DONE_KEY).map(String::as_str) != Some("1") {
             continue;
         }
         report.n_considered += 1;
-        let hours = crate::environment::resolve(crate::environment::Scope::Lane(name), RETIRE_IDLE_HOURS_KEY)
+        let hours = if work { work_idle_hours(name) } else { crate::environment::resolve(crate::environment::Scope::Lane(name), RETIRE_IDLE_HOURS_KEY)
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(RETIRE_IDLE_HOURS_DEFAULT);
+            .unwrap_or(RETIRE_IDLE_HOURS_DEFAULT) };
         if hours == 0.0 {
+            tracing::debug!(session = %name, work, measured = true, n_considered = 1, verdict = "worker_retirement_not_opted_in",
+                "idle retirement is opt-in and this worker has no idle limit set; kept");
             continue;
         }
-        if fleet.is_running(name).await && !fleet.at_boundary(name).await {
-            continue;
+        if fleet.is_running(name).await {
+            if !fleet.at_boundary(name).await {
+                continue;
+            }
+            if fleet.any_background_work(name) {
+                tracing::debug!(session = %name, measured = true, n_considered = 1, verdict = "intent_worker_kept_background_work",
+                    "its turn ended but a job of its own is still running; kept");
+                continue;
+            }
         }
         let lane = name.to_string();
         let read = state.store.read_async(move |conn| intent_worker_load(conn, &lane)).await;
@@ -3632,6 +3727,14 @@ pub(crate) async fn retire_intent_workers<F: Fleet>(state: &AppState, fleet: &F)
                 continue;
             }
         };
+        // A Work terminal is timed from its last turn, not from the owner's last
+        // message: a long job would otherwise end the moment it finished.
+        let last_msg = if work {
+            let started = entry.metadata().and_then(|m| m.modified()).ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+            let turn = crate::api::work::last_event(state, name).map(|(_, at)| (at * 1000.0) as i64);
+            last_msg.max(started).max(turn)
+        } else { last_msg };
         let idle_h = last_msg.map(|t| (now_ms - t) as f64 / 3_600_000.0).unwrap_or(f64::INFINITY);
         if !intent_worker_done(open, scheds, idle_h, hours) {
             tracing::debug!(session = %name, open, scheds, idle_h, verdict = "intent_worker_kept", "Intent worker still has work or was active recently");
@@ -4646,7 +4749,7 @@ pub fn select_pickup_with(
 ) -> Pickup {
     // WIP cap (py:14449). Pickup claimed via raw UPDATE, bypassing the limit the
     // PATCH path enforces — one session accumulated TWELVE doing cards, a lie
-    // every other session reads. Archived cards do NOT hold WIP (owner, primis
+    // every other session reads. Archived cards do NOT hold WIP (owner, wingtip
     // 2026-08-04: an archived `doing` card consumed a lane's entire WIP-1 budget
     // forever while the board hid it), and neither do dormant types — an armed
     // tripwire can never be completed by working it — and neither do `doing`
@@ -4666,8 +4769,8 @@ pub fn select_pickup_with(
     //
     // Counting it against WIP-1 made the act of TYPING AT A LANE disable that
     // lane's auto-pickup. The owner, 2026-08-26: "why do i need to push
-    // @tubescience to continue despite it having so many tasks in its
-    // backlog". tubescience was holding TUBES-2225, titled "Why are you
+    // @tailspin to continue despite it having so many tasks in its
+    // backlog". tailspin was holding TSPIN-2225, titled "Why are you
     // stopping" — his own complaint about the lane stopping, captured as a
     // `doing` card, which is what guaranteed it would keep stopping. The
     // frustrated re-prompt is the single most likely prompt to arrive at a
@@ -4820,7 +4923,7 @@ pub fn select_pickup_with(
         // reads backlog -> todo -> doing. The next tick claims it through the
         // same gates as anything else; nothing here bypasses them.
         //
-        // tubescience is the specimen: 21 backlog, 4 needsyou, 0 todo, a free
+        // tailspin is the specimen: 21 backlog, 4 needsyou, 0 todo, a free
         // WIP cap, and `backlog.drain_nudge` fired three times without the lane
         // acting on it. The nudge is advisory by design; this is the arm for an
         // owner who would rather it just happen.
@@ -4834,7 +4937,7 @@ pub fn select_pickup_with(
         // a drain was considered and declined, so "I turned auto-drain on and
         // nothing happened" has no answer anywhere in the product. The owner asked
         // three times in one morning; the third time the answer was that all 20
-        // of tubescience's backlog cards sat inside the 24h parked-trigger
+        // of tailspin's backlog cards sat inside the 24h parked-trigger
         // window, the oldest by 2.3 hours. That is a fine answer and it was
         // nowhere to be found (ethos rule 4).
         //
@@ -7145,8 +7248,8 @@ fn needsyou_renag_text(
 ///
 /// `blocked_on` and `depends_on` used to be selection-only fields: pickup would
 /// correctly refuse the card, but its stale `doing` label still consumed WIP
-/// and `/api/sessions` advertised it as the worker's current task. TubeScience's
-/// TUBES-2459 was the live specimen. The repair is a race-safe lifecycle write,
+/// and `/api/sessions` advertised it as the worker's current task. Tailspin's
+/// TSPIN-2459 was the live specimen. The repair is a race-safe lifecycle write,
 /// not a display exemption: `backlog` is the durable state for work that cannot
 /// run, and the existing dependency/revisit machinery is what brings it back.
 fn legacy_blocked_doing(conn: &rusqlite::Connection, row: &bs::IssueRow) -> bool {
@@ -8130,7 +8233,10 @@ async fn drive_lane<F: Fleet>(state: &AppState, fleet: &F, lane: &str) -> LaneTr
     // (amux-helper: CC_AUTO_PICKUP=0), and the handoff placed at the isolated
     // skip below was never reached for it (AMUX-5668, measured on the live
     // /api/debug/board-drive trace).
-    if fleet.is_isolated(lane) {
+    // An isolated worker with its own board on keeps its cards (2026-12-21).
+    if fleet.is_isolated(lane)
+        && !(crate::api::session_verbs::session_is_isolated(lane) && crate::api::board_lifecycle::lane_has_board(lane))
+    {
         hand_off_isolated(state, fleet, lane).await;
     }
     crate::api::session_verbs::note_project_env_ignored(
@@ -8193,6 +8299,37 @@ async fn drive_lane<F: Fleet>(state: &AppState, fleet: &F, lane: &str) -> LaneTr
     if !fleet.board_steers(lane) {
         tracing::debug!(target: "amux::board_drive", session = lane, eligible, open, measured = true, n_considered = 1,
             verdict = "board_records_only", "board_drive: the board records this lane's cards and does not steer it");
+        // A lane whose pickup switch is on (it passed `opted-out` above) but
+        // which the board may not steer stops for good when it goes idle with
+        // cards queued, and nothing said so: summon-project went idle at
+        // 2026-12-20 10:06 holding 42 backlog cards with pickup, continue and
+        // drain all on, and sat there until the owner noticed 31 min later.
+        // The skip above is debug, so a sweep saw nothing. Say it once per
+        // lane per RECORDS_ONLY_WARN_EVERY_S.
+        if open == 0 {
+            let l = lane.to_owned();
+            let backlog = state.store.read_async(move |conn| Ok(queued_backlog_count(conn, &l))).await;
+            let measured = backlog.is_ok();
+            let backlog = backlog.unwrap_or(0);
+            if eligible > 0 || backlog > 0 {
+                let now = crate::config::now_f64();
+                let due = RECORDS_ONLY_WARNED
+                    .lock()
+                    .map(|mut seen| {
+                        let due = records_only_warn_due(seen.get(lane).copied(), now);
+                        if due {
+                            seen.insert(lane.to_owned(), now);
+                        }
+                        due
+                    })
+                    .unwrap_or(false);
+                if due {
+                    tracing::warn!(target: "amux::board_drive", session = lane, todo = eligible, backlog, measured, n_considered = 1,
+                        verdict = "board_records_only_idle_with_work",
+                        "board_drive: this worker has queued cards and its pickup switch on, but the board may not start them (AMUX_BOARD_STEERS is off), so it stays idle until someone types to it");
+                }
+            }
+        }
         return LaneTrace::skip(
             lane,
             "board-records-only",
@@ -8358,7 +8495,7 @@ async fn drive_lane<F: Fleet>(state: &AppState, fleet: &F, lane: &str) -> LaneTr
         // more than merely rendering an active spinner.  Reconcile its exact
         // parent claim before returning `mid-turn`, otherwise a model which
         // parked that card in To Do while waiting makes the board look idle
-        // for the entire delegated operation (the live Primis/TubeScience
+        // for the entire delegated operation (the live Wingtip/Tailspin
         // failure).  The helper refuses cardless turns, blockers and guesses.
         if fleet.active_child_work(lane) {
             match reconcile_child_task_claim(state, lane).await {
@@ -9414,7 +9551,7 @@ async fn drive_lane<F: Fleet>(state: &AppState, fleet: &F, lane: &str) -> LaneTr
                     //    dispatchable todo (`eligible == 0`), and holds DRAINABLE
                     //    backlog of any age. board-drive dispatches `todo`, never
                     //    `backlog`, so a lane handed only backlog sits idle forever
-                    //    (tubescience: 51 backlog / 0 todo / 0 doing). Short cooldown
+                    //    (tailspin: 51 backlog / 0 todo / 0 doing). Short cooldown
                     //    so a lane that stays idle keeps getting nudged until it drains.
                     // AF-334. `doing_count == 0` means "no card is in `doing`",
                     // NOT "the lane is doing nothing", and the comment above
@@ -10926,7 +11063,7 @@ mod tests {
     /// applied to this function's own first run).
     /// A park must name the dependency's STATE, not just call it unfinished.
     ///
-    /// AF-610, reported by `primis`. PRIMI-220 (twice) and PRIMI-221 were parked
+    /// AF-610, reported by `wingtip`. PRIMI-220 (twice) and PRIMI-221 were parked
     /// within the same second as a satisfied 2/2 gate, naming PRIMI-219 — which
     /// was `done`. The behaviour is correct: PRIMI-219 has no `type`,
     /// `core_item_type("")` falls through to ItemType::Code, and
@@ -10936,6 +11073,34 @@ mod tests {
     ///
     /// The cost was not the park. The workaround was to CLEAR depends_on on both
     /// cards, destroying the dependency graph the parker exists to enforce.
+    /// summon-project, 2026-12-20: idle with 42 Backlog cards, pickup on, the
+    /// board not allowed to steer it, and no line above debug. The WARN counts
+    /// Backlog (To Do was empty) and fires once per lane per window.
+    #[test]
+    fn a_records_only_lane_idle_with_backlog_is_reported_once_per_window() {
+        let mut conn = Connection::open_in_memory().expect("memdb");
+        crate::db::migrate::apply_all(&mut conn).expect("schema");
+        for (id, status, owner, archived) in [
+            ("SP-1", "backlog", "agent", 0),
+            ("SP-2", "backlog", "agent", 0),
+            ("SP-3", "backlog", "human", 0),
+            ("SP-4", "backlog", "agent", 1),
+            ("SP-5", "verified", "agent", 0),
+        ] {
+            conn.execute(
+                "INSERT INTO issues (id, title, status, type, session, owner_type, archived, created, updated)
+                 VALUES (?1, ?1, ?2, 'code', 'summon-project', ?3, ?4, 1.0, 1.0)",
+                rusqlite::params![id, status, owner, archived],
+            )
+            .expect("insert");
+        }
+        assert_eq!(queued_backlog_count(&conn, "summon-project"), 2);
+        assert_eq!(queued_backlog_count(&conn, "someone-else"), 0);
+        assert!(records_only_warn_due(None, 1000.0));
+        assert!(!records_only_warn_due(Some(1000.0), 1000.0 + RECORDS_ONLY_WARN_EVERY_S - 1.0));
+        assert!(records_only_warn_due(Some(1000.0), 1000.0 + RECORDS_ONLY_WARN_EVERY_S));
+    }
+
     #[test]
     fn a_dependency_parked_on_a_trigger_is_not_promoted_by_its_blocked_sibling() {
         // gs12-planes, 2026-10-01: GP-189 parked with --trigger was promoted
@@ -13353,6 +13518,74 @@ mod tests {
     }
 
     #[test]
+    fn a_job_that_only_waits_still_keeps_a_terminal_open() {
+        let has = |v: serde_json::Value| explain_has_background_work(&v);
+        assert!(has(serde_json::json!({"provider_background_working": false, "background_shells_waiting": true})), "a commit queued for a build");
+        assert!(has(serde_json::json!({"projection": {"background_jobs_total": 1, "background_jobs_running": 0}})));
+        assert!(has(serde_json::json!({"subagents_working": true})));
+        assert!(!has(serde_json::json!({"provider_background_working": false, "projection": {"background_jobs_total": 0}})));
+    }
+
+    #[tokio::test]
+    async fn a_terminal_with_background_work_is_never_shut_down_for_being_idle() {
+        let home = tempfile::tempdir().unwrap();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        let env = home.path().join("sessions/w.env");
+        std::fs::write(&env, "CC_WORK=1\nCC_ISOLATED=1\nAMUX_RETIRE_WHEN_DONE=1\nAMUX_WORK_IDLE_MINUTES=0.000001\n").unwrap();
+        let (_dir, state, _store) = drive_state();
+        let fleet = BoundaryFleet::default();
+        fleet.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        fleet.boundary.store(true, std::sync::atomic::Ordering::SeqCst);
+        fleet.active_child.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = retire_intent_workers(&state, &fleet).await;
+        assert_eq!((r.n_considered, r.reaped_done), (1, 0));
+        assert!(!std::fs::read_to_string(&env).unwrap().contains("CC_ARCHIVED"));
+        fleet.active_child.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let r = retire_intent_workers(&state, &fleet).await;
+        assert_eq!(r.reaped_done, 1, "with nothing running it does shut down");
+    }
+
+    #[tokio::test]
+    async fn a_worker_with_no_idle_limit_set_is_never_retired() {
+        // Opt-in (owner, 2026-12-24): an Intent worker and a Work terminal that
+        // are idle, finished and stopped stay put unless a limit is set.
+        let home = tempfile::tempdir().unwrap();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        let intent = home.path().join("sessions/i.env");
+        let work = home.path().join("sessions/w.env");
+        std::fs::write(&intent, "AMUX_RETIRE_WHEN_DONE=1\n").unwrap();
+        std::fs::write(&work, "CC_WORK=1\nAMUX_RETIRE_WHEN_DONE=1\n").unwrap();
+        let (_dir, state, _store) = drive_state();
+        let fleet = BoundaryFleet::default();
+        let r = retire_intent_workers(&state, &fleet).await;
+        assert_eq!((r.n_considered, r.reaped_done), (2, 0));
+        for f in [&intent, &work] {
+            assert!(!std::fs::read_to_string(f).unwrap().contains("CC_ARCHIVED"), "{} was archived", f.display());
+        }
+        std::fs::write(&intent, "AMUX_RETIRE_WHEN_DONE=1\nAMUX_RETIRE_IDLE_HOURS=1\n").unwrap();
+        let r = retire_intent_workers(&state, &fleet).await;
+        assert_eq!(r.reaped_done, 1, "opted in, idle and finished: retired");
+    }
+
+    #[test]
+    fn a_work_terminal_shuts_down_after_its_idle_limit_only_when_one_is_set() {
+        let home = tempfile::tempdir().unwrap();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        std::fs::write(home.path().join("sessions/w.env"), "CC_WORK=1\n").unwrap();
+        assert_eq!(work_idle_hours("w"), 0.0, "no limit set: never shut down (opt-in)");
+        std::fs::write(home.path().join("sessions/w.env"), "CC_WORK=1\nAMUX_WORK_IDLE_MINUTES=10\n").unwrap();
+        let hours = work_idle_hours("w");
+        assert!(!intent_worker_done(0, 0, 9.0 / 60.0, hours));
+        assert!(intent_worker_done(0, 0, 11.0 / 60.0, hours));
+        std::fs::write(home.path().join("sessions/w.env"), "CC_WORK=1\nAMUX_WORK_IDLE_MINUTES=0\n").unwrap();
+        assert_eq!(work_idle_hours("w"), 0.0, "0 keeps it up");
+    }
+
+    #[test]
     fn an_intent_workers_open_work_is_read_from_its_cards_schedules_and_messages() {
         let (_dir, _state, store) = drive_state();
         drive_card(&store, "INT-1", "doing", "agent", "code");
@@ -14394,28 +14627,28 @@ mod tests {
         assert_eq!(drive_status(&store, "BLOCKED"), "todo");
     }
 
-    /// The live TubeScience topology: TUBES-2459 was Doing while both its
-    /// `blocked_on` text and TUBES-2496 dependency said it could not proceed.
+    /// The live Tailspin topology: TSPIN-2459 was Doing while both its
+    /// `blocked_on` text and TSPIN-2496 dependency said it could not proceed.
     /// It consumed WIP, appeared as current, and left independent queue work
     /// waiting for a human nudge. The sweep must durably park it first; the
     /// same tick can then dispatch eligible work without re-steering the block.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn blocked_tubescience_doing_is_parked_and_independent_work_keeps_draining() {
+    async fn blocked_tailspin_doing_is_parked_and_independent_work_keeps_draining() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let _home = crate::api::settings::test_env::set_home(home.path());
         let (_dir, state, store) = drive_state();
-        drive_card(&store, "TUBES-2459", "doing", "agent", "code");
-        drive_card(&store, "TUBES-2496", "backlog", "agent", "code");
-        drive_card(&store, "TUBES-NEXT", "todo", "agent", "code");
-        drive_claim(&store, "TUBES-2459");
+        drive_card(&store, "TSPIN-2459", "doing", "agent", "code");
+        drive_card(&store, "TSPIN-2496", "backlog", "agent", "code");
+        drive_card(&store, "TSPIN-NEXT", "todo", "agent", "code");
+        drive_claim(&store, "TSPIN-2459");
         store
             .write(|conn| {
                 conn.execute(
-                    "UPDATE issues SET depends_on='[\"TUBES-2496\"]', \
+                    "UPDATE issues SET depends_on='[\"TSPIN-2496\"]', \
                          blocked_on='writer stopped at cursor 429000 pending renewed clearance' \
-                     WHERE id='TUBES-2459'",
+                     WHERE id='TSPIN-2459'",
                     [],
                 )?;
                 Ok(crate::db::WriteOutcome {
@@ -14430,21 +14663,21 @@ mod tests {
         let before = store.read().unwrap();
         assert_eq!(
             claimed(&select_pickup_with(&before, "lane", now_f64(), false)),
-            Some("TUBES-NEXT"),
+            Some("TSPIN-NEXT"),
             "an unfinished dependency must not consume the WIP slot"
         );
         drop(before);
 
         assert_eq!(normalize_blocked_doing(&state).await, 1);
-        assert_eq!(drive_status(&store, "TUBES-2459"), "backlog");
+        assert_eq!(drive_status(&store, "TSPIN-2459"), "backlog");
         assert_eq!(drive_events(&store, "task.blocked_normalized"), 1);
 
         let fleet = BoundaryFleet::default();
         let trace = drive_lane(&state, &fleet, "lane").await;
         assert_eq!(trace.outcome, "assigned", "{trace:?}");
-        assert_eq!(trace.card.as_deref(), Some("TUBES-NEXT"), "{trace:?}");
-        assert_eq!(drive_status(&store, "TUBES-NEXT"), "doing");
-        assert_eq!(drive_status(&store, "TUBES-2496"), "backlog");
+        assert_eq!(trace.card.as_deref(), Some("TSPIN-NEXT"), "{trace:?}");
+        assert_eq!(drive_status(&store, "TSPIN-NEXT"), "doing");
+        assert_eq!(drive_status(&store, "TSPIN-2496"), "backlog");
         assert_eq!(
             drive_events(&store, "task.resumed"),
             0,
@@ -15424,7 +15657,7 @@ mod tests {
     fn a_lane_with_only_backlog_is_a_drain_candidate_a_lane_with_a_todo_is_not() {
         let conn = board_db();
         let now = now_f64();
-        // The tubescience shape: fresh backlog, nothing in todo/doing.
+        // The tailspin shape: fresh backlog, nothing in todo/doing.
         add_card(
             &conn,
             "B-1",
@@ -16482,7 +16715,7 @@ mod tests {
     /// The trace must SAY why a drain declined (AMUX-4055 follow-up).
     ///
     /// The owner asked "why hasn't it drained" three times in one morning. The
-    /// answer was good — all 20 of tubescience's backlog cards sat inside the
+    /// answer was good — all 20 of tailspin's backlog cards sat inside the
     /// 24h parked-trigger window, the oldest by 2.3 hours — and it existed
     /// nowhere in the product. The trace said `no-eligible-card` and never
     /// mentioned that a drain had been considered and declined.
@@ -16796,7 +17029,7 @@ mod tests {
         }
     }
 
-    /// The owner/primis 2026-08-04: an ARCHIVED `doing` card consumed a lane's whole
+    /// The owner/wingtip 2026-08-04: an ARCHIVED `doing` card consumed a lane's whole
     /// WIP-1 budget forever while the board hid it — the lane rendered
     /// "IN PROGRESS 0" while being structurally unable to take work. Archiving
     /// means CLEARED; a cleared card cannot be in progress.
@@ -16813,13 +17046,13 @@ mod tests {
         );
     }
 
-    /// AMUX-3757, the owner 2026-08-26: "why do i need to push @tubescience to
+    /// AMUX-3757, the owner 2026-08-26: "why do i need to push @tailspin to
     /// continue despite it having so many tasks in its backlog".
     ///
     /// Because typing at a lane disabled its auto-pickup. Every prompt is
     /// auto-captured as a `doing` card whose desc is still literally
     /// `**Prompt:** <what he typed>`, and that card counted against WIP-1. The
-    /// specimen is TUBES-2225, titled "Why are you stopping" — the complaint
+    /// specimen is TSPIN-2225, titled "Why are you stopping" — the complaint
     /// about the lane stopping was the thing holding the slot that kept it
     /// stopped. Measured that day: 14 of 52 running lanes idle at the cap with
     /// 281 cards stranded behind them.
@@ -17237,7 +17470,7 @@ mod tests {
     /// queue" to "Claimed <ID> —", the parser kept the old literal, and from
     /// that commit `pickup_card_id` returned None for every real pickup: the
     /// AMUX-3052 guard voided nothing for 17 hours across 97 deliveries. Three
-    /// were provably stale on arrival (AF-267/amux-frustrations 44s, TUBES-2242
+    /// were provably stale on arrival (AF-267/amux-frustrations 44s, TSPIN-2242
     /// 33s, NISSA-89 18s after their cards closed) and each cost a lane a turn
     /// being told to redo finished work.
     ///
@@ -18517,7 +18750,7 @@ mod tests {
     }
 
     /// ATE-45, live PRIMI-204. The preceding capture shell had just been
-    /// nudged, so its unchanged status put the whole Primis lane on cooldown.
+    /// nudged, so its unchanged status put the whole Wingtip lane on cooldown.
     /// A new prompt explicitly saying "do not create or retain a board task"
     /// was then captured as a second `doing` card and never received the one
     /// model-judgment prompt that could discard it. The exception is narrow:
@@ -18530,14 +18763,14 @@ mod tests {
         add_card(
             &conn,
             "PRIMI-203",
-            "primis",
+            "wingtip",
             "doing",
             "prior work",
             "SCOPE: real work",
         );
         conn.execute(
             "INSERT INTO session_events (ts,session,type,data,source) VALUES \
-             (?1,'primis','advance.nudged',\
+             (?1,'wingtip','advance.nudged',\
               '{\"issue\":\"PRIMI-203\",\"status\":\"doing\"}','board-drive')",
             rusqlite::params![now - 60.0],
         )
@@ -18545,7 +18778,7 @@ mod tests {
         add_card(
             &conn,
             "PRIMI-204",
-            "primis",
+            "wingtip",
             "doing",
             "Post-fix status verification only",
             "**Prompt:** Post-fix status verification only; do not create or retain a board task.",
@@ -18556,7 +18789,7 @@ mod tests {
         )
         .expect("capture source");
 
-        match select_advance(&conn, "primis", &[], now) {
+        match select_advance(&conn, "wingtip", &[], now) {
             Advance::Nudge { card, kind, .. } => {
                 assert_eq!(card, "PRIMI-204", "the new shell, not the cooldown holder");
                 assert_eq!(kind, "decompose-asked");
@@ -18568,13 +18801,13 @@ mod tests {
 
         conn.execute(
             "INSERT INTO session_events (ts,session,type,data,source,idem) VALUES \
-             (?1,'primis','advance.nudged',\
+             (?1,'wingtip','advance.nudged',\
               '{\"issue\":\"PRIMI-204\",\"status\":\"doing\"}',\
               'board-drive','decompose:PRIMI-204')",
             rusqlite::params![now],
         )
         .expect("durable per-card cleanup event");
-        match select_advance(&conn, "primis", &[], now + 1.0) {
+        match select_advance(&conn, "wingtip", &[], now + 1.0) {
             Advance::None { reason, .. } => assert_eq!(reason, "cooldown"),
             Advance::Nudge { text, .. } => {
                 panic!("the same shell must not be prompted twice: {text}")

@@ -12,6 +12,7 @@ test.describe.configure({ mode: 'serial' });
 async function settle(page: Page, opts: { mic?: boolean } = {}): Promise<void> {
   await page.addInitScript(({ mic }) => {
     localStorage.setItem('amux_walkthrough_done', '1');
+    localStorage.setItem('dict_native_ok', '1');   // an app that has answered this server before
     (window as any)._asked = [];
     (window as any).webkit = { messageHandlers: { amuxDictation: { postMessage: (m: any) => (window as any)._asked.push(m) } } };
     if (mic) {
@@ -23,6 +24,8 @@ async function settle(page: Page, opts: { mic?: boolean } = {}): Promise<void> {
       } });
     }
   }, { mic: !!opts.mic });
+  // The shortcuts are one server-wide setting other specs change; these tests need the defaults.
+  await page.route(/\/api\/prefs\?key=hotkeys$/, (r) => r.request().method() === 'GET' ? r.fulfill({ json: { key: 'hotkeys', value: null } }) : r.fallback());
   await page.goto('/');
   await page.waitForFunction(() => typeof (window as any)._dictNativeEvent === 'function' && typeof (window as any).switchView === 'function');
   await page.evaluate(() => (window as any)._hkLoad());
@@ -172,6 +175,23 @@ test('🌐 again finishes a take, a single tap included, and does not start anot
   expect(await asked(page)).toEqual(['start', 'stop']);
 });
 
+// Owner, 2026-12-23: "double click the globe on Mac and it keeps the dictation
+// thing open". With a lone 🌐 bound to dictate as well, the first tap of 🌐🌐
+// started the take and its "Globe Globe" tail stopped it 30 ms later.
+test('🌐🌐 keeps the take open when a lone 🌐 is bound to dictate too', async ({ page }) => {
+  await settle(page);
+  await box(page, 'x', 1);
+  await page.evaluate(() => (globalThis as any).eval(
+    "_hkList.push({ id: 'hk-test-globe', action: 'dictate', type: 'keys', trigger: 'Globe', enabled: true, remove: true, indicator: false })"));
+  expect(await page.evaluate(() => (window as any)._hkNativeKey('Globe', {}))).toBe('ran');
+  expect(await page.evaluate(() => (window as any)._hkNativeKey('Globe Globe', {}))).toBe('start_tap_tail');
+  expect(await asked(page)).toEqual(['start']);
+  await expect(page.locator('#dict-popup')).toHaveClass(/open/);
+  await page.waitForTimeout(700);
+  expect(await page.evaluate(() => (window as any)._hkNativeKey('Globe', {}))).toBe('stopped');
+  expect(await asked(page)).toEqual(['start', 'stop']);
+});
+
 test('a start the app refuses as busy clears the pill and says why', async ({ page }) => {
   await settle(page);
   await box(page, '', 0);
@@ -300,4 +320,52 @@ test('a silent microphone plugged back in is used again, and the note says so', 
   await page.evaluate(() => (window as any)._dictMicsChanged({ added: ['ATR2500x-USB Microphone'], removed: [], inputs: ['ATR2500x-USB Microphone', 'MacBook Microphone'], default: 'MacBook Microphone' }));
   await expect(page.locator('#toast')).toContainText('ATR2500x-USB Microphone connected. Dictation uses it.');
   expect(await page.evaluate(() => (window as any).eval('_dictMic()'))).toBe('ATR2500x-USB Microphone');
+});
+
+// Owner, 2026-12-19: "make sure that we are saving things as they come in,
+// ensuring that if there is some kind of offline disconnect, we have
+// everything stored". A Mac take whose save fails goes to this device's
+// outbox, words and audio, and is sent when the server answers again.
+test('a Mac take whose save fails is kept on this device and sent later with its words', async ({ page }) => {
+  await settle(page);
+  const input = await box(page, '', 0);
+  await page.route(DICTATE, route => route.fulfill({ status: 503, json: { error: 'down' } }));
+  await page.evaluate(() => (window as any)._hkNativeKey('Globe Hold', {}));
+  await expect.poll(async () => (await asked(page)).filter(op => op === 'start').length).toBe(1);
+  await page.evaluate(() => (window as any)._hkNativeKey('Globe Release'));
+  await app(page, { type: 'done', text: 'kept while offline', audio: 'AAAA', mime: 'audio/mp4', ms: 1800, finish_ms: 30 });
+  await expect(input).toHaveValue('kept while offline');
+  const queued = () => page.evaluate(async () => (await (window as any)._dictOutbox()).map((x: any) => ({ id: x.id, heard: x.heard, state: x.state, bytes: x.blob && x.blob.size })));
+  await expect.poll(async () => (await queued()).length, { timeout: 10000 }).toBe(1);
+  const [q] = await queued();
+  expect(q).toMatchObject({ heard: 'kept while offline', bytes: 3 });
+  expect(q.id).toMatch(/^n/);
+
+  await page.unroute(DICTATE);
+  let url = '', body: any = null;
+  await page.route(DICTATE, async route => {
+    url = route.request().url(); body = route.request().postDataJSON();
+    await route.fulfill({ json: { id: 11, text: 'kept while offline', engine: 'apple', words: 3 } });
+  });
+  await page.evaluate(id => (window as any)._dictTrySend(id, false), q.id);
+  await expect.poll(() => body && body.text, { timeout: 10000 }).toBe('kept while offline');
+  expect(body).toMatchObject({ audio: 'AAAA', engine: 'apple', source: 'mac_app' });
+  expect(url, 'the same clip id: a save that did land is answered, not stored twice').toContain('clip=' + q.id);
+  await expect.poll(async () => (await queued()).filter((x: any) => x.state !== 'done').length).toBe(0);
+});
+
+test('a Mac take with sound but no words on device goes to the server to transcribe', async ({ page }) => {
+  await settle(page);
+  let ctype = '', size = -1;
+  await page.route(DICTATE, async route => {
+    ctype = route.request().headers()['content-type'] || '';
+    size = (route.request().postDataBuffer() || Buffer.alloc(0)).length;
+    await route.fulfill({ json: { id: 12, text: 'the server heard it', engine: 'whisper', words: 4 } });
+  });
+  await page.evaluate(() => (window as any)._hkNativeKey('Globe Hold', {}));
+  await expect.poll(async () => (await asked(page)).filter(op => op === 'start').length).toBe(1);
+  await page.evaluate(() => (window as any)._hkNativeKey('Globe Release'));
+  await app(page, { type: 'done', text: '', audio: 'AAAAAAAA', mime: 'audio/mp4', ms: 1800, finish_ms: 30 });
+  await expect.poll(() => size, { timeout: 10000 }).toBe(6);
+  expect(ctype, 'the audio alone, for the server to transcribe').toContain('audio/mp4');
 });

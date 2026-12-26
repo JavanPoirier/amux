@@ -244,7 +244,18 @@ func normalized(_ url: String) -> String {
 
 
 // ── Connect page HTML ──
-func connectPageHTML(_ config: Config) -> String {
+/// The one-line installer the site shows (site/install.sh).
+let installCommand = "curl -fsSL https://amux.io/install.sh | bash"
+
+/// `waitingFor`: the server a window could not open. The page then says so and how to get
+/// one; the window opens it by itself once it answers (`waitForServer`).
+func connectPageHTML(_ config: Config, waitingFor: URL? = nil) -> String {
+    let local = waitingFor?.host.map(isLocalHost) ?? true
+    let status = waitingFor == nil ? "" : """
+      <div class="status" id="status"><span class="dot"></span>
+        <span>\(local ? "No amux server is running on this Mac yet." : "\(waitingFor?.host ?? "The server") is not answering.")
+        This window opens it as soon as it answers.</span></div>
+    """
     let connsJson = (try? JSONEncoder().encode(config.connections))
         .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
     return """
@@ -256,51 +267,68 @@ func connectPageHTML(_ config: Config) -> String {
       * { box-sizing: border-box; margin: 0; padding: 0; }
       body {
         font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-        background: #212121; color: #eeeeee;
+        background: #2a2d32; color: #dfe3ec;
         display: flex; align-items: center; justify-content: center;
         min-height: 100vh;
       }
-      .container { width: 380px; }
+      .container { width: 420px; max-width: calc(100vw - 32px); }
       h1 { font-size: 1.6rem; font-weight: 700; margin-bottom: 6px; letter-spacing: -0.02em; }
-      .subtitle { color: #b0b0b0; font-size: 0.85rem; margin-bottom: 28px; }
+      .subtitle { color: #a9acb2; font-size: 0.85rem; margin-bottom: 28px; }
       .input-row { display: flex; gap: 8px; margin-bottom: 20px; }
-      input[type="text"] {
+      input[type="url"] {
         flex: 1; padding: 10px 14px; border-radius: 8px;
-        border: 1px solid #3f3f3f; background: #2a2a2a; color: #eeeeee;
+        border: 1px solid #43464c; background: #2f3237; color: #dfe3ec;
         font-size: 0.9rem; outline: none;
       }
-      input[type="text"]:focus { border-color: #14ffec; }
+      input[type="url"]:focus { border-color: #436ee5; }
+      .status { display: flex; gap: 10px; align-items: baseline; font-size: 0.85rem; line-height: 1.45;
+        background: #2f3237; border: 1px solid #43464c; border-radius: 8px; padding: 10px 12px; margin-bottom: 16px; }
+      .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #f5a524; }
+      .get { font-size: 0.85rem; line-height: 1.5; color: #a9acb2; margin-bottom: 20px; }
+      .get b { color: #dfe3ec; font-weight: 600; }
+      .get a { color: #8fb0ff; }
+      .cmd { display: flex; gap: 8px; align-items: center; margin: 8px 0; padding: 6px 6px 6px 12px;
+        background: #1f2226; border: 1px solid #43464c; border-radius: 8px; }
+      .cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; color: #dfe3ec;
+        font: 0.75rem ui-monospace, Menlo, monospace; user-select: all; -webkit-user-select: all; }
+      .cmd .btn { padding: 6px 12px; font-size: 0.8rem; }
       .btn {
         padding: 10px 20px; border-radius: 8px; border: none;
-        background: #14ffec; color: #212121; font-size: 0.9rem; font-weight: 600; cursor: pointer;
+        background: #436ee5; color: #ffffff; font-size: 0.9rem; font-weight: 600; cursor: pointer;
       }
-      .btn:hover { background: #5cfff2; }
-      .divider { height: 1px; background: #3f3f3f; margin: 4px 0 16px; }
-      .label { font-size: 0.75rem; color: #b0b0b0; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 10px; }
+      .btn:hover { background: #547ce8; }
+      .divider { height: 1px; background: #43464c; margin: 4px 0 16px; }
+      .label { font-size: 0.75rem; color: #a9acb2; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 10px; }
       .conn-item {
         display: flex; align-items: center; gap: 10px; padding: 10px 12px;
         border-radius: 8px; cursor: pointer; border: 1px solid transparent;
       }
-      .conn-item:hover { background: #2a2a2a; border-color: #3f3f3f; }
+      .conn-item:hover { background: #2f3237; border-color: #43464c; }
       .conn-info { flex: 1; min-width: 0; }
       .conn-name { font-size: 0.9rem; font-weight: 600; }
-      .conn-url { font-size: 0.78rem; color: #b0b0b0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .conn-last { font-size: 0.7rem; color: #4ade80; }
-      .conn-remove { background: none; border: none; color: #b0b0b0; cursor: pointer; font-size: 0.85rem; padding: 4px; }
-      .conn-remove:hover { color: #ff8a8a; }
-      .empty { color: #b0b0b0; font-size: 0.85rem; }
+      .conn-url { font-size: 0.78rem; color: #a9acb2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .conn-last { font-size: 0.7rem; color: #21c45d; }
+      .conn-remove { background: none; border: none; color: #a9acb2; cursor: pointer; font-size: 0.85rem; padding: 4px; }
+      .conn-remove:hover { color: #ef4343; }
+      .empty { color: #a9acb2; font-size: 0.85rem; }
     </style>
     </head>
     <body>
     <div class="container">
       <h1>amux</h1>
       <div class="subtitle">Connect to an amux server</div>
+      \(status)
       <div class="input-row">
         <input type="url" id="url" placeholder="https://localhost:8824"
           autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"
           value="\(config.lastUrl)" autofocus
           onkeydown="if(event.key==='Enter')doConnect()">
         <button class="btn" onclick="doConnect()">Connect</button>
+      </div>
+      <div class="get">
+        <b>No server yet?</b> Paste this in Terminal to run amux on this Mac:
+        <div class="cmd"><code>\(installCommand)</code><button class="btn" onclick="copyInstall(this)">Copy</button></div>
+        Or let <a href="https://amux.io/start/">amux Cloud</a> run it for you, then enter its address above.
       </div>
       <div class="divider"></div>
       <div class="label">Recent connections</div>
@@ -329,6 +357,11 @@ func connectPageHTML(_ config: Config) -> String {
         go(url);
       }
       function go(url) { window.location = 'amux-connect://' + btoa(url); }
+      // This page has no web origin, so the app does the copying.
+      function copyInstall(b) {
+        window.location = 'amux-copy-install://1';
+        b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1500);
+      }
       function rm(i) {
         conns.splice(i, 1);
         window.location = 'amux-remove://' + i;
@@ -530,7 +563,10 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // its CSS-zoom path, and at 110% the spreadsheet editor selected the
         // wrong cell (2026-10-26; the page's zoom-mode beacon read apple_webkit:false).
         cfg.applicationNameForUserAgent = "Amux-Desktop/2.0"
-        webView = WKWebView(frame: .zero, configuration: cfg)
+        // Right-click on an amux link opens it in a tab, window or split (amux-linkmenu.swift).
+        LinkMenuHandler.install(cfg)
+        let linkWeb = LinkMenuWebView(frame: .zero, configuration: cfg)
+        webView = linkWeb
         QuietTestCopy.keepRendering(webView)
         webView.allowsMagnification = true
         webView.allowsBackForwardNavigationGestures = true
@@ -559,6 +595,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         window.contentView = webView
         super.init(window: window)
         window.delegate = self
+        linkWeb.owner = self
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxWindowLabel")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxWindowLabel")
         // The page's Split button (app.js _nativeSplit): this page again in a
@@ -591,12 +628,19 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // Dictation on device (amux-dictation.swift, app.js _dictNativeStart).
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxDictation")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxDictation")
+        // Dictation runs on the bar in amux too (amux-dictbar.swift pageMessage).
+        // Offered only where the bar runs, so the page keeps its own otherwise.
+        cfg.userContentController.removeScriptMessageHandler(forName: "amuxDictBar")
+        if GlobalDictation.shared.available { cfg.userContentController.add(WeakScriptHandler(self), name: "amuxDictBar") }
         // The Bluetooth tab (BluetoothBridge.swift, shared with the iPhone app).
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxBluetooth")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxBluetooth")
         // Settings > This Mac (app.js _macSettings*, amux-settings.swift settingsAction).
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxSettings")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxSettings")
+        // Open a file in a native Mac app (file opener routing, api/file_openers.rs).
+        cfg.userContentController.removeScriptMessageHandler(forName: "amuxFileOpen")
+        cfg.userContentController.add(WeakScriptHandler(self), name: "amuxFileOpen")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         themeObservation = webView.observe(\.themeColor, options: [.initial, .new]) { [weak self] wv, _ in
@@ -631,14 +675,39 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
             return
         }
         if message.name == "amuxDictation" {
-            if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any] {
+            guard let d = message.body as? [String: Any] else { return }
+            if webView.url.map({ app?.isSavedServer($0) ?? false }) ?? false {
                 NativeDictation.shared.message(d, from: self)
+            } else {
+                // Said, never dropped: a page that hears nothing shows a recording with nothing behind it.
+                dlog("verdict=dictation_page_not_saved_server host=\(webView.url?.host ?? "-")")
+                let take = (d["take"] as? String ?? "").filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+                webView.evaluateJavaScript("typeof window._dictNativeEvent === 'function' && window._dictNativeEvent({type:'unavailable', take:'\(take)', why:'this address is not one of the servers saved in the Mac app'})", completionHandler: nil)
+            }
+            return
+        }
+        if message.name == "amuxDictBar" {
+            if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any] {
+                GlobalDictation.shared.pageMessage(d, from: self)
             }
             return
         }
         if message.name == "amuxBluetooth" {
             if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any] {
                 BluetoothBridge.shared.handle(d, from: webView)
+            }
+            return
+        }
+        if message.name == "amuxFileOpen" {
+            if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any],
+               let path = d["path"] as? String, !path.isEmpty {
+                let fileURL = URL(fileURLWithPath: path)
+                if let bundleId = d["bundleId"] as? String, !bundleId.isEmpty,
+                   let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+                    NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+                } else {
+                    NSWorkspace.shared.open(fileURL)
+                }
             }
             return
         }
@@ -690,6 +759,10 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
                 let found = app?.focusOpenPage(hash: hash, asker: self) ?? false
                 let t = token.filter { $0.isLetter || $0.isNumber }
                 webView.evaluateJavaScript("typeof _cmdkFocusAck === 'function' && _cmdkFocusAck('\(t)', \(found))", completionHandler: nil)
+                return
+            }
+            if (d?["op"] as? String) == "bringToFront" {
+                if let w = self.window { w.makeKeyAndOrderFront(nil) }
                 return
             }
             // ⌘K asks which places the other tabs and panes show, to mark
@@ -845,13 +918,53 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
                       width: width, height: height)
     }
 
+    /// What this window was asked to show, kept while its server is not answering yet.
+    private(set) var wantedURL: URL?
+    /// The connect page is up only because that server does not answer.
+    private(set) var waitingForServer = false
+    /// A page from a server has been up here, so a failed load has something to leave in place.
+    private(set) var shownPage = false
+
     func load(_ url: URL) {
+        wantedURL = url
+        waitingForServer = false
         webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 15))
     }
 
     func showConnectPage() {
+        waitingForServer = false
         webView.loadHTMLString(connectPageHTML(loadConfig()), baseURL: nil)
     }
+
+    /// Nothing has loaded in this window and its server is not there: say so now, and open
+    /// the page the moment the server answers. A new person has no server at all, and used to
+    /// look at an empty window for the full minute of `loadFailed`'s retries.
+    func waitForServer(_ target: URL) {
+        let wanted = wantedURL ?? target
+        webView.loadHTMLString(connectPageHTML(loadConfig(), waitingFor: target), baseURL: nil)
+        waitingForServer = true
+        dlog("verdict=server_awaited host=\(target.host ?? "-")")
+        probe(target, wanted)
+    }
+
+    private func probe(_ target: URL, _ wanted: URL) {
+        guard waitingForServer, let url = URL(string: normalized(target.absoluteString) + "/health") else { return }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        req.httpMethod = "GET"
+        Self.probeSession.dataTask(with: req) { [weak self] _, response, _ in
+            let up = (response as? HTTPURLResponse).map { $0.statusCode < 500 } ?? false
+            DispatchQueue.main.asyncAfter(deadline: .now() + (up ? 0 : 2)) {
+                guard let self = self, self.waitingForServer else { return }
+                if up {
+                    dlog("verdict=server_arrived host=\(target.host ?? "-")")
+                    self.load(wanted)
+                } else {
+                    self.probe(target, wanted)
+                }
+            }
+        }.resume()
+    }
+    private static let probeSession = URLSession(configuration: .ephemeral, delegate: ServerTrustDelegate(), delegateQueue: nil)
 
     // ── NSWindowDelegate ──
     /// ⌘W in a window split into panes closes the focused pane's tab
@@ -905,7 +1018,10 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // fall back to the default server (owner, 2026-10-26).
         // A sign-in proxy's login, or the provider it hands to, is not an amux
         // server: remembering it made the window save and reopen the login page.
-        if let u = webView.url, u.scheme == "https" || u.scheme == "http", !inSignin { lastServerURL = u }
+        if let u = webView.url, u.scheme == "https" || u.scheme == "http" {
+            shownPage = true
+            if !inSignin { lastServerURL = u }
+        }
         app?.loadNextDeferred(after: self)
         applyFreeze()
         // The first dashboard page carries the token the server's copy of the
@@ -977,6 +1093,13 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
                let serverUrl = String(data: data, encoding: .utf8) {
                 app?.connect(to: serverUrl, in: self)
             }
+            decisionHandler(.cancel)
+            return
+        }
+        if url.scheme == "amux-copy-install" {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(installCommand, forType: .string)
+            dlog("verdict=install_command_copied")
             decisionHandler(.cancel)
             return
         }
@@ -1208,7 +1331,8 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        guard origin.host == app?.serverURL?.host else { decisionHandler(.prompt); return }
+        let from = URL(string: "\(origin.protocol)://\(origin.host)" + (origin.port > 0 ? ":\(origin.port)" : ""))
+        guard from.map({ app?.isSavedServer($0) ?? false }) ?? false else { decisionHandler(.prompt); return }
         guard type == .microphone || type == .cameraAndMicrophone else { decisionHandler(.grant); return }
         // Dictation sat on "Starting mic…" (owner, 2026-10-29): WebKit was told
         // yes while macOS had not decided, and its own prompt never came to the
@@ -1264,6 +1388,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     var controllers: [DashboardWindowController] = []
     var overlays: [OverlayController] = []
     var menuBar: AppStatusMenu?
+    var workerMenu: WorkerMenu?
     var pins: [[String: Any]] = []
     var pinsMenu = NSMenu(title: "Pins")
     var needsKeys: Set<String>? = nil
@@ -1274,6 +1399,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     var lastNeedsItems: [[String: Any]] = []
     var settings: SettingsWindowController?
     let layoutsMenu = NSMenu(title: "Workspaces")
+    var layoutsMenuSignature = ""
+    // Window > Connection and the Dock's copy (amux-settings.swift, amux-switchmenu.swift).
+    let connectionsMenu = NSMenu(title: "Connection")
+    weak var dockConnectionsMenu: NSMenu?
+    var connectionUnreachable: [String: String] = [:]
+    var connectionsProbedAt = Date.distantPast
+    var connectionsProbing = false
     // amux-workspace.swift
     var restoring = false
     var screenGrace = Date.distantPast
@@ -1324,6 +1456,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         // "amux.example.com" WebKit reports (owner's config, 2026-12-16).
         return url.host?.lowercased() == s.host?.lowercased() && (url.port ?? (url.scheme == "https" ? 443 : 80)) == (s.port ?? (s.scheme == "https" ? 443 : 80))
     }
+
+    /// Any server saved in this app, not only the one it opens first. A tab on
+    /// another saved server (sandbox.amux.io) dictates like the first (2026-12-24).
+    func isSavedServer(_ url: URL) -> Bool { isServerURL(url) || knownConnection(url) != nil }
 
     /// A box's own amux, opened from the Boxes tab's "Open in window": this server's host on a
     /// port of its own, with a one-time handoff (api/box_ui.rs). It opens as another amux
@@ -1568,6 +1704,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             c.showConnectPage()
             return
         }
+        // A page that is already up stays while its server restarts. An empty window does not
+        // wait out the retries: the second refusal, two seconds in, shows the connect page.
+        if n >= 1, !c.shownPage {
+            retries[key] = 0
+            NSLog("amux-desktop: verdict=server_unreachable first_load=1 error=%@", error.localizedDescription)
+            c.waitForServer(target)
+            return
+        }
         retries[key] = n + 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak c] in
             guard let c = c else { return }
@@ -1628,6 +1772,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
                 "next-display": #selector(arrangeNextDisplay(_:)),
             ]
             if let sel = actions[arg] { perform(sel, with: nil) }
+        case "open-native":
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if let path = items.first(where: { $0.name == "path" })?.value, !path.isEmpty {
+                let fileURL = URL(fileURLWithPath: path)
+                if let bid = items.first(where: { $0.name == "app" })?.value, !bid.isEmpty,
+                   let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+                    NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+                } else {
+                    NSWorkspace.shared.open(fileURL)
+                }
+            }
         case "quit": NSApp.terminate(nil)
         case "settings": showSettings(nil)
         default: openWindow(url: nil, frame: nil)
@@ -2083,6 +2238,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === pinsMenu { refreshPins() }
+        if menu === layoutsMenu, layoutsMenuSignature != workspacesMenuSignature(loadConfig()) { rebuildLayoutsMenu() }
+        if menu === connectionsMenu { fillConnectionsMenu(menu, source: "window_menu") }
+    }
+
+    /// Opening a Connection menu probes the saved servers, and the open menu
+    /// redraws when the answers arrive.
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === connectionsMenu || menu === dockConnectionsMenu else { return }
+        let source = menu === connectionsMenu ? "window_menu" : "dock"
+        probeConnections { [weak self, weak menu] in
+            guard let self = self, let menu = menu else { return }
+            self.fillConnectionsMenu(menu, source: source)
+        }
     }
 
     @objc func pinMenuItem(_ sender: NSMenuItem) { openPin(id: sender.tag) }
@@ -2147,6 +2315,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         guard config.menuBar ?? true else { dlog("verdict=status_menu_off"); return }
         menuBar = AppStatusMenu(app: self)
         menuBar?.setNeeds(count: lastNeedsCount, items: lastNeedsItems)
+        workerMenu = WorkerMenu(app: self)
         pollComputers()
     }
 
@@ -2356,6 +2525,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             if w.isMiniaturized { w.deminiaturize(nil) }
             w.tabGroup?.selectedWindow = w
             w.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { w.makeKeyAndOrderFront(nil) }
         }
         dlog("verdict=palette_focus_existing place=\(want) pane=\(c.paneHost != nil ? 1 : 0) unloaded=\(c.deferredURL != nil ? 1 : 0)")
         return true
@@ -2373,6 +2543,50 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             }
         } else {
             openWindow(url: url(withHash: hash), frame: nil)
+        }
+    }
+
+    /// New Worker ▸ Home Work (one task)… | Permanent Worker…, the same two kinds
+    /// the dashboard plans (badges "Home Work" and "Worker"). In File, the Dock
+    /// menu and the menu bar item; each opens the dashboard's own flow
+    /// (app.js `#new=work|worker`) in the window in front.
+    static let newWorkerKinds = [("Home Work (one task)…", "work"), ("Permanent Worker…", "worker")]
+    func newWorkerItem(source: String) -> NSMenuItem {
+        let item = NSMenuItem(title: "New Worker", action: nil, keyEquivalent: "")
+        let sub = NSMenu(title: "New Worker")
+        for (title, kind) in AppDelegate.newWorkerKinds {
+            let it = sub.addItem(withTitle: title, action: #selector(newWorkerChosen(_:)), keyEquivalent: "")
+            it.target = self
+            // tag and identifier carry the pick: the menu bar item reads representedObject as a label.
+            it.tag = kind == "worker" ? 1 : 0
+            it.identifier = NSUserInterfaceItemIdentifier("new_worker." + source)
+            it.toolTip = kind == "work" ? "One task with an end, under Home > Work" : "A named worker that stays, with its own board, schedules and groups"
+        }
+        item.submenu = sub
+        return item
+    }
+
+    @objc func newWorkerChosen(_ sender: NSMenuItem) {
+        let source = sender.identifier?.rawValue.replacingOccurrences(of: "new_worker.", with: "") ?? "menu"
+        openNewWorker(sender.tag == 1 ? "worker" : "work", source: source)
+    }
+
+    func openNewWorker(_ kind: String, source: String) {
+        let hash = "#new=" + kind
+        NSApp.unhide(nil)
+        activateApp()
+        guard let c = keyPage, let w = c.rootHost.window, w.isVisible || w.isMiniaturized else {
+            dlog("verdict=new_worker_opened kind=\(kind) source=\(source) where=new_window")
+            openWindow(url: url(withHash: hash), frame: nil)
+            return
+        }
+        if w.isMiniaturized { w.deminiaturize(nil) }
+        w.makeKeyAndOrderFront(nil)
+        // Called, not set as the hash: a second pick of the same kind is no hashchange.
+        let js = "typeof _handleDeeplink === 'function' ? (_handleDeeplink('\(hash)'), 'deeplink') : (location.hash = '\(hash)', 'hash')"
+        c.webView.evaluateJavaScript(js) { [weak self] r, err in
+            dlog("verdict=new_worker_opened kind=\(kind) source=\(source) where=window via=\(r ?? "-") error=\(err.map { "\($0)" } ?? "-")")
+            if err != nil { self?.openWindow(url: self?.url(withHash: hash), frame: nil) }
         }
     }
 
@@ -2630,6 +2844,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         let m = NSMenu()
         m.addItem(withTitle: "New Window", action: #selector(newWindow(_:)), keyEquivalent: "").target = self
         m.addItem(withTitle: "New Tab", action: #selector(newTabAction(_:)), keyEquivalent: "").target = self
+        if let wm = workerMenu {
+            let t = NSMenuItem(title: "New Worker", action: nil, keyEquivalent: "")
+            t.isEnabled = true
+            t.submenu = wm.buildSubmenu(source: "dock")
+            m.addItem(t)
+        }
         let p = NSMenuItem(title: "Pins", action: nil, keyEquivalent: "")
         let copy = NSMenu(title: "Pins")
         for it in pinsMenu.items { copy.addItem(it.copy() as! NSMenuItem) }
@@ -2637,9 +2857,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         m.addItem(p)
         let l = NSMenuItem(title: "Workspaces", action: nil, keyEquivalent: "")
         let lcopy = NSMenu(title: "Workspaces")
-        for it in layoutsMenu.items { lcopy.addItem(it.copy() as! NSMenuItem) }
+        fillLayoutsMenu(lcopy, source: "dock")
         l.submenu = lcopy
         m.addItem(l)
+        let cn = NSMenuItem(title: "Connection", action: nil, keyEquivalent: "")
+        let ccopy = NSMenu(title: "Connection")
+        fillConnectionsMenu(ccopy, source: "dock")
+        ccopy.delegate = self
+        dockConnectionsMenu = ccopy
+        cn.submenu = ccopy
+        m.addItem(cn)
         m.addItem(.separator())
         m.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: "").target = self
         return m
@@ -2710,6 +2937,12 @@ func buildMenuBar(_ d: AppDelegate) {
     add(file, "New Window", #selector(AppDelegate.newWindow(_:)), "n", target: d)
     add(file, "New Tab", #selector(AppDelegate.newTabAction(_:)), "t", target: d)
     add(file, "Open Current View in New Window", #selector(AppDelegate.openCurrentInNewWindow(_:)), "n", [.command, .shift], target: d)
+    if let wm = d.workerMenu {
+        let ti = NSMenuItem(title: "New Worker", action: nil, keyEquivalent: "")
+        ti.isEnabled = true
+        ti.submenu = wm.buildSubmenu(source: "file_menu")
+        file.addItem(ti)
+    }
     file.addItem(.separator())
     add(file, "Connect to Server…", #selector(AppDelegate.showConnect(_:)), "k", [.command, .shift], target: d)
     file.addItem(.separator())
@@ -2809,8 +3042,14 @@ func buildMenuBar(_ d: AppDelegate) {
     window.addItem(panesItem)
     let layoutsItem = NSMenuItem(title: "Workspaces", action: nil, keyEquivalent: "")
     d.rebuildLayoutsMenu()
+    d.layoutsMenu.delegate = d
     layoutsItem.submenu = d.layoutsMenu
     window.addItem(layoutsItem)
+    let connectionItem = NSMenuItem(title: "Connection", action: nil, keyEquivalent: "")
+    d.fillConnectionsMenu(d.connectionsMenu, source: "window_menu")
+    d.connectionsMenu.delegate = d
+    connectionItem.submenu = d.connectionsMenu
+    window.addItem(connectionItem)
     windowItem.submenu = window
     mainMenu.addItem(windowItem)
 

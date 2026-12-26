@@ -44,6 +44,13 @@ HEALTH_PS_CMD="cat $FIX/ps.cpu"; HEALTH_VERDICTS=""
 out=$(check_cpu_hogs 0)
 check "one tick over the line restarts nothing"       alive "$(alive "$RC")"
 check "and says so"                                   yes   "$(has "$out" '3 at or over 80% now, 0 also last tick, restarted 0')"
+# 500 quiet processes cost no program each: the count of awk runs is the same without them.
+mkdir -p "$FIX/awkstub"; printf '#!/bin/sh\necho x >> "%s/awks"\nexec %s "$@"\n' "$FIX" "$(command -v awk)" > "$FIX/awkstub/awk"; chmod +x "$FIX/awkstub/awk"
+awks() { : > "$FIX/awks"; (PATH="$FIX/awkstub:$PATH"; STATE_DIR="$FIX/awkstate"; HEALTH_PS_CMD="cat $1"; check_cpu_hogs 1 > "$FIX/awk.out"); wc -l < "$FIX/awks" | tr -d ' '; }
+{ cat "$FIX/ps.cpu"; for i in $(seq 1 500); do echo "$((900000+i)) 1 $ME 3.1 10:00 /bin/quiet"; done; } > "$FIX/ps.many"
+few=$(awks "$FIX/ps.cpu"); many=$(awks "$FIX/ps.many")
+check "quiet processes start no program of their own" "$few" "$many"
+check "and the count can see one"                     yes   "$([ "$few" -gt 0 ] && has "$(cat "$FIX/awk.out")" '3 at or over 80% now')"
 HEALTH_VERDICTS=""; check_cpu_hogs 0 > "$FIX/cpu.out"; out=$(cat "$FIX/cpu.out")
 check "the listed helper is restarted on the second tick" gone "$(alive "$RC")"
 check "the restart is ledgered"                       yes   "$(grep -q "restarted	$RC	ReportCrash" "$STATE_DIR/cpu-restarts.log" 2>/dev/null && echo yes || echo no)"
@@ -326,6 +333,17 @@ HEALTH_VERDICTS=""; RESPAWN_PID_CMD="echo 60001" check_respawn_loops > "$FIX/cra
 check "a reopened Muse that loops again is a new constraint" yes "$(has "$HEALTH_VERDICTS" '^crashes EndoCrashpadHan relaunched')"
 HEALTH_VERDICTS=""; RESPAWN_CMD="$FIX/respawn-low.sh" check_respawn_loops > "$FIX/crash4b3.out"
 check "control: under 100 launches is no loop"           no  "$(has "$HEALTH_VERDICTS" '^crashes')"
+# The log search is bounded, and one cut short is unmeasured, never "0 loops".
+printf '#!/bin/bash\nexit 142\n' > "$FIX/respawn-cut.sh"; chmod +x "$FIX/respawn-cut.sh"
+HEALTH_VERDICTS=""; RESPAWN_CMD="$FIX/respawn-cut.sh" check_respawn_loops > "$FIX/crash4b3.out"; out=$(cat "$FIX/crash4b3.out")
+check "a log search cut short reads unmeasured"           yes "$(has "$out" 'UNMEASURED.*verdict=respawn_unmeasured measured=false')"
+check "and claims no count of loops"                      no  "$(has "$out" 'respawn loops (over')"
+mkdir -p "$FIX/slowlog"; printf '#!/bin/bash\nexec sleep 30\n' > "$FIX/slowlog/log"; chmod +x "$FIX/slowlog/log"
+t0=$(date +%s); rrc=0; (PATH="$FIX/slowlog:$PATH"; RESPAWN_BUDGET_S=1; respawn_reading) > /dev/null 2>&1 || rrc=$?; took=$(( $(date +%s) - t0 ))
+check "a slow log search ends at its limit"               142 "$rrc"
+check "within seconds of it"                              yes "$([ "$took" -lt 20 ] && echo yes || echo no)"
+RESPAWN_CMD="$FIX/respawn.sh"; respawn_start; HEALTH_VERDICTS=""; check_respawn_loops > "$FIX/crash4b3.out"
+check "a reading started early is the one that is read"   yes "$(has "$(cat "$FIX/crash4b3.out")" 'EndoCrashpadHan')"
 RESPAWN_CMD=true; RESPAWN_LOOPS=""; rm -f "$CRASH_STATE"
 
 echo "4c. an orphaned crash handler whose executable is gone is stopped (RCA crashes 20261019-195257)"
@@ -406,8 +424,8 @@ HEALTH_PROBES=off; out=$(system_health 0)
 check "nothing probed"                                ""    "$(cat "$FIX/probe.hits")"
 check "and it says the probes are off"                yes   "$(has "$out" 'probes off')"
 HEALTH_PROBES=on; system_health 0 >/dev/null
-# orph three times: leftover test processes, multiprocessing orphans and crash handlers all read the process list.
-check "control: switched on, every probe runs"        "cpu orph orph orph lim net" "$(tr '\n' ' ' < "$FIX/probe.hits" | sed 's/ $//')"
+# orph once: leftover test processes, multiprocessing orphans and crash handlers share one process list.
+check "control: switched on, every probe runs"        "cpu orph lim net" "$(tr '\n' ' ' < "$FIX/probe.hits" | sed 's/ $//')"
 
 echo "7. the whole tick carries the section, its constraints and its counters (macOS only)"
 if [ "$(uname)" = Darwin ]; then

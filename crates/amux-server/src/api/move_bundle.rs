@@ -487,16 +487,19 @@ pub async fn import(
     };
     let worker_name = worker.as_ref().and_then(|w| w["name"].as_str()).map(String::from);
     let dry_run = !matches!(q.dry_run.as_deref(), Some("0" | "false" | "no"));
+    // One worker's bundle too: it writes that worker's env file, and a name in a
+    // header does not prove who is asking.
     if !dry_run {
-        let refusal = match &worker_name {
-            Some(name) => worker_write_refusal(&headers, name),
-            None => super::config_iac::agent_write_refusal(&headers, "import a move bundle"),
-        };
-        if let Some(e) = refusal {
-            tracing::warn!(verdict = "move_import_refused", reason = "agent_session",
+        if let Some(e) = super::config_iac::owner_write_refusal(&headers, "move_import", "import a move bundle") {
+            tracing::warn!(verdict = "move_import_refused", reason = "not_owner",
                 worker = worker_name.as_deref().unwrap_or(""), "move import refused");
             return err(StatusCode::FORBIDDEN, e);
         }
+    }
+    // Before any row is written.
+    if let Some(e) = bundle.get("config").and_then(|c| super::config_iac::check_workers(c).err()) {
+        tracing::warn!(verdict = "move_import_refused", reason = %e, "move import refused");
+        return err(StatusCode::BAD_REQUEST, e);
     }
     let (target_schema, plans) = {
         let conn = match state.store.read() {
@@ -809,19 +812,6 @@ fn worker_rows_ok(tables: &Map<String, Value>, name: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Who may apply a worker bundle: the human, the worker itself (a lane moving
-/// its own layer), or any session when AMUX_SCOPE_WRITE_AGENTS=1. The same
-/// policy `/api/scope` applies to a worker's layer.
-fn worker_write_refusal(headers: &HeaderMap, name: &str) -> Option<String> {
-    let actor = headers.get("x-amux-session").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let open = std::env::var("AMUX_SCOPE_WRITE_AGENTS")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-    (!actor.is_empty() && actor != name && !open).then(|| {
-        format!("session '{actor}' may not import worker '{name}': a session moving a peer is a \
-                 human's call. Run it from the owner's terminal, or as '{name}' itself.")
-    })
-}
-
 /// Append `source` to `target` once. `None` means nothing to change.
 fn merge_text(target: &str, source: &str, stamp: &str) -> Option<String> {
     let src = source.trim();
@@ -888,7 +878,9 @@ fn plan_worker(
             skipped.push(json!({"key": k, "reason": "looks like a credential; carry it by hand"}));
             continue;
         }
-        if agent && super::scope::is_owner_only_env_key(k) {
+        // Where it works and on which CLI come with a move; groups, peers and
+        // grants do not, or a bundle would be a way to hand them to oneself.
+        if agent && super::scope::is_owner_only_env_key(k) && !matches!(k.as_str(), "CC_DIR" | "CC_PROVIDER") {
             skipped.push(json!({"key": k, "reason": "owner-only key; only the owner may set it"}));
             continue;
         }
@@ -1143,20 +1135,21 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let cc = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join("sessions")).unwrap();
-        std::fs::write(home.path().join("sessions/w.env"), "CC_TAGS=mac\nSAME=1\n").unwrap();
+        std::fs::write(home.path().join("sessions/w.env"), "CC_TAGS=mac\nCC_MODEL=opus\n").unwrap();
         let w = json!({"name": "w", "memory": "remember this", "env": {
-            "CC_TAGS": "devbox", "SAME": "1", "NEW": "yes", "GH_TOKEN": "x",
+            "CC_TAGS": "devbox", "CC_MODEL": "opus", "CC_DESC": "yes", "NEW": "yes", "GH_TOKEN": "x",
             "AMUX_CAP_PAY": "1", "CC_DIR": "/home/nobody/does-not-exist"},
             "goal": {"condition": "ship it"}});
         let w = w.as_object().unwrap();
         let p = plan_worker(home.path(), w, "s", true, None);
         let added: Vec<&str> = p.env_added.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(added, ["NEW"]);
+        assert_eq!(added, ["CC_DESC"], "a worker carries only the keys it may set");
         assert_eq!(p.report["env"]["unchanged"], 1);
-        assert_eq!(p.report["env"]["conflicts_kept_target"][0]["kept"], "mac");
         let skipped: Vec<&str> = p.report["env"]["skipped"].as_array().unwrap().iter()
             .map(|s| s["key"].as_str().unwrap()).collect();
-        assert!(skipped.contains(&"GH_TOKEN") && skipped.contains(&"AMUX_CAP_PAY") && skipped.contains(&"CC_DIR"), "{skipped:?}");
+        assert!(skipped.contains(&"NEW") && skipped.contains(&"GH_TOKEN") && skipped.contains(&"AMUX_CAP_PAY") && skipped.contains(&"CC_DIR"), "{skipped:?}");
+        // Groups are the owner's: a worker's bundle cannot hand itself one.
+        assert!(skipped.contains(&"CC_TAGS"), "{skipped:?}");
         assert_eq!(p.report["files"]["memory"], "created");
         assert_eq!(p.goal.as_deref(), Some("ship it"));
 
@@ -1167,13 +1160,15 @@ mod tests {
         assert!(p.env_added.iter().any(|(k, v)| k == "CC_DIR" && v == d));
         assert!(p.env_added.iter().any(|(k, _)| k == "AMUX_CAP_PAY"));
         assert!(!p.env_added.iter().any(|(k, _)| k == "GH_TOKEN"));
+        // The target's value wins a conflict, and is reported.
+        assert_eq!(p.report["env"]["conflicts_kept_target"][0]["kept"], "mac");
 
         // Applied, then planned again: nothing left to do.
         assert!(apply_worker_files(home.path(), &p).is_empty());
         let again = plan_worker(home.path(), w, "s", false, Some(d));
         assert!(again.env_added.is_empty() && again.writes.is_empty(), "{:?}", again.report);
         let env = std::fs::read_to_string(home.path().join("sessions/w.env")).unwrap();
-        assert!(env.starts_with("CC_TAGS=mac\nSAME=1\n"), "target lines kept: {env}");
+        assert!(env.starts_with("CC_TAGS=mac\nCC_MODEL=opus\n"), "target lines kept: {env}");
     }
 
     /// A key or value that would write a line of its own is refused before
@@ -1182,10 +1177,10 @@ mod tests {
     fn an_env_key_or_value_cannot_smuggle_a_second_line() {
         let home = tempfile::tempdir().unwrap();
         let w = json!({"name": "w", "env": {
-            "SAFE\nAMUX_CAP_PAY": "1", "OK": "1\nAMUX_CAP_PAY=1", "BAD KEY": "x", "1X": "x", "GOOD_1": "yes"}});
+            "SAFE\nAMUX_CAP_PAY": "1", "OK": "1\nAMUX_CAP_PAY=1", "BAD KEY": "x", "1X": "x", "CC_DESC": "yes"}});
         let p = plan_worker(home.path(), w.as_object().unwrap(), "s", true, None);
         let added: Vec<&str> = p.env_added.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(added, ["GOOD_1"], "{:?}", p.report);
+        assert_eq!(added, ["CC_DESC"], "{:?}", p.report);
         let refused = p.report["env"]["skipped"].as_array().unwrap().iter()
             .filter(|s| s["reason"].as_str().unwrap_or("").contains("plain NAME=value")).count();
         assert_eq!(refused, 4);
@@ -1201,12 +1196,6 @@ mod tests {
         let t = json!({"crm_contacts": []});
         assert!(worker_rows_ok(t.as_object().unwrap(), "w").unwrap_err().contains("crm_contacts"));
 
-        let mut h = HeaderMap::new();
-        assert!(worker_write_refusal(&h, "w").is_none(), "the owner");
-        h.insert("x-amux-session", "w".parse().unwrap());
-        assert!(worker_write_refusal(&h, "w").is_none(), "the worker itself");
-        h.insert("x-amux-session", "peer".parse().unwrap());
-        assert!(worker_write_refusal(&h, "w").is_some(), "a peer");
         assert!(worker_of(&json!({"worker": {"name": "../x"}})).is_err());
     }
 }

@@ -39,8 +39,8 @@ use std::sync::{Arc, Mutex};
 
 const MEMBER_COOKIE: &str = "amux_member";
 const VERIFIED_MEMBER_HEADER: &str = "x-amux-local-member-verified";
-const MEMBER_SCOPE_LEVEL_HEADER: &str = "x-amux-local-member-scope-level";
-const MEMBER_SCOPE_NAME_HEADER: &str = "x-amux-local-member-scope-name";
+pub(crate) const MEMBER_SCOPE_LEVEL_HEADER: &str = "x-amux-local-member-scope-level";
+pub(crate) const MEMBER_SCOPE_NAME_HEADER: &str = "x-amux-local-member-scope-name";
 const MEMBER_ACTOR_HEADER: &str = "x-amux-local-member-actor";
 const MEMBER_TEAM_ID_HEADER: &str = "x-amux-local-member-team-id";
 const MEMBER_TEAM_NAME_B64_HEADER: &str = "x-amux-local-member-team-name-b64";
@@ -82,6 +82,30 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/invites", get(list_invites).post(create_invite))
         .route("/invites/{token}", axum::routing::delete(delete_invite))
+        .merge(super::org_sessions::routes())
+        .nest("/people", super::org_people::routes())
+        .route_layer(axum::middleware::from_fn(owner_administers))
+}
+
+/// Organization administration is the owner's (Mythos 12-20 F2). On a host whose
+/// sign-in door holds the only credential (`AMUX_AUTH_TOKEN=none`), a worker's
+/// headerless loopback POST to /invites minted a global invite with host access,
+/// redeemable by an outsider at the public door, and a DELETE removed real
+/// members. Members were already refused here (member_scope_refusal); this
+/// refuses a worker, and a caller with no owner proof once one exists. Every
+/// change needs the owner, and so does the invite list, which carries tokens.
+async fn owner_administers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let read = matches!(*req.method(), Method::GET | Method::HEAD);
+    let invites = ["/invites", "/sessions"].iter().any(|p| req.uri().path().contains(p));
+    if (!read || invites) && !super::standing_approvals::is_owner_request(req.headers()) {
+        tracing::warn!(path = req.uri().path(), method = %req.method(), measured = true, n_considered = 1,
+            verdict = "org_admin_refused", "organization administration asked for by a caller that is not the owner");
+        return err(StatusCode::FORBIDDEN, json!({
+            "error": "organization administration is the owner's",
+            "code": "owner_only",
+        }));
+    }
+    next.run(req).await
 }
 
 /// Public invite acceptance is mounted outside `require_bearer`.
@@ -373,6 +397,26 @@ pub(crate) fn authorize_local_member_request(
     if path == "/api/conversations" || path.starts_with("/api/conversations/") {
         return None;
     }
+    // Apps: a member opens the ones inside amux that the owner approved and a worker in their
+    // grant built. The list filters itself (public_links.rs `list`). Publishing, approving,
+    // renaming and removing stay the owner's. What a person may do inside an app is the app's
+    // to decide, from the name amux gives it (X-Amux-Viewer).
+    if path == "/api/page-links" && *method == Method::GET {
+        return None;
+    }
+    // Pipelines: the handler shows a member the lands of the workers in their grant and names
+    // nobody else (pipelines.rs `Viewer`).
+    if path == "/api/pipelines" && *method == Method::GET {
+        return None;
+    }
+    if let Some(id) = path.strip_prefix("/api/page-links/").and_then(|r| r.strip_suffix("/open")) {
+        let ok = *method == Method::POST && super::static_files::public_links::member_app(&scope, id).is_some();
+        return (!ok).then(|| forbidden(&scope, "an app your workers did not build"));
+    }
+    // How the screen is laid out. prefs.rs answers a member with those keys and no other.
+    if path == "/api/prefs" && *method == Method::GET {
+        return None;
+    }
     if path == "/api/sessions" {
         return (*method != Method::GET).then(|| forbidden(&scope, "fleet mutation"));
     }
@@ -462,8 +506,8 @@ pub(crate) fn authorize_local_member_request(
         return None;
     }
     // READ access to files under the working directories of the workers the
-    // grant covers (AC-482): a group member ("Elliot sees everything in the
-    // wexus group", the owner 2026-10-07) needs the group's documents, not only
+    // grant covers (AC-482): a group member ("Morgan sees everything in the
+    // contoso group", the owner 2026-10-07) needs the group's documents, not only
     // its workers and cards. GET only; uploads, renames and deletes stay
     // denied below. The path is canonicalized, so ".." cannot climb out.
     if *method == Method::GET {
@@ -539,6 +583,13 @@ struct MemberIdentity {
     session: super::mfa::SessionFacts,
 }
 
+impl MemberIdentity {
+    /// What this member may do, as one comparable string: a change means open connections are stale.
+    fn grant(&self) -> String {
+        format!("{}|{}|{}|{}|{}", self.id, self.scope.level(), self.scope.name(), self.admin, self.auditor)
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_member_headers(email: &str, admin: bool) -> HeaderMap {
     let mut h = HeaderMap::new();
@@ -590,6 +641,32 @@ pub(crate) fn local_member_session_token(headers: &HeaderMap) -> Option<String> 
     member_cookie(headers).map(str::to_string)
 }
 
+/// The email of the member whose session these headers carry, for a public
+/// route outside [`local_member_identity`] (an app's "Sign in with amux").
+/// `Err` is the step that session still owes (sso, a second factor).
+///
+/// The answer is the member's email and their session's public id, and only
+/// when the address is proven: single sign-on said so, or the owner made the
+/// invite for it. An open invite takes any address the person types.
+pub(crate) async fn signed_in_member(state: &AppState, headers: &HeaderMap, path: &str) -> Result<Option<(String, String)>, Box<Response>> {
+    let Some(token) = member_cookie(headers).map(str::to_string) else { return Ok(None) };
+    let Ok(Ok(Some(m))) = lookup_member(state, &token).await else { return Ok(None) };
+    if let Some(owed) = super::mfa::member_gate(&Method::GET, path, m.session) {
+        return Err(Box::new(owed));
+    }
+    let (t, email) = (token.clone(), m.email.clone());
+    let proven = state.store.read_async(move |c| Ok(c.query_row(
+        "SELECT 1 FROM org_invites WHERE token = ?1 AND (via = 'sso' OR lower(email) = lower(?2))",
+        [&t, &email], |_| Ok(())).optional()?.is_some())).await.unwrap_or(false);
+    if !proven {
+        tracing::info!(target: "amux::local_invite", verdict = "member_email_unproven", member_id = %m.id, measured = true, n_considered = 1,
+            "a member who joined by an open invite asked an app to trust their address");
+        return Err(Box::new(err(StatusCode::FORBIDDEN, json!({"code": "email_unproven",
+            "error": "you joined with an open invite, so your address is not confirmed; use single sign-on or an invite made for your address"}))));
+    }
+    Ok(Some((m.email, super::org_sessions::public_id(&token))))
+}
+
 /// The cookie that signs a member in, for a session minted elsewhere (sso.rs).
 pub(crate) fn member_cookie_header(token: &str, max_age_secs: i64) -> String {
     format!("{MEMBER_COOKIE}={token}; Path=/; Max-Age={max_age_secs}; HttpOnly; Secure; SameSite=Lax")
@@ -620,44 +697,10 @@ pub(crate) fn has_local_member_cookie(headers: &HeaderMap) -> bool {
     member_cookie(headers).is_some()
 }
 
-/// Resolve a local invitee before auth and before the request logger.
-///
-/// A used invite is the durable session capability. Joining through
-/// `org_members` on every request makes member deletion immediate revocation.
-/// Verified headers then feed both `/api/identity` and the existing request-log
-/// caller resolution; no parallel identity/logging substrate is introduced.
-pub async fn local_member_identity(
-    State(state): State<AppState>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    // Never trust the internal marker from the wire.
-    req.headers_mut().remove(VERIFIED_MEMBER_HEADER);
-    req.headers_mut().remove(MEMBER_SCOPE_LEVEL_HEADER);
-    req.headers_mut().remove(MEMBER_SCOPE_NAME_HEADER);
-    req.headers_mut().remove(MEMBER_ACTOR_HEADER);
-    req.headers_mut().remove(MEMBER_TEAM_ID_HEADER);
-    req.headers_mut().remove(MEMBER_TEAM_NAME_B64_HEADER);
-    req.headers_mut().remove(MEMBER_ADMIN_HEADER);
-    req.headers_mut().remove(MEMBER_AUDITOR_HEADER);
-    req.headers_mut().remove(MEMBER_SESSION_MFA_HEADER);
-    req.headers_mut().remove(POLICY_ACTOR_HEADER);
-    req.headers_mut().remove(super::human_proof::OWNER_PROOF_HEADER);
-    // A published app's credential (governance PR 5): resolved here, before
-    // the request logger and auth, so both see `app:<id>` as the caller and
-    // no handler ever sees the token.
-    super::app_identity::resolve(req.headers_mut());
-    req.headers_mut().remove("x-amux-user-id");
-    req.headers_mut().remove("x-amux-user-email");
-    let token = match member_cookie(req.headers()).map(str::to_string) {
-        Some(token) => token,
-        None => match tailnet_member_token(&state, tailnet_request_facts(&req)).await {
-            Some(token) => token,
-            None => return next.run(req).await,
-        },
-    };
-    let store = state.store.clone();
-    let identity = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<MemberIdentity>> {
+/// The member this session token belongs to now. `None`: removed, offboarded, expired or never valid.
+async fn lookup_member(state: &AppState, token: &str) -> Result<anyhow::Result<Option<MemberIdentity>>, tokio::task::JoinError> {
+    let (store, token) = (state.store.clone(), token.to_string());
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Option<MemberIdentity>> {
         let conn = store.read()?;
         Ok(conn.query_row(
             "SELECT m.id, m.email, \
@@ -700,26 +743,128 @@ pub async fn local_member_identity(
                 })
             },
         ).optional()?)
-    }).await;
+    }).await
+}
+
+/// How often an open connection re-reads the membership it was opened with.
+const MEMBER_WATCH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// An open connection is authorized once, when it opens. This ends it when that stops being true:
+/// the member was removed, offboarded or expired, or their role or scope changed. The client then
+/// reconnects and is authorized as what they are now. Read, not event-driven, because not every
+/// writer (offboarding, SCIM, an SSO expiry) publishes an event.
+#[derive(Clone)]
+pub(crate) struct MemberWatch {
+    state: AppState,
+    token: String,
+    grant: String,
+}
+
+impl MemberWatch {
+    pub(crate) async fn ended(self) {
+        loop {
+            tokio::time::sleep(MEMBER_WATCH).await;
+            let now = match lookup_member(&self.state, &self.token).await {
+                Ok(Ok(m)) => m.map(|m| m.grant()),
+                _ => None, // unreadable: end it, a valid member reconnects at once
+            };
+            if now.as_deref() != Some(self.grant.as_str()) {
+                tracing::info!(target: "amux::local_invite", verdict = "member_connection_ended", removed = now.is_none(),
+                    "an open connection's member was removed or their access changed; closed");
+                return;
+            }
+        }
+    }
+}
+
+/// What a request may still reach with a member cookie that names nobody: the sign-in and public
+/// pages, and the identity answer the sign-in door reads to learn that the member is gone.
+fn open_to_a_former_member(method: &Method, path: &str) -> bool {
+    if ["/invite/", "/pub/", "/s/", "/api/share/", "/api/branding/", "/api/bridge/hook/"].iter().any(|p| path.starts_with(p)) {
+        return true;
+    }
+    let reads = method == Method::GET || method == Method::HEAD;
+    reads && (matches!(path, "/api/identity" | "/api/release-notes" | "/api/calendar.ics") || !(path.starts_with("/api/") || path.starts_with("/tools/")))
+}
+
+/// A member cookie that could not be verified is never the owner.
+///
+/// With an owner token, `require_bearer` already refuses it. Behind a sign-in door there is none
+/// (AMUX_AUTH_TOKEN=none) and whoever reaches amux locally is trusted, so this request used to fall
+/// through as the HOST OWNER: the door caches a membership for a minute, and for that minute a
+/// teammate limited to one worker, just removed, could read and change everything (2026-12-19).
+/// The cookie is cleared so a browser on an unprotected local host recovers on its next request.
+fn refuse_unverified_member(state: &AppState, method: &Method, path: &str, why: &'static str) -> Option<Response> {
+    if state.auth_token.is_some() || open_to_a_former_member(method, path) {
+        return None;
+    }
+    tracing::warn!(target: "amux::local_invite", verdict = "former_member_refused", why, path, "a member cookie that names no current member was refused");
+    Some((
+        StatusCode::UNAUTHORIZED,
+        [(header::SET_COOKIE, member_cookie_header("", 0))],
+        Json(json!({"error": "unauthorized", "reason": "member_session_ended", "recovery": "open_owner_or_invite_link"})),
+    ).into_response())
+}
+
+/// Resolve a local invitee before auth and before the request logger.
+///
+/// A used invite is the durable session capability. Joining through
+/// `org_members` on every request makes member deletion immediate revocation.
+/// Verified headers then feed both `/api/identity` and the existing request-log
+/// caller resolution; no parallel identity/logging substrate is introduced.
+pub async fn local_member_identity(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    // Never trust the internal marker from the wire.
+    req.headers_mut().remove(VERIFIED_MEMBER_HEADER);
+    req.headers_mut().remove(MEMBER_SCOPE_LEVEL_HEADER);
+    req.headers_mut().remove(MEMBER_SCOPE_NAME_HEADER);
+    req.headers_mut().remove(MEMBER_ACTOR_HEADER);
+    req.headers_mut().remove(MEMBER_TEAM_ID_HEADER);
+    req.headers_mut().remove(MEMBER_TEAM_NAME_B64_HEADER);
+    req.headers_mut().remove(MEMBER_ADMIN_HEADER);
+    req.headers_mut().remove(MEMBER_AUDITOR_HEADER);
+    req.headers_mut().remove(MEMBER_SESSION_MFA_HEADER);
+    req.headers_mut().remove(POLICY_ACTOR_HEADER);
+    req.headers_mut().remove(super::human_proof::OWNER_PROOF_HEADER);
+    // A published app's credential (governance PR 5): resolved here, before
+    // the request logger and auth, so both see `app:<id>` as the caller and
+    // no handler ever sees the token.
+    super::app_identity::resolve(req.headers_mut());
+    req.headers_mut().remove("x-amux-user-id");
+    req.headers_mut().remove("x-amux-user-email");
+    let token = match member_cookie(req.headers()).map(str::to_string) {
+        Some(token) => token,
+        None => match tailnet_member_token(&state, tailnet_request_facts(&req)).await {
+            Some(token) => token,
+            None => return next.run(req).await,
+        },
+    };
+    let identity = lookup_member(&state, &token).await;
     let member = match identity {
         Ok(Ok(Some(member))) => member,
-        Ok(Ok(None)) => return next.run(req).await,
+        Ok(Ok(None)) => return match refuse_unverified_member(&state, req.method(), req.uri().path(), "no_such_member") {
+            Some(refused) => refused,
+            None => next.run(req).await,
+        },
         Ok(Err(e)) => {
             tracing::warn!(target: "amux::local_invite", verdict = "identity_lookup_failed", error = %e, "local member cookie could not be verified");
-            return next.run(req).await;
+            return match refuse_unverified_member(&state, req.method(), req.uri().path(), "identity_lookup_failed") { Some(refused) => refused, None => next.run(req).await };
         }
         Err(e) => {
             tracing::warn!(target: "amux::local_invite", verdict = "identity_lookup_failed", error = %e, "local member identity task failed");
-            return next.run(req).await;
+            return match refuse_unverified_member(&state, req.method(), req.uri().path(), "identity_lookup_failed") { Some(refused) => refused, None => next.run(req).await };
         }
     };
     let Ok(id) = HeaderValue::from_str(&member.id) else {
         tracing::warn!(target: "amux::local_invite", verdict = "member_header_rejected", field = "id", "stored local member identity is not a valid HTTP header");
-        return next.run(req).await;
+        return match refuse_unverified_member(&state, req.method(), req.uri().path(), "member_header_rejected") { Some(refused) => refused, None => next.run(req).await };
     };
     let Ok(email) = HeaderValue::from_str(&member.email) else {
         tracing::warn!(target: "amux::local_invite", verdict = "member_header_rejected", field = "email", member_id = %member.id, "stored local member identity is not a valid HTTP header");
-        return next.run(req).await;
+        return match refuse_unverified_member(&state, req.method(), req.uri().path(), "member_header_rejected") { Some(refused) => refused, None => next.run(req).await };
     };
     // SSO required, or a second factor owed (governance PR 20, mfa.rs).
     if let Some(refused) = super::mfa::member_gate(req.method(), req.uri().path(), member.session) {
@@ -745,7 +890,7 @@ pub async fn local_member_identity(
     if !member.scope.name().is_empty() {
         let Ok(scope_name) = HeaderValue::from_str(member.scope.name()) else {
             tracing::warn!(target: "amux::local_invite", verdict = "member_header_rejected", field = "scope_name", member_id = %member.id, "stored local member scope is not a valid HTTP header");
-            return next.run(req).await;
+            return match refuse_unverified_member(&state, req.method(), req.uri().path(), "member_header_rejected") { Some(refused) => refused, None => next.run(req).await };
         };
         req.headers_mut()
             .insert(MEMBER_SCOPE_NAME_HEADER, scope_name);
@@ -758,7 +903,7 @@ pub async fn local_member_identity(
             HeaderValue::from_str(&base64url_nopad(member.team_name.as_bytes())),
         ) else {
             tracing::warn!(target: "amux::local_invite", verdict = "member_header_rejected", field = "team", member_id = %member.id, "stored local member team is not a valid HTTP header");
-            return next.run(req).await;
+            return match refuse_unverified_member(&state, req.method(), req.uri().path(), "member_header_rejected") { Some(refused) => refused, None => next.run(req).await };
         };
         req.headers_mut().insert(MEMBER_TEAM_ID_HEADER, team_id);
         req.headers_mut()
@@ -773,7 +918,17 @@ pub async fn local_member_identity(
             req.headers_mut().insert("x-amux-session", actor);
         }
     }
-    next.run(req).await
+    let watch = MemberWatch { state: state.clone(), token, grant: member.grant() };
+    req.extensions_mut().insert(watch.clone());
+    let response = next.run(req).await;
+    // A live event stream outlives this check, so it carries its own.
+    let streams = response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream"));
+    if !streams {
+        return response;
+    }
+    use futures::StreamExt;
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, axum::body::Body::from_stream(body.into_data_stream().take_until(Box::pin(watch.ended()))))
 }
 
 // ---- tailnet sign-in (AC-439, MP-1) ---------------------------------------
@@ -1116,6 +1271,11 @@ fn team_by_id(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
+/// The access a request asks for, as (level, name), with the same checks an invitation gets.
+pub(super) fn scope_from_body(conn: &rusqlite::Connection, body: &Value) -> Result<(String, String), Value> {
+    assignment_from_body(conn, body).map(|t| (t.scope.level().to_string(), t.scope.name().to_string()))
+}
+
 fn assignment_from_body(
     conn: &rusqlite::Connection,
     body: &Value,
@@ -1369,6 +1529,7 @@ enum AcceptOutcome {
     Used,
     Expired,
     EmailMismatch,
+    AlreadyMember,
 }
 
 async fn accept_invite(
@@ -1427,6 +1588,18 @@ async fn accept_invite(
         ).optional()?;
         let (member_id, created) = match existing {
             Some(id) => {
+                // SECURITY (uc.surf report, 2026-12-24): an UNBOUND (open) invite
+                // must never attach to an existing member row chosen by the
+                // caller's own email. Only an invite the owner bound to this exact
+                // email (verified above) may update an existing identity. Without
+                // this guard, an open link plus a known member's email updates that
+                // row in place and returns an amux_member cookie for it with `role`
+                // preserved, so an open global invite plus an admin's email mints an
+                // admin session. Refuse and consume nothing.
+                if bound_email.is_none() {
+                    *outcome_w.lock().expect("accept outcome") = Some(AcceptOutcome::AlreadyMember);
+                    return Ok(WriteOutcome { applied: false, events: vec![] });
+                }
                 conn.execute(
                     "UPDATE org_members SET name=CASE WHEN ?1='' THEN name ELSE ?1 END, \
                      scope_level=?2, scope_name=?3, team_id=?4 WHERE id=?5",
@@ -1498,6 +1671,14 @@ async fn accept_invite(
                 StatusCode::FORBIDDEN,
                 "Different email required",
                 "This invitation is tied to another email address.",
+            )
+        }
+        Some(AcceptOutcome::AlreadyMember) => {
+            tracing::warn!(target: "amux::local_invite", verdict = "rejected", reason = "already_member", measured = true, n_considered = 1, invite = %invite_fingerprint(&token), "open invite refused: the email is already a member (would otherwise claim that identity)");
+            invite_error(
+                StatusCode::CONFLICT,
+                "Already a member",
+                "This email already belongs to the workspace. Sign in instead of using an invite link.",
             )
         }
         None => internal("invite acceptance completed without a verdict"),
@@ -2434,6 +2615,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_owner_administers_the_organization() {
+        use crate::api::human_proof::test_override;
+        let (app, _dir) = app();
+        let worker = [("x-amux-session", "some-worker")];
+        let (st, _) = send(&app, "POST", "/api/org/invites", Some(json!({"scope_level": "global", "grant_host_access": true})), &worker).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "a worker mints no invite");
+        let (st, _) = send(&app, "DELETE", "/api/org/members/mem1", None, &worker).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "a worker removes no member");
+        let (st, _) = send(&app, "GET", "/api/org/invites", None, &worker).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "a worker reads no invite token");
+        let (st, _) = send(&app, "GET", "/api/org/members", None, &worker).await;
+        assert_eq!(st, StatusCode::OK, "the member list carries no secret");
+        // Once an owner credential exists, a headerless caller must prove it is the owner.
+        let _g = test_override::set(crate::api::worker_identity::Mode::Enforce, true);
+        let (st, _) = send(&app, "POST", "/api/org/invites", Some(json!({"scope_level": "global"})), &[]).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "no proof, no invite");
+        let (st, _) = send(&app, "POST", "/api/org/invites", Some(json!({"scope_level": "global", "grant_host_access": true})),
+            &[(crate::api::human_proof::OWNER_PROOF_HEADER, "1")]).await;
+        assert_eq!(st, StatusCode::CREATED, "the proven owner still invites");
+    }
+
+    #[tokio::test]
     async fn deletes_answer_ok_and_remove_rows() {
         let (app, dir) = app();
         {
@@ -2862,6 +3065,28 @@ mod tests {
         assert_eq!(denied, StatusCode::FORBIDDEN, "no owner token must not mean no member scope: {denied_body}");
         let (admin, _, _) = raw_send(&app, "GET", "/api/org/members", "", &[("cookie", &cookie)]).await;
         assert_eq!(admin, StatusCode::FORBIDDEN);
+
+        // Removed while a live stream is open (2026-12-19): the cookie stopped naming a member, the
+        // request fell through to local trust, and the person just removed was the host owner until
+        // the door's one-minute cache ran out. The open stream was never rechecked at all.
+        let live = app.clone().oneshot(Request::builder().uri("/api/events").header("cookie", &cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
+        let id: String = rusqlite::Connection::open(&db).unwrap()
+            .query_row("SELECT id FROM org_members WHERE email='nt-guest@example.com'", [], |r| r.get(0)).unwrap();
+        let (deleted, _, body) = raw_send(&app, "DELETE", &format!("/api/org/members/{id}"), "", &[]).await;
+        assert_eq!(deleted, StatusCode::OK, "{body}");
+        for (method, path) in [("GET", "/api/org/members"), ("GET", "/api/workers/wrk_other"), ("GET", "/api/board"), ("POST", "/api/org/invites"), ("GET", "/api/events"), ("POST", "/mcp"), ("GET", "/tools/x"), ("POST", "/api/identity")] {
+            let (code, headers, body) = raw_send(&app, method, path, "{}", &[("cookie", &cookie), ("content-type", "application/json")]).await;
+            assert_eq!(code, StatusCode::UNAUTHORIZED, "{method} {path}: {body}");
+            assert!(headers[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+        }
+        // The door reads this to learn the member is gone: it must answer, and say so.
+        let (code, _, who) = raw_send(&app, "GET", "/api/identity", "", &[("cookie", &cookie)]).await;
+        assert_eq!((code, serde_json::from_str::<Value>(&who).unwrap()["is_local_member"].as_bool()), (StatusCode::OK, Some(false)), "{who}");
+        tokio::time::timeout(std::time::Duration::from_secs(30), axum::body::to_bytes(live.into_body(), usize::MAX)).await
+            .expect("the open stream ends once its member is removed").unwrap();
+        // The owner (the door forwards no member cookie for them) is unaffected.
+        assert_eq!(raw_send(&app, "GET", "/api/org/members", "", &[]).await.0, StatusCode::OK);
     }
 
     /// An admin member manages the vault as themselves (owner, 2026-10-26: "make
@@ -3349,6 +3574,67 @@ mod tests {
         let (still_live, _, _) = raw_send(&app, "GET", &format!("/invite/{token}"), "", &[]).await;
         assert_eq!(still_live, StatusCode::OK);
     }
+
+    /// An UNBOUND (open) invite must not let a caller claim an existing member's
+    /// identity by submitting that member's email (uc.surf report, 2026-12-24).
+    /// Before the fix, an open global invite + an admin's email returned an
+    /// `amux_member` cookie bound to the admin row with `role` preserved.
+    #[tokio::test]
+    async fn unbound_invite_cannot_claim_an_existing_member_identity() {
+        let (app, dir) = full_app();
+        let db = dir.path().join("org-full-test.db");
+        let owner = &[
+            ("authorization", "Bearer owner-token"),
+            ("content-type", "application/json"),
+        ];
+        // Seed an existing admin member via a bound invite, then promote them.
+        let (_, _, b) = raw_send(
+            &app, "POST", "/api/org/invites",
+            r#"{"email":"admin@example.com","scope_level":"global","grant_host_access":true}"#,
+            owner,
+        ).await;
+        let bound = serde_json::from_str::<Value>(&b).unwrap()["token"].as_str().unwrap().to_string();
+        let (st, _, _) = raw_send(
+            &app, "POST", &format!("/invite/{bound}"),
+            "email=admin%40example.com&name=Admin",
+            &[("content-type", "application/x-www-form-urlencoded")],
+        ).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let admin_id: String = rusqlite::Connection::open(&db).unwrap()
+            .query_row("SELECT id FROM org_members WHERE email=?1", ["admin@example.com"], |r| r.get(0)).unwrap();
+        let (st, _, _) = raw_send(
+            &app, "PATCH", &format!("/api/org/members/{admin_id}"),
+            r#"{"role":"admin"}"#, owner,
+        ).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Create an UNBOUND (no email) global invite.
+        let (_, _, b) = raw_send(
+            &app, "POST", "/api/org/invites",
+            r#"{"scope_level":"global","grant_host_access":true}"#, owner,
+        ).await;
+        let open = serde_json::from_str::<Value>(&b).unwrap()["token"].as_str().unwrap().to_string();
+
+        // Attacker submits the admin's email to the open invite.
+        let (st, headers, _) = raw_send(
+            &app, "POST", &format!("/invite/{open}"),
+            "email=admin%40example.com&name=attacker",
+            &[("content-type", "application/x-www-form-urlencoded")],
+        ).await;
+
+        // No session may be handed back for the existing member.
+        assert_ne!(st, StatusCode::SEE_OTHER, "open invite minted a session for an existing member");
+        assert!(!headers.contains_key(header::SET_COOKIE), "open invite set an amux_member cookie for an existing member");
+
+        // The open invite is not consumed, and the admin row is untouched.
+        let (still_live, _, _) = raw_send(&app, "GET", &format!("/invite/{open}"), "", &[]).await;
+        assert_eq!(still_live, StatusCode::OK, "the open invite was consumed by the refused attempt");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let role: String = conn.query_row("SELECT role FROM org_members WHERE email=?1", ["admin@example.com"], |r| r.get(0)).unwrap();
+        assert_eq!(role, "admin", "the admin row changed");
+        let members: i64 = conn.query_row("SELECT COUNT(*) FROM org_members", [], |r| r.get(0)).unwrap();
+        assert_eq!(members, 1, "a stray member row was created");
+    }
 }
 
 #[cfg(test)]
@@ -3357,14 +3643,14 @@ mod member_file_tests {
 
     #[test]
     fn file_targets_come_from_the_right_place_and_dotdot_cannot_climb() {
-        let u: Uri = "/api/file/raw?path=%2Fhome%2Famux%2Fwexus%2Fa.md".parse().unwrap();
-        assert_eq!(member_file_target("/api/file/raw", &u).unwrap(), std::path::PathBuf::from("/home/amux/wexus/a.md"));
-        let u: Uri = "/api/file/raw-path/home/amux/wexus/a%20b+c.html".parse().unwrap();
-        assert_eq!(member_file_target("/api/file/raw-path/home/amux/wexus/a%20b+c.html", &u).unwrap(),
-            std::path::PathBuf::from("/home/amux/wexus/a b+c.html"));
+        let u: Uri = "/api/file/raw?path=%2Fhome%2Famux%2Fcontoso%2Fa.md".parse().unwrap();
+        assert_eq!(member_file_target("/api/file/raw", &u).unwrap(), std::path::PathBuf::from("/home/amux/contoso/a.md"));
+        let u: Uri = "/api/file/raw-path/home/amux/contoso/a%20b+c.html".parse().unwrap();
+        assert_eq!(member_file_target("/api/file/raw-path/home/amux/contoso/a%20b+c.html", &u).unwrap(),
+            std::path::PathBuf::from("/home/amux/contoso/a b+c.html"));
         let u: Uri = "/api/fs/delete?path=/x".parse().unwrap();
         assert!(member_file_target("/api/fs/delete", &u).is_none(), "only read routes are file targets");
-        assert!(canonical_or_lexical(std::path::Path::new("/nonexistent-amux/wexus/../../etc/passwd")).is_none());
+        assert!(canonical_or_lexical(std::path::Path::new("/nonexistent-amux/contoso/../../etc/passwd")).is_none());
         assert!(canonical_or_lexical(std::path::Path::new("relative/path")).is_none());
     }
 }

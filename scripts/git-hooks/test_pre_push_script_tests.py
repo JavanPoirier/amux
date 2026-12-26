@@ -227,6 +227,7 @@ def main():
         tail = r.stderr.split("BLOCKED")[-1]
         check("a new failing case in an already-red test is refused", r.returncode != 0, True)
         check("the refusal names the new case", "test_gadget_says_good" in tail, True)
+        check("and says why that case failed", "'BAD' != 'GOOD'" in tail, True)
         check("and not the case the remote shares", "test_always_red_here" in tail, False)
 
         # A changed source file runs the script test that names its full path,
@@ -251,6 +252,45 @@ def main():
         r = git(work, "push", "origin", "main")
         check("a source change its script test rejects is refused", r.returncode != 0, True)
         check("the refusal names that test", "scripts/test-contract.mjs" in r.stderr.split("BLOCKED")[-1], True)
+
+        # A one-line wrapper that only names the file it runs is selected by what
+        # that file names (797ea13a1: test-cli-install.sh over tests/cli_install.py).
+        git(work, "checkout", "--", ".")
+        write(work, "app/static/sw.js", "// exit: leave it to the browser\n")
+        write(work, "scripts/installer.sh", WIDGET)
+        write(work, "scripts/test-wrapper.sh", "#!/usr/bin/env bash\npython3 tests/wrapped.py\n")
+        write(work, "tests/wrapped.py",
+              "import sys\nsys.exit('BAD' in open('scripts/installer.sh').read())\n")
+        write(work, ".github/workflows/checks.yml", CHECKS + "      - run: ./scripts/test-wrapper.sh\n")
+        commit(work, "adds a wrapped test", ".")
+        check("adding the wrapped test is allowed", git(work, "push", "origin", "main").returncode, 0)
+        write(work, "scripts/installer.sh", "#!/usr/bin/env bash\necho BAD\n")
+        commit(work, "breaks the installer", "scripts")
+        r = git(work, "push", "origin", "main")
+        check("a change the wrapped test rejects is refused", r.returncode != 0, True)
+        check("the refusal names the wrapper", "scripts/test-wrapper.sh" in r.stderr.split("BLOCKED")[-1], True)
+
+        # A test that fails once and passes when run again on the same commit is
+        # named and does not block (2026-12-25: one land refused three times by
+        # three different slow tests cut under load, each green on rerun).
+        git(work, "checkout", "--", ".")
+        write(work, "scripts/installer.sh", WIDGET)
+        mark = os.path.join(tmp, "flake-ran-once")
+        write(work, "scripts/flaky.sh", WIDGET)
+        write(work, "scripts/test-flaky.sh",
+              "#!/usr/bin/env bash\n# tests scripts/flaky.sh\n"
+              "if [ ! -e %s ]; then touch %s; echo 'FAIL: cut under load'; exit 1; fi\necho ok\n" % (mark, mark))
+        write(work, ".github/workflows/checks.yml", CHECKS + "      - run: ./scripts/test-wrapper.sh\n"
+              "      - run: bash scripts/test-flaky.sh\n")
+        commit(work, "adds a flaky test", ".")
+        check("adding the flaky test is allowed",
+              git(work, "push", "origin", "main", env={"AMUX_SKIP_SCRIPT_TESTS": "1"}).returncode, 0)
+        write(work, "scripts/flaky.sh", "#!/usr/bin/env bash\n# reworded\necho GOOD\n")
+        commit(work, "rewords flaky.sh", "scripts")
+        r = git(work, "push", "origin", "main")
+        check("a test that passes on rerun does not block", r.returncode, 0)
+        check("and is named as flaky", "test-flaky.sh failed once and passed on rerun" in r.stderr
+              and "verdict=script_tests_flaky" in r.stderr, True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -284,6 +324,60 @@ def main():
         check("and each one's time is kept", sorted(secs), ["scripts/test-a.sh", "scripts/test-b.sh"])
         check("a tree that cannot be read is not a pass",
               mod._script_test_failures("no-such-commit", ["scripts/test-a.sh"]), None)
+
+        # A test out of time here blames the push only when the remote's copy is
+        # quick: on 2026-12-24 an overloaded Mac refused a change the runner passed.
+        import contextlib
+        import io
+        first = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        mod._script_tests_for = lambda sha, touched: (["scripts/test-x.sh"], 1)
+        mod._SCRIPT_TEST_TIMEOUT_S = 300
+        out_of_time = [("scripts/test-x.sh", "did not finish in 300s", set())]
+
+        def judged(remote_secs, mine=out_of_time, theirs=()):
+            def ran(sha, tests, secs=None):
+                secs["scripts/test-x.sh"] = 300 if sha == "pushed" else remote_secs
+                return list(mine) if sha == "pushed" else list(theirs)
+            mod._script_test_failures = ran
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = mod._script_tests_gate([("pushed", first, [])])
+            return rc, "too_slow_to_judge" in err.getvalue()
+        check("out of time while the remote's copy took 241 s: not this push's fault", judged(241), (0, True))
+        check("out of time while the remote's copy took 5 s: a hang, refused", judged(5), (1, False))
+        check("a real failure is refused however slow the remote is",
+              judged(290, [("scripts/test-x.sh", "FAIL: x", {"x"})]), (1, False))
+        check("out of time on both is inherited", judged(300, theirs=out_of_time), (0, False))
+
+        # What a test starts ends with it, on a timeout and on a normal exit
+        # (MSG-160038: a timed-out test left a land and a looping hook for two days).
+        import time
+
+        def ended(pid_file):
+            pid = int(open(pid_file).read())
+            for _ in range(50):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+                time.sleep(0.1)
+            os.kill(pid, 9)
+            return False
+
+        slow, left = os.path.join(tmp, "slow.pid"), os.path.join(tmp, "left.pid")
+        try:
+            mod._run_and_end_group(["bash", "-c", "sleep 300 & echo $! > '%s'; wait" % slow], tmp, dict(os.environ), 3)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        check("a test past its limit still reads as a timeout", timed_out, True)
+        check("and what it started is ended with it", ended(slow), True)
+        t0 = time.monotonic()
+        got = mod._run_and_end_group(
+            ["bash", "-c", "sleep 300 & echo $! > '%s'; echo out; echo err >&2; exit 3" % left], tmp, dict(os.environ), 60)
+        check("a test that leaves a child behind keeps its own result", got, (3, "out\nerr\n"))
+        check("and is not waited on for that child", time.monotonic() - t0 < 30, True)
+        check("whose process is ended", ended(left), True)
     finally:
         os.chdir(before)
         shutil.rmtree(tmp, ignore_errors=True)
