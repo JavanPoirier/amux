@@ -1225,6 +1225,10 @@ fn ensure_y_saver() {
         return;
     };
     rt.spawn(async {
+        let pruned = super::rt_y::prune_kept_states();
+        if pruned > 0 {
+            tracing::info!(pruned, verdict = "rt_y_kept_pruned", "saved states of markdown files not opened in 30 days were deleted");
+        }
         loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
             y_save_pass();
@@ -1454,6 +1458,7 @@ fn presence_from(room: &str, from: Value, key: &str, data: Value) -> usize {
 }
 
 pub fn routes() -> Router<AppState> {
+    super::rt_y::set_keep_dir(crate::config::amux_home().join("rt").join("md"));
     Router::new()
         .route("/api/rt", get(ws_upgrade))
         .route("/api/rt/events", get(sse_events))

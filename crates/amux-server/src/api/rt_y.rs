@@ -88,6 +88,9 @@ pub(crate) struct YRoom {
     past: VecDeque<Step>,
     /// Nobody has the file open; the doc is kept for `past` alone.
     pub kept: bool,
+    /// Where a markdown room's Yjs state is saved between opens, so the next
+    /// open, even after a restart, continues the same doc (see `open`).
+    keep_at: Option<PathBuf>,
     /// Who wrote which part, and the edits being made (markdown).
     tracker: Option<Tracker>,
     /// What the shared text's observer saw change, one list per transaction.
@@ -295,6 +298,52 @@ pub(crate) fn can_open(b: &Backing) -> bool {
     }
 }
 
+/// The folder markdown rooms save their Yjs state in, set when the routes are
+/// built (`<AMUX_HOME>/rt/md`). Unset, as in unit tests, nothing is saved.
+static KEEP_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub(crate) fn set_keep_dir(dir: PathBuf) {
+    *KEEP_DIR.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
+}
+
+/// Where a markdown file's room saves its Yjs state between opens.
+pub(crate) fn keep_path(dir: &Path, file: &Path) -> PathBuf {
+    use sha2::Digest as _;
+    let h = hex::encode(sha2::Sha256::digest(file.to_string_lossy().as_bytes()));
+    dir.join(format!("{}.yjs", &h[..32]))
+}
+
+/// Saved states of files nobody has opened for this long are deleted.
+const KEEP_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Delete saved states not touched for `KEEP_MAX_AGE`. Returns how many.
+pub(crate) fn prune_kept_states() -> usize {
+    let Some(dir) = KEEP_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return 0 };
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let now = SystemTime::now();
+    let mut n = 0;
+    for e in rd.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age > KEEP_MAX_AGE);
+        if old && std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn load_state(path: &Path) -> Option<Doc> {
+    let bytes = std::fs::read(path).ok()?;
+    let doc = new_doc();
+    let applied = Update::decode_v1(&bytes).map_err(|e| e.to_string()).and_then(|u| doc.transact_mut().apply_update(u).map_err(|e| e.to_string()));
+    match applied {
+        Ok(()) => Some(doc),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, verdict = "rt_y_kept_unreadable", "a markdown room's saved state could not be read; the room starts from the file");
+            None
+        }
+    }
+}
+
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -302,9 +351,24 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 impl YRoom {
     /// Open a room's doc from its backing: the saved state, the file's text,
     /// or nothing.
+    ///
+    /// A markdown room continues the doc it saved at its last open. A page
+    /// keeps its doc across a reconnect and sends back what the server lacks,
+    /// so a doc rebuilt from the file would be new text to it, and merging the
+    /// two doubled the file (2026-12-18: a guide reached 1,024 copies).
     pub(crate) fn open(backing: Backing) -> Self {
+        let dir = KEEP_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let keep_at = match (&backing, dir) {
+            (Backing::Markdown(file), Some(dir)) => Some(keep_path(&dir, file)),
+            _ => None,
+        };
+        Self::open_kept(backing, keep_at)
+    }
+
+    /// The same, with the saved state of a markdown room at `keep_at`.
+    pub(crate) fn open_kept(backing: Backing, keep_at: Option<PathBuf>) -> Self {
         let doc = new_doc();
-        let mut room = YRoom { doc, backing, dirty: None, disk_mtime: None, disk_text: String::new(), base: None, told_saved: None, gone: None, editors: Vec::new(), save_soon: false, agreed: String::new(), past: VecDeque::new(), kept: false, tracker: None, seen: Default::default() };
+        let mut room = YRoom { doc, backing, dirty: None, disk_mtime: None, disk_text: String::new(), base: None, told_saved: None, gone: None, editors: Vec::new(), save_soon: false, agreed: String::new(), past: VecDeque::new(), kept: false, keep_at, tracker: None, seen: Default::default() };
         match room.backing.clone() {
             Backing::Doc(path) => {
                 if let Ok(bytes) = std::fs::read(&path) {
@@ -320,8 +384,16 @@ impl YRoom {
             }
             Backing::Markdown(path) => {
                 let small = std::fs::metadata(&path).map(|m| m.len() <= MAX_MD_BYTES).unwrap_or(true);
-                let text = if small { std::fs::read_to_string(&path).unwrap_or_default() } else { String::new() };
-                if !text.is_empty() {
+                let read = if small { std::fs::read_to_string(&path).ok() } else { None };
+                // Only a file that was read continues its saved doc: an empty
+                // stand-in would delete the saved text.
+                let restored = if read.is_some() { room.keep_at.as_deref().and_then(load_state) } else { None };
+                let text = read.unwrap_or_default();
+                let continued = restored.map(|doc| {
+                    room.doc = doc;
+                    room.text(MD_TEXT)
+                });
+                if continued.is_none() && !text.is_empty() {
                     let t = room.doc.get_or_insert_text(MD_TEXT);
                     let mut txn = room.doc.transact_mut();
                     t.insert(&mut txn, 0, &text);
@@ -333,11 +405,26 @@ impl YRoom {
                     });
                     room.tracker = Some(Tracker::new(&path, &text));
                 }
-                room.agreed = text.clone();
-                room.disk_text = text;
                 room.disk_mtime = mtime(&path);
                 room.base = Some(new_doc());
                 room.sync_base();
+                room.agreed = text.clone();
+                room.disk_text = text.clone();
+                if let Some(was) = continued {
+                    // The file may have changed while the room was closed:
+                    // take that as an edit to the saved doc, like any disk change.
+                    let changed = was != text;
+                    if changed {
+                        if let Err(e) = room.merge_disk(&text, &who_wrote(&path, &text)) {
+                            tracing::warn!(path = %path.display(), error = %e, verdict = "rt_y_kept_merge_failed", "a markdown room's saved doc could not take the file's change");
+                        }
+                    }
+                    room.dirty = None;
+                    tracing::info!(path = %path.display(), changed_on_disk = changed, verdict = "rt_y_md_continued", "a shared markdown file's room continued its saved doc");
+                }
+                if room.text(MD_TEXT) == room.disk_text {
+                    room.keep_state();
+                }
             }
             Backing::Draft(path) => match std::fs::read_to_string(&path) {
                 Ok(text) => room.doc.get_or_insert_text(DRAFT_TEXT).insert(&mut room.doc.transact_mut(), 0, &text),
@@ -352,9 +439,26 @@ impl YRoom {
     /// Apply a client's update. The returned bytes are what to relay.
     pub(crate) fn apply(&mut self, bytes: &[u8]) -> Result<(), String> {
         let u = Update::decode_v1(bytes).map_err(|e| format!("not a Yjs update: {e}"))?;
+        let md = self.is_markdown();
+        let len = |d: &Doc| if md { d.get_or_insert_text(MD_TEXT).len(&d.transact()) } else { 0 };
+        let before = len(&self.doc);
         self.doc.transact_mut().apply_update(u).map_err(|e| format!("Yjs update could not be applied: {e}"))?;
+        let after = len(&self.doc);
+        if before >= 64 && after >= before * 2 {
+            // What a doc from before the room's history merging in looks like.
+            tracing::warn!(file = ?self.backing, before, after, update_bytes = bytes.len(), verdict = "rt_y_text_doubled",
+                "one update at least doubled a shared markdown file");
+        }
         self.dirty = Some(Instant::now());
         Ok(())
+    }
+
+    /// Save a markdown room's doc, so its next open continues it.
+    fn keep_state(&self) {
+        let Some(path) = &self.keep_at else { return };
+        if let Err(e) = write_atomic(path, &self.state(None)) {
+            tracing::warn!(path = %path.display(), error = %e, verdict = "rt_y_keep_failed", "a markdown room's doc could not be saved; its next open starts from the file");
+        }
     }
 
     /// Apply a member's update and remember who made it, for the saved version.
@@ -684,6 +788,7 @@ pub(crate) fn save_room(r: &mut YRoom, now: Instant, force: bool) -> Saved {
                         Ok(upd) => {
                             if r.text(MD_TEXT) == r.disk_text {
                                 r.dirty = None;
+                                r.keep_state();
                             }
                             // Closing: there is no later pass to write the merge.
                             if force && r.dirty.is_some() {
@@ -717,6 +822,7 @@ pub(crate) fn save_room(r: &mut YRoom, now: Instant, force: bool) -> Saved {
                     r.dirty = None;
                     r.save_soon = false;
                     r.sync_base();
+                    r.keep_state();
                     Saved::Wrote
                 }
                 Err(e) => Saved::Failed(e),
@@ -1230,5 +1336,48 @@ mod tests {
         assert!(!f.exists());
         assert_eq!(save_room(&mut r, after(5000), true), Saved::Nothing, "nothing unsaved: closing does not bring it back");
         assert!(!f.exists());
+    }
+
+    /// A page keeps its doc when it reconnects (rtJoinY) and sends back what
+    /// the server lacks. 2026-12-18: the room emptied on every reconnect and
+    /// was rebuilt from the file as new text, so the kept doc merged a second
+    /// copy into it; a tester's guide reached 1,024 copies in two hours.
+    #[test]
+    fn a_page_that_outlives_its_room_rejoins_without_a_second_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("guide.md");
+        let kept = dir.path().join("kept").join("guide.yjs");
+        let src = "# Guide\n\n- No email after a day? Message us.\n- Done\n";
+        std::fs::write(&f, src).unwrap();
+        let rejoin = |c: &Doc, r: &mut YRoom| {
+            apply(c, &r.state(None));
+            let sv = StateVector::decode_v1(&r.state_vector()).unwrap();
+            r.apply(&c.transact().encode_state_as_update_v1(&sv)).unwrap();
+        };
+        let mut r = YRoom::open_kept(Backing::Markdown(f.clone()), Some(kept.clone()));
+        let c = client();
+        rejoin(&c, &mut r);
+        let mut want = src.to_string();
+        for n in 1..=5 {
+            // The last member drops: the room saves and lets its doc go.
+            save_room(&mut r, Instant::now(), true);
+            drop(r);
+            // A worker rewrites a line while nobody is in the room (or nothing at all).
+            if n % 2 == 1 {
+                want = want.replace("Message us.", &format!("Message us ({n})."));
+                std::fs::write(&f, &want).unwrap();
+            }
+            // The page comes back with the doc it kept.
+            r = YRoom::open_kept(Backing::Markdown(f.clone()), Some(kept.clone()));
+            rejoin(&c, &mut r);
+            assert_eq!(r.text(MD_TEXT), want, "rejoin {n}: the room holds one copy");
+            assert_eq!(text(&c), want, "rejoin {n}: so does the page");
+            save_room(&mut r, Instant::now(), true);
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), want, "rejoin {n}: and the file");
+        }
+        // Typing after all that still reaches the file.
+        r.apply(&edit(&c, 0, "> ")).unwrap();
+        save_room(&mut r, Instant::now(), true);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("> {want}"));
     }
 }
