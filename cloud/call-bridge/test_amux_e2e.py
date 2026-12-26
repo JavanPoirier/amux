@@ -22,7 +22,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_bridge import phone, free_port  # noqa: E402
+from test_bridge import BRIDGE, phone, free_port  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/.local/bin/amux-server-rs")
@@ -45,10 +45,10 @@ def main():
     aport, bport = free_port(), free_port()
     url, bridge = f"https://localhost:{aport}", f"http://127.0.0.1:{bport}"
     with open(os.path.join(HOME, "server.env"), "w") as f:
-        f.write(f"AMUX_CALL_BRIDGE_URL={bridge}/s3cret\nAMUX_OWNER_NAME=Ethan Steininger\n")
+        f.write(f"AMUX_CALL_BRIDGE_URL={bridge}/s3cret\nAMUX_OWNER_NAME=Alex Owner\n")
     benv = dict(os.environ, BRIDGE_PORT=str(bport), BRIDGE_SECRET="s3cret", BRIDGE_PUBLIC_URL=bridge, BRIDGE_FAKE_DIAL="1")
     blog = open(os.path.join(TMP, "bridge.log"), "w")
-    bproc = subprocess.Popen([sys.executable, os.path.join(HERE, "bridge.py")], env=benv, stdout=blog, stderr=subprocess.STDOUT)
+    bproc = subprocess.Popen([sys.executable, BRIDGE], env=benv, stdout=blog, stderr=subprocess.STDOUT)
     aenv = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE", "AMUX_SESSION", "AMUX_URL")}
     aenv.update(AMUX_HOME=HOME, AMUX_RS_PORT=str(aport), AMUX_NO_SELF_ADOPT="1", TMUX_TMPDIR=os.path.join(HOME, "tmux"))
     alog = open(os.path.join(TMP, "server.log"), "w")
@@ -76,7 +76,7 @@ def main():
             except OSError:
                 time.sleep(0.5)
         code, d = api("POST", "/api/calls", {"to": "+1 212 555 0100", "max_minutes": 3,
-                                             "goal": "Book a table for 2 this Friday around 7pm under the name Ethan. Anything 6:30 to 8pm is fine.",
+                                             "goal": "Book a table for 2 this Friday around 7pm under the name the owner. Anything 6:30 to 8pm is fine.",
                                              "context": "Lucia's, an Italian restaurant in the West Village. No deposit or card should be given."},
                       worker="dinner-worker")
         call = d.get("call") or d
@@ -107,7 +107,7 @@ def main():
         check("with an outcome that names the booking", any(w in (c.get("outcome") or "").lower() for w in ("book", "reserv", "confirm")), c.get("outcome"))
         check("and the transcript, both sides", {t.get("who") for t in tr} >= {"agent", "callee"}, tr)
         first = next((t["text"] for t in tr if t.get("who") == "agent"), "").lower()
-        check("the agent said it is an AI assistant calling for Ethan", "ai assistant" in first and "ethan" in first, first)
+        check("the agent said it is an AI assistant calling for the owner", "ai assistant" in first and "owner" in first, first)
         files = [os.path.join(dp, f) for dp, _, fs in os.walk(HOME) for f in fs if cid in f and f.endswith(".md")]
         check("the transcript file is written", bool(files), files)
         sl = open(os.path.join(TMP, "server.log"), errors="replace").read()

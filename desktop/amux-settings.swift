@@ -420,34 +420,144 @@ extension AppDelegate {
     }
 
     func rebuildLayoutsMenu() {
-        layoutsMenu.removeAllItems()
+        fillLayoutsMenu(layoutsMenu, source: "window_menu")
+    }
+
+    /// The Workspaces menu: Save, Freeze, every saved workspace (the open one
+    /// checked) and Manage. The Window menu's copy is rebuilt as it opens and the
+    /// Dock's is built fresh each right-click, so a workspace saved on another Mac
+    /// shows without a restart (owner, 2026-12-23).
+    func fillLayoutsMenu(_ menu: NSMenu, source: String) {
+        menu.removeAllItems()
         let save = NSMenuItem(title: "Save Workspace…", action: #selector(saveLayoutPrompt(_:)), keyEquivalent: "s")
         save.keyEquivalentModifierMask = [.command, .option]
         save.target = self
-        layoutsMenu.addItem(save)
+        menu.addItem(save)
         let freeze = NSMenuItem(title: "Freeze Workspace", action: #selector(toggleFreeze(_:)), keyEquivalent: "f")
         freeze.keyEquivalentModifierMask = [.command, .option]
         freeze.target = self
         freeze.state = isFrozen ? .on : .off
         freeze.toolTip = "Lock this workspace's tabs, names and workers. Windows, panes and zoom still resize."
-        layoutsMenu.addItem(freeze)
-        let layouts = loadConfig().layouts ?? []
-        if !layouts.isEmpty { layoutsMenu.addItem(.separator()) }
-        let active = loadConfig().activeWorkspace
-        for (i, l) in layouts.enumerated() {
+        menu.addItem(freeze)
+        let c = loadConfig()
+        let layouts = c.layouts ?? []
+        if !layouts.isEmpty { menu.addItem(.separator()) }
+        let rows = workspaceRows(layouts.map { $0.name }, active: c.activeWorkspace)
+        for (i, (l, row)) in zip(layouts, rows).enumerated() {
             // ⌃⌘1 to ⌃⌘9 switch to the first nine.
-            let item = NSMenuItem(title: l.name, action: #selector(openLayoutItem(_:)), keyEquivalent: i < 9 ? String(i + 1) : "")
+            let item = NSMenuItem(title: row.title, action: #selector(switchWorkspaceItem(_:)), keyEquivalent: i < 9 ? String(i + 1) : "")
             item.keyEquivalentModifierMask = [.control, .command]
-            item.representedObject = l.name
+            item.representedObject = ["name": row.value, "source": source]
             item.target = self
-            item.state = l.name == active ? .on : .off
+            item.state = row.checked ? .on : .off
             item.toolTip = workspaceSummary(l)
-            layoutsMenu.addItem(item)
+            menu.addItem(item)
         }
-        layoutsMenu.addItem(.separator())
+        menu.addItem(.separator())
         let manage = NSMenuItem(title: "Manage Workspaces…", action: #selector(showSettings(_:)), keyEquivalent: "")
         manage.target = self
-        layoutsMenu.addItem(manage)
+        menu.addItem(manage)
+        if menu === layoutsMenu { layoutsMenuSignature = workspacesMenuSignature(c) }
+    }
+
+    /// What the Workspaces menu shows; it is rebuilt only when this changes, since
+    /// AppKit also asks a menu to update while it matches a key equivalent.
+    func workspacesMenuSignature(_ c: Config) -> String {
+        ((c.layouts ?? []).map { $0.name } + ["|", c.activeWorkspace ?? "", isFrozen ? "frozen" : ""]).joined(separator: "\u{1f}")
+    }
+
+    @objc func switchWorkspaceItem(_ sender: NSMenuItem) {
+        let d = sender.representedObject as? [String: String] ?? [:]
+        let name = d["name"] ?? sender.title
+        var source = d["source"] ?? "window_menu"
+        if source == "window_menu", NSApp.currentEvent?.type == .keyDown { source = "shortcut" }
+        let from = loadConfig().activeWorkspace ?? "unsaved"
+        NSLog("amux-desktop: verdict=workspace_switch source=%@ target=%@ from=%@", source, name, from)
+        openLayout(named: name)
+    }
+
+    // ── Connections (owner, 2026-12-23) ──
+    // A connection is a saved amux server (Config.connections), added by File >
+    // Connect to Server… and removed on that page. Choosing one here does what
+    // choosing it on that page does: the window in front loads that server
+    // (connect(to:in:)), and it becomes the default for new windows.
+
+    /// The Connection menu: every saved server, the one the window in front shows
+    /// checked, one that did not answer the last probe greyed out with the reason,
+    /// then Manage Connections… (the connect page, where they are added and removed).
+    func fillConnectionsMenu(_ menu: NSMenu, source: String) {
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+        let c = loadConfig()
+        let current = keyPage?.serverOrigin?.absoluteString ?? serverURL?.absoluteString
+        let rows = connectionRows(c.connections.map { (name: $0.name, url: $0.url) }, current: current,
+                                  unreachable: connectionUnreachable)
+        if rows.isEmpty {
+            let none = NSMenuItem(title: "No Saved Connections", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            menu.addItem(none)
+        }
+        for row in rows {
+            let item = NSMenuItem(title: row.title, action: #selector(switchConnectionItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ["url": row.value, "source": source]
+            item.state = row.checked ? .on : .off
+            item.isEnabled = row.enabled
+            item.toolTip = row.toolTip
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let manage = NSMenuItem(title: "Manage Connections…", action: #selector(showConnect(_:)), keyEquivalent: "")
+        manage.target = self
+        menu.addItem(manage)
+    }
+
+    /// Ask every saved server's /health, 3 s each, at most every 15 s. Any HTTP
+    /// answer counts as reachable; `done` runs on the main thread with the result
+    /// in connectionUnreachable (at once, from the last probe, inside the 15 s; not
+    /// at all while a probe runs, whose own `done` will redraw).
+    func probeConnections(_ done: @escaping () -> Void) {
+        if connectionsProbing { return }
+        let conns = loadConfig().connections
+        guard !conns.isEmpty, Date().timeIntervalSince(connectionsProbedAt) > 15 else { done(); return }
+        connectionsProbing = true
+        let session = URLSession(configuration: .ephemeral, delegate: ServerTrustDelegate(), delegateQueue: nil)
+        let group = DispatchGroup()
+        var found: [String: String] = [:]
+        var probed = 0
+        for conn in conns {
+            guard let key = switchServerKey(conn.url), let u = URL(string: normalized(conn.url) + "/health") else { continue }
+            probed += 1
+            group.enter()
+            session.dataTask(with: URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)) { _, resp, err in
+                let why = unreachableReason(urlErrorCode: (err as NSError?)?.code, httpStatus: (resp as? HTTPURLResponse)?.statusCode)
+                DispatchQueue.main.async {
+                    if let w = why { found[key] = w }
+                    group.leave()
+                }
+            }.resume()
+        }
+        group.notify(queue: .main) { [weak self] in
+            session.finishTasksAndInvalidate()
+            guard let self = self else { return }
+            self.connectionUnreachable = found
+            self.connectionsProbedAt = Date()
+            self.connectionsProbing = false
+            dlog("verdict=connections_probed measured=1 n_probed=\(probed) unreachable=\(found.count) \(found.map { "\($0.key)=\($0.value.replacingOccurrences(of: " ", with: "_"))" }.sorted().joined(separator: ","))")
+            done()
+        }
+    }
+
+    @objc func switchConnectionItem(_ sender: NSMenuItem) {
+        guard let d = sender.representedObject as? [String: String], let url = d["url"] else { return }
+        let source = d["source"] ?? "window_menu"
+        if frozen("connection_switch") { return }
+        let target = keyPage ?? controllers.first { $0.window?.isVisible == true } ?? openWindow(url: nil, frame: nil)
+        let from = target.serverOrigin?.absoluteString ?? "none"
+        NSLog("amux-desktop: verdict=connection_switch source=%@ target=%@ from=%@", source, url, from)
+        connect(to: url, in: target)
+        activateApp()
+        target.window?.makeKeyAndOrderFront(nil)
     }
 
     /// Each window by its tab names and where it sits: "mixpeek-general, Board
@@ -753,13 +863,11 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
 
     func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
                  completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let host = challenge.protectionSpace.host
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           isLocalHost(host) || host == app?.serverURL?.host,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
+        // Any certificate only from a local host; the configured server's
+        // name is not enough, since a spoofed name is exactly the attack and
+        // these windows carry the owner's session cookies.
+        answerServerTrust(challenge, surface: "webkit") { d, c in
+            DispatchQueue.main.async { completionHandler(d, c) }
         }
     }
 
@@ -790,6 +898,12 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
             let c = app.keyController ?? app.controllers.first(where: { app.isServerURL($0.webView.url ?? url) })
             if let c = c { c.webView.load(URLRequest(url: url)); c.window?.makeKeyAndOrderFront(nil) } else { _ = app.openWindow(url: url, frame: nil) }
             activateApp()
+        } else if app.isSigninURL(url), let c = app.keyController ?? app.controllers.first, app.browserSigninWanted() {
+            // The server's sign-in proxy: sign in through the browser and hand
+            // the session back (amux-handoff.swift), not a browser tab that
+            // leaves the app signed out.
+            dlog("verdict=settings_window_link to=browser_signin")
+            app.signinWithBrowser(from: c)
         } else {
             dlog("verdict=settings_window_link to=browser")
             NSWorkspace.shared.open(url)
@@ -903,6 +1017,7 @@ extension AppDelegate {
             saveConfig(cfg)
             config = cfg
             dlog("verdict=settings_limit_set name=\(name) value=\(v.map { String($0) } ?? "default")")
+        case "dictation": GlobalDictation.shared.setMacSetting(name, m["value"])
         case "update-check": Updater.shared.check(); return
         case "update-install": Updater.shared.install(); return
         default:
@@ -954,6 +1069,7 @@ extension AppDelegate {
                 "snapToGrid": c.snapToGrid ?? true,
                 "zoomAllWindows": c.zoomAllWindows ?? true,
             ],
+            "dictation": GlobalDictation.shared.macSettings(),
             "computerUseNow": MacComputer.shared.stateLine,
             "openAtLoginNow": openAtLoginStatus,
             "spacesCanMove": Spaces.canMove,
@@ -1035,8 +1151,8 @@ func settingsHTML(_ app: AppDelegate) -> String {
     return """
     <!DOCTYPE html><html><head><meta charset="utf-8">
     <style>
-      :root { color-scheme: light dark; --bg:#fafafa; --card:#fff; --text:#212121; --dim:#4d4d4d; --border:#dcdcdc; --accent:#0d7377; --danger:#b91c1c; }
-      @media (prefers-color-scheme: dark) { :root { --bg:#212121; --card:#2a2a2a; --text:#eeeeee; --dim:#b0b0b0; --border:#3f3f3f; --accent:#14ffec; --danger:#ff8a8a; } }
+      :root { color-scheme: light dark; --bg:#ffffff; --card:#f8fafc; --text:#0f172a; --dim:#64748b; --border:#e2e8f0; --accent:#1d4fd7; --danger:#dc2828; }
+      @media (prefers-color-scheme: dark) { :root { --bg:#2a2d32; --card:#2f3237; --text:#dfe3ec; --dim:#a9acb2; --border:#43464c; --accent:#436ee5; --danger:#ef4343; } }
       * { box-sizing: border-box; }
       body { margin:0; padding:24px; font: 13px -apple-system, BlinkMacSystemFont, sans-serif; background:var(--bg); color:var(--text); }
       h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); margin: 22px 0 8px; }

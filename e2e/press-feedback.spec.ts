@@ -1,4 +1,4 @@
-// AMUX-5417 press contract (Ethan, 2026-10-01: "across the entire amux ui/ux
+// AMUX-5417 press contract (owner, 2026-10-01: "across the entire amux ui/ux
 // audit every button press and make sure theres progress indicators/feedback").
 //
 // The shared layer in state/feedback.mjs owns this for every control, so these
@@ -189,7 +189,7 @@ test('navigation that never makes a request is not slowed down: quick repeat pre
   expect(await page.evaluate(() => (window as any).__pressNav)).toBe(4);
 });
 
-// NOTIFICATIONS CONFIGURATION (Ethan, 2026-10-01: "this shouldn't appear if
+// NOTIFICATIONS CONFIGURATION (owner, 2026-10-01: "this shouldn't appear if
 // notifications are disabled"). A success toast is a notification and obeys the
 // in-app pop-up switch; a failure answers the user's own press and still speaks.
 test('with in-app pop-ups off, a success says nothing but a failure still speaks', async ({page}) => {
@@ -240,7 +240,7 @@ test('a press on a container never speaks its whole text as the action name', as
 // A read a press starts shows progress and never locks the control (AMUX-5373).
 // Opening Settings fires its loads as reads; locking on them kept the Settings
 // button disabled until they returned, so the menu could not be closed.
-test('Settings: its loading reads show progress but the toggle stays pressable', async ({page}) => {
+test('Settings: its loading reads show progress and never hold its way out', async ({page}) => {
   await boot(page);
   await page.route('**/api/**', async route => {
     if (route.request().method() !== 'GET') return route.fallback();
@@ -253,7 +253,8 @@ test('Settings: its loading reads show progress but the toggle stays pressable',
   // Positive control: the press DID bind a read, or this test proves nothing.
   await expect(btn).toHaveClass(/press-busy/, {timeout: 1000});
   await expect(btn).toBeEnabled();
-  await btn.click({timeout: 1500});
+  // Settings covers the gear, so its own Back (Close on a phone) is the way out.
+  await page.locator('.settings-sidebar-back:visible, #settings-close:visible').first().click({timeout: 1500});
   await expect(page.locator('#settings-menu')).toBeHidden();
 });
 

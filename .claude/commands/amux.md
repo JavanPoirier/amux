@@ -194,16 +194,16 @@ all of the above.
 
 ## Email (via Mail.app)
 
-Accounts: ethan@mixpeek.com · esteininger21@gmail.com
+Accounts: owner@mixpeek.com · personal@example.com
 
 ```bash
 # Read inbox (returns recent messages with subject, from, date, body, message_id)
-curl -sk "$AMUX_URL/api/email/inbox?account=ethan@mixpeek.com&count=20&days=7"
+curl -sk "$AMUX_URL/api/email/inbox?account=owner@mixpeek.com&count=20&days=7"
 # Params: account (filter to one account), count (max messages, default 20), days (lookback, default 7)
 
 # Send email (validates email format, optional from account)
 curl -sk -X POST -H 'Content-Type: application/json' \
-  -d '{"to":"x@example.com","subject":"Hi","body":"...","from":"ethan@mixpeek.com"}' \
+  -d '{"to":"x@example.com","subject":"Hi","body":"...","from":"owner@mixpeek.com"}' \
   $AMUX_URL/api/email/send
 
 # Reply to an existing email (by message_id from inbox response)
@@ -430,11 +430,14 @@ amux browser route action '{"action":"click","selector":"<observed-selector>"}'
 amux browser route stop
 ```
 
-The shared route uses Amux, then direct CDP with the Chrome identity preselected
-in Browser → Browser route settings, then CUA if enabled. Replies identify the
-actual backend/profile and attempted routes. A failed mutation is never replayed
-on a fallback: observe again before retrying. Scope refusals stay refusals. An occupied native profile uses the configured isolated CDP copy; its current worker keeps its browser and tabs. CUA currently transfers cookies; localStorage and IndexedDB stay in
-full Chrome snapshots. A worker owns its tab, never an arbitrary existing tab.
+There are two surfaces: the browser, then the computer (a sandboxed desktop with
+a real window). `amux browser route advance '{"reason":"..."}'` moves the page to
+the computer; a page that opens on a bot check moves by itself and says `moved`.
+Every failure carries `next`, the command to run: never repeat a refused call
+unchanged. A failed action is never replayed after a move, so observe first. Scope
+refusals stay refusals on both. A busy profile is joined in a tab of your own.
+Cookies move to the computer; localStorage and IndexedDB do not. A CAPTCHA, a
+password or a 2-step prompt is the owner's.
 
 ---
 
@@ -599,6 +602,29 @@ curl -sk "$AMUX_URL/api/map/search?q=coffee+near+me"          # Google Places, f
 
 ---
 
+## Models: run a model on this server, an endpoint, or a device
+
+`/api/inference` (the Models tab). A model is a registry entry (`source`:
+`ollama`, `hf` for transformers.js, or `openai` for an OpenAI-compatible URL;
+`tasks`: `generate`, `classify`, `embed`; `runs_on`: where it may run). A
+runtime is where it runs: `server` (Ollama), `endpoint`, or a device runner
+(an open amux window: `browser`, `ios`, `mac`, or its id). Adding, changing
+and installing models is the owner's; listing and running is open to workers.
+
+```bash
+curl -sk $AMUX_URL/api/inference/models      # each model, where it may run, whether it is installed there
+curl -sk $AMUX_URL/api/inference/runtimes    # each runtime, its status and what it holds
+curl -sk -X POST -H 'Content-Type: application/json' \
+  -d '{"model":"mobilebert-zero-shot","input":"the heater died","labels":["positive","negative"]}' \
+  $AMUX_URL/api/inference/run                # target optional; output {label,scores} | {text} | {embedding,dims}
+```
+
+A refusal has a `code` (`unknown_model`, `not_allowed_here`, `wrong_runtime`,
+`runtime_offline`, `task_not_supported`) and says what to change. Full
+reference: `docs/models.md`.
+
+---
+
 ## SQL browser — raw access to the live database, use with care
 
 `/api/sql` runs against the SAME SQLite database backing board/sessions/
@@ -670,8 +696,8 @@ which env vars it needs (masked, never the value).
 ```bash
 curl -sk $AMUX_URL/api/connectors                          # every provider + status
 curl -sk $AMUX_URL/api/connectors/accounts                  # connected accounts, all providers
-curl -sk -X POST -H 'Content-Type: application/json' \
-  -d '{"key":"..."}' $AMUX_URL/api/connectors/PROVIDER_ID/credentials
+# Setting a connector's credentials is the owner's (a worker is refused 403):
+# ask the owner to paste the key in the Connectors tab.
 curl -sk -X POST $AMUX_URL/api/connectors/PROVIDER_ID/test
 ```
 
@@ -710,6 +736,7 @@ Parse the arguments to determine what the user wants:
 - **`groups`** → fleet group list/config via `/api/groups`
 - **`torrents`** → torrent status/add/control via `/api/torrents` (needs aria2c running)
 - **`graph`** or **`map`** → mind-map (`/api/graph`) or location map (`/api/map`)
+- **`models`** → list models and runtimes, or run one, via `/api/inference` (see Models section)
 - **`sql`** → browse schema/rows or run a query via `/api/sql`
 - **`dictation`** or **`tts`** → transcribe audio or synthesize speech
 - **`habits`** or **`review`** → habit tracking / weekly review data

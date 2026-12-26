@@ -32,6 +32,27 @@ struct DictationResult {
     let finishMs: Int    // stop to text: the wait the owner sees
 }
 
+/// Where a take's audio is written while it is spoken: a folder that outlives
+/// the app, so a crash or a quit mid-take leaves the recording to recover
+/// (GlobalDictation.recoverInterrupted) instead of losing it in a temp folder.
+enum DictationTakeFiles {
+    static var dir: URL {
+        let env = ProcessInfo.processInfo.environment
+        if let p = env["AMUX_DICTATION_TAKES"], !p.isEmpty { return URL(fileURLWithPath: p) }
+        // A test copy that moved the outbox keeps its takes beside it, never in
+        // the owner's folder, where its recovery would send the owner's takes.
+        if let p = env["AMUX_DICTATION_OUTBOX"], !p.isEmpty { return URL(fileURLWithPath: p + "-takes") }
+        if env["AMUX_DESKTOP_TEST"] == "1" { return FileManager.default.temporaryDirectory.appendingPathComponent("amux-test-dictation-takes") }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support")
+        return base.appendingPathComponent("Amux/DictationTakes")
+    }
+    static func newURL() -> URL {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("amux-dictation-\(UUID().uuidString).m4a")
+    }
+}
+
 @available(macOS 26.0, *)
 final class DictationTake {
     let transcriber: SpeechTranscriber
@@ -75,9 +96,29 @@ final class DictationTake {
         }
     }
 
+    /// Dictation settings' language (DictSettings.language on the server):
+    /// "" or "auto" is this Mac's own. Set by GlobalDictation when it reads them.
+    static var language = ""
+    private static var saidLocale = ""
+
     static func locale() async -> Locale? {
-        if let l = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) { return l }
-        return await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US"))
+        if let id = dictLocaleChoice(setting: language, current: Locale.current.identifier) {
+            if let l = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: id)) { note(l, why: "setting"); return l }
+            // A language the on-device recognizer does not have: the Mac's own, and the log says so.
+            note(nil, why: "unsupported_\(id)")
+        }
+        if let l = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) { note(l, why: "mac"); return l }
+        let l = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US"))
+        note(l, why: "fallback")
+        return l
+    }
+
+    /// One verdict line per change of locale, never one per take.
+    private static func note(_ l: Locale?, why: String) {
+        let key = (l?.identifier ?? "-") + why + language
+        guard key != saidLocale else { return }
+        saidLocale = key
+        NSLog("amux-dictation: verdict=dictation_language locale=%@ setting=%@ why=%@", l?.identifier ?? "-", language.isEmpty ? "-" : language, why)
     }
 
     /// `hints` are words the recognizer should expect: worker names and the
@@ -95,7 +136,7 @@ final class DictationTake {
         let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
         feed = cont
         results = Task { try await t.results.reduce("") { $0 + String($1.text.characters) } }
-        fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("amux-dictation-\(UUID().uuidString).m4a")
+        fileURL = DictationTakeFiles.newURL()
         if !hints.isEmpty {
             let ctx = AnalysisContext()
             ctx.contextualStrings[.general] = Array(hints.prefix(200))
@@ -110,6 +151,43 @@ final class DictationTake {
     @discardableResult
     func startMic(input name: String = "") throws -> String? {
         let e = AVAudioEngine()
+        let note = try open(e, input: name)
+        engine = e
+        micName = name
+        // THE DEVICE GRAPH CAN CHANGE UNDER A TAKE: AirPods connecting or
+        // switching to their microphone, the default input moving, or the
+        // private aggregate CoreAudio builds when input and output are different
+        // devices being rebuilt. AVAudioEngine then stops, and the tap gives
+        // nothing or digital silence for the rest of the take: the owner's
+        // ATR2500x read "sending no sound" and takes on the default microphone
+        // came back peak 0 over 18 frames (2026-12-22, dict_native_empty). The
+        // take reopens the microphone on the same file and recognizer.
+        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: e, queue: .main) { [weak self] _ in
+            self?.reopenMic()
+        }
+        return note
+    }
+
+    private var micName = ""
+    private var configObserver: NSObjectProtocol?
+    /// Times this take's microphone was reopened after the device graph changed.
+    private(set) var reopens = 0
+
+    private func reopenMic() {
+        guard let e = engine else { return }
+        reopens += 1
+        e.inputNode.removeTap(onBus: 0)
+        e.stop()
+        do {
+            _ = try open(e, input: micName)
+            NSLog("amux-desktop: verdict=dictation_mic_reopened n=%d buffers=%d device=%@", reopens, buffersSeen, micName.isEmpty ? "default" : micName)
+        } catch {
+            NSLog("amux-desktop: verdict=dictation_mic_reopen_failed n=%d error=%@", reopens, error.localizedDescription)
+        }
+    }
+
+    /// Points `e`'s input at the chosen microphone (or the default), taps it and starts it.
+    private func open(_ e: AVAudioEngine, input name: String) throws -> String? {
         let input = e.inputNode
         var note: String?
         #if os(macOS)
@@ -133,7 +211,6 @@ final class DictationTake {
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.ingest(buf) }
         e.prepare()
         try e.start()
-        engine = e
         return note
     }
 
@@ -184,6 +261,7 @@ final class DictationTake {
     }
 
     private func stopSource() {
+        if let o = configObserver { NotificationCenter.default.removeObserver(o); configObserver = nil }
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
         engine = nil
@@ -195,11 +273,21 @@ final class DictationTake {
         stopSource()
         queue.sync {}            // the last buffers reach the recognizer first
         feed.finish()
-        try await analyzer.finalizeAndFinishThroughEndOfInput()
-        let text = try await results.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A recognizer that fails still leaves the take's audio: it is returned
+        // with no words, and the server transcribes it. Only a take with no
+        // audio at all is an error (owner, 2026-12-19: nothing said is lost).
+        var text = "", failure: Error?
+        do {
+            try await analyzer.finalizeAndFinishThroughEndOfInput()
+            text = try await results.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch { failure = error }
         queue.sync { file = nil }   // closes the AAC file
         let audio = try? Data(contentsOf: fileURL)
         try? FileManager.default.removeItem(at: fileURL)
+        if let failure {
+            guard let a = audio, !a.isEmpty else { throw failure }
+            NSLog("amux-dictation: verdict=dictation_recognizer_failed_audio_kept bytes=%d error=%@", a.count, failure.localizedDescription)
+        }
         return DictationResult(text: text, audio: audio, ms: Int(stopAt.timeIntervalSince(startedAt) * 1000),
                                finishMs: Int(Date().timeIntervalSince(stopAt) * 1000))
     }

@@ -145,6 +145,10 @@ pub struct Health {
     /// cost lands on the endpoint the whole fleet polls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tailnet: Option<crate::runtime_jobs::tailnet_watch::TailnetHealth>,
+    /// Optional tools (AMUX_TOOLS): `{"enabled": false}` when off; when on,
+    /// whether a sync is running, which installer runs, and the last run's
+    /// verdict and counts. Read from memory and two small env files.
+    pub tools: crate::runtime_jobs::tools_sync::ToolsHealth,
     /// AMUX-3969b: `false` while startup reconciliation is still running.
     /// The listener binds immediately so the fleet gets a real HTTP response
     /// instead of connection-refused, but session state may be stale until
@@ -332,7 +336,7 @@ fn statvfs_free_total(path: &std::path::Path) -> Option<(f64, f64, String)> {
 }
 
 /// `statvfs` on exactly this path, no fallback.
-fn statvfs_exact(path: &std::path::Path) -> Option<(f64, f64)> {
+pub(crate) fn statvfs_exact(path: &std::path::Path) -> Option<(f64, f64)> {
     let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: cpath is a NUL-terminated path and st is a properly sized statvfs
@@ -558,6 +562,42 @@ fn sysctl_by_name<T>(name: &str) -> Option<T> {
         )
     };
     (rc == 0 && len == std::mem::size_of::<T>()).then(|| unsafe { val.assume_init() })
+}
+
+/// Percent of memory the host could not hand to a new process: what is neither
+/// free nor quickly reclaimable. Not "percent used", which counts the file
+/// cache and sits near 97% on a healthy Mac. `None` when it cannot be read.
+pub fn mem_unavailable_pct() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    return sysctl_by_name::<libc::c_int>("kern.memorystatus_level").map(|free| 100.0 - free as f64);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.split_whitespace().next()?.parse::<f64>().ok());
+        let total = kb("MemTotal:").filter(|t| *t > 0.0)?;
+        Some(100.0 - kb("MemAvailable:")? / total * 100.0)
+    }
+}
+
+/// Raise this process's open-file limit to what the OS allows, up to 10,240.
+/// launchd starts the server at 256 and the tmux server inherits that, which
+/// is about 125 workers: 10 of the 11 start failures recorded 2026-12-18..20
+/// were tmux answering "Too many open files". A tmux server already running
+/// keeps its old limit until it is next created.
+pub fn raise_fd_limit() {
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: both calls read or write one initialised local.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return;
+    }
+    let (was, want) = (rl.rlim_cur, rl.rlim_max.min(10_240));
+    if want <= was {
+        return;
+    }
+    rl.rlim_cur = want;
+    let ok = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) } == 0;
+    tracing::info!(was, want, ok, measured = true, n_considered = 1,
+        verdict = if ok { "fd_limit_raised" } else { "fd_limit_unchanged" }, "open-file limit");
 }
 
 #[cfg(target_os = "macos")]
@@ -958,6 +998,7 @@ pub async fn health(State(state): State<AppState>) -> (StatusCode, Json<Health>)
             admission: admission(),
             disk: disk_health(),
             tailnet: crate::runtime_jobs::tailnet_watch::cached(),
+            tools: crate::runtime_jobs::tools_sync::health(),
             reconciled: state.reconciled.load(std::sync::atomic::Ordering::Acquire),
         }),
     )

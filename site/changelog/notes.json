@@ -1,5 +1,844 @@
 [
   {
+    "hash": "7454301b6199aa8d005aa671f60184429d6567db",
+    "short": "7454301b",
+    "title": "Signatures: send a PDF, collect signatures, get a sealed copy",
+    "date": "2026-12-24",
+    "type": "feat",
+    "tags": [
+      "signatures",
+      "craft",
+      "documents"
+    ],
+    "description": "Signatures is a new part of Craft for contracts, NDAs, order forms and approvals. Drop in a PDF, add the people, place their fields and send. Each signer gets a private link, confirms who they are with an emailed code or a passcode, and signs on a computer or a phone. When everyone has signed, amux adds a certificate page, seals the PDF and emails it to all of them, with templates, signing order, reminders and expiry included."
+  },
+  {
+    "hash": "7aa2d35b8dbedfa8bc13619d88c83a8bf2618c10",
+    "short": "7aa2d35b",
+    "title": "A faster terminal in the dashboard, with find and a phone key bar",
+    "date": "2026-12-25",
+    "type": "feat",
+    "tags": [
+      "terminal",
+      "dashboard",
+      "mobile"
+    ],
+    "description": "The dashboard terminal now streams over a WebSocket and falls back to the old connection when one cannot open. Fast typing arrives in order, a key's echo dropped from about 145 ms to 16 ms, and 5 MB of output renders in 1.5 seconds instead of 11. It adds find, reattaches after a dropped connection, and shows a key bar on phones for the keys a phone keyboard lacks."
+  },
+  {
+    "hash": "5b03ec6adbd2643b16bd0ddb6d992c6f33d4f624",
+    "short": "5b03ec6a",
+    "title": "Edit selected text by voice on the Mac",
+    "date": "2026-12-24",
+    "type": "feat",
+    "tags": [
+      "dictation",
+      "mac",
+      "voice"
+    ],
+    "description": "Select text in any app, hold Control with the dictation key, and say what to do with it, such as \"make this shorter\" or \"translate this to Spanish\". The dictation bar sends the selection and your instruction to amux and pastes the answer over the selection, only in the app you spoke to. It never reads a password field, and if the edit fails nothing is pasted."
+  },
+  {
+    "hash": "8a4ba96246acb67410cca5f42eef91a270e77837",
+    "short": "8a4ba962",
+    "title": "Dictation that writes what you meant",
+    "date": "2026-12-24",
+    "type": "feat",
+    "tags": [
+      "dictation",
+      "voice",
+      "writing"
+    ],
+    "description": "Dictation cleanup now handles self-corrections, stutters and spoken formatting. \"Send it Tuesday, no wait, Wednesday\" pastes \"Send it Wednesday.\", repeated words are dropped, and \"new paragraph\", \"question mark\", a spoken email address or a named emoji become what they say. A check keeps the cleaned text only when every word in it was actually spoken, so it never summarizes or answers for you."
+  },
+  {
+    "hash": "215fa347553702d57c2f5c98be060865b4204d5d",
+    "short": "215fa347",
+    "title": "Schedule Instagram Reels and Trial Reels",
+    "date": "2026-12-24",
+    "type": "feat",
+    "tags": [
+      "social",
+      "instagram",
+      "scheduler"
+    ],
+    "description": "New post in the Social tab now offers an Instagram Reel, or a Trial Reel that Instagram shows to non-followers first. Calendar cards say whether a post is a Reel, Trial Reel, image or carousel. A post with no video or JPEG is refused in the form before anything uploads."
+  },
+  {
+    "hash": "e7f1c67d6ea5daa5ee9ed1e4dbbd15afa71c4f46",
+    "short": "e7f1c67d",
+    "title": "Open dashboard links in a new tab, window or split on the Mac",
+    "date": "2026-12-25",
+    "type": "feat",
+    "tags": [
+      "mac",
+      "desktop",
+      "navigation"
+    ],
+    "description": "Right-click a link to your amux server in the Mac app to open it in a new tab, a new window or a split view beside the current page. Links to other sites still open in your default browser."
+  },
+  {
+    "hash": "051dfb5da057cbfbf104b6bb720bbb0f0a5f8102",
+    "short": "051dfb5d",
+    "title": "Workers are never retired or shut down unless you ask",
+    "date": "2026-12-24",
+    "type": "fix",
+    "tags": [
+      "workers",
+      "settings",
+      "reliability"
+    ],
+    "description": "amux no longer archives idle workers or shuts down idle Home Work terminals by default. Both are now opt-in settings, AMUX_RETIRE_IDLE_HOURS and AMUX_WORK_IDLE_MINUTES, at worker, group or global scope in the Scope tab. A worker you started stays until you stop it."
+  },
+  {
+    "hash": "61d39e240b77976965b68c123dd9bfb4fed1d8ec",
+    "short": "61d39e24",
+    "title": "A calmer board that works like Linear",
+    "date": "2026-12-23",
+    "type": "feat",
+    "tags": [
+      "board",
+      "kanban",
+      "ui"
+    ],
+    "description": "The board now opens on tabs that pick a slice of the work, keeps setup behind Display and folds empty columns away while they still take a drop. Each card shows only its id, status, title and worker. Select several cards to move them together, change status or worker from one picker, and comment on a card next to its properties. Words you type with Approve or Decline are saved to the worker's memory, so it learns from your decision."
+  },
+  {
+    "hash": "94eb5bbb271c75dffbc5800f753ffcc75d90526d",
+    "short": "94eb5bbb",
+    "title": "Choose the speech to text model for dictation, recordings and Converse",
+    "date": "2026-12-23",
+    "type": "feat",
+    "tags": [
+      "dictation",
+      "voice",
+      "settings"
+    ],
+    "description": "Dictate, Recordings and Converse can each use a cloud speech to text model from ElevenLabs, Gemini or OpenAI, the same way read-aloud already could. The picker lists only the models each provider offers to your key, and marks any that will not work with the reason. Pick it in Settings."
+  },
+  {
+    "hash": "064e5d09d0d689816fb7eaf747b0e250ff7737ac",
+    "short": "064e5d09",
+    "title": "Every Craft app in one view, Blender included",
+    "date": "2026-12-23",
+    "type": "feat",
+    "tags": [
+      "craft",
+      "apps"
+    ],
+    "description": "The Craft tab has a new Apps view beside Make. It lists every Craft app, installed or not, grouped as file makers, desktop apps and worker tools, each with what it is for and its install state. Every app is an opt-in install, and Blender is one of them."
+  },
+  {
+    "hash": "cb540af4a52ec0993236f9a56f291038f290de84",
+    "short": "cb540af4",
+    "title": "Mac dictation bar on every macOS version",
+    "date": "2026-12-23",
+    "type": "feat",
+    "tags": [
+      "mac",
+      "dictation"
+    ],
+    "description": "The dictation bar now works below macOS 26: it records the take, and the server's transcript is pasted where you were typing. The recording is saved before it is sent, so a dropped connection loses nothing. Silent takes are no longer sent, which stops models from inventing text for silence, and the bar has a new look."
+  },
+  {
+    "hash": "e1d0e0f24e5b99ef07fae102873ce31c675185d2",
+    "short": "e1d0e0f2",
+    "title": "Every decision recorded once, with who made it and why",
+    "date": "2026-12-23",
+    "type": "feat",
+    "tags": [
+      "approvals",
+      "audit",
+      "security"
+    ],
+    "description": "Each approval, decline or edit now leaves one record holding what was proposed, what the person changed, who decided and the reason they gave. Before, those details were spread over several stores or lost. The record stays on your own server and gives you a clear history to turn into policy rules later."
+  },
+  {
+    "hash": "eec6fd73b68d2e95182ec8c0a773c6b950a09aa4",
+    "short": "eec6fd73",
+    "title": "Every action names who did it and from which device",
+    "date": "2026-12-23",
+    "type": "feat",
+    "tags": [
+      "audit",
+      "security",
+      "approvals"
+    ],
+    "description": "Approvals, edits, cancels, sends, chats and new workers now record the person or worker behind them and the device they used. The outbound record shows each step with who took it. GET /api/audit/coverage reports how much of your activity is attributed."
+  },
+  {
+    "hash": "bc3e5783ee3ea414425150c308ef9992d39a1827",
+    "short": "bc3e5783",
+    "title": "Codex workers get your skills and the Craft tools",
+    "date": "2026-12-19",
+    "type": "feat",
+    "tags": [
+      "codex",
+      "skills",
+      "craft"
+    ],
+    "description": "Skills you add for Claude workers now reach Codex workers too: amux copies each skill to Codex's skills folder, updates it when it changes and removes it when you delete it. Codex workers can also use the amux Craft tools and the asset library, so any worker can make a visual, whatever its provider."
+  },
+  {
+    "hash": "d2396bb616f0628ce969edd1ba5b565443758683",
+    "short": "d2396bb6",
+    "title": "Usage for every Claude login you run",
+    "date": "2026-12-23",
+    "type": "feat",
+    "tags": [
+      "usage",
+      "settings",
+      "claude"
+    ],
+    "description": "Settings > Account now shows one usage row per Claude login, including extra logins used through CLAUDE_CONFIG_DIR. Each row names the account, the folder and how many workers run under it, and you can rename or hide a row. You see every quota you are spending, not just the server's own."
+  },
+  {
+    "hash": "328130ba709ff0443baf2a6215d99a0d2eb27856",
+    "short": "328130ba",
+    "title": "Terminals start, wake and take messages about three times faster",
+    "date": "2026-12-22",
+    "type": "perf",
+    "tags": [
+      "workers",
+      "performance",
+      "home"
+    ],
+    "description": "Starting a worker now takes about a second where it took about four, and waking a sleeping terminal is just as quick. A message you send is confirmed in under a second. Home is also now one page at / on every device, with your Chats and Work side by side."
+  },
+  {
+    "hash": "c77136bd179a992a851669681f1ae46d50c7bf0a",
+    "short": "c77136bd",
+    "title": "The Email tab works like Gmail",
+    "date": "2026-12-22",
+    "type": "feat",
+    "tags": [
+      "email",
+      "dashboard"
+    ],
+    "description": "Email now uses Gmail's layout across your connected mailboxes: Compose, a folder rail with unread counts, your labels, and amux's own folders such as Priority and Approved beneath them. Calendar chips read like Google Calendar's. Everything a worker drafts still waits for your approval before it sends."
+  },
+  {
+    "hash": "e1d7a46dd4ac82c29fb99788895b5c5cdd7c5a1e",
+    "short": "e1d7a46d",
+    "title": "A calmer look, readable everywhere",
+    "date": "2026-12-22",
+    "type": "feat",
+    "tags": [
+      "design",
+      "accessibility",
+      "dashboard"
+    ],
+    "description": "The dashboard moves to Inter, one accent color and quieter cards, with fewer colors per status and label. Every page meets WCAG AA contrast in both light and dark themes. Worker cards show less, so the state you need stands out."
+  },
+  {
+    "hash": "fcb5ba5e3e8100704eb6d17b625e3b11812c3a51",
+    "short": "fcb5ba5e",
+    "title": "Published pages get a full-stack API",
+    "date": "2026-12-22",
+    "type": "feat",
+    "tags": [
+      "apps",
+      "pages",
+      "api"
+    ],
+    "description": "A page you publish can now declare its own API routes: SQL handlers against the page's own database, worker-backed endpoints that answer with AI, and built-in user sign-up and sign-in. API keys gate outside access and each page signs its own user tokens. Queries are templates, so callers only supply values."
+  },
+  {
+    "hash": "ae3b10cf152f386eef044115f3833125ae93d1bd",
+    "short": "ae3b10cf",
+    "title": "Dictation stats and voice snippets",
+    "date": "2026-12-22",
+    "type": "feat",
+    "tags": [
+      "dictation",
+      "voice"
+    ],
+    "description": "Dictation History now shows words, words per minute, speaking time and your streak. Snippets expand a spoken trigger phrase into saved text in every transcription mode, so a phrase like \"my address\" types the whole thing."
+  },
+  {
+    "hash": "c2ed7adf025dc9e228b6dbddea379b49c98e45b9",
+    "short": "c2ed7adf",
+    "title": "iPhone app: dragging down scrolls instead of reloading",
+    "date": "2026-12-22",
+    "type": "fix",
+    "tags": [
+      "ios",
+      "mobile"
+    ],
+    "description": "In the iPhone app, a downward drag near the top of a pane used to pull the whole page down and reload it, losing what was on screen. The dashboard now scrolls inside its panes and never reloads on a drag."
+  },
+  {
+    "hash": "d30cc8ac273734388b59f3c1c385b44551ba1648",
+    "short": "d30cc8ac",
+    "title": "Word files open in the document editor",
+    "date": "2026-12-21",
+    "type": "feat",
+    "tags": [
+      "files",
+      "craft"
+    ],
+    "description": "A .docx in the file viewer now opens in the Craft document app, the way spreadsheets already open in the spreadsheet app. Saving writes back to the same file and checks it against the version you opened, so you never overwrite a newer copy. Quick view still shows the plain preview."
+  },
+  {
+    "hash": "2050b1d72ea30548bd2d55a165bf1a9dc17613e1",
+    "short": "2050b1d7",
+    "title": "Chat sessions: talk to amux without starting a worker",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "chat",
+      "dashboard"
+    ],
+    "description": "A chat session is a conversation that is never a worker: it has no terminal, no worktree and never shows in the workers list or the fleet. Start one from the new Chat tab when you want to ask or plan something across amux without spinning up an agent lane."
+  },
+  {
+    "hash": "13bf4066c73ae6efea4351408d5175dca8797d08",
+    "short": "13bf4066",
+    "title": "Per-turn checkpoints of every worker's checkout",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "workers",
+      "git",
+      "safety"
+    ],
+    "description": "At the end of each turn amux records a snapshot of the worker's working tree under its own git refs, without touching the worker's branch, index or HEAD. Unchanged trees are skipped and the last 20 are kept. If an agent's later turns go wrong, the owner can restore the checkout to an earlier turn."
+  },
+  {
+    "hash": "c373e224a86595fbc55cac663a7792cec11b581b",
+    "short": "c373e224",
+    "title": "Sandboxed workers can't read your credential files",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "sandbox",
+      "security"
+    ],
+    "description": "A sandboxed worker is now denied home credential files by default, such as password stores, vault tokens, git credentials and other tools' sign-ins. You can grant a single file to a single worker when its job needs it."
+  },
+  {
+    "hash": "cab89ed2b904deafdd5e0225a94c726d225dc18e",
+    "short": "cab89ed2",
+    "title": "Follow and Take Over for computer use on your Mac",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "computer-use",
+      "mac"
+    ],
+    "description": "When an agent is driving an app on your Mac, Follow brings that app to the front so you can watch, and Take Over pauses the agent and hands the Mac back to you. The switches work from the Mac app's preview panel and from the worker's Computer tab in the dashboard."
+  },
+  {
+    "hash": "11e13fba4fbd1e82992a63ab6b3a8af1b5167f30",
+    "short": "11e13fba",
+    "title": "Trim a recording and share it by link",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "recordings",
+      "sharing"
+    ],
+    "description": "In the Recordings tab, trim a recording to the part you want and amux keeps the cut as a separate copy, leaving the original untouched. Share the trimmed copy with a link instead of sending a whole recording."
+  },
+  {
+    "hash": "48cb8b446ddc0dac7622c6d78f82ddb966f5fd53",
+    "short": "48cb8b44",
+    "title": "A camera bubble while you record your screen",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "recordings",
+      "mac"
+    ],
+    "description": "The Mac app's screen recorder can show your camera in a round, movable bubble in the corner of the recording, for walkthroughs and demos. The camera runs only while you record. Turn it on in the recorder settings."
+  },
+  {
+    "hash": "a761ad116c33708a92306733e02dbb64573b54af",
+    "short": "a761ad11",
+    "title": "Smarter dictation: cleanup that knows where you are typing",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "dictation",
+      "mac",
+      "ios"
+    ],
+    "description": "Dictation now cleans up what you said using the app and the text around your cursor, then pastes it within a short time budget. It adds snippets, a language setting, formatting switches, words it should never learn, and export and import of your dictionary, with settings in the browser and on the Mac."
+  },
+  {
+    "hash": "58b08879aa5454b25553788ff3a679eb909bd0e1",
+    "short": "58b08879",
+    "title": "One History panel for files, cards and contacts",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "versions",
+      "files",
+      "crm"
+    ],
+    "description": "Open History from the menu on a board card, a CRM person, company or deal, an outbound message, a worker's memory or a published page. It lists each version with who changed it and what changed, and Restore puts one back. On a phone it opens as a sheet from the bottom."
+  },
+  {
+    "hash": "f117ee256d5f671c85e19f319e5b831863e754dd",
+    "short": "f117ee25",
+    "title": "Publish to TikTok from amux",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "social",
+      "tiktok"
+    ],
+    "description": "amux can now post a video to TikTok through TikTok Studio, in a browser profile where you are signed in. It checks the signed-in account and the caption before posting. Use draft to rehearse, or private to post for your eyes only; public posts need your setting turned on first."
+  },
+  {
+    "hash": "181ddd751c98873dbc6c0ae5d56d9639159260a1",
+    "short": "181ddd75",
+    "title": "Publish to Threads from amux",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "social",
+      "threads"
+    ],
+    "description": "Threads joins the networks amux can post to, through threads.com in your signed-in browser. The text is read back and compared before anything goes out. Threads has no private posts, so publishing stays off until you allow public posts, and draft fills the composer without posting."
+  },
+  {
+    "hash": "edba20a4d2e900abae362804423c6aa2c5c3ee7c",
+    "short": "edba20a4",
+    "title": "Worker descriptions keep up with the work",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "workers"
+    ],
+    "description": "A worker's description now refreshes after every 10 messages from you, as well as once a day, so the list says what each worker is doing now. Set AMUX_DESC_REFRESH_EVERY_N to change the number, or 0 to turn it off. Descriptions you locked stay as you wrote them."
+  },
+  {
+    "hash": "218c3e39e587355ec4d5d75414867d8f1a7f1725",
+    "short": "218c3e39",
+    "title": "Converse is heard from the first tap on a phone",
+    "date": "2026-12-20",
+    "type": "fix",
+    "tags": [
+      "converse",
+      "voice",
+      "mobile"
+    ],
+    "description": "On an iPhone you sometimes had to mute and unmute before you could hear the voice. Sound now starts with the Start tap, in the browser and in the app. If the phone still blocks it, the screen says to tap anywhere to hear it."
+  },
+  {
+    "hash": "ee3561b19ccde80919a3af9c18a053e9587854cb",
+    "short": "ee3561b1",
+    "title": "Worker chat stays where you were reading",
+    "date": "2026-12-20",
+    "type": "fix",
+    "tags": [
+      "chat",
+      "workers"
+    ],
+    "description": "The chat thread no longer jumps while you read back through it, and tool results you opened stay open when new messages arrive. It follows the newest message only when you are already at the bottom."
+  },
+  {
+    "hash": "273a143aabd8eddaf51c497c791a180a17d9dbab",
+    "short": "273a143a",
+    "title": "Read aloud in a natural voice",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "voice"
+    ],
+    "description": "Read-aloud and the Text-to-Speech dialog can now speak through ElevenLabs. Add your ELEVENLABS_API_KEY and pick a voice from your account. If a call fails, amux falls back to the voice on your machine and says so."
+  },
+  {
+    "hash": "8ec669098ae4bf84b03ca407f30a8373832a6f64",
+    "short": "8ec66909",
+    "title": "Every edit a worker makes can be given back",
+    "date": "2026-12-20",
+    "type": "feat",
+    "tags": [
+      "versions",
+      "files",
+      "workers"
+    ],
+    "description": "amux now keeps a version of a file each time a worker writes it, whether through an edit tool or a shell command, and each time you save in the markdown editor or change a memory. Build output and caches are skipped. Combined with the earlier save, upload and delete history, almost any change can be restored from its previous bytes."
+  },
+  {
+    "hash": "8a8423e5ff727d4ee36128ac7285bf83b83d804b",
+    "short": "8a8423e5",
+    "title": "Saves, uploads and deletes keep what they replaced",
+    "date": "2026-12-19",
+    "type": "feat",
+    "tags": [
+      "versions",
+      "files"
+    ],
+    "description": "Saving a file in the viewer, overwriting it with an upload or deleting it used to lose the old content. amux now stores the previous bytes before every save, upload, delete and restore, and identical content adds no new version. Credential files keep only a fingerprint."
+  },
+  {
+    "hash": "f685248976f93bc89e1eae4afbc89648737ca484",
+    "short": "f6852489",
+    "title": "Talk to a worker, and it acts as that worker",
+    "date": "2026-12-19",
+    "type": "feat",
+    "tags": [
+      "converse",
+      "voice",
+      "messages"
+    ],
+    "description": "Converse, amux's voice mode, now gives the voice the same tools and reach as the worker you are talking to, with no extra helper to set up. The server runs each tool call once, and every call is written to Messages so you can read later what the voice did."
+  },
+  {
+    "hash": "e6e33977f5f13859c2efbbceee7306fe99cc539c",
+    "short": "e6e33977",
+    "title": "Show the voice a camera or your screen",
+    "date": "2026-12-19",
+    "type": "feat",
+    "tags": [
+      "converse",
+      "voice"
+    ],
+    "description": "Converse now uses OpenAI's live voice model, which listens while it speaks so you can interrupt it naturally. You can also show it your camera or your screen while you talk. Work it delegates still runs through the worker's own permissions."
+  },
+  {
+    "hash": "f15d90630abf84d4a10edb1c225384fdec6b886e",
+    "short": "f15d9063",
+    "title": "Excel files open in the Spreadsheets app",
+    "date": "2026-12-19",
+    "type": "feat",
+    "tags": [
+      "files",
+      "craft"
+    ],
+    "description": "An .xlsx or .xls file now opens in the installed Spreadsheets app from the file viewer, so you can edit it in place. If the app is not installed or does not answer, the built-in viewer shows instead, and Quick view in the menu always opens it."
+  },
+  {
+    "hash": "c2ff9b17a137d19948f39aaa7bd249644ce418f9",
+    "short": "c2ff9b17",
+    "title": "An OpenAI or Gemini key is saved for the right provider",
+    "date": "2026-12-19",
+    "type": "fix",
+    "tags": [
+      "onboarding",
+      "cloud",
+      "providers"
+    ],
+    "description": "The first-run window's API key box used to save every key as an Anthropic key, so a pasted OpenAI or Gemini key never reached Codex or Gemini workers. amux now reads the key's prefix, saves it for the right provider and says which one it saved."
+  },
+  {
+    "hash": "698e6b01edb8f355289a084942685d7da83be119",
+    "short": "698e6b01",
+    "title": "Files opens on your home folder",
+    "date": "2026-12-19",
+    "type": "fix",
+    "tags": [
+      "files",
+      "dashboard"
+    ],
+    "description": "Files used to show the root folder if it opened before the server said where home was. It now moves to your home folder when that answer arrives, unless you already opened another one. A recording filed in one window also stays synced in the others."
+  },
+  {
+    "hash": "57dbbc47276a5fb28a36308572fe8d7074bcb3dd",
+    "short": "57dbbc47",
+    "title": "Sign out one lost device without signing out the rest",
+    "date": "2026-12-18",
+    "type": "feat",
+    "tags": [
+      "security",
+      "devices"
+    ],
+    "description": "Each phone, laptop or browser now signs in with its own session. Settings lists every signed-in device, with Sign out for one or for all, so a lost phone no longer means changing the owner token everywhere. Sessions end after 14 days unused."
+  },
+  {
+    "hash": "fcb7ee075625a6b0215b6f95850707af5be051d8",
+    "short": "fcb7ee07",
+    "title": "Open a CRM sequence on the people in it",
+    "date": "2026-12-18",
+    "type": "feat",
+    "tags": [
+      "crm",
+      "outreach"
+    ],
+    "description": "A sequence now has People, Steps, Results and Settings. People lists everyone by status with a dot per step; open a person to read every message they got or will get, filled in for them, with the sending address, the date and any reply or bounce."
+  },
+  {
+    "hash": "5a43b7b8945ccf4e25f68ee8ca6180fa8516b3c3",
+    "short": "5a43b7b8",
+    "title": "Craft starts from what you are making",
+    "date": "2026-12-18",
+    "type": "feat",
+    "tags": [
+      "craft",
+      "creative"
+    ],
+    "description": "The Craft tab now asks what you are making and shows a tile for each kind of asset, then your newest files across all of them. Each kind is a folder with New, Upload, filters and previews, and saving never overwrites a file that already has that name."
+  },
+  {
+    "hash": "dbaa05505ea859616915aef5e0637e1f70215a45",
+    "short": "dbaa0550",
+    "title": "Converse runs in a real terminal sidecar",
+    "date": "2026-12-18",
+    "type": "feat",
+    "tags": [
+      "sidecars",
+      "workers"
+    ],
+    "description": "Converse's sidecar is now drawn as a terminal, with each tool call, its result and working links. You type to it from the worker's composer and stop a reply with Esc. /google-notebook now answers with a link to a local notebook file."
+  },
+  {
+    "hash": "bb434b35a1b9a86228e9683de802442e9a369f16",
+    "short": "bb434b35",
+    "title": "A message to a paused worker asks before it waits",
+    "date": "2026-12-18",
+    "type": "feat",
+    "tags": [
+      "workers",
+      "composer"
+    ],
+    "description": "Sending to a paused worker used to queue the message silently until someone resumed it. The composer now asks whether to resume and send, send and keep it paused, or cancel. A /goal longer than Claude Code accepts is stopped with the character count instead of failing quietly."
+  },
+  {
+    "hash": "0bae205b92027314a53002022097d960c61db5a6",
+    "short": "0bae205b",
+    "title": "See which worktrees a worker is working in",
+    "date": "2026-12-18",
+    "type": "feat",
+    "tags": [
+      "workers",
+      "git"
+    ],
+    "description": "The folder bar above a worker now lists the git worktrees its recent work touched, each with how far it is from origin/main. File links in its output open from those worktrees too."
+  },
+  {
+    "hash": "91a28e62f393000861255cb2800f7c1179054398",
+    "short": "91a28e62",
+    "title": "The iPhone app keeps a way back to your server",
+    "date": "2026-12-18",
+    "type": "fix",
+    "tags": [
+      "ios",
+      "mobile"
+    ],
+    "description": "Tapping a link to another amux server in the iPhone app used to switch servers with no way back. The app now shows a back button named for the server you came from until you return or pick another."
+  },
+  {
+    "hash": "240133c772cfbc1acb9e17e7011f1875045de83a",
+    "short": "240133c7",
+    "title": "The Mac app signs in through your browser",
+    "date": "2026-12-16",
+    "type": "feat",
+    "tags": [
+      "desktop",
+      "security"
+    ],
+    "description": "The Mac app now signs in by opening your browser and taking the sign-in back from it, including behind Cloudflare Access, so it needs no token of its own. The phone app also works through a Cloudflare Access tunnel."
+  },
+  {
+    "hash": "412981fda99970451e59678e85f3d9193cb74adb",
+    "short": "412981fd",
+    "title": "An open document survives a dropped connection",
+    "date": "2026-12-17",
+    "type": "fix",
+    "tags": [
+      "files",
+      "collaboration"
+    ],
+    "description": "A markdown file left open while the server restarted could end up with its whole text written twice. It now goes back to ordinary saves when the connection drops, keeps what you typed offline, and rejoins live editing once everything is saved."
+  },
+  {
+    "hash": "0d89c94f3d3f8b5a7266c1bec0f61fede9ae9942",
+    "short": "0d89c94f",
+    "title": "Move a worker to another folder and keep its conversation",
+    "date": "2026-12-17",
+    "type": "fix",
+    "tags": [
+      "workers",
+      "sessions"
+    ],
+    "description": "Changing a worker's directory used to restart it with an empty conversation. It now picks up the same conversation in the new folder, and a folder that does not exist is refused before anything stops."
+  },
+  {
+    "hash": "7e2441fa9db217234cb74b38adbdc7408272d3d4",
+    "short": "7e2441fa",
+    "title": "Run your Google calendars from amux",
+    "date": "2026-12-16",
+    "type": "feat",
+    "tags": [
+      "calendar",
+      "google"
+    ],
+    "description": "Create, edit, move and delete events on any connected Google calendar, answer invitations, and drag to reschedule, without leaving amux. There are day, week, month, year, schedule and 4-day views with search across accounts. Guests are emailed only when you tick the box."
+  },
+  {
+    "hash": "2c2712dd6ad7f78dbda732215d436eb9fb2dd9e3",
+    "short": "2c2712dd",
+    "title": "Factories: one job, done on a rhythm, with results in one place",
+    "date": "2026-12-16",
+    "type": "feat",
+    "tags": [
+      "factories",
+      "automation"
+    ],
+    "description": "Pick a factory from the gallery, name it and give it files, and amux sets up the worker and the schedule behind it. Its page shows what needs you, the latest results and a box to ask for changes. You can also describe a factory in YAML."
+  },
+  {
+    "hash": "08eb474680c8cc7e1a8cefb30f9c681df3f4afab",
+    "short": "08eb4746",
+    "title": "Cmd-click opens anything in a new tab",
+    "date": "2026-12-16",
+    "type": "feat",
+    "tags": [
+      "dashboard",
+      "ux"
+    ],
+    "description": "Cmd-click (Ctrl elsewhere) on a worker, a view or a file opens it in a new tab and leaves the one you are on alone. In the Mac app it opens a native tab."
+  },
+  {
+    "hash": "838a8c9ced1136e6f748cb50df5d26522392fcb6",
+    "short": "838a8c9c",
+    "title": "Add a model, choose where it runs, and try it",
+    "date": "2026-12-16",
+    "type": "feat",
+    "tags": [
+      "models",
+      "local ai"
+    ],
+    "description": "The Models tab holds models from Ollama, Hugging Face or any OpenAI-compatible address, and runs them on your server, an endpoint, or an open browser, iPhone or Mac app. Generate, classify and embed all return the same shape, so you can compare runtimes side by side. Workers can call the same models over the API."
+  },
+  {
+    "hash": "12562c28af578733eff3ba514d41e838a018da95",
+    "short": "12562c28",
+    "title": "A worker can turn down a request and say why",
+    "date": "2026-12-16",
+    "type": "feat",
+    "tags": [
+      "workers",
+      "board"
+    ],
+    "description": "When one worker asks another for something that is not its job, the second can decline with a reason. The sender hears back and decides whether to do it itself, send it to the right worker or drop it, so requests no longer vanish quietly."
+  },
+  {
+    "hash": "d6f7e7bd2c08fe3176508501b9b9a1f19a597fba",
+    "short": "d6f7e7bd",
+    "title": "Sidecars: extra terminals beside a worker",
+    "date": "2026-12-15",
+    "type": "feat",
+    "tags": [
+      "workers",
+      "terminal"
+    ],
+    "description": "Open a named terminal next to a worker and ask it something without interrupting the worker's own run. A sidecar uses the same model, folder and settings, with its own conversation, and nothing from the board or other workers is sent to it. See it at amux.io/demos/sidecars/."
+  },
+  {
+    "hash": "0a890359f9e5406c8caa8f63828b9bc7b6f74728",
+    "short": "0a890359",
+    "title": "Annotate an app together",
+    "date": "2026-12-15",
+    "type": "feat",
+    "tags": [
+      "apps",
+      "collaboration"
+    ],
+    "description": "Open an app a worker built, pin notes on the parts you want changed, and send them to that worker in one go. Several people can add and edit notes at once and see each other's cursors. See it at amux.io/demos/apps/."
+  },
+  {
+    "hash": "79841a9e237de63f0fe56bb9c3fde2cb0284dff9",
+    "short": "79841a9e",
+    "title": "A calmer first day",
+    "date": "2026-12-15",
+    "type": "feat",
+    "tags": [
+      "onboarding",
+      "ux"
+    ],
+    "description": "A new amux opens with a few tabs instead of all of them. More lists the rest with one line each on what they are for, and a tab joins your bar when you open it. Show every tab brings them all back, and your bar follows you across devices."
+  },
+  {
+    "hash": "bbcf3c62a5287e808a39862452ba6c365e9f69ed",
+    "short": "bbcf3c62",
+    "title": "Download a folder as a zip",
+    "date": "2026-12-15",
+    "type": "feat",
+    "tags": [
+      "files"
+    ],
+    "description": "Any folder in Files has Download as zip in its menu, and the multi-select Download button now works on folders too. It streams as it builds, so large folders start right away."
+  },
+  {
+    "hash": "be4cc6a480edc99dc6a2a61387be011dc38f6906",
+    "short": "be4cc6a4",
+    "title": "Your theme follows you to every device",
+    "date": "2026-12-14",
+    "type": "fix",
+    "tags": [
+      "themes",
+      "ux"
+    ],
+    "description": "The theme saved on your account now wins on every device and window, so a browser that picked a theme earlier switches when you choose a new one elsewhere and every terminal matches. A device with no account theme set keeps its own."
+  },
+  {
+    "hash": "f218c5836dbeb946f5c265bd085a6c829c71ebe9",
+    "short": "f218c583",
+    "title": "Share to amux works with servers that need a sign-in",
+    "date": "2026-12-14",
+    "type": "fix",
+    "tags": [
+      "ios",
+      "share",
+      "cloud"
+    ],
+    "description": "Sharing a photo, link or file from another iPhone app to an amux server that sits behind a sign-in page failed on the first screen. The share sheet now uses the sign-in from the amux app, so it works with amux Cloud and team servers too."
+  },
+  {
+    "hash": "741c47f8f7d3456aea5862ed8b9853e53b97cbcb",
+    "short": "741c47f8",
+    "title": "The board shows what is active and what needs you",
+    "date": "2026-12-13",
+    "type": "feat",
+    "tags": [
+      "board",
+      "ux"
+    ],
+    "description": "In-progress cards now have an accent edge, cards that need you are amber and blocked cards are red, and the card a worker is on right now glows. Needs you and Blocked are named columns right after In Progress instead of raw status ids at the end, and a card id links to its card everywhere it appears."
+  },
+  {
+    "hash": "8822e883afe841e6db2be38fe7271b9f6f4653f1",
+    "short": "8822e883",
+    "title": "Go through what needs you one card at a time on your phone",
+    "date": "2026-12-13",
+    "type": "fix",
+    "tags": [
+      "board",
+      "mobile",
+      "approvals"
+    ],
+    "description": "After you approve, decline, answer or dismiss a card that was waiting on you, the board opens the next one, so you can clear the queue in a row from your phone. Scrolling the board on a phone is steady now: live updates wait until you stop scrolling, and a column no longer gets dragged when a scroll starts on its header."
+  },
+  {
+    "hash": "c97422e240b78e7a98cc0b882c671ebd1d019575",
+    "short": "c97422e2",
+    "title": "Converse gets its own lane, per-worker settings and a searchable log",
+    "date": "2026-12-13",
+    "type": "feat",
+    "tags": [
+      "converse",
+      "voice",
+      "mobile"
+    ],
+    "description": "Talking to a worker by voice now runs on its own companion lane, so it can answer questions without interrupting the worker's terminal or chat. Each worker has its own voice, personality and idle timeout (a call ends by itself after 5 quiet minutes by default), calls keep going with the iPhone app minimized, you can type to the voice, and the conversation log is saved and searchable."
+  },
+  {
+    "hash": "ed022a34ec03f4088deb947a91ce6924b0fb9a72",
+    "short": "ed022a34",
+    "title": "Post an Instagram Reel as a trial reel",
+    "date": "2026-12-13",
+    "type": "feat",
+    "tags": [
+      "social",
+      "instagram"
+    ],
+    "description": "Social scheduling can now publish an Instagram Reel as a trial reel, shown first to people who do not follow you. Choose manual graduation or let Instagram graduate it on performance."
+  },
+  {
     "hash": "461c6993fb4a361403c1d64f5a4a9c00a0eea518",
     "short": "461c6993",
     "title": "The dashboard, Mac app and iPhone app in the new amux brand",
@@ -6264,7 +7103,7 @@
       "reply",
       "threading"
     ],
-    "description": "Reply routing now excludes all connected accounts and owned domains from the recipient set, so replying to a message you sent no longer emails yourself. reply_all targets all external participants; single reply targets the external From (or To if you were the sender). Fail-closed: if no external recipient is found, the reply is refused rather than silently emailing yourself. Cross-account threading is also fixed — a thread on info@ can now be replied to from ethan@ with correct In-Reply-To / References headers."
+    "description": "Reply routing now excludes all connected accounts and owned domains from the recipient set, so replying to a message you sent no longer emails yourself. reply_all targets all external participants; single reply targets the external From (or To if you were the sender). Fail-closed: if no external recipient is found, the reply is refused rather than silently emailing yourself. Cross-account threading is also fixed — a thread on info@ can now be replied to from owner@ with correct In-Reply-To / References headers."
   },
   {
     "hash": "e20de17c8644a9d7d21572c38c6f8907493f7795",
@@ -6329,7 +7168,7 @@
       "gmail",
       "messaging"
     ],
-    "description": "The /api/email/send endpoint now accepts comma-separated addresses in both the 'to' and 'cc' fields — e.g. 'alice@co.com, bob@co.com'. Previously, only a single address per field was accepted. Works with both Gmail API accounts (ethan@mixpeek.com, info@mixpeek.com) and Mail.app fallback accounts."
+    "description": "The /api/email/send endpoint now accepts comma-separated addresses in both the 'to' and 'cc' fields — e.g. 'alice@co.com, bob@co.com'. Previously, only a single address per field was accepted. Works with both Gmail API accounts (owner@mixpeek.com, info@mixpeek.com) and Mail.app fallback accounts."
   },
   {
     "hash": "cee5a7f3d8b14e9a7c012f34567890abcdef1234",
@@ -7023,7 +7862,7 @@
       "gmail",
       "integration"
     ],
-    "description": "The /api/email/send and /api/email/reply endpoints now route through the Gmail API for connected Google Workspace accounts (ethan@mixpeek.com, info@mixpeek.com). Replies thread correctly via In-Reply-To/References headers, the account's real Gmail signature is auto-appended, and every send is audit-logged to email-sent.jsonl. Mail.app/AppleScript is retained as fallback for non-Gmail accounts. Connect a new Gmail account via GET /api/gmail/auth?account=<email>."
+    "description": "The /api/email/send and /api/email/reply endpoints now route through the Gmail API for connected Google Workspace accounts (owner@mixpeek.com, info@mixpeek.com). Replies thread correctly via In-Reply-To/References headers, the account's real Gmail signature is auto-appended, and every send is audit-logged to email-sent.jsonl. Mail.app/AppleScript is retained as fallback for non-Gmail accounts. Connect a new Gmail account via GET /api/gmail/auth?account=<email>."
   },
   {
     "hash": "1cde9780",

@@ -80,7 +80,7 @@ try {
   // Persist unfinished work only with this private controller down. These are
   // historical queued rows, not artificial live production inputs.
   await amux.down();
-  db("update issues set status='needsyou',ask_actor='ethan',ask_type='decision',ask_question='Your call: reopen with direction?' where id=?",[reviewId]);
+  db("update issues set status='needsyou',ask_actor='owner',ask_type='decision',ask_question='Your call: reopen with direction?' where id=?",[reviewId]);
   db("insert into card_contracts(card,acceptance,command,hash,frozen_at,state,review_state,review_rounds,review_log) values(?, 'unchanged criteria', '(none: reviewed from evidence)', '', 1, 'frozen', 'escalated', 3, 'retained three failed reviews')",[reviewId]);
   for(const target of [harness,outside])db('insert into steering_queue(id,session,text,queued_at,guard,sender) values(?,?,?,?,?,?)',
     ['old-cross-'+target,target,'old-cross-input-'+target,Date.now()/1000,'message',peer]);
@@ -105,7 +105,7 @@ try {
   check('old reply window and single-use grant cannot widen membership',retry.status===403&&retry.body.code==='worker_group_boundary'&&received('legacy-reply-grant-bypass')===0,retry.body);
   const wide=await amux.req('PUT','/api/config/cross-group',{allow:'*'});
   check('global UI configuration refuses obsolete widening',wide.status===403&&wide.body.code==='worker_group_boundary',wide.body);
-  const perWorker=await amux.req('PATCH',`/api/sessions/${peer}/config`,{send_allow:'*'});
+  const perWorker=await amux.req('PATCH',`/api/sessions/${peer}/config`,{send_allow:'*'},10000,{Authorization:'Bearer '+fs.readFileSync(path.join(amux.home,'auth_token'),'utf8').trim()});
   check('worker UI configuration refuses obsolete widening',perWorker.status===403&&perWorker.body.code==='worker_group_boundary',perWorker.body);
   await amux.down();await amux.up();
   check('owner review decision and quality budget survive another crash',db("select i.status,c.review_state,c.review_rounds,c.review_log from issues i join card_contracts c on c.card=i.id where i.id=?",[reviewId]).some(x=>x.status==='needsyou'&&x.review_state==='escalated'&&x.review_rounds===3&&x.review_log==='retained three failed reviews'));

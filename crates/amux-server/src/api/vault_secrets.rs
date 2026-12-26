@@ -143,8 +143,81 @@ impl Scope {
     }
 }
 
+/// Names the server itself sets in a worker's environment at launch (the
+/// worker identity, the API it calls, the status channel). Most also appear in
+/// the CLI; listed here so the refusal does not depend on that.
+const HARNESS_SET_ENV: &[&str] = &[
+    "AMUX_API", "AMUX_HOME", "AMUX_ISOLATED_WORKER", "AMUX_SESSION", "AMUX_STATUS_HOME",
+    "AMUX_STATUS_RUN_ID", "AMUX_STATUS_URL", "AMUX_STATUS_WORKER", "AMUX_URL", "AMUX_WORKER",
+    "AMUX_WORKER_TOKEN",
+];
+
+type NameSets = (std::collections::BTreeSet<String>, Vec<String>);
+
+/// Every `AMUX_` name the worker-side CLI (`amux`, the script every worker
+/// runs) reads or sets, scanned once from the copy compiled into this binary.
+/// A token ending in `_` (`AMUX_CLI_VERSION__`) is a family and refuses every
+/// name that starts with it; the bare `AMUX_` is not a family.
+fn cli_env_names() -> &'static NameSets {
+    static NAMES: std::sync::OnceLock<NameSets> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| scan_amux_names(include_str!("../../../../amux")))
+}
+
+fn scan_amux_names(text: &str) -> NameSets {
+    let mut exact = std::collections::BTreeSet::new();
+    let mut prefixes = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(off) = text[i..].find("AMUX_") {
+        let start = i + off;
+        let before_ok = start == 0 || !(b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_');
+        let mut end = start + 5;
+        while end < b.len() && (b[end].is_ascii_uppercase() || b[end].is_ascii_digit() || b[end] == b'_') {
+            end += 1;
+        }
+        let after_ok = end >= b.len() || !b[end].is_ascii_lowercase();
+        if before_ok && after_ok && end > start + 5 {
+            let name = &text[start..end];
+            if name.ends_with('_') {
+                prefixes.push(name.to_string());
+            } else {
+                exact.insert(name.to_string());
+            }
+        }
+        i = end;
+    }
+    (exact, prefixes)
+}
+
+/// Why `k` is a name amux itself uses, or None. `AMUX_` alone does not make a
+/// name amux's: `AMUX_IO_<X>_PASSWORD` names a credential for a domain that
+/// happens to start with AMUX. Refused: the harness-set names, every key the
+/// environment registry resolves (the Scope tab's switches), every name the
+/// worker CLI reads, and the vault's own staging prefix.
+pub(crate) fn reserved_amux_name(k: &str) -> Option<&'static str> {
+    if !k.starts_with("AMUX_") {
+        return None;
+    }
+    if k.starts_with("AMUX_VAULT_") {
+        return Some("vault_internal");
+    }
+    if HARNESS_SET_ENV.contains(&k) {
+        return Some("harness_set");
+    }
+    if crate::environment::spec(k).is_some() {
+        return Some("env_registry");
+    }
+    let (exact, prefixes) = cli_env_names();
+    if exact.contains(k) || prefixes.iter().any(|p| k.starts_with(p.as_str())) {
+        return Some("worker_cli");
+    }
+    None
+}
+
 /// A key a worker's environment can carry. Harness variables are refused: a
 /// vault value named CC_DIR or AMUX_URL would silently re-route the worker.
+/// An `AMUX_` key is refused only when amux itself uses that name
+/// ([`reserved_amux_name`]); any other `AMUX_` key is a plain credential name.
 pub(crate) fn valid_key(k: &str) -> Result<(), String> {
     let ok = !k.is_empty()
         && k.len() <= 128
@@ -153,8 +226,18 @@ pub(crate) fn valid_key(k: &str) -> Result<(), String> {
     if !ok {
         return Err("key must be an environment variable name: A-Z, 0-9 and _, not starting with a digit".into());
     }
-    if k.starts_with("CC_") || k.starts_with("AMUX_") || ["PATH", "HOME", "SHELL", "USER", "TMPDIR"].contains(&k) {
+    let reserved = reserved_amux_name(k);
+    if k.starts_with("CC_") || reserved.is_some() || ["PATH", "HOME", "SHELL", "USER", "TMPDIR"].contains(&k) {
+        if let Some(why) = reserved {
+            tracing::info!(key = k, why, measured = true, n_considered = 1,
+                verdict = "vault_key_amux_reserved", "vault: refused a key amux itself uses");
+        }
         return Err(format!("{k} is a harness or shell variable; a vault value there would change how the worker runs, not what it can reach"));
+    }
+    if k.starts_with("AMUX_") {
+        tracing::info!(key = k, measured = true, n_considered = 1,
+            verdict = "vault_key_amux_prefix_allowed",
+            "vault: an AMUX_ key amux does not use is accepted as a plain credential name");
     }
     Ok(())
 }
@@ -167,8 +250,55 @@ pub(crate) fn keystore_is_file() -> bool {
     match std::env::var("AMUX_VAULT_KEYSTORE").ok().as_deref().map(str::trim) {
         Some("file") => true,
         Some("keychain") => false,
-        _ => !cfg!(target_os = "macos"),
+        // A throwaway home keeps its key in itself. In the Keychain it outlived
+        // the home, and a test's HOME has no Keychain, so macOS asked whoever was
+        // at the screen for one (2026-12-18).
+        _ => !cfg!(target_os = "macos")
+            || crate::parent_watch::is_throwaway_home(&crate::config::amux_home(), &std::env::temp_dir()),
     }
+}
+
+/// `security` answers in well under a second. It waits for as long as a Keychain
+/// prompt goes unanswered, and nobody may be at the screen.
+const KEYCHAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Run `cmd` with `input` on stdin and end it at `budget`: a caller here can be
+/// holding the database writer, and one prompt stopped every write on a server
+/// until it was killed (2026-12-18).
+fn run_bounded(mut cmd: std::process::Command, input: &str, budget: std::time::Duration) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run security: {e}"))?;
+    // One key or one line of error: far below a pipe's buffer, so waiting first
+    // cannot deadlock on unread output.
+    let sent = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(input.as_bytes()).map_err(|e| format!("could not write to security: {e}")),
+        None => Ok(()),
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(_) => break,
+            None if started.elapsed() >= budget => {
+                let ended = child.kill().and_then(|()| child.wait()).is_ok();
+                tracing::warn!(budget_ms = budget.as_millis() as u64, ended, measured = true, n_considered = 1, verdict = "keychain_no_answer",
+                    "the Keychain did not answer in time, so it is probably waiting at a prompt on this Mac's screen; the caller goes on without the key");
+                return Err(format!("the Keychain did not answer in {} s; a prompt may be open on this Mac", budget.as_secs()));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    // Its own refusal says more than the broken pipe that came with it.
+    if out.status.success() {
+        sent?;
+    }
+    Ok(out)
 }
 
 /// One Keychain account per home, so a test home never shares the real key.
@@ -200,11 +330,9 @@ fn read_keychain(home: &Path) -> Result<Option<[u8; 32]>, String> {
 /// One 32-byte key from the login Keychain under `service`, per home. Shared
 /// with the ledger checkpoint signing key (governance PR 10).
 pub(crate) fn read_keychain_item(service: &str, home: &Path) -> Result<Option<[u8; 32]>, String> {
-    let out = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-a", &keychain_account(home), "-w"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run security: {e}"))?;
+    let mut cmd = std::process::Command::new("/usr/bin/security");
+    cmd.args(["find-generic-password", "-s", service, "-a", &keychain_account(home), "-w"]);
+    let out = run_bounded(cmd, "", KEYCHAIN_BUDGET)?;
     if out.status.code() == Some(44) {
         return Ok(None); // errSecItemNotFound
     }
@@ -225,28 +353,16 @@ fn write_keychain(home: &Path, key: &[u8; 32]) -> Result<(), String> {
 }
 
 pub(crate) fn write_keychain_item(service: &str, label: &str, home: &Path, key: &[u8; 32]) -> Result<(), String> {
-    use std::io::Write;
     // `security -i` reads commands from stdin: the key never becomes an argv
     // element of any process.
-    let mut child = std::process::Command::new("/usr/bin/security")
-        .arg("-i")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run security: {e}"))?;
+    let mut cmd = std::process::Command::new("/usr/bin/security");
+    cmd.arg("-i");
     let line = format!(
         "add-generic-password -U -s {service} -a {} -l \"{label}\" -w {}\n",
         keychain_account(home),
         hex::encode(key)
     );
-    child
-        .stdin
-        .take()
-        .ok_or("no stdin")?
-        .write_all(line.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = run_bounded(cmd, &line, KEYCHAIN_BUDGET)?;
     if !out.status.success() {
         return Err(format!("security add-generic-password failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -433,7 +549,11 @@ fn item_kind(item: &Value) -> &str {
 fn body_kind(body: &Value) -> Option<Result<&'static str, String>> {
     let k = body.get("kind")?.as_str().unwrap_or("").trim();
     Some(SECRET_KINDS.iter().find(|x| **x == k).copied()
-        .ok_or_else(|| format!("kind must be one of {SECRET_KINDS:?}")))
+        .ok_or_else(|| {
+            tracing::info!(kind = k, measured = true, n_considered = SECRET_KINDS.len(),
+                verdict = "vault_kind_refused", "vault: a kind outside SECRET_KINDS was asked for");
+            format!("kind must be one of {SECRET_KINDS:?}; a password is a secret (the default kind)")
+        }))
 }
 
 /// One writer at a time for the store and the delivery ledger. The temp file
@@ -1845,6 +1965,38 @@ mod tests {
 
     use super::*;
 
+    /// 2026-12-18: a Keychain prompt nobody answered held the database writer,
+    /// and with it every write on the server.
+    #[cfg(unix)]
+    #[test]
+    fn a_keychain_that_does_not_answer_is_given_up_on_and_one_that_does_is_read() {
+        let sh = |script: &str| {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args(["-c", script]);
+            c
+        };
+        let budget = std::time::Duration::from_millis(400);
+        let t = std::time::Instant::now();
+        let gave_up = run_bounded(sh("exec sleep 30"), "", budget).unwrap_err();
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "waited {:?}", t.elapsed());
+        assert!(gave_up.contains("did not answer"), "{gave_up}");
+        let ok = run_bounded(sh("cat; echo note >&2; exit 3"), "the key\n", std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!((ok.status.code(), ok.stdout, ok.stderr), (Some(3), b"the key\n".to_vec(), b"note\n".to_vec()));
+    }
+
+    /// A test server's key stays in its own home, never in the owner's Keychain.
+    #[test]
+    fn a_throwaway_home_keeps_its_key_in_a_file_unless_told_otherwise() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::api::settings::test_env::set_home(home.path());
+        std::env::remove_var("AMUX_VAULT_KEYSTORE");
+        assert!(keystore_is_file());
+        std::env::set_var("AMUX_VAULT_KEYSTORE", "keychain");
+        assert!(!keystore_is_file());
+        std::env::remove_var("AMUX_VAULT_KEYSTORE");
+        assert!(!crate::parent_watch::is_throwaway_home(std::path::Path::new("/Users/owner/.amux"), std::path::Path::new("/var/folders/x/T")));
+    }
+
     fn home() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("sessions")).unwrap();
@@ -1865,6 +2017,36 @@ mod tests {
         for bad in ["", "1X", "lower", "A-B", "A B", "CC_DIR", "AMUX_URL", "PATH", "HOME", "AMUX_VAULT_STAGE_X"] {
             assert!(valid_key(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// An AMUX_-prefixed credential for a domain (AMUX_IO_...) is a plain key;
+    /// names amux itself sets, resolves or reads in the worker CLI stay refused.
+    #[test]
+    fn an_amux_prefixed_domain_key_is_accepted_and_harness_names_stay_refused() {
+        assert!(valid_key("AMUX_IO_CONSOLE_PASSWORD").is_ok());
+        assert_eq!(reserved_amux_name("AMUX_IO_CONSOLE_PASSWORD"), None);
+        assert_eq!(reserved_amux_name("AMUX_WORKER_TOKEN"), Some("harness_set"));
+        assert_eq!(reserved_amux_name("AMUX_PUSH_STRATEGY"), Some("env_registry"));
+        assert_eq!(reserved_amux_name("AMUX_VAULT_STAGE_GH_TOKEN"), Some("vault_internal"));
+        // A name only the worker CLI reads: pins the CLI scan, not the lists.
+        assert_eq!(reserved_amux_name("AMUX_LAND_PRECHECK_TIMEOUT_S"), Some("worker_cli"));
+        let (exact, prefixes) = scan_amux_names("x=$AMUX_FOO_BAR y=AMUX_FAM_ z=XAMUX_NO w=AMUX_lower");
+        assert!(exact.contains("AMUX_FOO_BAR") && exact.len() == 1, "{exact:?}");
+        assert_eq!(prefixes, vec!["AMUX_FAM_".to_string()]);
+        for bad in ["AMUX_URL", "AMUX_SESSION", "AMUX_WORKSPACE_ISOLATION", "AMUX_LAND_ADOPT"] {
+            assert!(valid_key(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The CLI's usage line offers exactly the kinds the server accepts.
+    #[test]
+    fn cli_add_usage_names_the_server_kinds() {
+        const CLI: &str = include_str!("../../../../amux");
+        let line = CLI.lines().find(|l| l.contains("Usage: amux vault add")).expect("usage line");
+        let kinds = line.split("--kind ").nth(1).expect("--kind in usage").split(']').next().unwrap();
+        assert_eq!(kinds.split('|').collect::<Vec<_>>(), SECRET_KINDS.to_vec(), "{line}");
+        let e = body_kind(&json!({"kind": "password"})).unwrap().unwrap_err();
+        assert!(e.contains("password is a secret"), "{e}");
     }
 
     #[test]

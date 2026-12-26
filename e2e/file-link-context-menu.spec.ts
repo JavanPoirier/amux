@@ -1,5 +1,5 @@
 // Right-click a file link in worker output to open it or open it in a new
-// window (Ethan, 2026-10-24, screenshot of the browser's own menu on a path in
+// window (owner, 2026-10-24, screenshot of the browser's own menu on a path in
 // the Mac app). "Open in split pane" is the Mac app's and is covered by
 // split-pane.spec.ts; a browser has no panes, so it is not offered here. The
 // link is rendered by the shipped pipeline (_peekHtml) and the menu is opened
@@ -45,8 +45,8 @@ const items = (page: Page) => page.locator('#file-ctx-menu .card-menu-item').all
 test('right-click a file link: open it or open it in a new window', async ({ page }, info) => {
   await openPeek(page);
   await rightClickPath(page, FILE);
-  const labels = (await items(page)).map(s => s.trim().replace(/^\S+\s+/, ''));
-  expect(labels).toEqual(['Open', 'Open in new window', 'Copy path']);
+  const labels = (await items(page)).map(s => s.trim().replace(/^[^\w]+\s*/, ''));
+  expect(labels).toEqual(['Open', 'Open in new window', 'Copy path', 'Make public']);
   await page.screenshot({ path: info.outputPath('file-link-menu.png') });
 
   // Escape closes it without acting.

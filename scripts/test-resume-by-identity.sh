@@ -48,8 +48,8 @@ if _workdir_shared_with_another_lane alpha /work/shared; then bad "a lane alone 
 else ok "a lane does not count itself as the peer"; fi
 mkenv beta /work/shared
 
-# A TRAILING SLASH IS THE SAME DIRECTORY. In the fleet `/Users/ethan/Dev/amux`
-# carries 8 lanes and `/Users/ethan/Dev/amux/` another 5; Claude Code's project
+# A TRAILING SLASH IS THE SAME DIRECTORY. In the fleet `/Users/owner/Dev/amux`
+# carries 8 lanes and `/Users/owner/Dev/amux/` another 5; Claude Code's project
 # encoding maps both to one place, so a verbatim compare would call those 13
 # co-tenants two unshared groups and `--continue` every one of them.
 # DELTA MUST BE THE ONLY CANDIDATE for the first cell, or `beta` (an exact
@@ -77,6 +77,30 @@ is "an id with no transcript is refused" "$(_lane_conversation_id alpha)" ""
 : > "$HOME/.claude/projects/-shared/conv-real.jsonl"
 mkmeta alpha "conv-real"
 is "an id whose transcript exists is used" "$(_lane_conversation_id alpha)" "conv-real"
+
+# Another active worker's conversation is not ours, whatever our meta says.
+title() { printf '{"type":"custom-title","customTitle":"%s"}\n' "$1" > "$HOME/.claude/projects/-shared/conv-real.jsonl"; }
+title beta
+rc=0; got=$(_lane_conversation_id alpha 2>"$TMP/warn") || rc=$?
+is "a conversation titled for another active worker is refused" "$got" ""
+is "the refusal has its own exit code" "$rc" 3
+is "the refusal names the worker, the conversation and its owner" "$(cat "$TMP/warn")" \
+  "[amux] WARN alpha will not resume conversation conv-real: it belongs to beta (verdict=resume_refused_other_worker)"
+# The whole launch, in a folder no other worker declares: that is where
+# `--continue` would take the refused conversation back.
+mkdir -p "$TMP/work"; mkenv solo "$TMP/work"; mkmeta solo "conv-real"
+out=$(HOME="$HOME" bash "$CLI" start solo --dry-run 2>&1) || true
+case "$out" in
+  *--continue*|*--resume*) bad "a launch after a refusal still resumes something: $out" ;;
+  *verdict=resume_refused_other_worker*claude*) ok "a launch after a refusal warns and starts a new conversation" ;;
+  *) bad "the dry run did not reach the launch line: $out" ;;
+esac
+title alpha
+is "our own titled conversation is used" "$(_lane_conversation_id alpha)" "conv-real"
+title "fix the login page"
+is "a title that names no worker is used" "$(_lane_conversation_id alpha)" "conv-real"
+title beta; echo 'CC_ARCHIVED="1"' >> "$CC_SESSIONS/beta.env"
+is "an archived worker's conversation may be resumed" "$(_lane_conversation_id alpha)" "conv-real"
 
 # ── the shipped decision, asserted against the launch block's own bytes ────
 blk=$(awk '/RESUME BY IDENTITY WHEN THE DIRECTORY IS SHARED/,/^    fi$/' "$CLI")

@@ -1,4 +1,4 @@
-// A held email's attachments are on its approval card (Ethan, 2026-11-09:
+// A held email's attachments are on its approval card (owner, 2026-11-09:
 // "make sure amux supports attachments too in the approval flow"). Each file
 // is a chip with its name and size; a click previews the bytes that will be
 // sent, read from the held draft, in the composer's own preview dialog. A file
@@ -67,13 +67,17 @@ test('on a phone the chips fit the card and meet the touch floor', async ({ page
   await open(page, false);
   const chip = page.locator('#email-approvals-banner .appr-attach-chip').first();
   await expect(chip).toBeVisible();
-  const box = await chip.boundingBox();
-  expect(box!.height).toBeGreaterThanOrEqual(44);
-  expect(box!.x + box!.width).toBeLessThanOrEqual(375);
+  // The banner redraws when the server's list changes, and a chip being replaced has no box.
+  await expect(async () => {
+    const box = await chip.boundingBox();
+    expect(box, 'the chip is on the page').toBeTruthy();
+    expect(box!.height).toBeGreaterThanOrEqual(44);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(375);
+  }).toPass({ timeout: 10_000 });
 });
 
 // The link check the server ran when it held the draft is on the card
-// (Ethan, 2026-11-24: "make sure links are always checked").
+// (owner, 2026-11-24: "make sure links are always checked").
 test('the card says what the link check found before Approve', async ({ page }) => {
   await open(page, false);
   const line = page.locator('#email-approvals-banner .appr-links');

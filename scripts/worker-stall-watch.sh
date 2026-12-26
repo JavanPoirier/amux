@@ -6,7 +6,7 @@
 # AskUserQuestion tool, which blocks the whole turn until answered. The owner was
 # asleep, so from ~04:2xZ to 12:15Z peer messages queued unread, its ScheduleWakeup
 # chain could not fire (the turn never ended), and nothing steered while the
-# TubeScience chain failed three times and aborted. Nothing in amux noticed.
+# Tailspin chain failed three times and aborted. Nothing in amux noticed.
 #
 # Detection is by symptom, so it covers every cause (a blocking prompt, a turn that
 # ended without re-arming, a usage limit): the worker's last_progress_at is older
@@ -19,7 +19,7 @@
 # Every check writes one line to ~/.amux/logs/worker-stall-watch.log; a stall also
 # writes a WARN line, so a log sweep finds it.
 #
-# RECOVERY LADDER (Ethan 2026-10-27, MSG-98201/MSG-98259: "i don't want a human in
+# RECOVERY LADDER (The owner 2026-10-27, MSG-98201/MSG-98259: "i don't want a human in
 # the loop"). Paging the owner at once left a blocked worker blocked until he woke.
 # Now a stalled running turn climbs one rung per run (the schedule fires every 5
 # min), and a rung is verified before the next one fires:

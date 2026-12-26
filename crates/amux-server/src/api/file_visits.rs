@@ -1,7 +1,7 @@
-//! Files the owner opens, for the Cmd-K palette (Ethan, 2026-10-30: "cmd k
+//! Files the owner opens, for the Cmd-K palette (owner, 2026-10-30: "cmd k
 //! should include files as well but needs to be intelligent about picking
 //! which files ... ones ive visited frequently/recent", with
-//! /Users/ethan/Vault/Mixpeek/To-Do.md opened many times and missing from it).
+//! /Users/owner/Vault/Mixpeek/To-Do.md opened many times and missing from it).
 //!
 //! The palette cannot index the filesystem on every keystroke, and most of it
 //! is noise. What it needs is the files a person actually opens: one row per
@@ -39,9 +39,9 @@ type Counts = std::collections::HashMap<String, (i64, f64)>;
 /// on a read connection).
 pub(crate) fn seed_counts(conn: &Connection) -> rusqlite::Result<Counts> {
     let mut counts = Counts::new();
-    let has_log = conn
-        .query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_amux_request_log'", [], |_| Ok(()))
-        .is_ok();
+    // `sqlite_master` lists the main file only, and the request log may live
+    // in the attached history file (owner's split, 2026-12-25).
+    let has_log = conn.prepare("SELECT 1 FROM _amux_request_log LIMIT 0").is_ok();
     if !has_log {
         return Ok(counts);
     }

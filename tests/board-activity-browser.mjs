@@ -54,7 +54,7 @@ try {
     await page.goto(base+'/#view=board');
     await page.waitForFunction(()=>typeof renderBoard==='function' && sessions.length===3);
     await page.locator('#tab-board').click();
-    await page.evaluate(()=>{boardViewMode='status';boardOwnerFilter='all';renderBoard();});
+    await page.evaluate(()=>{_boardSetTab('all');boardViewMode='status';boardOwnerFilter='all';renderBoard();});
     await page.locator('#board-columns-activity [data-worker="studio-plg"]').waitFor();
     assert.match(await page.locator('#board-columns-activity [data-worker="studio-plg"]').innerText(),/task link missing or out of date/);
     assert.equal(await page.locator('#board-columns-activity [data-worker="paused-worker"]').count(),0);
@@ -65,7 +65,7 @@ try {
     assert.ok((await summary.textContent()).length>1000,'full task text remains accessible');
     assert.equal(await page.evaluate(()=>_uiComponentCheck().issues.filter(i=>i.endsWith(':activity-summary-too-tall')).length),0);
     assert.ok((await page.locator('#board-columns-activity').boundingBox()).height<190,'long task summaries keep the board visible');
-    const tall=await page.addStyleTag({content:'.board-activity-task {-webkit-line-clamp:unset !important;}'});
+    const tall=await page.addStyleTag({content:'#board-columns-activity .board-activity-task {white-space:normal !important;}'});
     assert.ok(await page.evaluate(()=>_uiComponentCheck().issues.some(i=>i.endsWith(':activity-summary-too-tall'))),'diagnostic detects an unbounded legacy title');
     await tall.evaluate(el=>el.remove());
     for (const mode of ['list','worker','status']) {
@@ -89,10 +89,10 @@ try {
     assert.equal(await page.locator('#board-columns .board-card').count(),0);
     assert.match(await page.locator('#board-columns-activity').innerText(),/Second outcome/);
     await page.screenshot({path:`/tmp/amux-board-activity-${width}.png`});
-    // Worker detail uses the same state in both list and kanban views.
+    // A worker's own Board tab carries no activity box (owner, 2026-12-25).
     await page.evaluate(()=>{openPeek('studio-plg');setPeekTab('issues');});
-    await page.locator('#peek-issues-list-activity [data-worker="studio-plg"]').waitFor();
-    assert.equal(await page.locator('#peek-issues-list-activity [data-worker="linked-worker"]').count(),0);
+    await page.locator('#peek-issues-panel [data-id]').first().waitFor();
+    assert.equal(await page.locator('#peek-issues-panel .board-activity').count(),0);
     await page.waitForFunction(()=>getComputedStyle(document.getElementById('peek-overlay')).opacity==='1');
     assert.equal(await page.evaluate(()=>_uiComponentCheck().issues.filter(i=>i.endsWith(':board-row-content-overflow')).length),0);
     if(width===390) {
@@ -103,7 +103,7 @@ try {
     }
     payload=[worker('studio-plg',null,{lifecycle:'paused',running:false}),payload[1],payload[2]];
     await page.evaluate(data=>window.__activityStreams.find(s=>s.onmessage).onmessage({data:JSON.stringify({type:'sessions',payload:data})}),payload);
-    await page.waitForFunction(()=>document.getElementById('peek-issues-list-activity').hidden);
+    await page.waitForFunction(()=>!document.querySelector('#board-columns-activity [data-worker="studio-plg"]'));
     console.log(`PASS ${width}px: missing link visible, exact-card highlight, same-status SSE switch, filtered task retained, worker scope, pause clears activity, wrapped rows contained`);
     await context.close();
     payload=[worker('studio-plg',null),worker('linked-worker','FX-1'),worker('paused-worker','FX-9',{lifecycle:'paused',running:false})];

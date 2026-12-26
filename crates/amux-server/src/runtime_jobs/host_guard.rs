@@ -30,6 +30,21 @@
 //!    reversible and costs the work nothing but speed. Killing stays a human
 //!    decision (ethos rule 8); the endpoint lists every candidate so the owner
 //!    can decide.
+//! 4. **The server keeps a CPU reserve.** Every process under a worker's pane
+//!    runs at nice `AMUX_WORKER_NICE` (default 5), always, while the server,
+//!    Tailscale and macOS's own services stay at 0. Nice only matters when the
+//!    CPU is contended, so a quiet machine loses nothing, and a saturated one
+//!    still answers the dashboard and the remote link. Measured 2026-12-18 to
+//!    12-19: load up to 156 on 28 cores with 1304 processes at nice 0, and
+//!    `/api/sessions` from a Tailscale client took up to 120s, which reads as
+//!    "cannot connect". The runaway rule above only caught processes that had
+//!    averaged most of a core for 15 minutes; rustc and test runs are shorter
+//!    and were never caught. A pane's root keeps the value, so what it starts
+//!    later inherits it; the 30s tick catches anything started at 0.
+//!
+//! 5. **Process starts are counted.** A machine can lose whole cores to
+//!    starting processes too short for `ps` to show. [`super::process_starts`]
+//!    counts them each tick and names the scripts behind them.
 //!
 //! `GET /api/metrics/host/pressure` serves the latest sample.
 
@@ -59,6 +74,11 @@ fn runaway_avg_cores() -> f64 { env_f64("AMUX_RUNAWAY_AVG_CORES", 0.8) }
 /// Nice value a runaway is lowered to. `AMUX_RUNAWAY_RENICE=0` reports only.
 fn renice_enabled() -> bool { std::env::var("AMUX_RUNAWAY_RENICE").map(|v| v.trim() != "0").unwrap_or(true) }
 const RENICE_TO: i32 = 10;
+/// Nice value every worker pane's processes are held at, so the server keeps
+/// the CPU when the machine is saturated. `AMUX_WORKER_NICE=0` turns it off.
+fn worker_nice() -> i32 {
+    std::env::var("AMUX_WORKER_NICE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5).clamp(0, 20)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -150,7 +170,39 @@ pub struct HostPressure {
     pub memory: Option<MemoryHolders>,
     /// Automated ticks skipped because the host was critical, by loop, since boot.
     pub deferred: BTreeMap<String, u64>,
+    /// This tick's CPU reserve for the server (rule 4). None when `ps` did not run.
+    pub reserve: Option<Reserve>,
+    /// Processes started a second, and what starts them (process_starts.rs).
+    /// None when it could not be counted this tick.
+    pub process_starts: Option<super::process_starts::ProcessStarts>,
+    /// CPU, disk and network rates, and who waited for a CPU (host_profile.rs).
+    /// None when `ps` did not run this tick.
+    pub profile: Option<super::host_profile::Profile>,
     pub sampled_at: i64,
+}
+
+/// One tick of the server's CPU reserve: worker pane processes held at `nice`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Reserve {
+    /// The value worker processes are held at; 0 means the reserve is off.
+    pub nice: i32,
+    /// Processes under a worker pane this tick.
+    pub n_considered: usize,
+    /// Lowered this tick (they were below `nice`).
+    pub lowered: usize,
+    /// Could not be lowered (another user's process, or it exited first).
+    pub failed: usize,
+    /// One failure's reason, so a sweep can tell EPERM from a race.
+    pub first_error: Option<String>,
+}
+
+#[cfg(test)]
+pub(crate) fn blank_pressure() -> HostPressure {
+    HostPressure {
+        level: Level::Ok, reasons: vec![], readings: Readings::default(), measured: true, why_unmeasured: None, n_considered: 0,
+        runaways: vec![], utilization: None, memory: None, deferred: BTreeMap::new(), reserve: None, process_starts: None,
+        profile: None, sampled_at: 0,
+    }
 }
 
 #[cfg(not(test))]
@@ -175,7 +227,8 @@ pub fn set_level_for_test(level: Option<Level>) {
     *slot().write().unwrap() = level.map(|level| HostPressure {
         level, reasons: vec!["test pressure".into()], readings: Readings::default(), measured: true,
         why_unmeasured: None, n_considered: 0, runaways: vec![], utilization: None, memory: None, deferred: BTreeMap::new(),
-        sampled_at: chrono::Utc::now().timestamp(),
+        reserve: None, process_starts: None,
+ profile: None, sampled_at: chrono::Utc::now().timestamp(),
     });
 }
 
@@ -203,6 +256,11 @@ pub fn critical_now() -> Option<String> {
     let p = slot().read().ok().and_then(|g| g.clone())?;
     let now = chrono::Utc::now().timestamp();
     (p.measured && p.level == Level::Critical && now - p.sampled_at <= 180).then(|| p.reasons.join("; "))
+}
+
+/// Free space on the amux home volume, from the last sample.
+pub fn disk_free_gb() -> Option<f64> {
+    slot().read().ok().and_then(|g| g.clone())?.readings.disk_free_gb
 }
 
 /// Should an AUTOMATED loop start new work right now? False only while
@@ -383,9 +441,9 @@ pub fn parse_ps(text: &str) -> Vec<Proc> {
 }
 
 /// Agent CLIs are the worker itself, not a tool it ran; never reniced.
-fn is_agent_cli(comm: &str) -> bool {
+pub(super) fn is_agent_cli(comm: &str) -> bool {
     let base = comm.rsplit('/').next().unwrap_or(comm);
-    matches!(base, "claude" | "codex" | "gemini" | "opencode" | "muse" | "grok" | "tmux" | "amux-server-rs" | "amux-server")
+    matches!(base, "claude" | "codex" | "gemini" | "opencode" | "muse" | "grok" | "tmux" | "amux-server-rs" | "amux-server" | "amux-tool-runner")
 }
 
 /// Worker tool processes that meet the runaway bar. `panes` maps a pane's
@@ -662,8 +720,20 @@ pub fn utilization(procs: &[Proc], panes: &HashMap<u32, String>, ncpu: usize, se
 /// runaway check and the utilization. None when `ps` did not run.
 fn sample_procs() -> Option<(Vec<Proc>, HashMap<u32, String>)> {
     let ps = run("ps", PS_ARGS)?;
-    let panes = run("tmux", &["list-panes", "-a", "-F", "#{session_name} #{pane_pid}"]).map(|s| parse_panes(&s)).unwrap_or_default();
-    Some((parse_ps(&ps), panes))
+    let mut panes = run("tmux", &["list-panes", "-a", "-F", "#{session_name} #{pane_pid}"]).map(|s| parse_panes(&s)).unwrap_or_default();
+    let procs = parse_ps(&ps);
+    add_tool_hosts(&mut panes, &procs);
+    Some((procs, panes))
+}
+
+/// A worker's commands run under its tool host ([`crate::tool_host`]), not under
+/// its pane, so the host counts as one more root of that worker.
+fn add_tool_hosts(panes: &mut HashMap<u32, String>, procs: &[Proc]) {
+    if panes.is_empty() {
+        return; // no pane map: nothing here is attributed to workers
+    }
+    let is_host = |pid: u32| procs.iter().any(|p| p.pid == pid && crate::tool_host::is_runner(&p.comm));
+    panes.extend(crate::tool_host::host_pids(&crate::config::amux_home(), is_host));
 }
 
 /// A sample at most `max_age_s` old: the tick's when fresh, else a new one.
@@ -1043,6 +1113,88 @@ fn renice(pid: u32) -> Result<(), String> {
     }
 }
 
+/// Processes under a worker pane (pane roots included) running above `to`,
+/// with how many pane processes were considered. Agent CLIs are included: the
+/// reserve is about the server outranking the fleet, not about one tool.
+/// Never this server, a secondary amux server, or tmux. Pure.
+pub fn reserve_targets(procs: &[Proc], panes: &HashMap<u32, String>, to: impl Fn(&str) -> i32, self_pid: u32) -> (Vec<(u32, i32)>, usize) {
+    let parent: HashMap<u32, u32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
+    let under_pane = |mut pid: u32| -> Option<&String> {
+        for _ in 0..64 {
+            if let Some(w) = panes.get(&pid) {
+                return Some(w);
+            }
+            match parent.get(&pid) {
+                Some(&pp) if pp > 1 => pid = pp,
+                _ => return None,
+            }
+        }
+        None
+    };
+    let mut considered = 0;
+    let mut out = Vec::new();
+    for p in procs {
+        if p.pid == self_pid {
+            continue;
+        }
+        let Some(worker) = under_pane(p.pid) else { continue };
+        let base = p.comm.rsplit('/').next().unwrap_or(&p.comm);
+        // A tool host stays at nice 0: a child can only be started at or below
+        // its host's priority, and `high` means 0.
+        if base.starts_with("amux-server") || base == "tmux" || crate::tool_host::is_runner(base) {
+            continue;
+        }
+        considered += 1;
+        let to = to(worker);
+        if p.nice < to {
+            out.push((p.pid, to));
+        }
+    }
+    (out, considered)
+}
+
+fn set_nice(pid: u32, to: i32) -> Result<(), String> {
+    // SAFETY: setpriority only changes another process's scheduling priority;
+    // it reads and writes no memory of ours. Raising nice needs no privilege.
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, to) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
+}
+
+fn keep_reserve(procs: &[Proc], panes: &HashMap<u32, String>) -> Option<Reserve> {
+    let to = worker_nice();
+    if panes.is_empty() {
+        return None;
+    }
+    if to == 0 {
+        return Some(Reserve { nice: 0, n_considered: 0, lowered: 0, failed: 0, first_error: None });
+    }
+    // A worker set to `high` priority (AMUX_WORKER_PRIORITY) keeps nice 0.
+    let home = crate::config::amux_home();
+    let per: HashMap<&str, i32> = panes.values().map(|w| (w.as_str(), crate::tool_host::priority_of(&home, w).nice(to))).collect();
+    let (targets, considered) = reserve_targets(procs, panes, |w| per.get(w).copied().unwrap_or(to), std::process::id());
+    let (mut lowered, mut failed, mut first_error) = (0, 0, None);
+    for (pid, to) in targets {
+        match set_nice(pid, to) {
+            Ok(()) => lowered += 1,
+            Err(e) => {
+                failed += 1;
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if lowered > 0 {
+        tracing::info!(target: "amux::host_guard", verdict = "host_reserve_lowered", nice = to, lowered, failed,
+            measured = true, n_considered = considered,
+            "held {lowered} worker process(es) at nice {to} so the server keeps the CPU under load");
+    }
+    if failed > 0 {
+        tracing::warn!(target: "amux::host_guard", verdict = "host_reserve_failed", nice = to, failed,
+            error = first_error.as_deref().unwrap_or(""), measured = true, n_considered = considered,
+            "could not lower {failed} worker process(es) to nice {to}");
+    }
+    Some(Reserve { nice: to, n_considered: considered, lowered, failed, first_error })
+}
+
 fn check_runaways(level: Level, procs: &[Proc], panes: &HashMap<u32, String>) -> (Vec<Runaway>, usize) {
     if panes.is_empty() {
         return (vec![], 0);
@@ -1108,24 +1260,27 @@ fn log_heavy_jobs(u: &Utilization) {
 
 async fn tick() {
     let prev = slot().read().ok().and_then(|g| g.as_ref().map(|p| p.level));
-    let (readings, (level, reasons), (runaways, considered), utilization, memory) = tokio::task::spawn_blocking(|| {
+    let (readings, (level, reasons), (runaways, considered), utilization, memory, reserve, process_starts, profile) = tokio::task::spawn_blocking(|| {
         let r = sample_readings();
         let c = classify(&r);
         let t = std::time::Instant::now();
-        let (rw, u, m) = match sample_procs() {
+        let (rw, u, m, res, starts, prof) = match sample_procs() {
             Some((procs, panes)) => {
                 let rw = check_runaways(c.0, &procs, &panes);
+                let res = keep_reserve(&procs, &panes);
                 let mut u = utilization(&procs, &panes, r.ncpu, std::process::id());
                 u.sample_ms = t.elapsed().as_millis() as u64;
                 let m = memory_holders_tick(&procs, &panes, std::process::id());
-                (rw, Some(u), m)
+                let starts = super::process_starts::sample(&procs, &panes);
+                let prof = super::host_profile::sample(&procs, &panes);
+                (rw, Some(u), m, res, starts, Some(prof))
             }
-            None => ((vec![], 0), None, None),
+            None => ((vec![], 0), None, None, None, None, None),
         };
-        (r, c, rw, u, m)
+        (r, c, rw, u, m, res, starts, prof)
     })
     .await
-    .unwrap_or_else(|_| (Readings::default(), (Level::Ok, vec![]), (vec![], 0), None, None));
+    .unwrap_or_else(|_| (Readings::default(), (Level::Ok, vec![]), (vec![], 0), None, None, None, None, None));
     // The sample is what `amux resources` serves, so a slow one is the thing a
     // worker waits on at the worst moment (it took 71s per request before the
     // tick cached it, 2026-10-17).
@@ -1139,6 +1294,12 @@ async fn tick() {
     }
     if let Some(u) = &utilization {
         log_heavy_jobs(u);
+    }
+    if let Some(s) = &process_starts {
+        super::process_starts::log(s);
+    }
+    if let Some(p) = &profile {
+        super::host_profile::log(p);
     }
     let measured = readings.load5.is_some() || readings.mem_level.is_some() || readings.disk_free_gb.is_some();
     let missing = missing_probes(&readings);
@@ -1183,6 +1344,9 @@ async fn tick() {
         utilization,
         memory,
         deferred: BTreeMap::new(),
+        reserve,
+        process_starts,
+        profile,
         sampled_at: chrono::Utc::now().timestamp(),
     };
     if let Ok(mut g) = slot().write() {
@@ -1283,6 +1447,64 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].0.as_str(), found[0].1.pid), ("mixpeek-homepage-claude", 300));
         assert_eq!(considered, 3);
+    }
+
+    #[test]
+    fn the_reserve_lowers_every_pane_process_below_the_worker_nice_and_nothing_else() {
+        // A pane (root 200) with the agent, a short rustc (the class the
+        // runaway rule never caught), one already at 10 and one already at 5;
+        // a secondary amux server and a tmux started from the pane; the tmux
+        // server; this server (900) and its child; a Docker VM; Tailscale.
+        let ps = "\
+  100     1   0:01.00   02:00:00  0  2048   0.1 /usr/local/bin/tmux
+  200   100   5:00.00   02:00:00  0  1024   0.0 -bash
+  201   200  30:00.00   02:00:00  0 409600 12.0 claude
+  202   201   0:20.00   00:00:20  0  4096 400.0 rustc
+  203   201   9:00.00   01:00:00 10  4096  99.0 grep
+  204   201   0:01.00   00:10:00  5   512   0.0 sleep
+  205   201   0:01.00   00:10:00  0  9000   3.0 /Users/x/.local/bin/amux-server-rs
+  206   201   0:01.00   00:10:00  0   900   0.0 tmux
+  900     1  90:00.00   05:00:00  0 990000 85.0 /Users/x/.local/bin/amux-server-rs
+  901   900   0:00.10   00:00:01  0   512   1.0 git
+  400     1 9000:00.00  03-00:00:00 0 8388608 250.0 VirtualMachine
+  500     1   9:00.00   03-00:00:00 0 20000   5.0 io.tailscale.ipn.macsys.network-extension
+";
+        let procs = parse_ps(ps);
+        assert_eq!(procs.len(), 12);
+        let panes = parse_panes("amux-w 200\n");
+        let (mut got, considered) = reserve_targets(&procs, &panes, |_| 5, 900);
+        got.sort();
+        assert_eq!(pids(&got), vec![200, 201, 202], "the pane root, the agent and the short rustc; not the ones already at or below 5");
+        assert_eq!(considered, 5, "200..204: the nested amux server and tmux are not counted");
+        // A higher reserve reaches the process at 5, never the one at 10.
+        let (mut got, _) = reserve_targets(&procs, &panes, |_| 8, 900);
+        got.sort();
+        assert_eq!(pids(&got), vec![200, 201, 202, 204]);
+        // No panes, nothing to lower: the server, its jobs, VMs and Tailscale are never touched.
+        assert_eq!(reserve_targets(&procs, &HashMap::new(), |_| 5, 900), (vec![], 0));
+    }
+
+    fn pids(got: &[(u32, i32)]) -> Vec<u32> {
+        got.iter().map(|g| g.0).collect()
+    }
+
+    /// A worker's commands run under its tool host, a child of launchd. They are
+    /// that worker's, at its own priority, and the host itself is left at 0 so
+    /// `high` can mean 0.
+    #[test]
+    fn a_tool_hosts_processes_are_its_workers_and_keep_that_workers_priority() {
+        let procs = parse_ps(
+            "200 1 0:01 01:00 0 10 0.0 bash\n300 1 0:01 01:00 0 10 0.0 /h/bin/amux-tool-runner\n\
+             301 300 0:01 01:00 0 10 50.0 rustc\n400 1 0:01 01:00 0 10 0.0 amux-tool-runner\n\
+             401 400 0:01 01:00 0 10 9.0 python\n500 1 0:01 01:00 0 10 0.0 rustc\n");
+        let panes = HashMap::from([(200, "slow".to_string()), (300, "slow".into()), (400, "fast".into())]);
+        let (mut got, considered) = reserve_targets(&procs, &panes, |w| if w == "fast" { 0 } else { 5 }, 900);
+        got.sort();
+        assert_eq!((got, considered), (vec![(200, 5), (301, 5)], 3));
+        let u = utilization(&procs, &panes, 4, 1);
+        let cpu = |n: &str| u.workers.iter().find(|w| w.name == n).map(|w| w.cpu_percent);
+        assert_eq!((cpu("slow"), cpu("fast")), (Some(50.0), Some(9.0)));
+        assert!(!u.top_unattributed.iter().any(|o| [300, 400].contains(&o.root_pid)), "a host is not a detached tree");
     }
 
     #[test]
@@ -1392,7 +1614,8 @@ mod tests {
             *slot().write().unwrap() = Some(HostPressure {
                 level, reasons: vec!["test".into()], readings: Readings::default(), measured,
                 why_unmeasured: None, n_considered: 0, runaways: vec![], utilization: None, memory: None, deferred: BTreeMap::new(),
-                sampled_at: now - age,
+                reserve: None, process_starts: None,
+ profile: None, sampled_at: now - age,
             });
         };
         set(Level::Strained, true, 0);

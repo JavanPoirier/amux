@@ -67,17 +67,22 @@ async function boot(page: Page, store: Record<string, string>, creates: any[], w
     if (m) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ value: store[m[1]] ?? null }) });
     return route.fallback();
   });
+  // These specs cover the one-worker start the describe flow falls back to when
+  // the server has no workspace planner (404: a 5xx would mark the server down
+  // for the outbox); e2e/new-worker-plan.spec.ts covers the plan.
+  await page.route('**/api/workspace/plan', route => route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"no planner in this spec"}' }));
+  if (wrapped) allowUnusedRoute(page, '**/api/workspace/plan');   // only a start with no attachments asks the planner
   await page.goto('/');
   await page.waitForFunction(() => typeof (window as any).openOutcome === 'function');
 }
 async function open(page: Page) {
   await page.locator('#add-btn').click();
-  await page.locator('#add-menu .card-menu-item', { hasText: 'Describe what you want' }).click();
+  await page.locator('#add-menu .card-menu-item', { hasText: 'New worker' }).click();
   await expect(page.locator('#outcome-text')).toBeVisible();
   await openSettings(page);
   await expect(page.locator('#outcome-dir')).toBeVisible();
 }
-const start = (page: Page) => page.locator('#modal-btns .btn.primary', { hasText: 'Start' }).click();
+const start = (page: Page) => page.locator('#modal-btns .btn.primary', { hasText: 'Plan it' }).click();
 const opts = (page: Page, id: string) => page.locator(`#${id}-list .oc-opt .oc-opt-label`);
 
 test('groups, working directory and model fill from shared lists; x removes an entry on every device', async ({ page, browser }) => {
@@ -135,21 +140,18 @@ test('groups, working directory and model fill from shared lists; x removes an e
   await page.locator('#outcome-dir').press('Enter');
   await expect(page.locator('#outcome-dir')).toHaveValue('/srv/api');
   await expect(page.locator('#outcome-dir-list')).toBeHidden();
-  // Browse lists the host's folders (not files, not hidden ones), on any device.
+  // Browse opens the Files viewer as a folder picker, above this form, on any device.
+  await page.locator('#outcome-dir').fill('/home/u');
   await page.locator('#outcome-browse-btn').click();
-  await expect(page.locator('#outcome-browse')).toBeVisible();
-  await page.locator('#outcome-dir').fill('');
-  await page.locator('#outcome-browse-btn').click();   // close
-  await expect(page.locator('#outcome-browse')).toBeHidden();
-  await page.locator('#outcome-browse-btn').click();   // reopen at home (empty box)
-  await expect(page.locator('#outcome-browse .fe-row')).toHaveCount(1);
-  await expect(page.locator('#outcome-browse .fe-row')).toHaveText(/proj/);
-  await page.locator('#outcome-browse .fe-row', { hasText: 'proj' }).click();
-  await expect(page.locator('#outcome-browse .oc-browse-crumbs')).toContainText('proj');
-  await expect(page.locator('#outcome-browse .fe-row')).toHaveText([/web/]);
-  await page.locator('#outcome-browse .oc-browse-use').click();
+  const pick = page.locator('#files-pick');
+  await expect(pick.locator('#files-view')).toBeVisible();
+  await pick.locator('#files-body .fe-row', { hasText: 'proj' }).click();
+  await expect(pick.locator('#files-breadcrumb')).toContainText('proj');
+  await expect(pick.locator('#files-pick-use')).toHaveText('Use proj');
+  await pick.locator('#files-pick-use').click();
   await expect(page.locator('#outcome-dir')).toHaveValue('/home/u/proj');
-  await expect(page.locator('#outcome-browse')).toBeHidden();
+  await expect(pick).toHaveCount(0);
+  await expect(page.locator('#modal-backdrop'), 'the form is still open').toBeVisible();
 
   // Model: the catalog's worker-selectable models for the provider.
   await page.locator('#outcome-model').click();
@@ -198,7 +200,7 @@ test('groups, working directory and model fill from shared lists; x removes an e
 
   // ...and the first device sees both removals on its next open.
   await page.locator('#add-btn').click();
-  await page.locator('#add-menu .card-menu-item', { hasText: 'Describe what you want' }).click();
+  await page.locator('#add-menu .card-menu-item', { hasText: 'New worker' }).click();
   await openSettings(page);
   await page.locator('#outcome-dir').click();
   await expect(opts(page, 'outcome-dir')).toHaveText(['/srv/fleet-a']);
@@ -223,10 +225,12 @@ test('a folder Browse cannot open falls back to home and says why', async ({ pag
   await open(page);
   await page.locator('#outcome-dir').fill('/gone');
   await page.locator('#outcome-browse-btn').click();
-  await expect(page.locator('#outcome-browse .oc-browse-crumbs')).toContainText('u');
-  await expect(page.locator('#outcome-browse .fe-row')).toHaveText([/proj/]);
+  const pick = page.locator('#files-pick');
+  await expect(page.getByText('Cannot open /gone. Showing your home folder')).toBeVisible();
+  await expect(pick.locator('#files-breadcrumb .fe-crumb').last()).toHaveText('u');
+  await expect(pick.locator('#files-body .fe-row', { hasText: 'proj' })).toBeVisible();
   // The text box is still free text: a path nobody listed is kept as typed.
-  await page.locator('#outcome-browse .oc-browse-btns .btn', { hasText: 'Close' }).click();
+  await pick.getByRole('button', { name: 'Cancel' }).click();
   await expect(page.locator('#outcome-dir')).toHaveValue('/gone');
 });
 

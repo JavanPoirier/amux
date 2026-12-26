@@ -500,7 +500,9 @@ pub async fn middleware(State(logger): State<RequestLogger>, req: Request, next:
     // AF-1790: started before the handler runs, so the caller's socket is
     // still open when lsof looks for it.
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
-    let infer_eligible = peer
+    // A command is looked up inside auth, where the answer reaches the ledger
+    // (attribution::observe); here only reads need one.
+    let infer_eligible = !super::interactions::tracks(&method, &path) && peer
         .is_some_and(|p| should_infer_caller(&amux_session, client.is_some(), p.ip(), &family));
     let inference = peer
         .filter(|_| infer_eligible)
@@ -559,6 +561,18 @@ pub async fn middleware(State(logger): State<RequestLogger>, req: Request, next:
     };
 
     let mut meta = serde_json::Map::new();
+    // Who the server resolved for a command, and the process behind one that
+    // named nobody.
+    if let Some(w) = res.extensions().get::<super::attribution::Who>() {
+        meta.insert("actor".into(), json!(w.principal.actor));
+        meta.insert("authority".into(), json!(w.principal.authority));
+        if w.principal.authority == "inferred:process" {
+            meta.insert("caller_inferred".into(), json!(w.principal.claimed));
+        }
+        if let Some(p) = w.client.as_ref().map(|c| c.process.as_str()).filter(|p| !p.is_empty()) {
+            meta.insert("caller_lineage".into(), json!(truncate_chars(p, 120)));
+        }
+    }
     if let Some(id) = res
         .headers()
         .get("x-amux-interaction-id")
@@ -790,6 +804,20 @@ pub(crate) fn infer_local_caller(peer_port: u16) -> InferredCaller {
         return InferredCaller::verdict("no_process");
     };
     caller_of_pid(pid)
+}
+
+/// [`infer_local_caller`] off the runtime, bounded: at most [`INFER_WAIT`]-style
+/// `wait`, and `busy` when the lookup slots are taken.
+pub(crate) async fn infer_within(peer_port: u16, wait: std::time::Duration) -> InferredCaller {
+    let Some(slot) = InferSlot::take() else { return InferredCaller::verdict("busy") };
+    let task = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        infer_local_caller(peer_port)
+    });
+    match tokio::time::timeout(wait, task).await {
+        Ok(Ok(i)) => i,
+        _ => InferredCaller::verdict("timeout"),
+    }
 }
 
 /// The parent pid and a short name for `pid`, from `ps`: the command's base
@@ -1146,7 +1174,7 @@ async fn get_logs(
         .unwrap_or(200)
         .clamp(1, 2000);
     let category = q.get("category").map(String::as_str).unwrap_or("");
-    // This EARLY RETURN was the bug (Ethan: "these tabs in the logs dont
+    // This EARLY RETURN was the bug (owner: "these tabs in the logs dont
     // work"). It answered empty for every category except http, so five of the
     // six Logs tabs were dead — and the comment justified it by saying the
     // categories "live in python's process", which stopped being true when this
@@ -1196,8 +1224,8 @@ async fn get_logs(
     // above, `worker=` is the forbidden half on its own, and `amux_session=`
     // was not a param, so it was dropped and the answer was the whole log.
     //
-    // Measured 2026-09-06: `session=nissan` returned 146 rows of which 137 have
-    // an EMPTY amux_session; nissan made 9. `amux_session=nissan` returned
+    // Measured 2026-09-06: `session=fourthcoffee` returned 146 rows of which 137 have
+    // an EMPTY amux_session; fourthcoffee made 9. `amux_session=fourthcoffee` returned
     // 46,729 — every row in the window. The drop fails toward the accusation,
     // which is the one direction this step must never fail in.
     if let Some(a) = q.get("amux_session").filter(|s| !s.is_empty()) {
@@ -1485,7 +1513,7 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "ms": latency_ms.round() as i64,
         // Additive (rust request log; the sweep's discriminators):
         //
-        // DERIVED from the family, not hardcoded "http" (Ethan, 2026-08-10:
+        // DERIVED from the family, not hardcoded "http" (owner, 2026-08-10:
         // "these tabs in the logs dont work"). The Logs view offers
         // All/Board/Workers/Memory/Files/HTTP, but every row claimed "http", so
         // five of the six tabs matched ZERO events — the filter worked, the data
@@ -1701,6 +1729,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST", "DELETE"],
     },
     RouteEntry {
+        path: "/api/connection/sessions",
+        methods: &["GET", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/connection/sessions/{id}",
+        methods: &["DELETE"],
+    },
+    RouteEntry {
+        path: "/desktop/handoff",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
         path: "/api/connection/certificate",
         methods: &["POST"],
     },
@@ -1724,6 +1764,224 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/health",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/sign",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/sign/",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/sign/a/{file}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/sign/api/open",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/pub/sign/api/code",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/pub/sign/api/verify",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/pub/sign/api/submit",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/pub/sign/api/decline",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/pub/sign/api/check",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/pub/sign/api/document",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book/",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book/{slug}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book/m/{key}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book/poll/{id}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book/a/{file}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book/api/home",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book/api/type/{slug}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book/api/times/{slug}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book/api/book/{slug}",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/pub/book/api/m/{key}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/pub/book/api/m/{key}/cancel",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/pub/book/api/m/{key}/move",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/pub/book/api/poll/{id}",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/pub/t/a.js",
+        methods: &["GET"],
+    },
+    // These answer a browser's OPTIONS preflight themselves, so the walk cannot read a
+    // method list off them (tests/route_table.rs): POST and OPTIONS.
+    RouteEntry {
+        path: "/pub/t/e/",
+        methods: &["*"],
+    },
+    RouteEntry {
+        path: "/pub/t/i/v0/e/",
+        methods: &["*"],
+    },
+    RouteEntry {
+        path: "/pub/t/capture/",
+        methods: &["*"],
+    },
+    RouteEntry {
+        path: "/pub/t/batch/",
+        methods: &["*"],
+    },
+    RouteEntry {
+        path: "/pub/t/flags/",
+        methods: &["*"],
+    },
+    RouteEntry {
+        path: "/pub/t/decide/",
+        methods: &["*"],
+    },
+    RouteEntry {
+        path: "/api/bookings",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bookings/settings",
+        methods: &["PUT"],
+    },
+    RouteEntry {
+        path: "/api/bookings/types",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/bookings/types/{id}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/bookings/types/{id}/link",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/bookings/schedules",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/bookings/schedules/{id}",
+        methods: &["PUT", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/bookings/meetings",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bookings/meetings/{id}/cancel",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/bookings/meetings/{id}/calendar",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/bookings/polls",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/bookings/polls/{id}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/analytics",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/analytics/{p}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/analytics/{p}/meta",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/analytics/{p}/query",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/analytics/{p}/web",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/analytics/{p}/events",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/analytics/{p}/people",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/analytics/{p}/people/{id}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/analytics/{p}/saved",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/analytics/{p}/saved/{id}",
+        methods: &["PUT", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/analytics/{p}/sql",
+        methods: &["POST"],
     },
     RouteEntry {
         path: "/pub/{id}",
@@ -2178,6 +2436,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET", "POST"],
     },
     RouteEntry {
+        path: "/api/pipelines",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/pipelines/budgets",
+        methods: &["GET", "PUT"],
+    },
+    RouteEntry {
         path: "/api/boxes",
         methods: &["GET", "POST"],
     },
@@ -2191,6 +2457,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/boxes/{id}/down",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/boxes/quote",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/boxes/{id}/ui",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/boxes/{id}/ui/release",
         methods: &["POST"],
     },
     RouteEntry {
@@ -2344,6 +2622,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/metrics/workers/priority",
+        methods: &["GET"],
+    },
+    RouteEntry {
         path: "/api/metrics/telemetry",
         methods: &["GET"],
     },
@@ -2382,6 +2664,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/file-pins",
+        methods: &["GET", "POST", "DELETE"],
+    },
+    RouteEntry {
         path: "/api/pinned",
         methods: &["GET", "POST"],
     },
@@ -2405,6 +2691,8 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/vault/{id}/fill",
         methods: &["POST"],
     },
+    RouteEntry { path: "/api/vault/order-holds", methods: &["GET"] },
+    RouteEntry { path: "/api/vault/order-holds/{id}", methods: &["DELETE"] },
     RouteEntry {
         path: "/api/vault/secrets",
         methods: &["GET", "POST"],
@@ -2436,6 +2724,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/chat-delegate/{id}",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/chats",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/chats/{id}",
+        methods: &["GET", "PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/chats/{id}/push",
+        methods: &["POST"],
     },
     RouteEntry {
         path: "/api/chatgpt-app",
@@ -2582,8 +2882,20 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/usage/profiles",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/usage/accounts",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/usage/outside",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/usage/accounts/pin",
+        methods: &["GET", "POST"],
     },
     RouteEntry {
         path: "/api/usage/accounts/readings",
@@ -2705,7 +3017,7 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/cal-events/{id}",
         methods: &["PATCH", "DELETE"],
     },
-    // Google Calendar (api/gcal.rs): live read-through and create against
+    // Google Calendar (api/gcal.rs): live read, create, edit, answer, move and delete against
     // the connected Google grants. Distinct from /api/cal-events above.
     RouteEntry {
         path: "/api/gcal/accounts",
@@ -2715,6 +3027,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/gcal/events",
         methods: &["GET", "POST"],
     },
+    RouteEntry {
+        path: "/api/gcal/events/{account}/{calendar}/{event}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/gcal/events/{account}/{calendar}/{event}/rsvp",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/gcal/events/{account}/{calendar}/{event}/move",
+        methods: &["POST"],
+    },
     // -- sessions (legacy list + native per-name verbs) / identity / scope
     RouteEntry {
         path: "/api/sessions",
@@ -2722,6 +3046,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/sessions-git",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/worker-worktrees",
         methods: &["GET"],
     },
     // The git hooks' endpoint. Listed here because "is it routed?" was the
@@ -2752,6 +3080,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: ANY,
     },
     RouteEntry {
+        path: "/api/idle-workers",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/idle-workers/stop",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/identity",
         methods: &["GET"],
     },
@@ -2771,6 +3107,9 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/page-links/{id}/approve",
         methods: &["POST"],
     },
+    RouteEntry { path: "/api/page-links/{id}/domains", methods: &["GET", "POST"] },
+    RouteEntry { path: "/api/page-links/{id}/domains/{host}", methods: &["POST", "DELETE"] },
+    RouteEntry { path: "/app-signin/{id}", methods: &["GET"] },
     RouteEntry {
         path: "/api/page-links/{id}/api",
         methods: &["POST"],
@@ -2832,6 +3171,11 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/browser/routing/request",
         methods: &["POST"],
     },
+    RouteEntry { path: "/api/browser/routing/batch", methods: &["POST"] },
+    RouteEntry { path: "/api/browser/routing/wait-sign-in", methods: &["POST"] },
+    RouteEntry { path: "/api/browser/login-where", methods: &["GET"] },
+    RouteEntry { path: "/api/browser/login-check", methods: &["POST"] },
+    RouteEntry { path: "/api/browser/sync-site", methods: &["POST"] },
     RouteEntry {
         path: "/api/browser/start",
         methods: &["POST"],
@@ -2936,6 +3280,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/browser/trace",
+        methods: &["GET"],
+    },
+    RouteEntry {
         path: "/api/browser/screenshot/file",
         methods: &["GET"],
     },
@@ -2991,6 +3339,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/browser/keepalive",
         methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/browser/control",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/browser/live",
+        methods: &["GET"],
     },
     RouteEntry {
         path: "/api/browser/hold",
@@ -3124,6 +3480,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/computer/mac/broker/result",
         methods: &["POST"],
     },
+    RouteEntry {
+        path: "/api/computer/mac/control",
+        methods: &["GET", "POST"],
+    },
     // -- file viewer / files / fs
     RouteEntry {
         path: "/api/file",
@@ -3171,6 +3531,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/file/sqlite",
+        methods: ANY,
+    },
+    RouteEntry {
+        path: "/api/file/zip",
         methods: ANY,
     },
     RouteEntry {
@@ -3267,6 +3631,46 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/fs/delete",
+        methods: ANY,
+    },
+    RouteEntry {
+        path: "/api/versions",
+        methods: ANY,
+    },
+    RouteEntry {
+        path: "/api/versions/content",
+        methods: ANY,
+    },
+    RouteEntry {
+        path: "/api/versions/restore",
+        methods: ANY,
+    },
+    RouteEntry {
+        path: "/api/doc",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/doc/edit",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/doc/edits",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/record-versions",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/record-versions/restore",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/versions/pin",
+        methods: ANY,
+    },
+    RouteEntry {
+        path: "/api/versions/stats",
         methods: ANY,
     },
     RouteEntry {
@@ -3396,6 +3800,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/social/queue/{id}/edit",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/social/queue/{id}/approve",
         methods: &["POST"],
     },
@@ -3405,6 +3813,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/social/queue/{id}/reschedule",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/social/queue/{id}/edit",
         methods: &["POST"],
     },
     // Posting slots and per-account analytics (api/social_slots.rs).
@@ -3466,12 +3878,72 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/workspace/plan",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/pipelines/opportunities",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/pipelines/opportunities/start",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/pipelines/opportunities/refresh",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/pipelines/opportunities/settings",
+        methods: &["GET", "PUT"],
+    },
+    RouteEntry {
+        path: "/api/pipelines/opportunities/{id}/start",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/pipelines/opportunities/{id}/dismiss",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/pipelines/opportunities/{id}/restore",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/work",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/work/{name}",
+        methods: &["GET", "PATCH"],
+    },
+    RouteEntry {
+        path: "/api/work/{name}/send",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/work/{name}/jobs",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/work/{name}/track",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/work/{name}/promote",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/work/{name}/export",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/intent/outcomes",
         methods: &["GET", "POST"],
     },
     RouteEntry {
         path: "/api/intent/outcomes/{id}",
-        methods: &["GET"],
+        methods: &["DELETE", "GET", "PATCH"],
     },
     RouteEntry {
         path: "/api/intent/outcomes/{id}/change",
@@ -3494,44 +3966,12 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
-        path: "/api/intent/ideas",
-        methods: &["GET"],
-    },
-    RouteEntry {
-        path: "/api/intent/ideas/refresh",
-        methods: &["POST"],
-    },
-    RouteEntry {
-        path: "/api/intent/ideas/{id}/start",
-        methods: &["POST"],
-    },
-    RouteEntry {
-        path: "/api/intent/ideas/{id}/dismiss",
-        methods: &["POST"],
-    },
-    RouteEntry {
-        path: "/api/intent/goals",
-        methods: &["GET"],
-    },
-    RouteEntry {
-        path: "/api/intent/goals/{id}",
-        methods: &["PATCH"],
-    },
-    RouteEntry {
-        path: "/api/intent/goals/{id}/check",
-        methods: &["POST"],
-    },
-    RouteEntry {
-        path: "/api/intent/goals/{id}/approve",
-        methods: &["POST"],
-    },
-    RouteEntry {
         path: "/api/intent/reminders",
         methods: &["GET"],
     },
     RouteEntry {
         path: "/api/intent/todos",
-        methods: &["POST"],
+        methods: &["GET", "POST"],
     },
     RouteEntry {
         path: "/api/tmux-sessions",
@@ -3562,6 +4002,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/sessions/{name}/chat/terminal",
         methods: &["POST"],
     },
+    // -- sidecars: named terminals beside a worker (api/sidecars.rs)
+    RouteEntry { path: "/api/sessions/{name}/sidecars", methods: &["GET", "POST"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}", methods: &["PATCH", "DELETE"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}/stop", methods: &["POST"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}/start", methods: &["POST"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}/peek", methods: &["GET"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}/send", methods: &["POST"] },
+    RouteEntry { path: "/api/sessions/{name}/sidecars/{id}/keys", methods: &["POST"] },
     // -- realtime rooms (api/rt.rs): WebSocket + SSE/POST fallback + debug
     RouteEntry { path: "/api/rt", methods: &["GET"] },
     RouteEntry { path: "/api/rt/events", methods: &["GET"] },
@@ -3609,9 +4057,15 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     // -- one task's commits, closed requests and handoff (sessions_legacy::task_links)
     RouteEntry { path: "/api/task-history/links", methods: &["GET"] },
     RouteEntry { path: "/api/task-history/requests", methods: &["GET"] },
+    RouteEntry { path: "/api/requests", methods: &["GET"] },
+    RouteEntry { path: "/api/requests/rollup", methods: &["GET"] },
+    RouteEntry { path: "/api/requests/{id}", methods: &["GET"] },
     // -- Converse tab: voice conversations with a worker (api/converse.rs)
     RouteEntry { path: "/api/converse/config", methods: &["GET"] },
+    RouteEntry { path: "/api/converse/tools", methods: &["GET"] },
     RouteEntry { path: "/api/converse/sweep", methods: &["POST"] },
+    RouteEntry { path: "/api/converse/realtime-models", methods: &["GET"] },
+    RouteEntry { path: "/api/converse/realtime-test", methods: &["POST"] },
     RouteEntry { path: "/api/converse/{worker}/realtime-session", methods: &["POST"] },
     RouteEntry { path: "/api/converse/{worker}/tool", methods: &["POST"] },
     RouteEntry { path: "/api/converse/{worker}/context", methods: &["GET"] },
@@ -3636,6 +4090,25 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry { path: "/api/conversations/channels/{name}", methods: &["PATCH"] },
     RouteEntry { path: "/api/conversations/channels/{name}/members", methods: &["GET", "POST"] },
     RouteEntry { path: "/api/conversations/channels/{name}/members/{email}", methods: &["DELETE"] },
+    RouteEntry { path: "/api/conversations/{conv}/unread", methods: &["POST"] },
+    RouteEntry { path: "/api/conversations/reminders", methods: &["GET"] },
+    RouteEntry { path: "/api/conversations/posts/{id}/remind", methods: &["POST", "DELETE"] },
+    // Threads, Activity, Later, drafts, scheduled posts, settings (api/conversations/collab.rs)
+    RouteEntry { path: "/api/conversations/threads", methods: &["GET"] },
+    RouteEntry { path: "/api/conversations/threads/{root}", methods: &["POST"] },
+    RouteEntry { path: "/api/conversations/activity", methods: &["GET", "POST"] },
+    RouteEntry { path: "/api/conversations/saved", methods: &["GET", "POST"] },
+    RouteEntry { path: "/api/conversations/saved/{id}", methods: &["PATCH", "DELETE"] },
+    RouteEntry { path: "/api/conversations/drafts", methods: &["GET"] },
+    RouteEntry { path: "/api/conversations/scheduled/{id}", methods: &["PATCH", "DELETE"] },
+    RouteEntry { path: "/api/conversations/status", methods: &["PUT"] },
+    RouteEntry { path: "/api/conversations/usergroups", methods: &["GET", "POST"] },
+    RouteEntry { path: "/api/conversations/usergroups/{handle}", methods: &["DELETE"] },
+    RouteEntry { path: "/api/conversations/{conv}/draft", methods: &["PUT"] },
+    RouteEntry { path: "/api/conversations/{conv}/schedule", methods: &["POST"] },
+    RouteEntry { path: "/api/conversations/{conv}/prefs", methods: &["PATCH"] },
+    RouteEntry { path: "/api/conversations/{conv}/topic", methods: &["PUT"] },
+    RouteEntry { path: "/api/conversations/{conv}/files", methods: &["GET"] },
     RouteEntry { path: "/api/profiles", methods: &["GET"] },
     RouteEntry { path: "/api/profiles/avatar/{name}", methods: &["GET"] },
     RouteEntry { path: "/api/profiles/{key}/avatar", methods: &["POST"] },
@@ -3694,6 +4167,7 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry { path: "/api/calls", methods: &["GET", "POST"] },
     RouteEntry { path: "/api/calls/{id}", methods: &["GET"] },
     RouteEntry { path: "/api/calls/{id}/approve", methods: &["POST"] },
+    RouteEntry { path: "/api/calls/{id}/control", methods: &["POST"] },
     RouteEntry { path: "/api/calls/{id}/decline", methods: &["POST"] },
     RouteEntry { path: "/api/calls/{id}/events", methods: &["POST"] },
     RouteEntry { path: "/api/calls/{id}/result", methods: &["POST"] },
@@ -3867,6 +4341,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/crm/sequences/{id}/reopen",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/crm/sequences/{id}/preview",
         methods: &["GET"],
     },
@@ -3905,6 +4383,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/crm/sequences/{id}/people/{contact}",
+        methods: &["GET"],
+    },
+    RouteEntry {
         path: "/api/crm/contacts/{id}/brief",
         methods: &["GET"],
     },
@@ -3937,6 +4419,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/openapi.json",
+        methods: &["GET"],
+    },
+    RouteEntry {
         path: "/api/discover/search",
         methods: &["GET"],
     },
@@ -3966,7 +4452,7 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/crm/touches/{id}/accepted",
-        methods: &["POST"],
+        methods: &["POST", "DELETE"],
     },
     RouteEntry {
         path: "/api/crm/replies/{id}/intent",
@@ -4117,7 +4603,51 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
-        path: "/api/photos/mixpeek",
+        path: "/api/photos/connections",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/photos/active",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/photos/signup",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/photos/library",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/photos/search",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/photos/similar",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/photos/media",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/photos/import",
+        methods: &["GET", "POST", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/photos/drop/{batch}",
+        methods: &["PUT"],
+    },
+    RouteEntry {
+        path: "/api/photos/people",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/photos/original/{photo_id}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/photos/{provider}",
         methods: &["GET", "POST", "DELETE"],
     },
     RouteEntry {
@@ -4149,6 +4679,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/connectors/{id}/approve-send",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/connectors/{family}/callback",
         methods: &["GET"],
     },
@@ -4158,6 +4692,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/telegram/send",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/telegram/send-file",
         methods: &["POST"],
     },
     RouteEntry {
@@ -4221,7 +4759,7 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/models",
         methods: &["GET"],
     },
-    // Scratchpad expiry setting (Ethan, 2026-10-09).
+    // Scratchpad expiry setting (owner, 2026-10-09).
     RouteEntry {
         path: "/api/scratchpad/config",
         methods: &["GET", "PUT"],
@@ -4286,6 +4824,22 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/page-api/metrics",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/page-api/calls/{id}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/page-api/{name}/users",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/page-api/{name}/users/{user_id}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
         path: "/api/pages",
         methods: &["GET", "POST"],
     },
@@ -4325,6 +4879,15 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/pages/{name}",
         methods: &["GET"],
     },
+    RouteEntry { path: "/api/app-cicd", methods: &["GET"] },
+    RouteEntry { path: "/api/app-cicd/{app}", methods: &["GET", "PUT", "DELETE"] },
+    RouteEntry { path: "/api/app-cicd/{app}/release", methods: &["POST"] },
+    RouteEntry { path: "/api/app-cicd/{app}/releases/{id}", methods: &["GET"] },
+    RouteEntry { path: "/api/app-cicd/{app}/rollback", methods: &["POST"] },
+    RouteEntry { path: "/api/app-cicd/{app}/land", methods: &["POST"] },
+    RouteEntry { path: "/api/app-cicd/{app}/lands/{id}", methods: &["GET"] },
+    RouteEntry { path: "/api/app-cicd/{app}/workers/{worker}", methods: &["PUT", "DELETE"] },
+    RouteEntry { path: "/pages/{name}/api/{*api_path}", methods: &["*"] },
     RouteEntry {
         path: "/pages/{name}/",
         methods: &["GET"],
@@ -4351,6 +4914,90 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/slash-commands/{name}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/signatures",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/signatures/config",
+        methods: &["GET", "PUT"],
+    },
+    RouteEntry {
+        path: "/api/signatures/config/test",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/signatures/templates",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/signatures/templates/{id}",
+        methods: &["DELETE"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}",
+        methods: &["GET", "PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}/source",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}/finished",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}/audit",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}/send",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}/void",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}/remind",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}/copy",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}/template",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}/signers/{signer}",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/signatures/{id}/signers/{signer}/link",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/tools",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/tools/{id}/install",
+        methods: &["POST", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/healthkit/samples",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/healthkit/types",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/healthkit/daily",
         methods: &["GET"],
     },
     RouteEntry {
@@ -4416,6 +5063,78 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/s/map/{token}",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/inference/targets",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/inference/runtimes",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/inference/models",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/inference/models/{id}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/inference/models/{id}/install",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/inference/run",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/inference/ollama/pull",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/inference/runners/connect",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/inference/runners/result",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/readings",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/file",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/live",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/live/latest",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/devices",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/system",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/known",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/forwards",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/bluetooth/forwards/{id}",
+        methods: &["DELETE"],
     },
     RouteEntry {
         path: "/api/map/location/points",
@@ -4497,6 +5216,11 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/terminal/{id}/output",
         methods: &["GET"],
     },
+    // The terminal's WebSocket (an HTTP/1.1 GET upgrade). tests/terminal_ws.rs.
+    RouteEntry {
+        path: "/api/terminal/{id}/ws",
+        methods: &["GET"],
+    },
     RouteEntry {
         path: "/api/terminal/{id}",
         methods: &["DELETE"],
@@ -4539,6 +5263,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/env/schema",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/env/export",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/env/factory-templates",
         methods: &["GET"],
     },
     RouteEntry {
@@ -4642,6 +5374,9 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/board/deleted-substrate",
         methods: &["GET"],
     },
+    // -- which app or viewer opens a file (file_openers.rs)
+    RouteEntry { path: "/api/file-openers", methods: &["GET"] },
+    RouteEntry { path: "/api/file-openers/capabilities", methods: &["GET"] },
     RouteEntry {
         path: "/api/logs/raw",
         methods: &["GET"],
@@ -4719,6 +5454,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/dictation/dict/{id}",
         methods: &["PATCH", "DELETE"],
     },
+    RouteEntry { path: "/api/dictation/dict/export", methods: &["GET"] },
+    RouteEntry { path: "/api/dictation/dict/import", methods: &["POST"] },
+    RouteEntry { path: "/api/dictation/clean", methods: &["POST"] },
+    RouteEntry { path: "/api/dictation/command", methods: &["POST"] },
     RouteEntry {
         path: "/api/dictation/config",
         methods: ANY,
@@ -4729,6 +5468,20 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry { path: "/api/dictation/events", methods: &["POST"] },
     RouteEntry { path: "/api/dictation/diagnostics", methods: &["GET"] },
+    RouteEntry { path: "/api/transcription/transcribe", methods: &["POST"] },
+    RouteEntry { path: "/api/dictation/stats", methods: &["GET"] },
+    RouteEntry { path: "/api/dictation/snippets", methods: &["GET", "POST"] },
+    RouteEntry { path: "/api/dictation/snippets/{id}", methods: &["PATCH", "DELETE"] },
+    RouteEntry { path: "/api/page-api", methods: &["GET"] },
+    RouteEntry { path: "/api/page-api/calls", methods: &["GET"] },
+    RouteEntry { path: "/api/page-api/ui", methods: &["GET"] },
+    RouteEntry { path: "/api/page-api/{name}/routes", methods: &["GET", "PUT"] },
+    RouteEntry { path: "/api/page-api/{name}/api-keys", methods: &["GET", "POST"] },
+    RouteEntry { path: "/api/page-api/{name}/api-keys/{key_id}", methods: &["DELETE"] },
+    RouteEntry { path: "/api/page-api/{name}/calls", methods: &["GET"] },
+    RouteEntry { path: "/api/page-api/{name}/openapi", methods: &["GET"] },
+    RouteEntry { path: "/api/page-api/{name}/site", methods: &["GET", "PUT"] },
+    RouteEntry { path: "/api/page-api/{name}/parts", methods: &["GET", "POST"] },
     RouteEntry {
         path: "/api/dictate",
         methods: &["POST"],
@@ -4762,6 +5515,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/recordings/{id}/transcribe",
         methods: &["POST"],
     },
+    RouteEntry {
+        path: "/api/recordings/{id}/trim",
+        methods: &["POST"],
+    },
     // Recording sessions (docs/design/recorder.md).
     RouteEntry {
         path: "/api/recordings/sessions",
@@ -4786,7 +5543,16 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/recordings/sessions/{id}/live",
-        methods: &["GET"],
+        methods: &["GET", "POST"],
+    },
+    // The meeting notetaker (api/notetaker.rs).
+    RouteEntry {
+        path: "/api/recordings/notetaker",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/recordings/notetaker/{id}/{action}",
+        methods: &["POST"],
     },
     RouteEntry {
         path: "/api/recordings/sessions/{id}/notes",
@@ -4799,6 +5565,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/recordings/sessions/{id}/send-to",
         methods: &["PUT"],
+    },
+    RouteEntry {
+        path: "/api/recordings/{id}/ask",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/recordings/{id}/words",
+        methods: &["GET"],
     },
     RouteEntry {
         path: "/api/recordings/{id}/send",
@@ -4866,6 +5640,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["DELETE"],
     },
     RouteEntry {
+        path: "/api/org/people",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/org/people/{email}/access",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/org/people/{email}/{op}",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/gmail/accounts",
         methods: &["GET"],
     },
@@ -4898,6 +5684,27 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/gmail/send",
         methods: &["POST"],
     },
+    // The Email tab's Gmail-shaped mailbox (integrations/gmail_mailbox.rs).
+    RouteEntry {
+        path: "/api/gmail/threads",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/gmail/counts",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/gmail/threads/modify",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/gmail/threads/trash",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/gmail/attachment",
+        methods: &["GET"],
+    },
     // Merged-router routes the census scanner could not see until it learned
     // to follow `.merge()` (AMUX-2883's table pass): four runtime-jobs debug
     // surfaces and the workers-spelling of the session verb dispatcher.
@@ -4927,6 +5734,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/audit/export",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/audit/coverage",
         methods: &["GET"],
     },
     RouteEntry {
@@ -4976,6 +5787,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/mfa/reset",
         methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/org/sessions",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/org/sessions/{id}",
+        methods: &["DELETE"],
+    },
+    RouteEntry {
+        path: "/api/sso/config",
+        methods: &["PUT"],
     },
     RouteEntry {
         path: "/api/sso/status",
@@ -5034,6 +5857,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/outbound/{id}/attachments/{index}",
+        methods: &["GET"],
+    },
+    RouteEntry {
         path: "/api/outbound/check",
         methods: &["POST"],
     },
@@ -5047,6 +5874,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/outbound/{id}/reject",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/withdraw",
         methods: &["POST"],
     },
     RouteEntry {
@@ -5082,6 +5913,42 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/decisions",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/decisions/readiness",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/decisions/rules",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/decisions/export",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/decisions/{id}",
+        methods: &["DELETE"],
+    },
+    RouteEntry {
+        path: "/api/replay",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/replay/turns",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/replay/turns/{id}/open",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/replay/forget",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/land/approvals/reject",
         methods: &["POST"],
     },
@@ -5104,6 +5971,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/workers/{name}/sandbox",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/workers/{name}/checkpoints",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/workers/{name}/checkpoints/{n}/restore",
+        methods: &["POST"],
     },
     RouteEntry {
         path: "/api/workers/{name}/isolation",
@@ -7278,7 +8153,7 @@ mod tests {
         assert_eq!(v["events"][0]["target"], "/api/sessions/w1/peek");
 
         // `category=board` SELECTS board-family rows. This assertion used to
-        // demand an EMPTY array, which pinned the bug Ethan reported ("these
+        // demand an EMPTY array, which pinned the bug the owner reported ("these
         // tabs in the logs dont work"): the handler short-circuited every
         // non-http category to empty, and the test certified it. The seeded row
         // above is a /api/board request, so the honest expectation is that the
@@ -8184,7 +9059,7 @@ mod tests {
         // dominant pair is a MAJORITY of a mixed group, not the whole of a
         // pure one. A verdict that only fires on a homogeneous group would
         // miss the real incident, which was 349 of 494.
-        for (i, who) in ["tubescience", "backend"].iter().enumerate() {
+        for (i, who) in ["tailspin", "backend"].iter().enumerate() {
             seed(
                 &store,
                 now - 50.0 - i as f64,
@@ -9184,37 +10059,37 @@ mod tests {
     /// deep dive the same step routes you to for the rows — did not have the
     /// param at all, so it was dropped and the answer was the entire log.
     ///
-    /// THE FIXTURE IS THE TEST. Two rows about lane `nissan` that `nissan` did
-    /// not make (an unattributed report ABOUT it, tagged worker=nissan by the
+    /// THE FIXTURE IS THE TEST. Two rows about lane `fourthcoffee` that `fourthcoffee` did
+    /// not make (an unattributed report ABOUT it, tagged worker=fourthcoffee by the
     /// path) and one row it did. That is the live shape measured 2026-09-06:
-    /// `session=nissan` returned 146 rows of which 137 had an empty
+    /// `session=fourthcoffee` returned 146 rows of which 137 had an empty
     /// `amux_session`. A fixture where caller and worker agree passes against
     /// every one of the three filters, including the broken one.
     #[tokio::test]
     async fn amux_session_selects_the_caller_and_never_falls_back_to_worker() {
         let (store, _dir) = store();
         let now = unix_now();
-        // Two reports ABOUT nissan, made by nobody (the 7,708/day unattributed class).
+        // Two reports ABOUT fourthcoffee, made by nobody (the 7,708/day unattributed class).
         seed_attributed(
             &store,
             now - 30.0,
-            "/api/sessions/nissan/report",
+            "/api/sessions/fourthcoffee/report",
             "",
-            Some("nissan"),
+            Some("fourthcoffee"),
         )
         .await;
         seed_attributed(
             &store,
             now - 29.0,
-            "/api/sessions/nissan/report",
+            "/api/sessions/fourthcoffee/report",
             "",
-            Some("nissan"),
+            Some("fourthcoffee"),
         )
         .await;
-        // One write BY nissan, against a path that names nobody.
-        seed_attributed(&store, now - 28.0, "/api/board", "nissan", None).await;
+        // One write BY fourthcoffee, against a path that names nobody.
+        seed_attributed(&store, now - 28.0, "/api/board", "fourthcoffee", None).await;
         // One write by someone else entirely, so "everything" is distinguishable
-        // from "the whole log happens to be nissan's".
+        // from "the whole log happens to be fourthcoffee's".
         seed_attributed(&store, now - 27.0, "/api/board", "backend", None).await;
 
         let api = logs_api(store.clone());
@@ -9239,9 +10114,9 @@ mod tests {
         assert_eq!(all["total_matched"], 4, "control: four seeded rows: {all}");
 
         // THE ASSERTION THAT FAILS PRE-FIX. Without the clause the param is
-        // dropped and this is 4 — every row in the log, read as nissan's writes.
+        // dropped and this is 4 — every row in the log, read as fourthcoffee's writes.
         let mine = get(format!(
-            "/api/logs?since={since}&amux_session=nissan&limit=100"
+            "/api/logs?since={since}&amux_session=fourthcoffee&limit=100"
         ))
         .await;
         assert_eq!(
@@ -9250,20 +10125,20 @@ mod tests {
         );
         for e in mine["events"].as_array().unwrap() {
             assert_eq!(
-                e["amux_session"], "nissan",
-                "a row nissan did not make leaked through: {e}"
+                e["amux_session"], "fourthcoffee",
+                "a row fourthcoffee did not make leaked through: {e}"
             );
         }
 
         // The other two filters are unchanged, and the numbers differ from each
         // other — which is what proves `amux_session` is a third predicate and
         // not an alias that happens to agree on this fixture.
-        let by_worker = get(format!("/api/logs?since={since}&worker=nissan&limit=100")).await;
+        let by_worker = get(format!("/api/logs?since={since}&worker=fourthcoffee&limit=100")).await;
         assert_eq!(
             by_worker["total_matched"], 2,
             "worker= stays path-derived: {by_worker}"
         );
-        let by_session = get(format!("/api/logs?since={since}&session=nissan&limit=100")).await;
+        let by_session = get(format!("/api/logs?since={since}&session=fourthcoffee&limit=100")).await;
         assert_eq!(
             by_session["total_matched"], 3,
             "session= stays the documented OR: {by_session}"
@@ -9295,7 +10170,7 @@ mod tests {
         let (store, _dir) = store();
         let now = unix_now();
         seed_attributed(&store, now - 30.0, "/api/board", "backend", None).await;
-        seed_attributed(&store, now - 29.0, "/api/board", "nissan", None).await;
+        seed_attributed(&store, now - 29.0, "/api/board", "fourthcoffee", None).await;
         let api = logs_api(store.clone());
         let get = |uri: String| {
             let api = api.clone();
@@ -9314,7 +10189,7 @@ mod tests {
         // A typo that reads like a filter. It still returns both rows — that is
         // the AF-402 decision standing — but the body now says which key did
         // nothing, in the same payload as the rows.
-        let typo = get(format!("/api/logs?since={since}&sesion=nissan&limit=100")).await;
+        let typo = get(format!("/api/logs?since={since}&sesion=fourthcoffee&limit=100")).await;
         assert_eq!(
             typo["total_matched"], 2,
             "the drop still happens (AF-402 stands): {typo}"
@@ -9329,7 +10204,7 @@ mod tests {
         // as None to `.get()` and as "nothing was dropped" to a human, and those
         // are the same three characters as the honest answer (ethos rule 4).
         let clean = get(format!(
-            "/api/logs?since={since}&amux_session=nissan&limit=100"
+            "/api/logs?since={since}&amux_session=fourthcoffee&limit=100"
         ))
         .await;
         assert_eq!(
@@ -9466,7 +10341,7 @@ mod tests {
 mod category_tests {
     use super::category_of;
 
-    /// Ethan, 2026-08-10: "these tabs in the logs dont work". Five of the six
+    /// The owner, 2026-08-10: "these tabs in the logs dont work". Five of the six
     /// Logs tabs matched ZERO events because every row was stamped "http". The
     /// tab labels are the contract — each one a user can click must be
     /// reachable by some real family.

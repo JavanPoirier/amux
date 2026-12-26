@@ -54,8 +54,45 @@ fi
 [[ -s "$WF" ]] || { log "FATAL: the $MODE webhook exists but its secret is not in $WF"; exit 1; }
 if [[ -n "$PREPARE" ]]; then log "prepared amux Cloud's own Stripe account (webhook secret in $WF); the live function is unchanged"; exit 0; fi
 GOLDEN=$(curl -fsS -H "Authorization: Bearer $HC" 'https://api.hetzner.cloud/v1/images?type=snapshot&label_selector=amux-golden&sort=created:desc' | python3 -c 'import json,sys;print(json.load(sys.stdin)["images"][0]["id"])')
-META=$(mktemp); trap 'rm -f "$META"' EXIT; chmod 600 "$META"
-APPLE_BUNDLE_ID="$(envv APPLE_BUNDLE_ID)" POSTHOG_KEY="$(envv POSTHOG_PERSONAL_API_KEY)" python3 - "$META" "$MODE" "$URL" "$KEY" "$(cat "$WF")" "$HC" "$CF" "$ZID" "$GOLDEN" "$HERE/../control/plans.json" "$S" "$(cat "$PF")" <<'EOF'
+# Rate limits for the mail endpoints (/api/billing, /api/delete): one KV namespace per mode, found or
+# created here and bound as RATE_KV. Without it the Worker counts per isolate only and logs
+# ratelimit.memory_only; the deploy goes on, with a warning.
+KVT="amux-cloud-rate-$MODE"
+KVID=$(cfapi "https://api.cloudflare.com/client/v4/accounts/$ACCT/storage/kv/namespaces?per_page=100" 2>/dev/null |
+  python3 -c 'import json,sys;print(next((n["id"] for n in json.load(sys.stdin)["result"] if n["title"]==sys.argv[1]),""))' "$KVT" || true)
+if [[ -z "$KVID" ]]; then
+  KVID=$(cfapi -X POST -H 'Content-Type: application/json' "https://api.cloudflare.com/client/v4/accounts/$ACCT/storage/kv/namespaces" \
+    -d "{\"title\":\"$KVT\"}" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)["result"]["id"])' || true)
+  [[ -n "$KVID" ]] && log "created KV namespace $KVT"
+fi
+[[ -n "$KVID" ]] || log "WARN no KV namespace $KVT (does AMUX_CLOUD_WORKER_TOKEN have Workers KV Storage edit?): rate limits count per isolate only"
+# The admin page's one-time sign-in links are spent in a Durable Object (once.mjs). Its class needs a
+# migration the first time; the test Worker also carries the retired Ledger class (prepaid AI credits,
+# removed 2026-12-19: customers bring their own AI), which that migration deletes.
+DO_CLASSES=$(cfapi "https://api.cloudflare.com/client/v4/accounts/$ACCT/workers/durable_objects/namespaces?per_page=100" |
+  python3 -c 'import json,sys;print(" ".join(sorted(n.get("class","") for n in json.load(sys.stdin)["result"] if n.get("script")==sys.argv[1])))' "$NAME")
+META=$(mktemp); SCRYPT=$(mktemp); ACCOUNT_JS=$(mktemp); trap 'rm -f "$META" "$SCRYPT" "$ACCOUNT_JS"' EXIT; chmod 600 "$META"
+# One amux Cloud account (account.mjs): off unless the deploy runs with ACCOUNTS=on, like NUDGES. It
+# needs a D1 database for its users and sessions, and its packages bundled into one module.
+D1ID=
+if [[ "${ACCOUNTS:-}" == on ]]; then
+  D1N="amux-cloud-accounts-$MODE"; D1API="https://api.cloudflare.com/client/v4/accounts/$ACCT/d1/database"
+  D1ID=$(cfapi "$D1API?name=$D1N" | python3 -c 'import json,sys;print(next((d["uuid"] for d in json.load(sys.stdin)["result"] if d["name"]==sys.argv[1]),""))' "$D1N")
+  [[ -n "$D1ID" ]] || { D1ID=$(cfapi -X POST -H 'Content-Type: application/json' "$D1API" -d "{\"name\":\"$D1N\"}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["result"]["uuid"])'); log "created D1 database $D1N"; }
+  (cd "$HERE" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null && bash bundle-account.sh "$ACCOUNT_JS")
+fi
+# The admin page hashes a new server's password in the browser with the signup page's own code.
+python3 - "$HERE/../../site/start/scrypt.js" > "$SCRYPT" <<'EOF'
+import json, sys
+js = open(sys.argv[1]).read() + """
+;window.amuxPwHash = async pw => {
+  const b64 = u => btoa(String.fromCharCode(...u)), salt = crypto.getRandomValues(new Uint8Array(16));
+  return 'scrypt$' + b64(salt) + '$' + b64(await scrypt.scrypt(new TextEncoder().encode(pw.normalize('NFKC')), salt, 16384, 8, 1, 32));
+};
+"""
+print("export default " + json.dumps(js) + ";")
+EOF
+ACCOUNT_D1="$D1ID" ADMIN_EMAILS="$(envv AMUX_CLOUD_ADMIN_EMAILS)" DO_CLASSES="$DO_CLASSES" RATE_KV_ID="$KVID" APPLE_BUNDLE_ID="$(envv APPLE_BUNDLE_ID)" POSTHOG_KEY="$(envv POSTHOG_PERSONAL_API_KEY)" python3 - "$META" "$MODE" "$URL" "$KEY" "$(cat "$WF")" "$HC" "$CF" "$ZID" "$GOLDEN" "$HERE/../control/plans.json" "$S" "$(cat "$PF")" <<'EOF'
 import base64, json, os, sys
 meta, mode, url, key, whs, hc, cf, zid, golden, plans, s, portal = sys.argv[1:]
 gt = os.path.expanduser("~/.amux/gmail-tokens/hello@amux.io.json")
@@ -107,14 +144,47 @@ if os.environ.get("POSTHOG_KEY"):
     b.append({"type": "plain_text", "name": "POSTHOG_PROJECT", "text": "378145"})   # PostHog project "amux"
 # Activation emails to customers (no model after a day, no worker after three). Off unless the deploy
 # runs with NUDGES=on, because a deploy replaces every binding: say it each time you mean it.
+if os.environ.get("RATE_KV_ID"):
+    b.append({"type": "kv_namespace", "name": "RATE_KV", "namespace_id": os.environ["RATE_KV_ID"]})
 b.append({"type": "plain_text", "name": "NUDGES", "text": "on" if os.environ.get("NUDGES") == "on" else "off"})
+b += [{"type": "plain_text", "name": "ADMIN_EMAILS", "text": os.environ.get("ADMIN_EMAILS") or "hello@amux.io"},
+      {"type": "plain_text", "name": "PROMO_CODES", "text": "on" if os.environ.get("PROMO_CODES") == "on" else "off"},
+      {"type": "durable_object_namespace", "name": "ONCE", "class_name": "Once"}]
+accounts = os.environ.get("ACCOUNT_D1", "")
+b.append({"type": "plain_text", "name": "ACCOUNTS", "text": "on" if accounts else "off"})
+if accounts:
+    b.append({"type": "d1", "name": "ACCOUNT_DB", "id": accounts})
+    sec = os.path.join(s, f"account-secret-{mode}")
+    if not os.path.exists(sec):
+        import secrets
+        fd = os.open(sec, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, secrets.token_hex(32).encode()); os.close(fd)
+    b.append({"type": "secret_text", "name": "ACCOUNT_SECRET", "text": open(sec).read().strip()})
+    # Google, GitHub and Apple buttons show only for a provider whose pair is in server.env.
+    want = {f"AMUX_CLOUD_{p}_CLIENT_{k}": f"{p}_CLIENT_{k}" for p in ("GOOGLE", "GITHUB", "APPLE") for k in ("ID", "SECRET")}
+    for line in open(os.path.expanduser("~/.amux/server.env")):
+        k, _, v = line.strip().removeprefix("export ").partition("=")
+        if k in want and v.strip('"'):
+            b.append({"type": "secret_text", "name": want[k], "text": v.strip('"')})
+have = set(os.environ.get("DO_CLASSES", "").split())
+migration = None
+if "Once" not in have:
+    migration = {"new_tag": "once1", "new_sqlite_classes": ["Once"]}
+    if "Ledger" in have:
+        migration.update(old_tag="ledger1", deleted_classes=["Ledger"])
 if mode == "test":
     b.append({"type": "secret_text", "name": "TEST_KEY", "text": open(os.path.join(s, "start-test-key")).read().strip()})
 json.dump({"main_module": "worker.mjs", "compatibility_date": "2026-10-01", "bindings": b,
+           **({"compatibility_flags": ["nodejs_compat"]} if accounts else {}),
+           **({"migrations": migration} if migration else {}),
            "observability": {"enabled": True}}, open(meta, "w"))
 EOF
 A="https://api.cloudflare.com/client/v4/accounts/$ACCT/workers/scripts/$NAME"
-cfapi -X PUT "$A" -F "metadata=@$META;type=application/json" -F "worker.mjs=@$HERE/worker.mjs;type=application/javascript+module" >/dev/null
+cfapi -X PUT "$A" -F "metadata=@$META;type=application/json" -F "worker.mjs=@$HERE/worker.mjs;type=application/javascript+module" \
+  -F "once.mjs=@$HERE/once.mjs;type=application/javascript+module" \
+  -F "admin.mjs=@$HERE/admin.mjs;type=application/javascript+module" \
+  -F "scrypt-text.mjs=@$SCRYPT;type=application/javascript+module;filename=scrypt-text.mjs" \
+  ${D1ID:+-F "account.mjs=@$ACCOUNT_JS;type=application/javascript+module;filename=account.mjs"} >/dev/null
 log "uploaded $NAME (golden image $GOLDEN)"
 cfapi -X PUT -H 'Content-Type: application/json' "$A/schedules" -d '[{"cron":"* * * * *"}]' >/dev/null
 cfapi -X POST -H 'Content-Type: application/json' "$A/subdomain" -d '{"enabled":true}' >/dev/null
@@ -135,4 +205,5 @@ if [[ "$MODE" == live ]]; then
 fi
 for _ in $(seq 1 30); do curl -fsS "$URL/health" >/dev/null 2>&1 && break; sleep 3; done
 log "health: $(curl -fsS "$URL/health" || echo UNREACHABLE)"
+if [[ -n "$D1ID" ]]; then log "accounts: $(curl -fsS -X POST -H "x-ops-key: $(cat "$S/ops-key-$MODE")" "$URL/account/migrate")"; else log "accounts: off"; fi
 log "url: $URL"

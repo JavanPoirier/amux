@@ -45,13 +45,17 @@ pub(crate) struct LimitKilledAgent {
     /// The task id, which is also the id `SendMessage` continues it by.
     pub id: String,
     pub description: String,
-    /// `rate_limit` or `authentication_failed`.
+    /// `rate_limit`, `authentication_failed` or [`ACCOUNT_SWITCHED`].
     pub cause: &'static str,
     /// When the provider recorded the failure (unix seconds).
     pub at: i64,
     /// The reset the error named, 0 when it named none or it did not parse.
     pub reset_at: i64,
 }
+
+/// Claude Code refused an agent because the login changed under it. The main
+/// screen gets a dialog (`account_switch`); an agent has none and ends.
+pub(crate) const ACCOUNT_SWITCHED: &str = "account_switched";
 
 /// The cause of a failed agent's summary, when it is one a reset or an
 /// account switch can fix. Anything else (a crash, an exit code, a tool
@@ -62,6 +66,10 @@ pub(crate) fn kill_cause(summary: &str) -> Option<&'static str> {
         Some("rate_limit")
     } else if s.contains("authentication_failed") || s.contains("not logged in") {
         Some("authentication_failed")
+    } else if s.contains("belongs to another account, so nothing was sent") {
+        // 2026-12-20 23:37: the rotator moved the login to an account pair no
+        // session had approved; three agents of amux-cloud died on this.
+        Some(ACCOUNT_SWITCHED)
     } else {
         None
     }
@@ -170,11 +178,13 @@ fn kill_reset_at(summary: &str, at: i64) -> i64 {
 pub(crate) const RESET_GRACE_S: i64 = 60;
 
 /// Is this agent's stop over? A limit whose named reset has passed, or any
-/// limit or logout followed by a switch of the machine's Claude account.
+/// limit or logout followed by a switch of the machine's Claude account. An
+/// agent the switch itself stopped can go on at once: the new login works, and
+/// the worker's next prompt settles which account it runs on.
 pub(crate) fn kill_is_over(k: &LimitKilledAgent, now: i64, account_changed_at: i64) -> bool {
     let reset_passed = k.cause == "rate_limit" && k.reset_at > 0 && now >= k.reset_at + RESET_GRACE_S;
     let switched = account_changed_at > 0 && account_changed_at >= k.at;
-    reset_passed || switched
+    reset_passed || switched || k.cause == ACCOUNT_SWITCHED
 }
 
 /// How many killed agents to name in one message. The rest are counted.
@@ -188,7 +198,7 @@ pub(crate) fn resume_text(base: &str, killed: &[LimitKilledAgent], window_pct: O
         return base.to_string();
     }
     let mut s = format!(
-        "{base}\n\n[amux] {} background agent(s) stopped on a usage limit or a logout and nothing has resumed them yet:\n",
+        "{base}\n\n[amux] {} background agent(s) stopped on a usage limit, a logout or an account switch and nothing has resumed them yet:\n",
         killed.len()
     );
     for k in killed.iter().take(LIST_MAX) {
@@ -230,8 +240,27 @@ pub(crate) const TAIL_BYTES: u64 = 4 * 1024 * 1024;
 /// One account per machine, so the plan window is shared by every worker; the
 /// per-worker half is this worker's limit state and its dead agents. Reads
 /// only: no send, no prompt, so it is safe for an isolated worker to call.
-pub async fn worker_quota(Path(name): Path<String>) -> Response {
+pub async fn worker_quota(headers: axum::http::HeaderMap, Path(name): Path<String>) -> Response {
     use crate::api::session_verbs as sv;
+    // A worker reads its own quota: the answer is read from that worker's
+    // transcript (subagent ids and descriptions), which is not a peer's to see.
+    // Allowed on proof, never on absence: the worker itself, a proven admin
+    // worker, or the owner. A caller that sends no worker header is not let in
+    // for that alone; it must be the owner (standing_approvals::is_owner_request).
+    let caller = sv::hdr_worker(&headers);
+    let allowed = (!caller.is_empty() && caller == name)
+        || sv::admin_origin(&headers, "worker_quota").is_some()
+        || (caller.is_empty() && crate::api::standing_approvals::is_owner_request(&headers));
+    if !allowed {
+        tracing::warn!(target: "amux::auth", measured = true, n_considered = 1, verdict = "quota_read_refused",
+            caller = %caller, target_worker = %name, route = "GET /api/sessions/{name}/quota",
+            "a caller asked for a worker's quota without being that worker, an admin worker or the owner; refused");
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(json!({"error": "a worker reads only its own quota", "code": "own_quota_only"})),
+        )
+            .into_response();
+    }
     if !sv::session_is_registered(&name) {
         return (
             axum::http::StatusCode::NOT_FOUND,
@@ -325,6 +354,24 @@ mod tests {
         assert_eq!(killed[0].description, "Fix CR-33/34/35 lifecycle bugs");
         assert!(killed[0].reset_at > killed[0].at, "the weekly reset is read from the summary");
         assert_eq!(killed[1].reset_at, 0, "a logout names no reset");
+    }
+
+    // The live record, amux-cloud 2026-12-21T04:37:24Z.
+    const SWITCHED: &str = "Agent \"Build global Chat tab (no workers)\" failed: Agent terminated early due to an API error: This session belongs to another account, so nothing was sent. Send a message to choose which account to use. (error type invalid_request)";
+
+    #[test]
+    fn an_agent_an_account_switch_stopped_is_listed_and_resumable_at_once() {
+        let recs = vec![note("2026-12-21T04:37:24Z", "a7b77fb37afa80343", "failed", SWITCHED)];
+        let (killed, _) = limit_killed_agents(&recs, 0);
+        assert_eq!(killed.len(), 1, "the worker is told about it");
+        assert_eq!((killed[0].cause, killed[0].reset_at), (ACCOUNT_SWITCHED, 0));
+        // The switch came 50 s BEFORE the death, and no reset is named.
+        assert!(kill_is_over(&killed[0], killed[0].at + 1, killed[0].at - 50));
+        assert!(kill_is_over(&killed[0], killed[0].at + 1, 0), "also when amux saw no switch");
+        let t = resume_text("continue", &killed, None, "w");
+        assert!(t.contains("a7b77fb37afa80343 \"Build global Chat tab (no workers)\" (account_switched, "), "{t}");
+        // Another invalid_request is still the worker's to judge.
+        assert_eq!(kill_cause("Agent \"x\" failed: prompt is too long (error type invalid_request)"), None);
     }
 
     #[test]

@@ -20,6 +20,9 @@ TICK="$HERE/mac-cleanup-tick.sh"
 # suite would then be building its fixtures exactly where the boundary this arm
 # exists to enforce (scenario 2 below) correctly refuses to look, and every
 # scenario past it would silently find nothing.
+# A worker's shell exports one identity for author and committer, which made the
+# "landed under another sha" commit the same sha when both fell in one second.
+unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 FIX=$(mktemp -d /tmp/mac-cleanup-wt-test.XXXXXX)
 export AMUX_CLEANUP_FSEVENTSD_CMD=true   # the live fseventsd must not decide a test (DESKT-81)
 export AMUX_CLEANUP_SQLITE_PS_CMD=true   # the live process table must not decide a test (DESKT-94)
@@ -34,6 +37,7 @@ yn() { if "$@"; then echo yes; else echo no; fi; }
 AMUX_CLEANUP_LIB_ONLY=1 . "$TICK"
 export AMUX_CLEANUP_STATE_DIR="$FIX/assess-state" AMUX_CLEANUP_RECLAIM_TRIGGER_CMD="${RECLAIM_TRIGGER_STUB:-echo 204}" AMUX_CLEANUP_DEMOTE_PS_CMD=true AMUX_CLEANUP_ESCALATE_CMD="true" AMUX_CLEANUP_HISTORY_CMD="true" AMUX_CLEANUP_CARD_CMD="true"
 
+STATE_DIR="$FIX/assess-state"   # not this Mac's: with its worktree pass running, every cell read "left to the pass" and found 0
 WORKTREE_DEPTH=2; WORKTREE_SCAN_S=30; WORKTREE_WALK_S=30; WORKTREE_BUDGET_S=60; WORKTREE_REPOS=""
 # Never the real ~/.amux/tmp/.trash: reaped fixtures go to the test's own trash.
 WORKTREE_TRASH="$FIX/trash"
@@ -151,6 +155,37 @@ check "the landed one is reaped"            "no"  "$(yn [ -d "$FIX/root8/landed"
 check "its reap line names the landing"     "yes" "$(yn grep -q 'reaped worktree .*landed (idle >= 2h, landed under new shas, clean) (verdict=worktree_landed_reaped)' "$FIX/out8.txt")"
 check "the summary counts it"               "yes" "$(yn grep -q 'landed under new shas 1$' "$FIX/out8.txt")"
 check "the unique commit's worktree is kept" "yes" "$(yn [ -d "$FIX/root8/unique" ])"
+
+echo "8a. a commit that landed REWRITTEN (its replay met a conflict) goes after a day, saved under a ref"
+mkdir -p "$FIX/root8a"
+for n in rewritten rewritten-today; do git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root8a/$n" main; done
+for n in rewritten rewritten-today; do
+  echo mine > "$FIX/root8a/$n/h"; git -C "$FIX/root8a/$n" add h
+  GIT_AUTHOR_DATE="@$(( $(date +%s) - 90000 )) +0000" git -C "$FIX/root8a/$n" -c user.email=t@test -c user.name=t commit -qm "adds h ($n)"
+  # Same author time and subject on main, other bytes.
+  echo "mine, resolved $n" > "$FIX/toplevel/h"; git -C "$FIX/toplevel" add h
+  GIT_AUTHOR_DATE="$(git -C "$FIX/root8a/$n" log -1 --format='@%at +0000')" git -C "$FIX/toplevel" -c user.email=t@test -c user.name=t commit -qm "adds h ($n)"
+done
+git -C "$FIX/toplevel" push -q origin main; git -C "$FIX/toplevel" fetch -q origin
+rw=$(git -C "$FIX/root8a/rewritten" rev-parse HEAD)
+backdate "$FIX/root8a/rewritten"; backdate "$FIX/root8a/rewritten-today"
+gdt=$(sed -n 's/^gitdir: //p' "$FIX/root8a/rewritten-today/.git")
+touch -t "$(date -v-5H +%Y%m%d%H%M 2>/dev/null || date -d '5 hours ago' +%Y%m%d%H%M)" "$gdt/HEAD" "$gdt/logs/HEAD"
+touch -t "$(date -v-30H +%Y%m%d%H%M 2>/dev/null || date -d '30 hours ago' +%Y%m%d%H%M)" "$(sed -n 's/^gitdir: //p' "$FIX/root8a/rewritten/.git")"/{HEAD,logs/HEAD}
+reap_idle_worktrees "$FIX/root8a" 2 0 > "$FIX/out8a.txt"
+check "the rewritten one is reaped"          "no"  "$(yn [ -d "$FIX/root8a/rewritten" ])"
+check "and says how it landed"               "yes" "$(yn grep -q 'reaped worktree .*/rewritten (idle >= 2h, landed rewritten, clean)' "$FIX/out8a.txt")"
+check "its commit is kept under a ref"       "$rw" "$(git -C "$FIX/toplevel" rev-parse -q --verify "refs/amux/retired/rewritten-${rw:0:9}")"
+check "one idle under a day is kept"         "yes" "$(yn [ -d "$FIX/root8a/rewritten-today" ])"
+
+echo "8a2. a task checkout beside the repositories (wt-<name>) is a candidate; a worker's home is not"
+mkdir -p "$FIX/dev/homes"; fixr=$(cd "$FIX" && pwd -P)
+for n in wt-done homes/worker other; do git -C "$FIX/toplevel" worktree add -q --detach "$FIX/dev/$n" main; backdate "$FIX/dev/$n"; done
+WORKTREE_REPOS="$FIX/toplevel" WORKTREE_TASK_GLOB="$fixr/dev/wt-*" find_detached_worktrees "$FIX/none@1" 1 5 > "$FIX/out8a2.txt"
+check "only the task checkout is found"      "$fixr/dev/wt-done" "$(cat "$FIX/out8a2.txt")"
+WORKTREE_REPOS="$FIX/toplevel" WORKTREE_TASK_GLOB="" find_detached_worktrees "$FIX/none@1" 1 5 > "$FIX/out8a2.txt"
+check "an empty glob turns it off"           ""    "$(cat "$FIX/out8a2.txt")"
+
 # A cherry that cannot finish keeps the worktree as unmeasured.
 mkdir -p "$FIX/root8b"
 git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root8b/slow" main
@@ -279,6 +314,29 @@ git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root16/fresh" main
 reap_idle_worktrees "$FIX/root16" 2 1 > "$FIX/out16.txt"
 check "the fresh one is counted active early" "yes" "$(yn grep -q '1 active told from their reflog before any git call' "$FIX/out16.txt")"
 check "and kept" "yes" "$(yn [ -d "$FIX/root16/fresh" ])"
+
+echo "17. a backlog is worked off by one background pass, with the arm's own rules (12-24: 7 of 272 judged an hour, free space 193 to 100 GB)"
+STATE_DIR="$FIX/state17"; WORKTREE_TASK_GLOB=""
+mkdir -p "$FIX/root17"
+for w in done1 done2 dirty; do git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root17/$w" main; backdate "$FIX/root17/$w"; done
+echo changed > "$FIX/root17/dirty/f"; touch -t 202001010000 "$FIX/root17/dirty/f"
+pass_live_is() { local i; for i in $(seq 1 60); do if worktree_pass_live; then [ "$1" = yes ] && { echo yes; return; }; else [ "$1" = no ] && { echo no; return; }; fi; sleep 0.5; done; echo timeout; }
+WORKTREE_BUDGET_S=0 WORKTREE_BACKLOG_MIN=9 reap_idle_worktrees "$FIX/root17@2" 2 0 > "$FIX/out17a.txt"
+check "under the limit nothing is started" "no" "$(yn grep -q worktree_pass_started "$FIX/out17a.txt")"
+WORKTREE_BUDGET_S=0 WORKTREE_BACKLOG_MIN=3 reap_idle_worktrees "$FIX/root17@2" 2 1 > "$FIX/out17b.txt"
+check "a dry run starts nothing" "no" "$(yn grep -q worktree_pass_started "$FIX/out17b.txt")"
+# The pass scans the roots the tick scans.
+WORKTREE_ROOTS="$FIX/root17@2"; WORKTREE_BUDGET_S=0 WORKTREE_BACKLOG_MIN=3 reap_idle_worktrees "$WORKTREE_ROOTS" 2 0 > "$FIX/out17c.txt"
+check "three left unjudged start one" "yes" "$(yn grep -q 'verdict=worktree_pass_started' "$FIX/out17c.txt")"
+check "it ends by itself" "no" "$(pass_live_is no)"
+check "the finished checkouts are gone" "no no" "$(yn [ -d "$FIX/root17/done1" ]) $(yn [ -d "$FIX/root17/done2" ])"
+check "the one with a change stays" "yes" "$(yn [ -d "$FIX/root17/dirty" ])"
+check "and its log says what it did" "yes" "$(yn grep -q 'removed 2 of 3, 0 not judged (verdict=worktree_pass_done)' "$STATE_DIR/worktree-pass.log")"
+# While one runs, the tick leaves the arm to it.
+( exec -a "bash $STATE_DIR/worktree-pass.sh" sleep 30 ) & sp=$!; echo "$sp" > "$STATE_DIR/worktree-pass.pid"; sleep 0.3
+WORKTREE_BUDGET_S=60 reap_idle_worktrees "$WORKTREE_ROOTS" 2 0 > "$FIX/out17d.txt"
+check "a running pass is not doubled" "yes" "$(yn grep -q 'verdict=worktree_pass_running' "$FIX/out17d.txt")"
+kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null || true
 
 if [ "$fails" -eq 0 ]; then
   echo "PASS: mac-cleanup-worktrees — all checks passed"

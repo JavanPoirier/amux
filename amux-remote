@@ -19,13 +19,20 @@
 #   AMUX_SSH_KEY   identity file for ssh
 #   AMUX_SSH_AS    the user amux runs as on the box (e.g. amux, when you SSH in as root)
 #   AMUX_VIA_SSH   1 = API calls go over SSH to https://127.0.0.1:$AMUX_REMOTE_PORT
+#   AMUX_SSH_ADDR  the box's own address, for a host name that resolves to a proxy
+#                  which carries no SSH (every amux Cloud name is behind Cloudflare
+#                  since 2026-10-31). ssh dials it and checks the host key saved
+#                  under AMUX_SSH_HOST (HostKeyAlias).
 #
 # Usage:
-#   amux-remote connect <name> [user@]host [--key F] [--as USER] [--url URL]
+#   amux-remote connect <name> [user@]host [--key F] [--as USER] [--url URL] [--addr IP]
 #                                      save a named remote reached over SSH and use it
 #   amux-remote remotes                list named remotes (* = in use)
 #   amux-remote use <name>             switch to a named remote
 #   amux-remote -r <name> <command>    run one command against a named remote
+#   amux-remote -r <name> --person <who> <command>
+#                                      the same, as that person instead of the box's owner; needs
+#                                      the owner's grant (AMUX_REMOTE_PERSON_GRANTS, may_act_as)
 #   amux-remote ls                     list sessions
 #   amux-remote attach <name> [--cc|--plain]   SSH in and attach (native iTerm2 tabs in -CC mode)
 #   amux-remote peek <name> [lines]    print a session's recent output (default 80)
@@ -34,7 +41,9 @@
 #   amux-remote stop <name>            stop a session
 #   amux-remote info <name>            session status/meta as JSON
 #   amux-remote url                    print the configured server URL
-#   amux-remote curl <path> [args...]  raw authenticated curl against the API
+#   amux-remote curl <path> [args...]  raw authenticated curl against the API (-X POST, -d ...)
+#   amux-remote whoami                 who the remote's amux takes you for
+#   amux-remote dm <who> [--stdin | text...]   a direct message to a person, from --person
 
 set -euo pipefail
 
@@ -44,12 +53,21 @@ die() { echo "${RED}error:${RESET} $*" >&2; exit 1; }
 
 REMOTE_ENV="${HOME}/.amux/remote.env"
 REMOTES_DIR="${HOME}/.amux/remotes"
+# Who is asking, taken before a remote's own file is sourced below.
+CALLER="${AMUX_WORKER:-${AMUX_SESSION:-}}"
 
 # A named remote: `-r NAME` first, else AMUX_REMOTE_NAME, else the one `use`
 # picked. With none, the single ~/.amux/remote.env as before.
 if [[ "${1:-}" == "-r" || "${1:-}" == "--remote" ]]; then
   [[ -n "${2:-}" ]] || die "usage: amux-remote -r <name> <command>"
   AMUX_REMOTE_NAME="$2"; shift 2
+fi
+# `--person WHO`: act as one person in the box's Team settings. Named on each command and never
+# saved in the remote, so a command that does not say so is still the owner.
+AMUX_REMOTE_PERSON=""
+if [[ "${1:-}" == "--person" ]]; then
+  [[ "${2:-}" =~ ^[A-Za-z0-9._@+-]+$ ]] || die "usage: amux-remote -r <name> --person <sign-in name> <command>"
+  AMUX_REMOTE_PERSON="$2"; shift 2
 fi
 if [[ -z "${AMUX_REMOTE_NAME:-}" && -f "$REMOTES_DIR/current" ]]; then
   AMUX_REMOTE_NAME="$(head -1 "$REMOTES_DIR/current")"
@@ -85,6 +103,8 @@ require_config() {
 _ssh_opts() {
   SSH_OPTS=(-o ConnectTimeout=15 -o ServerAliveInterval=30)
   [[ -n "${AMUX_SSH_KEY:-}" ]] && SSH_OPTS+=(-i "${AMUX_SSH_KEY/#\~/$HOME}" -o IdentitiesOnly=yes)
+  # Dialing the box's own address, the host key is still the one saved for its name.
+  [[ -n "${AMUX_SSH_ADDR:-}" && -n "${AMUX_SSH_HOST:-}" ]] && SSH_OPTS+=(-o "HostKeyAlias=${AMUX_SSH_HOST}")
   return 0
 }
 
@@ -95,7 +115,9 @@ _remote_cmd() {
   local inner="" a
   for a in "$@"; do inner+="$(printf '%q' "$a") "; done
   # shellcheck disable=SC2016
-  inner='export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '"$inner"
+  # amux's own `tmux` (rmux) first: it answers for every worker, those still in tmux too.
+  # shellcheck disable=SC2016
+  inner='export PATH="$HOME/.amux/shims/rmux:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '"$inner"
   local as="${AMUX_SSH_AS:-}" user="${AMUX_SSH_USER:-$USER}"
   if [[ -n "$as" && "$as" != "$user" ]]; then
     printf 'su - %q -c %q' "$as" "$inner"
@@ -104,16 +126,85 @@ _remote_cmd() {
   fi
 }
 
+# may_act_as <person>: the one place that decides who may use --person. Allowed only when the owner
+# has granted this caller `<person>@<the box's host name>` in the scoped setting
+# AMUX_REMOTE_PERSON_GRANTS (worker, then its groups, then global; the nearest one set decides).
+# It is read from the scope files, never from the caller's environment, and amux refuses a worker
+# that tries to set it (scope.rs, WORKER_ENV_KEYS). The host name is the one ssh checks the host
+# key against, so a grant does not follow a remote's nickname to another box. Every answer is logged.
+# It is asked once, before the command runs (the dispatch below), so a refused command prints nothing
+# of its own. The caller's name is the one amux gave its shell: a worker that claims another's name
+# gets that worker's grants, which this check does not stop.
+GRANT_CHECK='import os, re, time
+home = os.path.join(os.environ["HOME"], ".amux")
+caller, ask = os.environ["CALLER"], os.environ["ASK"]
+KEY = "AMUX_REMOTE_PERSON_GRANTS"
+def read(path, key):
+    val = None
+    if os.path.exists(path):
+        for line in open(path):
+            m = re.match(r"\s*(?:export\s+)?%s=(.*)" % key, line)
+            if m: val = m.group(1).strip().strip("\"\047")
+    return val
+def words(v): return [w for w in re.split(r"[,\s]+", v or "") if w]
+found, source = None, "none"
+if re.fullmatch(r"[A-Za-z0-9._-]+", caller):
+    mine = os.path.join(home, "sessions", caller + ".env")
+    found, source = read(mine, KEY), "worker:" + caller
+    if found is None:
+        tags = [t for t in words(read(mine, "CC_TAGS")) if re.fullmatch(r"[A-Za-z0-9._-]+", t)]
+        vals = {t: read(os.path.join(home, "env", t + ".env"), KEY) for t in tags}
+        vals = {t: v for t, v in vals.items() if v is not None}
+        if vals: found, source = " ".join(vals.values()), "group:" + ",".join(vals)
+if found is None:
+    found, source = read(os.path.join(home, "amux.env"), KEY), "global"
+verdict = "remote_person_allowed" if ask in words(found) else "remote_person_refused"
+os.makedirs(os.path.join(home, "logs"), exist_ok=True)
+with open(os.path.join(home, "logs", "remote-person.log"), "a") as f:
+    f.write("%s verdict=%s ask=%s caller=%s source=%s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), verdict, ask,
+        caller or "-", "none" if found is None else source))
+print(verdict)'
+may_act_as() {
+  local ask="$1@${AMUX_SSH_HOST:-}" verdict
+  verdict=$(CALLER="$CALLER" ASK="$ask" python3 -I -c "$GRANT_CHECK") || verdict=remote_person_unreadable
+  [[ "$verdict" == remote_person_allowed ]] && return 0
+  echo "${RED}error:${RESET} ${CALLER:-this caller} may not act as $1 on ${AMUX_SSH_HOST:-this box} (verdict=${verdict}). The owner grants it in the Scope tab: AMUX_REMOTE_PERSON_GRANTS=${ask}" >&2
+  return 1
+}
+
+# Runs on the box, as the SSH user: curl with one person's own member token, the one the sign-in
+# door gives amux for them. The token is read there, reaches curl on a file descriptor, and never
+# leaves the box or shows in a process list. A person removed in Team settings stops working here too.
+# shellcheck disable=SC2016
+PERSON_CURL='who=$1; shift; f=${DOOR_MEMBERS:-/etc/amux-door/members}
+[ -r "$f" ] || { echo "cannot read $f as $(id -un): --person needs an SSH user that can (root)" >&2; exit 3; }
+t=; all=
+while read -r n v; do all="$all $n"; [ "$n" = "$who" ] && t=$v; done < "$f"
+[ -n "$t" ] || { echo "no member $who on this box; its members:$all" >&2; exit 4; }
+exec 3< <(printf "cookie = \"amux_member=%s\"\n" "$t")
+exec curl -K /dev/fd/3 "$@"'
+
 # api <METHOD> <path> [curl args...]
 api() {
   local method="$1" path="$2"; shift 2
+  if [[ -n "$AMUX_REMOTE_PERSON" ]]; then
+    local phost line prc=0; phost=$(_ssh_host); _ssh_opts
+    line=$(AMUX_SSH_AS="" _remote_cmd bash -c "$PERSON_CURL" person "$AMUX_REMOTE_PERSON" \
+      -sk -m 30 -X "$method" "$@" "https://127.0.0.1:${AMUX_REMOTE_PORT:-8824}${path}")
+    ssh "${SSH_OPTS[@]}" -o BatchMode=yes "${AMUX_SSH_USER:-$USER}@${phost}" "$line" || prc=$?
+    [[ $prc -eq 255 ]] && _ssh_unreachable "$phost"
+    return $prc
+  fi
   if [[ "${AMUX_VIA_SSH:-0}" == 1 ]]; then
     # The box's own loopback API: no door, no token (a cloud box's amux sits
     # behind its sign-in door and trusts loopback).
-    local host; host=$(_ssh_host); _ssh_opts
+    local host rc=0; host=$(_ssh_host); _ssh_opts
     ssh "${SSH_OPTS[@]}" -o BatchMode=yes "${AMUX_SSH_USER:-$USER}@${host}" \
-      "$(_remote_cmd curl -sk -m 30 -X "$method" "$@" "https://127.0.0.1:${AMUX_REMOTE_PORT:-8824}${path}")"
-    return
+      "$(_remote_cmd curl -sk -m 30 -X "$method" "$@" "https://127.0.0.1:${AMUX_REMOTE_PORT:-8824}${path}")" || rc=$?
+    # ssh's own failure (255) is not the API's answer: say which hop failed, so a
+    # caller does not blame the URL or a token this path never uses.
+    [[ $rc -eq 255 ]] && _ssh_unreachable "$host"
+    return $rc
   fi
   curl -sk -X "$method" \
     -H "Authorization: Bearer ${AMUX_TOKEN}" \
@@ -128,7 +219,9 @@ import json, sys
 try:
     data = json.load(sys.stdin)
 except Exception:
-    sys.exit("could not parse response (check AMUX_URL / AMUX_TOKEN)")
+    import os
+    sys.exit("no answer from the remote (the SSH error above says why)" if os.environ.get("AMUX_VIA_SSH") == "1"
+             else "could not parse response (check AMUX_URL / AMUX_TOKEN)")
 if isinstance(data, dict) and data.get("error"):
     sys.exit("server: " + str(data["error"]))
 B=lambda s:"\033[1m"+s+"\033[0m"; D=lambda s:"\033[2m"+s+"\033[0m"; G="\033[32m"; R="\033[0m"
@@ -168,7 +261,9 @@ cmd_simple_post() {  # start/stop/clear
   [[ -n "$name" ]] || die "usage: amux-remote ${action} <name>"
   api POST "/api/sessions/${name}/${action}" \
     | python3 -c 'import json,sys
-try: d=json.load(sys.stdin)
+raw=sys.stdin.read()
+if not raw.strip(): sys.exit("\033[31m✗\033[0m no answer from the remote: "+sys.argv[1]+" may not have happened")
+try: d=json.loads(raw)
 except Exception: d={}
 print(("\033[32m✓\033[0m "+sys.argv[1] if (not isinstance(d,dict) or d.get("ok",True)) and not (isinstance(d,dict) and d.get("error")) else "\033[31m✗\033[0m "+str(d.get("error") or d.get("message","failed"))))' "$action"
 }
@@ -188,9 +283,59 @@ cmd_curl() {
   api GET "$path" "$@"
 }
 
+cmd_whoami() {
+  require_config
+  api GET /api/conversations | python3 -c 'import json,sys
+try: me = json.load(sys.stdin)["me"]
+except Exception: sys.exit("the remote did not say who you are")
+print(me["email"])'
+}
+
+# dm <who> [--stdin | text...]: a direct message from --person to someone in the workspace, in the
+# thread those two already have. The person is matched on their whole email or name.
+cmd_dm() {
+  require_config
+  local to="${1:-}" text people conv out code
+  [[ -n "$to" ]] || die "usage: amux-remote -r <name> --person <you> dm <person> [--stdin | text...]"
+  [[ -n "$AMUX_REMOTE_PERSON" ]] || die "dm needs --person <you>: without it the message comes from 'owner', in a different thread. Nothing was sent."
+  shift
+  if [[ $# -eq 0 || "${1:-}" == --stdin ]]; then text=$(cat); else text="$*"; fi
+  [[ -n "${text//[[:space:]]/}" ]] || die "nothing to send"
+  people=$(api GET /api/conversations </dev/null) || die "nothing was sent: could not read who is in the workspace"
+  conv=$(printf '%s' "$people" | TO="$to" python3 -c 'import json,os,sys,urllib.parse
+to = os.environ["TO"].lower()
+try: people = [p for p in json.load(sys.stdin)["people"] if not p.get("me")]
+except Exception: sys.exit("the remote did not list its people")
+hit = [p for p in people if to in (p["email"].lower(), (p.get("name") or "").lower())]
+if len(hit) != 1:
+    sys.exit("%d people match %r; people: %s" % (len(hit), to, ", ".join(p["email"] for p in people)))
+print(urllib.parse.quote(hit[0]["conv"], safe=":@"))') || die "nothing was sent"
+  out=$(printf '%s' "$text" | api POST "/api/conversations/${conv}/posts" -H 'Content-Type: text/plain' --data-binary @- -w '\n%{http_code}') \
+    || die "no answer from the remote; read the thread before sending again"
+  code="${out##*$'\n'}"; out="${out%$'\n'*}"
+  [[ "$code" == 2* ]] || die "not sent (HTTP ${code}): ${out:0:300}"
+  printf '%s' "$out" | python3 -c 'import json,sys
+d = json.load(sys.stdin); print("sent as %s in %s (post %s)" % (d.get("author_name") or d.get("author"), d.get("conv"), d.get("id")))'
+}
+
+# SSH itself failed. A name behind Cloudflare resolves to the proxy, which
+# carries no SSH, so name that case and the fix rather than leave "No route".
+_ssh_unreachable() {
+  local host="$1" why="ssh_failed" hint=""
+  if [[ -z "${AMUX_SSH_ADDR:-}" ]] && command -v dig >/dev/null 2>&1; then
+    local ip; ip=$(dig +short "$host" A 2>/dev/null | head -1)
+    case "$ip" in
+      104.1[6-9].*|104.2[0-9].*|104.3[01].*|172.6[4-9].*|172.7[01].*|162.15[89].*|188.114.*|190.93.*|141.101.*|108.162.*|173.245.*|103.2[12].*|103.31.*|197.234.*|198.41.*)
+        why="ssh_host_behind_cloudflare"
+        hint=" ${host} resolves to Cloudflare (${ip}), which carries no SSH. Save the box's own address: amux remote connect ${AMUX_REMOTE_NAME:-<name>} ${AMUX_SSH_USER:-$USER}@${host} --addr <its IP>${AMUX_SSH_AS:+ --as $AMUX_SSH_AS}${AMUX_SSH_KEY:+ --key $AMUX_SSH_KEY}" ;;
+    esac
+  fi
+  echo "${RED:-}amux-remote: SSH to ${AMUX_SSH_USER:-$USER}@${host} failed (verdict=${why}).${hint}${RESET:-}" >&2
+}
+
 # Derive SSH host from AMUX_URL (strip scheme + port)
 _ssh_host() {
-  local host="${AMUX_SSH_HOST:-}"
+  local host="${AMUX_SSH_ADDR:-${AMUX_SSH_HOST:-}}"
   if [[ -z "$host" ]]; then
     host=$(python3 -c "
 import sys, re
@@ -245,7 +390,10 @@ cmd_attach() {
   _ssh_opts
   # _remote_cmd prepends the usual install dirs (a non-login ssh shell's PATH
   # omits Homebrew) and switches to AMUX_SSH_AS, where the box's tmux lives.
-  local body="${tmux_cmd} -t '${tname}' || { echo 'Session ${tname} not found. Running sessions:'; tmux ls 2>/dev/null; exit 1; }"
+  # rmux has no iTerm2 control mode: a box that runs it gets an ordinary attach.
+  local go="${tmux_cmd} -t '${tname}'"
+  _use_cc && go="{ case \"\$(tmux -V)\" in *rmux*) tmux attach-session -t '${tname}' ;; *) ${tmux_cmd} -t '${tname}' ;; esac; }"
+  local body="${go} || { echo 'Session ${tname} not found. Running sessions:'; tmux ls 2>/dev/null; exit 1; }"
   local as_note=""; [[ -n "${AMUX_SSH_AS:-}" && "${AMUX_SSH_AS}" != "$user" ]] && as_note=" as ${AMUX_SSH_AS}"
   echo "${DIM}→ ssh ${user}@${host}${as_note} — ${tmux_cmd} -t ${tname}${RESET}${note}"
   exec ssh "${SSH_OPTS[@]}" "${user}@${host}" -t "$(_remote_cmd bash -c "$body")"
@@ -257,13 +405,14 @@ cmd_connect() {
   [[ -n "$name" && -n "$target" ]] || die "usage: amux-remote connect <name> [user@]host [--key F] [--as USER] [--url URL] [--port P]"
   [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "a remote name is letters, digits, . _ and - only"
   shift 2
-  local key="" as="" url="" port=8824
+  local key="" as="" url="" port=8824 addr=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --key)  key="${2:?--key needs a file}"; shift 2 ;;
       --as)   as="${2:?--as needs a user}"; shift 2 ;;
       --url)  url="${2:?--url needs a URL}"; shift 2 ;;
       --port) port="${2:?--port needs a number}"; shift 2 ;;
+      --addr) addr="${2:?--addr needs an address}"; shift 2 ;;
       *) die "unknown connect option: $1" ;;
     esac
   done
@@ -273,8 +422,9 @@ cmd_connect() {
   [[ "$user" =~ ^[A-Za-z0-9._-]+$ ]] || die "not a user name: $user"
   [[ -z "$as" || "$as" =~ ^[A-Za-z0-9._-]+$ ]] || die "not a user name: $as"
   [[ "$port" =~ ^[0-9]+$ ]] || die "not a port: $port"
+  [[ -z "$addr" || "$addr" =~ ^[A-Za-z0-9.:-]+$ ]] || die "not an address: $addr"
   [[ -z "$key" || -f "${key/#\~/$HOME}" ]] || die "no such key file: $key"
-  AMUX_SSH_HOST="$host" AMUX_SSH_USER="$user" AMUX_SSH_KEY="$key" AMUX_SSH_AS="$as" AMUX_VIA_SSH=1 AMUX_REMOTE_PORT="$port"
+  AMUX_SSH_HOST="$host" AMUX_SSH_USER="$user" AMUX_SSH_KEY="$key" AMUX_SSH_AS="$as" AMUX_VIA_SSH=1 AMUX_REMOTE_PORT="$port" AMUX_SSH_ADDR="$addr"
   # Prove it before saving: SSH in, and the box's amux answers on loopback.
   local health
   health=$(api GET /health 2>&1) || die "could not reach amux on ${user}@${host} over SSH: ${health:0:300}"
@@ -287,6 +437,7 @@ cmd_connect() {
   {
     printf 'AMUX_VIA_SSH=1\n'
     printf 'AMUX_SSH_HOST=%q\n' "$host"
+    [[ -n "$addr" ]] && printf 'AMUX_SSH_ADDR=%q\n' "$addr"
     printf 'AMUX_SSH_USER=%q\n' "$user"
     [[ -n "$key" ]] && printf 'AMUX_SSH_KEY=%q\n' "$key"
     [[ -n "$as" ]] && printf 'AMUX_SSH_AS=%q\n' "$as"
@@ -338,6 +489,7 @@ ${BOLD}Named remotes${RESET} (~/.amux/remotes; everything runs over SSH, no toke
   ${CYAN}remotes${RESET}                 list them (* = in use)
   ${CYAN}use${RESET} <name>              switch (--none: back to remote.env)
   ${CYAN}-r${RESET} <name> <command>     one command against a named remote
+  ${CYAN}-r${RESET} <name> ${CYAN}--person${RESET} <who> <command>  the same, as that person in Team settings
 
 ${BOLD}Commands${RESET}
   ${CYAN}ls${RESET}                      list sessions
@@ -348,11 +500,22 @@ ${BOLD}Commands${RESET}
   ${CYAN}stop${RESET} <name>             stop a session
   ${CYAN}info${RESET} <name>             session status/meta as JSON
   ${CYAN}url${RESET}                     print the configured server URL
-  ${CYAN}curl${RESET} <path> [args...]   raw authenticated GET against the API
+  ${CYAN}curl${RESET} <path> [args...]   raw authenticated curl against the API (-X POST, -d ...)
+  ${CYAN}whoami${RESET}                  who the remote's amux takes you for
+  ${CYAN}dm${RESET} <who> [--stdin | text...]  direct message to a person, from --person
 EOF
 }
 
 cmd="${1:-}"; shift || true
+if [[ -n "$AMUX_REMOTE_PERSON" ]]; then
+  case "$cmd" in
+  connect|remotes|use) die "--person goes with a command on a saved remote, not with $cmd" ;;
+  url|""|help|-h|--help) ;;
+  *)
+    [[ "${AMUX_VIA_SSH:-0}" == 1 ]] || die "--person needs a named remote reached over SSH (amux-remote connect)"
+    may_act_as "$AMUX_REMOTE_PERSON" || exit 5
+  ;; esac
+fi
 case "$cmd" in
   connect)       cmd_connect "$@" ;;
   remotes)       cmd_remotes ;;
@@ -365,6 +528,8 @@ case "$cmd" in
   stop)          cmd_simple_post stop "$@" ;;
   info|meta)     cmd_info "$@" ;;
   curl)          cmd_curl "$@" ;;
+  whoami)        cmd_whoami ;;
+  dm)            cmd_dm "$@" ;;
   url)           require_config; echo "$AMUX_URL" ;;
   ""|help|-h|--help) usage ;;
   *)             die "unknown command: $cmd (try: amux-remote help)" ;;

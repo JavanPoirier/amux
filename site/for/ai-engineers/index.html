@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#1e2330">
   <title>amux for AI Engineers — Workflow Orchestration, Multi-Model Routing &amp; Harness Engineering (2026)</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
-  <meta name="description" content="AI engineers use amux as their agent control plane — orchestrating multi-model fleets (Claude Code, Codex, Gemini CLI), tracking token spend, integrating MCP servers, and running pipelines overnight that resume after usage limits. Open source, single Rust binary, zero external dependencies.">
+  <meta name="description" content="AI engineers use amux as their agent control plane — orchestrating multi-model fleets (Claude Code, Codex, Gemini CLI), tracking token spend, integrating MCP servers, and running pipelines overnight that resume after usage limits. Source-available, single Rust binary.">
   <meta name="keywords" content="AI engineer tools 2026, AI engineer workflow orchestration, agent control plane AI engineers, multi-model agent routing, harness engineering Claude Code, AI agent observability, MCP server integration, AI agent usage limit resume, amux for AI engineers">
   <link rel="canonical" href="https://amux.io/for/ai-engineers/">
   <meta property="og:title" content="amux for AI Engineers — Workflow Orchestration, Multi-Model Routing &amp; Harness Engineering (2026)">
@@ -22,9 +22,6 @@
   <meta name="twitter:description" content="AI engineers use amux as their agent control plane — orchestrating multi-model fleets, tracking token spend, integrating MCP servers, and running pipelines overnight that resume after usage limits.">
   <meta name="twitter:image" content="https://amux.io/og/for-ai-engineers.jpg">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css?v=20261212">
 
   <script type="application/ld+json">
@@ -111,13 +108,15 @@
     ]
   }
   </script>
-  <link rel="stylesheet" href="/nav.css?v=20261212">
+  <link rel="stylesheet" href="/nav.css?v=20261224">
   <meta property="og:site_name" content="amux">
-  <script src="/site.js?v=20261212"></script>
+  <link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/site.js?v=20261224"></script>
+  <link rel="stylesheet" href="/stage.css?v=20261224">
 </head>
 <body>
   <header class="site-header">
-    <a class="logo" href="/">amux</a>
+    <a class="logo" href="/" aria-label="amux home"><svg class="logo-mark" viewBox="0 0 64 64" aria-hidden="true"><defs><mask id="amux-hdr-m"><rect width="64" height="64" fill="#fff"/><rect x="9.5" y="34" width="45" height="12" rx="6" fill="#000"/></mask></defs><path mask="url(#amux-hdr-m)" d="M32 9 L11 55 M32 9 L53 55" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="12" y="36.5" width="11" height="7" rx="3.5"/><rect x="26.5" y="36.5" width="11" height="7" rx="3.5"/><rect x="41" y="36.5" width="11" height="7" rx="3.5"/></svg>amux</a>
     <nav aria-label="Main">
       <details class="nav-drop" data-cta-loc="nav-solutions">
         <summary><span class="nd-label">solutions</span><span class="nd-sr">Menu</span><svg class="nd-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="nd-burger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
@@ -130,6 +129,7 @@
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
           <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
           <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
+          <a href="/solutions/law-firms/" data-cta-loc="nav-solutions-law-firms">Law firms</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
           <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
@@ -148,7 +148,8 @@
       <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
-  <main>
+  <main class="has-rail">
+    <aside class="rail"><div class="rail-in"><img class="rail-print" src="/art/prints/hours-1.svg" width="1200" height="900" alt=""></div></aside>
     <div class="breadcrumb"><a href="/">amux</a> <span class="sep">›</span> <a href="/for/">For Developers</a> <span class="sep">›</span> <span>AI Engineers</span></div>
 
     <h1>amux for AI Engineers</h1>
@@ -159,7 +160,7 @@
     </div>
     <p class="subtitle">The self-hosted control plane AI engineers deploy once and build their entire agent infrastructure on top of. Updated September 2026.</p>
 
-    <p>AI engineers don't just use agent tools — they build, orchestrate, and operate them. amux is the infrastructure layer: it runs your agent fleet as isolated processes with real supervision, exposes a clean REST API any agent or external system can call, tracks token spend from JSONL transcripts, integrates MCP servers fleet-wide, and resumes sessions after usage limits without babysitting. Open source, single Rust binary, zero external dependencies — you can read the entire source, modify it, and deploy it on any Linux or macOS machine in under five minutes.</p>
+    <p>AI engineers don't just use agent tools — they build, orchestrate, and operate them. amux is the infrastructure layer: it runs your agent fleet as isolated processes with real supervision, exposes a clean REST API any agent or external system can call, tracks token spend from JSONL transcripts, integrates MCP servers fleet-wide, and resumes sessions after usage limits without babysitting. Source-available, single Rust binary — you can read the entire source, modify it, and deploy it on any Linux or macOS machine in under five minutes.</p>
 
     <div style="background:var(--surface-2);border-left:3px solid var(--accent,var(--accent));padding:1rem 1.25rem;border-radius:0 6px 6px 0;margin:1.5rem 0">
       <strong>For AI engineers specifically:</strong> amux is not a Python orchestration SDK. Each agent is an independent OS process with its own PID, JSONL transcript, tmux window, and resource envelope. The control plane is a REST API. This gives you real isolation, real process supervision, and real observability — not async tasks inside a shared Python event loop.
@@ -331,7 +332,7 @@ for s in sessions:
   "mcpServers": {
     "filesystem": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/ethan/Dev"]
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/owner/Dev"]
     },
     "github": {
       "command": "npx",

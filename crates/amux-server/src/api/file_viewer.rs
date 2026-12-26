@@ -73,6 +73,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 mod preview;
+mod zipdir;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -92,6 +93,8 @@ pub fn routes() -> Router<AppState> {
         // Previews of files a browser cannot show itself (file_viewer/preview.rs).
         .route("/preview-image", any(preview::image))
         .route("/archive", any(preview::archive))
+        // A folder downloaded as one streamed zip (file_viewer/zipdir.rs).
+        .route("/zip", any(zipdir::zip))
         .route("/sqlite", any(preview::sqlite))
         .route("/{*rest}", any(not_found))
         // Python has no body cap on PUT /api/file; axum's 2MB default would
@@ -315,7 +318,7 @@ const PDF_MIME: &[(&str, &str)] = &[(".pdf", "application/pdf")];
 /// (py:68082-68093) had ONLY media + pdf and fell straight to octet-stream for
 /// these, so navigating the dashboard's file viewer to an HTML report (or .svg,
 /// .json, .csv) DOWNLOADED it and the page stayed about:blank instead of
-/// rendering (amax-gtm, 2026-08-13, Wexus deliverable). This is a native
+/// rendering (amax-gtm, 2026-08-13, Contoso deliverable). This is a native
 /// improvement over the deleted python contract, not a parity port. Code/markdown
 /// go out as text/plain so a direct navigation shows the SOURCE rather than
 /// letting a browser try to execute or reflow it; .html/.json/.csv get their
@@ -345,7 +348,7 @@ const EBOOK_DOWNLOAD_ONLY: &[&str] = &[".azw3", ".azw4", ".kfx", ".cbr", ".djvu"
 
 /// The most of a text file /api/file returns, in characters. It was 200,000
 /// (the Python server's limit), which silently cut a 410 KB course note in half
-/// in the viewer: everything after its Lesson 10 was missing (Ethan,
+/// in the viewer: everything after its Lesson 10 was missing (owner,
 /// 2026-10-20). A note that size renders in about half a second, so text now
 /// gets the 5,000,000 CSV files already had, and a cut says so in
 /// `truncated` and `total_chars` as well as in the appended marker.
@@ -427,7 +430,7 @@ fn qpath(qs: &[(String, String)]) -> Result<PathBuf, Box<Response>> {
 /// or a bare relative path from a scaffold directory one level above where
 /// the worker actually works. `qpath` reads the former as a literal
 /// filesystem-absolute path (never exists anywhere) and the latter with no
-/// fallback at all if the single naive join misses. AMUX-4682, live: Ethan's
+/// fallback at all if the single naive join misses. AMUX-4682, live: the owner's
 /// screenshots showed exactly the first shape — mixpeek-homepage-claude
 /// printed `/templates/ux-session-analysis/session.webp`, the literal path
 /// never existed, and the real file sat under cwd's `public/` the whole
@@ -476,7 +479,7 @@ fn tmp_claude_root() -> PathBuf {
 }
 
 /// A file a worker drafted in its Claude Code scratchpad and then named by a
-/// path relative to its draft folder (Ethan, 2026-10-06: mixpeek-general wrote
+/// path relative to its draft folder (owner, 2026-10-06: mixpeek-general wrote
 /// `scratchpad/ideas/research/ideas/iab-tech-lab-defacto.md`, printed
 /// `research/ideas/iab-tech-lab-defacto.md`, and the viewer said "not on
 /// disk" because it only looked under ~/Dev/mixpeek). Searches the
@@ -903,7 +906,7 @@ async fn view_from_git(cwd: &str, fpath: &str) -> Option<Response> {
 /// ("foo.env") — a FILE named ".env" has no suffix and passes the
 /// extensionless branch, exactly as in python.
 /// Formats that are bytes, never text: a text save over one would corrupt it.
-/// Every other file may be saved as text from the viewer (Ethan, 2026-10-26:
+/// Every other file may be saved as text from the viewer (owner, 2026-10-26:
 /// "make sure we have a file editor for every file, i cannot edit html
 /// files"), unless the file on disk is itself not text (`existing_is_text`),
 /// which catches a binary under an extension this list does not name.
@@ -936,7 +939,15 @@ fn existing_is_text(p: &std::path::Path) -> bool {
     }
 }
 
+/// Whether the file at `p` may be edited as text: not a format that is bytes,
+/// and not a file whose bytes are not text.
+pub(crate) fn editable_as_text(p: &std::path::Path) -> bool {
+    !TEXT_UNWRITABLE_EXTS.contains(&py_suffix(p).as_str()) && existing_is_text(p)
+}
+
 async fn put_file(req: Request) -> Response {
+    let who = super::versions::actor(req.headers());
+    let who_did = super::doc_api::Who::from_headers(req.headers(), "save");
     let bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
         Ok(b) => b,
         Err(e) => return j(500, json!({"error": e.to_string()})),
@@ -961,13 +972,16 @@ async fn put_file(req: Request) -> Response {
     // only formats on BINARY_WRITABLE_EXTS may be written that way.
     let binary = body.get("content_base64").and_then(|v| v.as_str());
     if binary.is_some() {
-        if !BINARY_WRITABLE_EXTS.contains(&ext.as_str()) {
+        let new_only = body.get("create_only").and_then(Value::as_bool) == Some(true);
+        if !BINARY_WRITABLE_EXTS.contains(&ext.as_str()) && !crate::api::tools::writable_exts().contains(&ext)
+            && !(new_only && crate::api::tools::exportable(&ext))
+        {
             return j(
                 400,
                 json!({"error": format!("binary content not writable for: {ext}")}),
             );
         }
-    } else if TEXT_UNWRITABLE_EXTS.contains(&ext.as_str()) || !existing_is_text(&p) {
+    } else if !editable_as_text(&p) {
         tracing::info!(path = %p.display(), ext = %ext, verdict = "file_text_write_refused_binary",
             measured = true, n_considered = 1, "text save refused: the file is binary");
         return j(
@@ -1015,6 +1029,15 @@ async fn put_file(req: Request) -> Response {
             }
         }
     }
+    // Keep what is on disk before replacing it (docs/design/universal-versioning.md).
+    super::versions::record_pre_image(&p);
+    let was = std::fs::read_to_string(&p).ok();
+    let new_text = body.get("content").and_then(Value::as_str).filter(|_| binary.is_none());
+    if let Some(text) = new_text {
+        // A save that named the version it edited was checked above: it had
+        // the newest text, so what it leaves out it deleted.
+        super::rt_y::expect_write(&p, text.as_bytes(), &who_did, body.get("expected_etag").and_then(Value::as_str).is_some());
+    }
     let written = match binary {
         Some(b64) => match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
             Ok(bytes) => write_atomic(&p, &bytes),
@@ -1029,16 +1052,23 @@ async fn put_file(req: Request) -> Response {
         }
     };
     match written {
-        Ok(()) => j(
-            200,
-            json!({"ok": true, "path": pystr(&p), "etag": current_etag(&p).unwrap_or_default()}),
-        ),
+        Ok(()) => {
+            super::rt::file_saved(&p, was, new_text, &who_did);
+            let version = super::versions::record_file(&p, &who, "viewer", None);
+            j(
+                200,
+                json!({"ok": true, "path": pystr(&p), "etag": current_etag(&p).unwrap_or_default(),
+                       "version_id": version.as_ref().map(|v| v.id), "version_seq": version.as_ref().map(|v| v.seq),
+                       "version_new": version.as_ref().map(|v| v.new)}),
+            )
+        }
         Err(e) => io_fail(&e),
     }
 }
 
 /// Formats the viewer may write as bytes. Kept separate from TEXT_UNWRITABLE_EXTS:
-/// those are text the editor round-trips as a string.
+/// those are text the editor round-trips as a string. An installed outside
+/// app's browser build adds the extensions it saves (api/tools.rs).
 const BINARY_WRITABLE_EXTS: &[&str] = &[".xlsx"];
 
 /// The same ETag GET /api/file/raw serves for this path, or None when absent.
@@ -1047,7 +1077,7 @@ const BINARY_WRITABLE_EXTS: &[&str] = &[".xlsx"];
 /// two people editing one note do (owner, 2026-10-29: "proper collision
 /// reconciliation ... for multiple users in a workspace"), so a text-sized
 /// file adds a hash of its bytes.
-fn current_etag(p: &std::path::Path) -> Option<String> {
+pub(crate) fn current_etag(p: &std::path::Path) -> Option<String> {
     let meta = std::fs::metadata(p).ok().filter(|m| m.is_file())?;
     if meta.len() <= 4 * 1024 * 1024 {
         if let Ok(bytes) = std::fs::read(p) {
@@ -1260,7 +1290,7 @@ pub(crate) fn stream_file(path: PathBuf, start: u64, length: u64) -> Body {
 /// `<base href="/api/file/raw-path/<its dir>/">`. Without a path-shaped URL a
 /// relative link ("page2.html", "img/x.png") resolved against the DASHBOARD's
 /// URL instead: on sandbox.amux.io it landed on the sign-in page, locally on
-/// the SPA (Ethan, /home/amux/mtp/index.html, 2026-10-07). Everything `raw`
+/// the SPA (owner, /home/amux/lakeshore/index.html, 2026-10-07). Everything `raw`
 /// enforces still applies: this rewrites the request and calls it.
 ///
 /// HTML answers carry `Content-Security-Policy: sandbox ...`, so a page opened
@@ -2648,7 +2678,7 @@ pub(crate) mod tests {
     #[test]
     fn raw_path_round_trips_paths_through_the_query() {
         use super::{pct_decode_path, pct_encode_query};
-        for p in ["/home/amux/mtp/index.html", "/a b/c+d%/\u{e9}.html", "/x/?#&=.html"] {
+        for p in ["/home/amux/lakeshore/index.html", "/a b/c+d%/\u{e9}.html", "/x/?#&=.html"] {
             let enc = pct_encode_query(p);
             let qs = crate::api::fs::parse_qs(&format!("path={enc}"));
             assert_eq!(qs.first().map(|(_, v)| v.as_str()), Some(p), "{enc}");
@@ -3277,7 +3307,7 @@ pub(crate) mod tests {
         assert_eq!(v["error"], "file not found");
     }
 
-    /// AMUX-4682, reproducing Ethan's screenshots exactly: a worker's terminal
+    /// AMUX-4682, reproducing the owner's screenshots exactly: a worker's terminal
     /// prints a WEB-ROOT-relative asset reference with a leading slash
     /// (Next.js/most static-site frameworks: `/templates/foo.png` in source
     /// means `public/templates/foo.png` on disk). The naive `path=/x&cwd=Y`
@@ -3970,5 +4000,42 @@ pub(crate) mod tests {
         // urllib.parse.quote("/a b/ü.png") == '/a%20b/%C3%BC.png'
         assert_eq!(py_quote("/a b/ü.png"), "/a%20b/%C3%BC.png");
         assert_eq!(py_quote("/plain/path.mp4"), "/plain/path.mp4");
+    }
+
+    /// The route end to end: `?check=1` counts, a file is refused with JSON,
+    /// and the streamed body is a zip that opens and holds the folder.
+    #[tokio::test]
+    async fn zip_route_streams_a_folder_that_unzips() {
+        let app = app();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("my proj");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), "alpha").unwrap();
+        std::fs::write(root.join("sub/b.txt"), "beta").unwrap();
+        let q = enc(root.to_str().unwrap());
+
+        let (status, v) = get(&app, &format!("/api/file/zip?path={q}&check=1")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!((v["files"].as_u64(), v["dirs"].as_u64(), v["bytes"].as_u64()), (Some(2), Some(1), Some(9)));
+        assert_eq!(v["name"], "my proj.zip");
+
+        let (status, v) = get(&app, &format!("/api/file/zip?path={}", enc(root.join("a.txt").to_str().unwrap()))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        let (status, _) = get(&app, &format!("/api/file/zip?path={q}%2Fnope")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, h, body) = send(
+            &app,
+            HttpRequest::builder().uri(format!("/api/file/zip?path={q}")).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h["content-type"], "application/zip");
+        assert!(h["content-disposition"].to_str().unwrap().starts_with("attachment; filename=\"my proj.zip\""));
+        let mut ar = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut ar.by_name("my proj/sub/b.txt").unwrap(), &mut s).unwrap();
+        assert_eq!(s, "beta");
+        assert!(ar.by_name("my proj/a.txt").is_ok());
     }
 }

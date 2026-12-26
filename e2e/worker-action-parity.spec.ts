@@ -69,7 +69,7 @@ test('worker card and peek share all worker actions, plus both peek-only actions
       copy.querySelectorAll('.mi').forEach((icon) => icon.remove());
       return (copy.textContent || '').trim();
     };
-    // Focus mode is the FIRST item, visible with the menu unscrolled (Ethan,
+    // Focus mode is the FIRST item, visible with the menu unscrolled (owner,
     // 2026-10-20: it sat below the whole action list, off-screen on a phone).
     // Measured in the same render snapshot: holding a locator across an await
     // races the app's normal session-poll rerender (iOS WebKit, full suite).
@@ -101,7 +101,8 @@ test('worker card and peek share all worker actions, plus both peek-only actions
   // 28 since 9af1c88b added Pause/Resume to the shared worker menu (AMUX-4632);
   // 29 with Copy worker link (a /w/<worker> deep link, api/deep_links.rs);
   // 30 with Select, the phone's way into the bulk selection (PR #535).
-  expect(state.card).toHaveLength(30);
+  // 29 again: an idle worker has no work to pause, so Pause is hidden.
+  expect(state.card).toHaveLength(29);
   expect(state.card).toContain('select');
   expect(state.card).toContain('copy-worker-link');
   expect(state.card).toContain('task-queue');
@@ -120,10 +121,14 @@ test('worker card and peek share all worker actions, plus both peek-only actions
   expect(state.legacyDuplicateIds).toBe(0);
 });
 
+// Every worker file entry opens the worker's own Files tab, under its tab row
+// (owner, 2026-12-24: "when I click files or open file dir the tabs go away").
+// The Files view moves into the worker; the global Files page is not entered.
 async function enterFiles(page: import('@playwright/test').Page, source: 'peek-file-browser' | 'peek-directory' | 'browse-files') {
   await boot(page);
-  await page.evaluate(({ sample, source }) => {
+  await page.evaluate(({ name, sample, source }) => {
     const w = window as any;
+    w.openPeek(name);
     w._renderPeekWorkerActions(sample);
     if (source === 'peek-directory') {
       document.getElementById('peek-dir-text')!.click();
@@ -131,42 +136,42 @@ async function enterFiles(page: import('@playwright/test').Page, source: 'peek-f
       document.querySelector<HTMLElement>(source === 'peek-file-browser'
         ? '[data-peek-action="file-browser"]' : '[data-worker-action="browse-files"]')!.click();
     }
-  }, { sample: SAMPLE, source });
-  await expect(page).toHaveURL(/#path=\/tmp\/$/);
+  }, { name: NAME, sample: SAMPLE, source });
+  await expect(page.locator('#peek-tab-files')).toHaveClass(/(^|\s)active(\s|$)/);
   return page.evaluate(() => JSON.parse(eval(`JSON.stringify({
     session: _exploreSession,
     root: _filesPath,
-    activeView,
+    globalFilesPage: activeView === 'files',
+    filesInWorker: document.getElementById('files-view').parentNode.id,
     filesVisible: getComputedStyle(document.getElementById('files-view')).display !== 'none',
-    filesTabSelected: document.getElementById('tab-files').classList.contains('active')
+    workerTabsVisible: !!document.querySelector('#peek-overlay .peek-tabs').getClientRects().length
   })`)));
 }
 
-test('peek file entries produce the exact same canonical Files route state', async ({ page }) => {
+test('peek file entries all open the same Files tab inside the worker', async ({ page }) => {
+  test.setTimeout(120000);   // three full page loads
   const directoryPath = await enterFiles(page, 'peek-directory');
   const sharedBrowse = await enterFiles(page, 'browse-files');
+  const fileBrowser = await enterFiles(page, 'peek-file-browser');
 
   const expected = {
     session: NAME,
     root: ROOT,
-    activeView: 'files',
+    globalFilesPage: false,
+    filesInWorker: 'peek-files-panel',
     filesVisible: true,
-    filesTabSelected: true,
+    workerTabsVisible: true,
   };
   expect(directoryPath).toEqual(expected);
   expect(sharedBrowse).toEqual(directoryPath);
+  expect(fileBrowser).toEqual(directoryPath);
 });
 
 // The in-page split is retired (owner, 2026-10-29): in a browser the peek
-// menu's File browser opens the worker's folder in Files, and the in-page
-// split never opens. (In the Mac app it opens a new pane: split-pane.spec.ts.)
-test('the peek File browser item opens the folder in Files, never the old split', async ({ page }) => {
-  await boot(page);
-  await page.evaluate((sample) => {
-    const w = window as any;
-    w._renderPeekWorkerActions(sample);
-    document.querySelector<HTMLElement>('[data-peek-action="file-browser"]')!.click();
-  }, SAMPLE);
-  await expect(page).toHaveURL(/#path=\/tmp\/$/);
+// menu's File browser opens the worker's folder, and the in-page split never
+// opens. (In the Mac app it opens a new pane: split-pane.spec.ts.)
+test('the peek File browser item opens the folder in the worker, never the old split', async ({ page }) => {
+  await enterFiles(page, 'peek-file-browser');
+  await expect(page.locator('#peek-files-panel #files-view')).toBeVisible();
   await expect(page.locator('#peek-split-wrap')).not.toHaveClass(/split-active/);
 });

@@ -42,11 +42,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ENABLED_ENV: &str = "AMUX_LEDGER";
 pub const RETAIN_ENV: &str = "AMUX_LEDGER_RETAIN_DAYS";
-/// Ethan, 2026-11-09: one year by default.
+/// The owner, 2026-11-09: one year by default.
 pub const DEFAULT_RETAIN_DAYS: f64 = 365.0;
 
 const SEAL_BATCH: i64 = 500;
 const MAX_LIMIT: i64 = 1000;
+/// Where a page stops counting matches. Above MAX_LIMIT, so paging never ends early.
+const COUNT_CAP: i64 = 10_000;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -114,7 +116,9 @@ pub struct Principal {
     pub claimed: Option<String>,
     pub on_behalf_of: Option<String>,
     /// What let the actor act: `owner_credential`, `member_session`,
-    /// `owner_policy`, `worker_token`, `app_token`, `unproven:<why>` or `none`.
+    /// `owner_policy`, `worker_token`, `app_token`, `unproven:<why>`,
+    /// `inferred:process` (nobody was named; the server found the sending
+    /// process and the worker it runs under) or `none`.
     pub authority: String,
 }
 
@@ -178,7 +182,10 @@ pub fn principal(home: &Path, headers: &HeaderMap) -> Principal {
             authority: format!("unproven:{}", match other {
                 Check::Unminted => "unminted",
                 Check::Unenforced => "unenforced",
-                _ => "invalid_token",
+                // Sent no token at all, or one that is not the worker's: the
+                // first is a client to fix, the second a stale or forged name.
+                _ if token.is_none_or(|t| t.trim().is_empty()) => "no_token",
+                _ => "wrong_token",
             }),
             ..Principal::anonymous(Some(format!("worker:{lane}")))
         },
@@ -213,10 +220,18 @@ pub async fn stamp(req: Request, next: Next) -> Response {
     if let Some(c) = super::mcp_lineage::current() {
         p.claimed = Some(super::mcp_lineage::origin_of(&c));
     }
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
+    let client = super::attribution::observe(req.headers(), peer, &mut p).await;
+    let who = super::attribution::Who { principal: p.clone(), client };
     // A message this request delivers records who the server proved sent it
     // (instruction_provenance), not a name the body or a header claimed.
-    let mut res = super::instruction_provenance::with_actor(p.actor.clone(), next.run(req)).await;
+    // `with_actor` reads the scope when it is polled, so it runs inside it.
+    // Boxed: the handler's future is large, and each scope around it copied it on
+    // the stack, which overflowed a 2 MB thread in a debug build.
+    let run = super::instruction_provenance::with_actor(p.actor.clone(), Box::pin(next.run(req)));
+    let mut res = super::attribution::scope(who.clone(), run).await;
     res.extensions_mut().insert(Stamp(p));
+    res.extensions_mut().insert(who);
     res
 }
 
@@ -249,6 +264,8 @@ pub struct Event {
     pub span_id: Option<String>,
     pub parent_span_id: Option<String>,
     pub trace_source: Option<String>,
+    /// The device it came from, as JSON text (`attribution::Client`).
+    pub client: Option<String>,
 }
 
 impl Event {
@@ -276,15 +293,15 @@ pub fn append(conn: &Connection, ev: &Event) {
         "INSERT OR IGNORE INTO _amux_ledger
          (event_id, ts, kind, trace_id, parent_event_id, actor, claimed, on_behalf_of, authority,
           policy_version, action, resource, input_hash, output_hash, decision, outcome,
-          cost_microusd, source_table, source_id, span_id, parent_span_id, trace_source)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+          cost_microusd, source_table, source_id, span_id, parent_span_id, trace_source, client)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
         rusqlite::params![
             ev.event_id, ev.ts_ms, ev.kind, ev.trace_id, ev.parent_event_id,
             if ev.actor.is_empty() { "anonymous" } else { ev.actor.as_str() },
             ev.claimed, ev.on_behalf_of, ev.authority, ev.policy_version, ev.action,
             ev.resource, ev.input_hash, ev.output_hash, ev.decision, ev.outcome,
             ev.cost_microusd, ev.source_table, ev.source_id,
-            ev.span_id, ev.parent_span_id, ev.trace_source
+            ev.span_id, ev.parent_span_id, ev.trace_source, ev.client
         ],
     );
     match res {
@@ -303,12 +320,14 @@ pub fn append(conn: &Connection, ev: &Event) {
 
 const COLS: &str = "seq, event_id, ts, kind, trace_id, parent_event_id, actor, claimed, on_behalf_of,
     authority, policy_version, action, resource, input_hash, output_hash, decision, outcome,
-    cost_microusd, source_table, source_id, span_id, parent_span_id, trace_source";
-const NCOLS: usize = 23;
+    cost_microusd, source_table, source_id, span_id, parent_span_id, trace_source, client";
+const NCOLS: usize = 24;
 /// The columns every row has been hashed over since migration 0157. The trace
 /// columns (0158) join the hash only when one is set, so a row sealed before
 /// they existed keeps its hash and the chain still verifies.
 const V1_COLS: usize = 20;
+/// With the trace columns; `client` (0212) follows the same rule.
+const V2_COLS: usize = 23;
 
 fn fields(r: &rusqlite::Row) -> rusqlite::Result<Vec<Option<String>>> {
     use rusqlite::types::ValueRef;
@@ -326,6 +345,8 @@ fn fields(r: &rusqlite::Row) -> rusqlite::Result<Vec<Option<String>>> {
         .map(|mut f| {
             if f[V1_COLS..].iter().all(Option::is_none) {
                 f.truncate(V1_COLS);
+            } else if f[V2_COLS..].iter().all(Option::is_none) {
+                f.truncate(V2_COLS);
             }
             f
         })
@@ -422,14 +443,17 @@ pub fn prune(conn: &Connection, cutoff_ms: i64) -> rusqlite::Result<usize> {
         &format!("SELECT MIN(seq) FROM _amux_ledger l WHERE l.ts >= ?1 OR l.hash IS NULL
                   OR EXISTS (SELECT 1 FROM _amux_ledger_holds h WHERE {HOLD_MATCH})"),
         [cutoff_ms], |r| r.get(0))?;
-    let held_stop: Option<i64> = conn.query_row(
-        &format!("SELECT MIN(seq) FROM _amux_ledger l WHERE EXISTS (SELECT 1 FROM _amux_ledger_holds h WHERE {HOLD_MATCH})"),
-        [], |r| r.get(0))?;
+    // Is the row it stopped at a held one? Asked of that row alone: looking for
+    // the first held row read the whole ledger when nothing was held, 5.5
+    // million rows from disk inside the writer (2026-12-25).
+    let held_stop: bool = conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM _amux_ledger l, _amux_ledger_holds h WHERE l.seq=?1 AND {HOLD_MATCH})"),
+        [stop], |r| r.get(0))?;
     let upto: Option<i64> = match stop {
         Some(s) => conn.query_row("SELECT MAX(seq) FROM _amux_ledger WHERE seq < ?1", [s], |r| r.get(0))?,
         None => conn.query_row("SELECT MAX(seq) FROM _amux_ledger", [], |r| r.get(0))?,
     };
-    if held_stop.is_some() && held_stop == stop {
+    if held_stop {
         let older: i64 = conn.query_row("SELECT COUNT(*) FROM _amux_ledger WHERE seq >= ?1 AND ts < ?2",
             rusqlite::params![stop, cutoff_ms], |r| r.get(0))?;
         counters::bump(&counters::HELD_BACK, older.max(0) as u64);
@@ -649,7 +673,7 @@ pub struct ListQuery {
 
 const ROW_COLS: &str = "seq, event_id, ts, kind, trace_id, parent_event_id, actor, claimed, on_behalf_of,
     authority, policy_version, action, resource, input_hash, output_hash, decision, outcome,
-    cost_microusd, source_table, source_id, hash IS NOT NULL, span_id, parent_span_id, trace_source";
+    cost_microusd, source_table, source_id, hash IS NOT NULL, span_id, parent_span_id, trace_source, client";
 
 fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let ts: i64 = r.get(2)?;
@@ -668,6 +692,7 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "sealed": r.get::<_, bool>(20)?,
         "span_id": r.get::<_, Option<String>>(21)?, "parent_span_id": r.get::<_, Option<String>>(22)?,
         "trace_source": r.get::<_, Option<String>>(23)?,
+        "client": r.get::<_, Option<String>>(24)?.and_then(|c| serde_json::from_str::<Value>(&c).ok()),
     }))
 }
 
@@ -680,29 +705,54 @@ pub fn query(conn: &Connection, q: &ListQuery) -> rusqlite::Result<Value> {
             .unwrap_or(0)
     });
     let limit = q.limit.unwrap_or(200).clamp(1, MAX_LIMIT);
-    let filter = "ts >= ?1 AND (?2 = '' OR actor = ?2 OR claimed = ?2 OR on_behalf_of = ?2)
-        AND (?3 = '' OR resource = ?3 OR resource LIKE ?3 || '/%') AND (?4 = '' OR trace_id = ?4)
-        AND (?5 = '' OR kind = ?5)";
-    let p = rusqlite::params![
-        since,
-        q.actor.clone().unwrap_or_default(),
-        q.resource.clone().unwrap_or_default(),
-        q.trace_id.clone().unwrap_or_default(),
-        q.kind.clone().unwrap_or_default(),
-        q.before_seq.unwrap_or(i64::MAX),
-        limit
-    ];
+    // Only the filters that were asked for, so each one can use its index.
+    let mut wheres: Vec<&str> = vec![];
+    let mut args: Vec<rusqlite::types::Value> = vec![];
+    let text = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
+    if since > 0 {
+        wheres.push("ts >= ?");
+        args.push(since.into());
+    }
+    if let Some(v) = text(&q.actor) {
+        wheres.push("(actor = ? OR claimed = ? OR on_behalf_of = ?)");
+        args.extend([v.clone().into(), v.clone().into(), v.into()]);
+    }
+    if let Some(v) = text(&q.resource) {
+        wheres.push("(resource = ? OR resource LIKE ? || '/%')");
+        args.extend([v.clone().into(), v.into()]);
+    }
+    if let Some(v) = text(&q.trace_id) {
+        wheres.push("trace_id = ?");
+        args.push(v.into());
+    }
+    if let Some(v) = text(&q.kind) {
+        wheres.push("kind = ?");
+        args.push(v.into());
+    }
+    if let Some(v) = q.before_seq {
+        wheres.push("seq < ?");
+        args.push(v.into());
+    }
+    let filter = if wheres.is_empty() { "1".to_string() } else { wheres.join(" AND ") };
+    // Counting every match read 4.6 million rows for a page of three: 52 s on
+    // the owner's Mac (2026-12-19). The count stops at COUNT_CAP and says so.
     let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) FROM _amux_ledger WHERE {filter} AND seq < ?6 AND ?7 > 0"), p, |r| r.get(0))?;
+        &format!("SELECT COUNT(*) FROM (SELECT 1 FROM _amux_ledger WHERE {filter} LIMIT {})", COUNT_CAP + 1),
+        rusqlite::params_from_iter(args.iter()), |r| r.get(0))?;
+    // Few matches: `+seq` finds them by their own index and sorts them. In seq
+    // order SQLite walks back through the whole table looking for the last one.
+    let order = if total > COUNT_CAP { "seq" } else { "+seq" };
     let mut st = conn.prepare(&format!(
-        "SELECT {ROW_COLS} FROM _amux_ledger WHERE {filter} AND seq < ?6 ORDER BY seq DESC LIMIT ?7"))?;
-    let events: Vec<Value> = st.query_map(p, row_json)?.collect::<rusqlite::Result<_>>()?;
+        "SELECT {ROW_COLS} FROM _amux_ledger WHERE {filter} ORDER BY {order} DESC LIMIT {limit}"))?;
+    let events: Vec<Value> = st.query_map(rusqlite::params_from_iter(args.iter()), row_json)?.collect::<rusqlite::Result<_>>()?;
     let next = if (events.len() as i64) < total { events.last().map(|e| e["seq"].clone()) } else { None };
     Ok(json!({
         "events": events,
         "next_before_seq": next,
         "measured": true,
-        "n_considered": total,
+        "n_considered": total.min(COUNT_CAP),
+        // True: at least n_considered rows match, and counting stopped there.
+        "n_considered_capped": total > COUNT_CAP,
         "enabled": enabled(),
     }))
 }
@@ -938,6 +988,24 @@ mod tests {
         let next = v["next_before_seq"].as_i64().unwrap();
         let v2 = query(&c, &ListQuery { actor: Some("owner".into()), before_seq: Some(next), ..Default::default() }).unwrap();
         assert_eq!(v2["events"][0]["event_id"], "e0");
+    }
+
+    /// 2026-12-19: the page counted the whole ledger, 4.6 million rows, first.
+    #[test]
+    fn a_page_of_a_long_ledger_stops_counting_and_still_pages() {
+        let c = db();
+        let n = COUNT_CAP + 5;
+        c.execute_batch("BEGIN").unwrap();
+        for i in 0..n {
+            append(&c, &ev(&format!("e{i}"), 10 + i, "owner"));
+        }
+        c.execute_batch("COMMIT").unwrap();
+        let v = query(&c, &ListQuery { limit: Some(2), ..Default::default() }).unwrap();
+        assert_eq!((&v["n_considered"], &v["n_considered_capped"]), (&json!(COUNT_CAP), &json!(true)));
+        assert_eq!(v["events"][0]["event_id"], format!("e{}", n - 1), "newest first");
+        assert!(v["next_before_seq"].is_i64());
+        let few = query(&c, &ListQuery { since: Some(10 + n - 3), actor: Some("owner".into()), ..Default::default() }).unwrap();
+        assert_eq!((&few["n_considered"], &few["n_considered_capped"], &few["next_before_seq"]), (&json!(3), &json!(false), &Value::Null));
     }
 
     #[test]

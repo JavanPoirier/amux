@@ -21,10 +21,14 @@ pub mod read_manager;
 pub mod attempts;
 pub mod board_store;
 pub mod commands;
+#[cfg(debug_assertions)]
+mod db_template;
 pub mod harness_store;
 pub mod interactions;
 pub mod memories;
 pub mod migrate;
+#[cfg(test)] // build.rs compiles it too, by path
+mod migration_files;
 pub mod queries;
 pub mod replay;
 pub mod task_graph_store;
@@ -203,6 +207,8 @@ struct WriteRequest {
     site: &'static std::panic::Location<'static>,
     queued_at: std::time::Instant,
     interaction_id: Option<String>,
+    /// Who the write is for (`interactions::ACTOR`).
+    actor: Option<String>,
     reply: mpsc::Sender<rusqlite::Result<WriteReply>>,
 }
 
@@ -457,6 +463,10 @@ impl Store {
         // touch the DB. Health returns 503 until `open` completes.
         let mut conn = Connection::open(db_path)?;
         configure_connection(&conn)?;
+        // Before the migrations, so one that names a moved table finds it.
+        if attach_history_if_exists(&conn, db_path)? {
+            fold_shadow_tables(&conn)?;
+        }
         migrate::apply_all_guarded(&mut conn, db_path)?;
         // AMUX_LEDGER into the table the receipt trigger reads (api/ledger.rs).
         if let Err(e) = crate::api::ledger::configure(&conn) {
@@ -497,8 +507,10 @@ impl Store {
             })
             .expect("spawn writer thread");
 
-        let manager = SqliteConnectionManager::file(db_path).with_init(|c| {
+        let main_path = db_path.to_path_buf();
+        let manager = SqliteConnectionManager::file(db_path).with_init(move |c| {
             configure_connection(c)?;
+            attach_history_if_exists(c, &main_path)?;
             // Readers never write; enforce it so a bug cannot sneak a write
             // past the single-writer discipline.
             c.pragma_update(None, "query_only", "ON")?;
@@ -592,6 +604,7 @@ impl Store {
         self.write_correlated(
             f,
             interactions::current_id(),
+            interactions::current_actor(),
             std::panic::Location::caller(),
         )
     }
@@ -600,6 +613,7 @@ impl Store {
         &self,
         f: F,
         interaction_id: Option<String>,
+        actor: Option<String>,
         site: &'static std::panic::Location<'static>,
     ) -> anyhow::Result<WriteReply>
     where
@@ -610,6 +624,7 @@ impl Store {
             std::any::type_name::<F>(),
             site,
             interaction_id,
+            actor,
         )
     }
 
@@ -619,6 +634,7 @@ impl Store {
         origin: &'static str,
         site: &'static std::panic::Location<'static>,
         interaction_id: Option<String>,
+        actor: Option<String>,
     ) -> anyhow::Result<WriteReply> {
         use std::sync::atomic::Ordering;
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -632,6 +648,7 @@ impl Store {
                 site,
                 queued_at: std::time::Instant::now(),
                 interaction_id,
+                actor,
                 reply: reply_tx,
             })
             .map_err(|_| anyhow::anyhow!("writer thread is gone"));
@@ -682,6 +699,7 @@ impl Store {
     {
         let this = self.clone();
         let interaction_id = interactions::current_id();
+        let actor = interactions::current_actor();
         let dispatch = self.blocking_dispatch_max_ms.clone();
         let queued = std::time::Instant::now();
         let site = std::panic::Location::caller();
@@ -700,7 +718,7 @@ impl Store {
                 // a 90s request with a small `queued_ms` and a large value here
                 // means the writer was never the problem.
                 record_blocking_dispatch(&dispatch, queued.elapsed());
-                this.write_correlated(f, interaction_id, site)
+                this.write_correlated(f, interaction_id, actor, site)
             })
             .await?
         }
@@ -767,6 +785,7 @@ impl Store {
                 WriteWork::Maintenance(operation),
                 "storage-maintenance",
                 std::panic::Location::caller(),
+                None,
                 None,
             )
         }).await?;
@@ -883,6 +902,9 @@ impl Store {
         )
         .and_then(|conn| {
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            // The sessions projection reads `_amux_request_log`, which the
+            // owner's 2026-12-25 split moved into the history file.
+            attach_history_readonly(&conn, &self.db_path);
             conn.pragma_update(None, "query_only", "ON")?;
             conn.pragma_update(None, "foreign_keys", "ON")?;
             conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))?;
@@ -1040,6 +1062,78 @@ fn configure_connection(c: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The append-only tables `scripts/split-history-db.py` moves out of the main
+/// database (owner, 2026-12-25). Phase 2 moved `_amux_request_log` too; the
+/// rest of its list carries triggers and foreign keys that cannot reach into
+/// another file, so they stay in the main one.
+const HISTORY_TABLES: [&str; 4] = ["token_ledger", "session_events", "_amux_state_events", "_amux_request_log"];
+
+/// The history database, beside the main one.
+pub fn history_db_path(main_db: &Path) -> std::path::PathBuf {
+    main_db.with_file_name("amux-history.db")
+}
+
+/// Attach the history database when there is one, and say whether there was.
+/// SQLite looks a bare table name up in `main` first and then in attached
+/// databases, so a moved table is found with no change to any query.
+fn attach_history_if_exists(c: &Connection, main_db: &Path) -> rusqlite::Result<bool> {
+    let hist = history_db_path(main_db);
+    if !hist.exists() {
+        return Ok(false);
+    }
+    c.execute("ATTACH DATABASE ?1 AS history", [hist.to_string_lossy()])?;
+    c.pragma_update(Some("history"), "journal_mode", "WAL")?;
+    c.pragma_update(Some("history"), "synchronous", "NORMAL")?;
+    Ok(true)
+}
+
+/// The same for a read-only connection opened outside the store: a file that
+/// cannot be attached leaves the moved tables unread and the rest working.
+pub(crate) fn attach_history_readonly(c: &Connection, main_db: &Path) {
+    let hist = history_db_path(main_db);
+    if hist.exists() {
+        if let Err(e) = c.execute("ATTACH DATABASE ?1 AS history", [hist.to_string_lossy()]) {
+            tracing::warn!(error = %e, path = %hist.display(), measured = false, n_considered = 0, verdict = "history_db_unattached",
+                "a read-only connection could not attach the history database");
+        }
+    }
+}
+
+/// Whether `table` can be read by its bare name, in `main` or in the history
+/// database. `CREATE TABLE IF NOT EXISTS` looks in `main` alone, so without
+/// this check it makes an empty table that hides the moved one.
+pub(crate) fn table_resolves(c: &Connection, table: &str) -> bool {
+    c.prepare(&format!("SELECT 1 FROM \"{table}\" LIMIT 0")).is_ok()
+}
+
+/// A table that is in both databases is a shadow: a server without this code
+/// ran after the split and made it again, so new rows went to `main` and the
+/// history was hidden. Its rows go to the history, under new ids, and it goes.
+fn fold_shadow_tables(c: &Connection) -> rusqlite::Result<()> {
+    for table in HISTORY_TABLES {
+        let has = |db: &str| {
+            c.query_row(&format!("SELECT COUNT(*) FROM {db}.sqlite_master WHERE type='table' AND name=?1"), [table], |r| r.get::<_, i64>(0))
+        };
+        if has("main")? == 0 || has("history")? == 0 {
+            continue;
+        }
+        let columns = |db: &str| -> rusqlite::Result<Vec<String>> {
+            c.prepare(&format!("SELECT name FROM pragma_table_info('{table}', '{db}') WHERE pk = 0"))?
+                .query_map([], |r| r.get::<_, String>(0))?.collect()
+        };
+        let theirs = columns("history")?;
+        let cols: Vec<String> = columns("main")?.into_iter().filter(|n| theirs.contains(n)).map(|n| format!("\"{n}\"")).collect();
+        let cols = cols.join(",");
+        let tx = c.unchecked_transaction()?;
+        let rows = tx.execute(&format!("INSERT OR IGNORE INTO history.\"{table}\" ({cols}) SELECT {cols} FROM main.\"{table}\" ORDER BY rowid"), [])?;
+        tx.execute_batch(&format!("DROP TABLE main.\"{table}\""))?;
+        tx.commit()?;
+        tracing::warn!(table, rows, measured = true, n_considered = rows, verdict = "history_shadow_table_folded",
+            "a table that lives in the history database had been made again in the main one; its rows were moved back and it was dropped");
+    }
+    Ok(())
+}
+
 /// WAL CHECKPOINTS RUN ON THEIR OWN THREAD, NOT INSIDE THE WRITER'S COMMIT.
 ///
 /// SQLite's default autocheckpoint (1000 pages) runs on whichever connection
@@ -1087,6 +1181,9 @@ fn spawn_checkpointer(
 ) -> anyhow::Result<mpsc::Sender<()>> {
     let conn = Connection::open(db_path)?;
     configure_connection(&conn)?;
+    // `PRAGMA wal_checkpoint` without a name covers every attached file, and
+    // the writer checkpoints none of them itself (amux-cicd, 2026-12-25).
+    let history_wal = attach_history_if_exists(&conn, db_path)?.then(|| format!("{}-wal", history_db_path(db_path).display()));
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     std::thread::Builder::new()
@@ -1118,7 +1215,8 @@ fn spawn_checkpointer(
                     let wal_bytes = std::fs::metadata(conn.path().map(|p| format!("{p}-wal")).unwrap_or_default())
                         .map(|m| m.len())
                         .ok();
-                    tracing::info!(target: "store", verdict = "wal_background_checkpoint", measured = true,
+                    let history_wal_bytes = history_wal.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
+                    tracing::info!(target: "store", verdict = "wal_background_checkpoint", measured = true, history_wal_bytes,
                         n_considered = runs, failed, full_passes = full, max_frames_left = max_backlog,
                         max_pass_ms = max_ms, wal_bytes, "WAL checkpointed off the writer thread");
                     (runs, failed, full, max_backlog, max_ms) = (0, 0, 0, 0, 0);
@@ -1153,7 +1251,7 @@ fn writer_loop(
         // later mutation. The transaction guard rolls back during unwinding.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match req.work {
-                WriteWork::Mutation(work) => apply_write(&conn, work, &events_tx, req.interaction_id.as_deref()),
+                WriteWork::Mutation(work) => apply_write(&conn, work, &events_tx, req.interaction_id.as_deref(), req.actor.as_deref()),
                 WriteWork::Maintenance(operation) => apply_maintenance(&conn, operation),
             }
         }))
@@ -1273,6 +1371,14 @@ fn apply_maintenance(conn: &Connection, operation: Maintenance) -> rusqlite::Res
     let timeout_ms: u64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
     conn.busy_timeout(std::time::Duration::ZERO)?;
     let checkpoint = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0));
+    // Also checkpoint the history database if attached.
+    let hist_ok: bool = conn
+        .query_row("PRAGMA history.wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0))
+        .map(|b| b == 0)
+        .unwrap_or(true);
+    if !hist_ok {
+        tracing::debug!("history db checkpoint deferred by reader");
+    }
     conn.busy_timeout(std::time::Duration::from_millis(timeout_ms))?;
     let busy = checkpoint?;
     if busy != 0 {
@@ -1293,6 +1399,7 @@ fn apply_write(
     work: WriteFn,
     events_tx: &tokio::sync::broadcast::Sender<StateEvent>,
     interaction_id: Option<&str>,
+    actor: Option<&str>,
 ) -> rusqlite::Result<WriteReply> {
     // Roll back EVERY failure path, including revision/event writes, failed
     // COMMIT and unwinding. A bare BEGIN left the connection in a transaction
@@ -1352,11 +1459,19 @@ fn apply_write(
             // Snapshot rides in the same INSERT as the event it describes —
             // journal row and payload cannot disagree about which transaction
             // produced them (RR-0111a).
-            let payload_json = ev.payload.as_ref().map(|p| p.to_string());
+            // A record asset whose writer sent no snapshot gets one read
+            // here, in the same transaction (universal versioning, phase 3).
+            let payload_json = match &ev.payload {
+                Some(p) => Some(p.to_string()),
+                None if !matches!(ev.mutation, amux_core::revision::MutationKind::Deleted) => {
+                    record_snapshot(conn, &entity_type_str, &ev.entity_id).map(|v| v.to_string())
+                }
+                None => None,
+            };
             conn.execute(
-                "INSERT INTO _amux_state_events (rev, entity_type, entity_id, mutation, at, payload)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![rev, entity_type_str, ev.entity_id, mutation_json, now.to_rfc3339(), payload_json],
+                "INSERT INTO _amux_state_events (rev, entity_type, entity_id, mutation, at, payload, actor)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?8, (SELECT NULLIF(actor, '') FROM _amux_interactions WHERE id = ?7)))",
+                rusqlite::params![rev, entity_type_str, ev.entity_id, mutation_json, now.to_rfc3339(), payload_json, interaction_id, actor],
             )?;
             if let Some(id) = interaction_id {
                 conn.execute("INSERT INTO _amux_interaction_effects (interaction_id,event_id,kind,entity_kind,entity_id,rev)
@@ -1393,6 +1508,45 @@ fn apply_write(
         rev,
         events: committed_events,
     })
+}
+
+/// Record assets whose journal events carry a snapshot of the row, by the
+/// event's entity tag: (tag, table, key column). Tasks already send their own.
+pub const RECORD_TABLES: &[(&str, &str, &str)] = &[
+    ("crm_contact", "crm_contacts", "id"),
+    ("crm_account", "crm_accounts", "id"),
+    ("crm_deal", "crm_deals", "id"),
+    ("cal_event", "cal_events", "id"),
+    ("schedule", "schedules", "id"),
+    ("outbound", "outbound_requests", "id"),
+    ("memory", "_amux_memories", "id"),
+];
+
+/// The row `id` of a record asset's table, as a JSON object of its columns,
+/// or None for an entity that is not a record asset or a row that is gone.
+pub fn record_snapshot(conn: &rusqlite::Connection, tag: &str, id: &str) -> Option<serde_json::Value> {
+    let (_, table, key) = RECORD_TABLES.iter().find(|(t, _, _)| *t == tag)?;
+    if id.is_empty() {
+        return None;
+    }
+    let mut q = conn.prepare_cached(&format!("SELECT * FROM {table} WHERE {key} = ?1")).ok()?;
+    let names: Vec<String> = q.column_names().map(|s| s.to_string()).collect();
+    q.query_row([id], |r| {
+        let mut m = serde_json::Map::new();
+        for (i, n) in names.iter().enumerate() {
+            use rusqlite::types::ValueRef;
+            let v = match r.get_ref(i)? {
+                ValueRef::Null => serde_json::Value::Null,
+                ValueRef::Integer(x) => serde_json::json!(x),
+                ValueRef::Real(x) => serde_json::json!(x),
+                ValueRef::Text(t) => serde_json::json!(String::from_utf8_lossy(t)),
+                ValueRef::Blob(_) => continue,
+            };
+            m.insert(n.clone(), v);
+        }
+        Ok(serde_json::Value::Object(m))
+    })
+    .ok()
 }
 
 /// Shared handle used by API state.
@@ -1678,6 +1832,61 @@ mod amux4744_write_queue_tests {
     /// at `api/interactions.rs:101` cost 589ms, which cannot be statement time.
     /// Per-site optimisation cannot move a shared commit floor, and without this
     /// split the only way to see that was to compare sites against each other.
+    /// Universal versioning, phase 3: a record's journal event keeps the row
+    /// as it stood after the change and the actor of the interaction it ran
+    /// under; a write outside any interaction says NULL rather than guessing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_change_is_journaled_with_its_row_and_its_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("records.db")).unwrap();
+        store
+            .write(|c| {
+                c.execute("INSERT INTO _amux_interactions (id,command_kind,method,path,actor,target_kind,target_id,phase,created_at,updated_at)
+                           VALUES ('ix-1','http','POST','/api/crm/contacts','ada-worker','','','sending',0,0)", [])?;
+                Ok(WriteOutcome { applied: false, events: vec![] })
+            })
+            .unwrap();
+        let ev = |mutation| PendingEvent {
+            entity_type: amux_core::revision::EntityType::Other("crm_contact".into()),
+            entity_id: "PPL-9".into(),
+            mutation,
+            payload: None,
+        };
+        let s2 = store.clone();
+        interactions::CURRENT
+            .scope("ix-1".to_string(), async move {
+                s2.write_async(move |c| {
+                    c.execute("INSERT INTO crm_contacts (id, name, created, updated) VALUES ('PPL-9', 'Ada', 1, 1)", [])?;
+                    Ok(WriteOutcome { applied: true, events: vec![ev(amux_core::revision::MutationKind::Created)] })
+                })
+                .await
+                .unwrap();
+            })
+            .await;
+        store
+            .write_async(move |c| {
+                c.execute("UPDATE crm_contacts SET name = 'Ada L' WHERE id = 'PPL-9'", [])?;
+                Ok(WriteOutcome { applied: true, events: vec![ev(amux_core::revision::MutationKind::Updated)] })
+            })
+            .await
+            .unwrap();
+        let c = store.read().unwrap();
+        let rows: Vec<(Option<String>, Option<String>)> = c
+            .prepare("SELECT actor, payload FROM _amux_state_events WHERE entity_type='crm_contact' AND entity_id='PPL-9' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.as_deref(), Some("ada-worker"));
+        let first: serde_json::Value = serde_json::from_str(rows[0].1.as_deref().unwrap()).unwrap();
+        assert_eq!(first["name"], "Ada");
+        assert_eq!(rows[1].0, None, "a write outside an interaction names no actor");
+        let second: serde_json::Value = serde_json::from_str(rows[1].1.as_deref().unwrap()).unwrap();
+        assert_eq!(second["name"], "Ada L");
+    }
+
     #[test]
     fn a_slow_write_separates_its_commit_from_its_statements() {
         let dir = tempfile::tempdir().unwrap();
@@ -2505,6 +2714,99 @@ mod background_checkpoint_tests {
     /// leaves in the WAL still reach the database file. Each half fails alone:
     /// dropping the writer's pragma leaves autocheckpoint at 1000, and dropping
     /// the checkpointer leaves the main file at its pre-write size.
+    /// What `scripts/split-history-db.py` does, on a store's file.
+    fn split_history(db: &std::path::Path) {
+        let c = Connection::open(db).unwrap();
+        c.execute("ATTACH DATABASE ?1 AS history", [history_db_path(db).to_string_lossy()]).unwrap();
+        for table in HISTORY_TABLES {
+            let sql = |kind: &str| -> Vec<String> {
+                c.prepare("SELECT sql FROM main.sqlite_master WHERE type=?1 AND tbl_name=?2 AND sql IS NOT NULL").unwrap()
+                    .query_map([kind, table], |r| r.get(0)).unwrap().flatten().collect()
+            };
+            let create = sql("table").remove(0);
+            c.execute_batch(&create.replacen(table, &format!("history.{table}"), 1).replace(&format!("\"history.{table}\""), &format!("history.\"{table}\""))).unwrap();
+            for i in sql("index") {
+                c.execute_batch(&i.replacen("INDEX IF NOT EXISTS ", "INDEX ", 1).replacen("INDEX ", "INDEX history.", 1)).unwrap();
+            }
+            c.execute_batch(&format!("INSERT INTO history.{table} SELECT * FROM main.{table}; DROP TABLE main.{table};")).unwrap();
+        }
+    }
+
+    fn event(store: &Store, note: &'static str) -> anyhow::Result<()> {
+        store.write(move |c| {
+            crate::api::session_verbs::ensure_fleet_tables(c)?;
+            c.execute("INSERT INTO session_events (ts, session, type, data) VALUES (1.0, 'w', 't', ?1)", [note])?;
+            Ok(WriteOutcome { applied: true, events: vec![PendingEvent {
+                entity_type: amux_core::revision::EntityType::Other("t".into()), entity_id: note.into(),
+                mutation: amux_core::revision::MutationKind::Updated, payload: None }] })
+        }).map(|_| ())
+    }
+
+    fn one<T: rusqlite::types::FromSql>(store: &Store, sql: &str) -> T {
+        store.read().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// The background checkpointer copies the history's log too. The writer turns
+    /// its own checkpoints off for every attached file, so nothing else would.
+    #[test]
+    fn the_history_file_is_checkpointed_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("amux.db");
+        event(&Store::open(&db).unwrap(), "before").unwrap();
+        split_history(&db);
+        let store = Store::open(&db).unwrap();
+        let size = || std::fs::metadata(history_db_path(&db)).unwrap().len();
+        let before = size();
+        store.write(|c| {
+            for _ in 0..300 {
+                c.execute("INSERT INTO session_events (ts, session, type, data) VALUES (1.0, 'w', 't', ?1)", ["x".repeat(4000)])?;
+            }
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while size() < before + 1_000_000 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(size() >= before + 1_000_000, "1.2 MB of rows never left the log: {before} -> {}", size());
+    }
+
+    /// The owner's split of 2026-12-25: rows recorded before it stay readable, new ones
+    /// follow them, and nothing makes the moved tables again in the main file.
+    #[test]
+    fn a_split_history_database_is_read_and_written_through_the_same_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("amux.db");
+        let store = Store::open(&db).unwrap();
+        event(&store, "before").unwrap();
+        drop(store);
+        split_history(&db);
+        let in_main = |s: &Store| one::<i64>(s, "SELECT COUNT(*) FROM main.sqlite_master WHERE type='table' AND name IN ('token_ledger','session_events','_amux_state_events')");
+
+        let store = Store::open(&db).unwrap();
+        event(&store, "after").unwrap();
+        assert_eq!(one::<String>(&store, "SELECT group_concat(data) FROM (SELECT data FROM session_events ORDER BY id)"), "before,after");
+        assert_eq!(one::<i64>(&store, "SELECT COUNT(*) FROM _amux_state_events WHERE entity_id IN ('before','after')"), 2);
+        assert_eq!(in_main(&store), 0, "no empty table hides the history");
+        let projection = store.dedicated_read().unwrap();
+        assert!(matches!(projection, ProjectionRead::Dedicated(_)));
+        assert_eq!(projection.query_row("SELECT COUNT(*) FROM session_events", [], |r| r.get::<_, i64>(0)).unwrap(), 2,
+            "the sessions projection's own connection reads the history too");
+        projection.query_row("SELECT COUNT(*) FROM _amux_request_log", [], |r| r.get::<_, i64>(0)).unwrap();
+        drop(projection);
+        drop(store);
+
+        // A server without this code ran after the split and made one again.
+        let c = Connection::open(&db).unwrap();
+        crate::api::session_verbs::ensure_fleet_tables(&c).unwrap();
+        c.execute("INSERT INTO session_events (ts, session, type, data) VALUES (2.0, 'w', 't', 'meanwhile')", []).unwrap();
+        drop(c);
+        let store = Store::open(&db).unwrap();
+        assert_eq!(one::<String>(&store, "SELECT group_concat(data) FROM (SELECT data FROM session_events ORDER BY id)"), "before,after,meanwhile");
+        assert_eq!(in_main(&store), 0);
+        event(&store, "last").unwrap();
+        assert_eq!(one::<i64>(&store, "SELECT COUNT(*) FROM history.session_events"), 4);
+    }
+
     #[test]
     fn the_wal_is_checkpointed_off_the_writer_thread() {
         let dir = tempfile::tempdir().unwrap();

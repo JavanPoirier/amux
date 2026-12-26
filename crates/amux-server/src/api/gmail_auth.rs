@@ -115,7 +115,7 @@ fn normalize_origin(raw: &str) -> Option<String> {
 /// requires. Who clicked the consent button is a weaker fact.
 const GMAIL_PROFILE_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/profile";
 
-async fn granted_mailbox(
+pub(crate) async fn granted_mailbox(
     http: &dyn crate::integrations::email::HttpTransport,
     access: &str,
 ) -> Result<String, String> {
@@ -270,7 +270,7 @@ fn client_config(home: &Path) -> Result<ClientConfig, String> {
 
 /// The shared Google OAuth client `(client_id, client_secret)` from
 /// `gmail-oauth-client.json`, exposed so the connectors platform can REUSE the
-/// one client Ethan already configured instead of duplicating a secret into
+/// one client the owner already configured instead of duplicating a secret into
 /// server.env (the connectors-setup "reuse this one" note). Returns `None` when
 /// the file is absent or missing either field. The values are for the server's
 /// own OAuth flow and presence/masking only, never emitted raw.
@@ -413,6 +413,14 @@ pub async fn auth_url(
     }
     if !oauth_store::valid_account(&account) {
         return err(StatusCode::BAD_REQUEST, json!({"error":"invalid account"}));
+    }
+    // This flow files its token as a mailbox. A brand channel has none.
+    if oauth_store::is_youtube_brand(&account) {
+        tracing::warn!(account, verdict = "youtube_brand_refused_gmail_connect", "a YouTube brand channel was sent to the Gmail connect");
+        return err(StatusCode::BAD_REQUEST, json!({
+            "error": "a YouTube brand channel has no mailbox",
+            "connect": format!("POST /api/connectors/google-youtube/auth?account={account}&login=<owner email>"),
+        }));
     }
     let cfg = match client_config(&ctx.home) {
         Ok(c) => c,
@@ -687,7 +695,7 @@ pub async fn callback(
     // consented as. `login_hint` is set, but login_hint is a HINT: a browser
     // with several Google accounts signed in can consent as a different one, and
     // the callback then carries `authuser=2`. Observed live 2026-08-28 on
-    // Ethan's own re-auth for esteininger21@gmail.com.
+    // The owner's own re-auth for personal@example.com.
     //
     // The consequence is silent and total: amux acts as the wrong identity under
     // the right filename, and every downstream consumer trusts the filename.
@@ -1297,6 +1305,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_mailbox_connect_refuses_a_youtube_brand_channel() {
+        let home = home_with_client_config();
+        let (app, _d) = app_with(MockHttp::new(vec![]), home.path());
+        let (st, v) = send_json(&app, "GET", "/api/gmail/auth?account=mixpeek%40youtube.brand").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["connect"].as_str().unwrap().contains("/api/connectors/google-youtube/auth"), "{v}");
+        assert!(!pending_path(home.path()).exists(), "no consent state for a grant that cannot be filed");
+    }
+
+    #[tokio::test]
     async fn auth_url_pinned_against_pythons_scopes_and_flow_params() {
         let home = home_with_client_config();
         let (app, _d) = app_with(MockHttp::new(vec![]), home.path());
@@ -1598,15 +1616,15 @@ mod tests {
         // THE CASE THAT MATTERS: two different accounts are two different
         // accounts. This is the authuser=N case.
         assert!(!identity_matches(
-            "esteininger21@gmail.com",
-            "ethan@mixpeek.com"
+            "personal@example.com",
+            "owner@mixpeek.com"
         ));
         // AND THE CLEVERNESS THAT WOULD WAVE A MISMATCH THROUGH. Dot-insensitivity
         // and +tag stripping are gmail.com delivery conveniences that do not hold
         // for Workspace domains, so they must NOT match here.
         assert!(!identity_matches(
             "e.steininger21@gmail.com",
-            "esteininger21@gmail.com"
+            "personal@example.com"
         ));
         assert!(!identity_matches("hello+x@amux.io", "hello@amux.io"));
         assert!(
@@ -1618,7 +1636,7 @@ mod tests {
     /// AMUX-3839, the shipped path: a consent granted by a DIFFERENT account
     /// writes nothing and says whose it was.
     ///
-    /// Observed live 2026-08-28: Ethan's callback for esteininger21@gmail.com
+    /// Observed live 2026-08-28: the owner's callback for personal@example.com
     /// came back with `authuser=2`, meaning the third Google account in his
     /// browser consented. `login_hint` is a hint, not a constraint, so before
     /// this the token would have been written under the requested filename and

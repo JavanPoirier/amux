@@ -57,6 +57,8 @@ fn row<'a>(list: &'a Value, name: &str) -> &'a Value {
 }
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
+# The server asks once which options this CLI takes; that is not a turn.
+[ "$*" = "--help" ] && exit 0
 echo "$*" >> "$FAKE_ARGS_LOG"
 sid=""
 while [ $# -gt 0 ]; do
@@ -98,6 +100,8 @@ async fn coding_and_chat_workers_share_every_generic_operation() {
     let args_log = tmp.path().join("args.log");
     unsafe {
         std::env::set_var("AMUX_HOME", &home);
+        // Not a memory test: a busy host must not refuse its starts.
+        std::env::set_var("AMUX_START_MEM_GATE", "0");
         std::env::set_var("AMUX_CHAT_CLAUDE_BIN", &fake);
         std::env::set_var("FAKE_ARGS_LOG", &args_log);
     }

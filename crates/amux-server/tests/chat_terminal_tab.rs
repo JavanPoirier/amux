@@ -1,4 +1,4 @@
-//! A chat worker's Terminal tab (Ethan, 2026-12-07: "I noticed intent based
+//! A chat worker's Terminal tab (owner, 2026-12-07: "I noticed intent based
 //! workers have no terminal tab, fix that."), through the real router, a real
 //! tmux server and a fake provider CLI.
 //!
@@ -49,6 +49,8 @@ async fn call(app: &axum::Router, method: &str, path: &str, body: Option<Value>)
 /// pipeline reads "the CLI exited, back at a shell" (`at_shell_prompt`), and
 /// the routed message is queued for a boot that never comes instead of typed.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
+# The server asks once which options this CLI takes; that is not a turn.
+[ "$*" = "--help" ] && exit 0
 echo "$*" >> "$FAKE_ARGS_LOG"
 sid=""
 headless=""
@@ -178,6 +180,8 @@ async fn a_chat_worker_gets_a_terminal_tab_on_its_own_conversation() {
         std::env::set_var("HOME", &user_home);
         std::env::set_var("SHELL", "/bin/sh");
         std::env::set_var("AMUX_HOME", &home);
+        // Not a memory test: a busy host must not refuse its starts.
+        std::env::set_var("AMUX_START_MEM_GATE", "0");
         std::env::set_var("AMUX_CHAT_CLAUDE_BIN", &fake);
         std::env::set_var("AMUX_ALLOW_TMUX_SPAWN_FROM_TEST_HOME", "1");
         std::env::set_var("FAKE_ARGS_LOG", &args_log);

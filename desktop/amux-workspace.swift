@@ -217,6 +217,13 @@ extension DashboardWindowController {
     /// The deep link this window reopens: the page it is on (or was on, while
     /// the server restarts and it shows the connect page) and its view.
     func savedURL() -> String? {
+        // Mid sign-in (a proxy's login, or the provider it sent us to), the
+        // window reopens on its server, never on the login page: a GitHub login
+        // saved at 2 AM reopened at launch and never asked the server, so the
+        // browser sign-in never started (owner, 2026-12-16 08:37).
+        // (Called on every tab-name lookup, so it does not log; signin_started
+        // and windows_saved_on_quit say when it applied.)
+        if inSignin, let s = lastServerURL ?? app?.serverURL { return s.absoluteString }
         // The tab's own server, so a tab on sandbox reopens on sandbox, not on the
         // default connection.
         let page = webView.url.flatMap { ($0.scheme == "https" || $0.scheme == "http") ? $0 : nil } ?? lastServerURL
@@ -490,7 +497,7 @@ enum Pointer {
     static var location: NSPoint { testOverride?.at ?? NSEvent.mouseLocation }
     // The window server's own button state as well as AppKit's: during AppKit's
     // tab drag session the app receives no mouse events, and a real tab drag
-    // (Ethan's recording, 2026-10-22 10:48) never got a preview or a zone.
+    // (The owner's recording, 2026-10-22 10:48) never got a preview or a zone.
     static var buttonDown: Bool {
         testOverride.map { $0.down }
             ?? (NSEvent.pressedMouseButtons & 1 != 0 || CGEventSource.buttonState(.combinedSessionState, button: .left))
@@ -769,6 +776,7 @@ extension AppDelegate {
     }
 
     func sendGlobe(_ combo: String) {
+        if GlobalDictation.shared.amuxKey(combo) { dlog("verdict=globe_key combo=\(combo) result=dictbar"); return }
         // A quiet test copy has no key window: its shown page stands in.
         // A running take owns 🌐, wherever focus has gone since.
         guard let c = NativeDictation.shared.owner ?? focusedPage() ?? (desktopTestMode ? controllers.first(where: { isShown($0) }) : nil) else { return }
@@ -843,7 +851,7 @@ extension AppDelegate {
             if !Pointer.buttonDown, !sawDown {
                 // The tear was seen only after the drop: AppKit's tab drag gives
                 // the app no events, and the press monitor missed the press
-                // (Ethan, 2026-10-23 21:00: "im dragging tabs nothing is
+                // (owner, 2026-10-23 21:00: "im dragging tabs nothing is
                 // happening"). The pointer is where the tab was dropped, and
                 // AppKit puts the window the tab became with its title bar under
                 // it. A tab moved by the menu or a shortcut lands elsewhere and
@@ -928,7 +936,7 @@ extension AppDelegate {
             guard out, !free else { return }
             // AppKit splits the tab off at the drop, so the watcher sees the
             // split just after this release: it must not place the window a
-            // second time (11:24, Ethan's drag: right half, then grid).
+            // second time (11:24, the owner's drag: right half, then grid).
             self.lastTabPlaced = Date()
             // AppKit makes the window the tab became key once the drop lands.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -939,7 +947,7 @@ extension AppDelegate {
         tabDragTimer = t
     }
 
-    /// A right-click on a tab: its own menu, with Rename Tab (Ethan,
+    /// A right-click on a tab: its own menu, with Rename Tab (owner,
     /// 2026-10-25: "right click a tab and name it"). AppKit offers no way to add
     /// to the tab bar's menu, so this replaces it, keeping the items it had
     /// that matter: move to a new window, close, close the others.
@@ -1255,6 +1263,55 @@ extension AppDelegate {
         case "/hide": NSApp.hide(nil)
         // Workspaces > Freeze Workspace, and the menu and close paths it guards.
         case "/freeze": if isFrozen != (q.first { $0.name == "on" }?.value != "0") { toggleFreeze(nil) }
+        // Window > Workspaces and Connection, or the Dock menu's copies (?from=dock):
+        // opens them as AppKit does (update, then the probe), logs every row once
+        // the probe answers, and ?choose=<title> picks one as a click does
+        // (switch-menu-e2e.py).
+        case "/switch-menus":
+            let dock = q.first { $0.name == "from" }?.value == "dock"
+            let choose = q.first { $0.name == "choose" }?.value
+            var ws = layoutsMenu, cn = connectionsMenu
+            if dock, let m = applicationDockMenu(NSApp) {
+                ws = m.items.first { $0.title == "Workspaces" }?.submenu ?? ws
+                cn = m.items.first { $0.title == "Connection" }?.submenu ?? cn
+            } else {
+                menuNeedsUpdate(ws); menuNeedsUpdate(cn)
+            }
+            let src = dock ? "dock" : "window_menu"
+            let report = { (menu: NSMenu) -> String in
+                menu.items.filter { !$0.isSeparatorItem }.map { "\($0.title):\($0.state == .on ? 1 : 0):\($0.isEnabled ? 1 : 0)" }.joined(separator: "|")
+            }
+            let finish = {
+                dlog("verdict=test_switch_menu source=\(src) menu=workspaces items=\(report(ws))")
+                dlog("verdict=test_switch_menu source=\(src) menu=connection items=\(report(cn))")
+                guard let t = choose else { return }
+                for m in [ws, cn] { if let i = m.items.firstIndex(where: { $0.title == t && $0.isEnabled }) { m.performActionForItem(at: i); return } }
+                dlog("verdict=test_switch_menu_choose_missing title=\(t)")
+            }
+            connectionsProbedAt = .distantPast
+            if connectionsProbing { finish() } else {
+                probeConnections { [weak self] in
+                    guard let self = self else { return }
+                    self.fillConnectionsMenu(cn, source: src)
+                    finish()
+                }
+            }
+        // File, Dock and menu bar item > New Worker (new-worker-menu-e2e.py): logs
+        // each menu's submenu and ?from=file|dock|status&choose=<title> picks one as a click does.
+        case "/new-worker-menus":
+            let file = NSApp.mainMenu?.items.first { $0.submenu?.title == "File" }?.submenu
+            let menus: [(String, NSMenu?)] = [("file", file), ("dock", applicationDockMenu(NSApp)), ("status", menuBar?.newWorkerMenuForTest())]
+            var chosen = false
+            for (src, m) in menus {
+                let sub = m?.items.first { $0.title == "New Worker" }?.submenu
+                dlog("verdict=test_new_worker_menu source=\(src) items=\(sub.map { $0.items.map { "\($0.title):\($0.isEnabled ? 1 : 0)" }.joined(separator: "|") } ?? "missing")")
+                if let sub = sub, !chosen, q.first(where: { $0.name == "from" })?.value == src,
+                   let t = q.first(where: { $0.name == "choose" })?.value, let i = sub.items.firstIndex(where: { $0.title == t }) {
+                    sub.performActionForItem(at: i); chosen = true
+                }
+            }
+        // A link's right-click menu (amux-linkmenu.swift, link-context-menu-e2e.py).
+        case "/link-menu": linkMenuTestHook(q)
         case "/menu-move-tab": arrangeTarget?.moveTabToNewWindow(NSMenuItem())
         case "/close-tab": arrangeTarget?.performClose(nil)
         case "/new-window": newWindow(nil)
@@ -1286,6 +1343,12 @@ extension AppDelegate {
             if val("attach_window") == "1" { qa.attachWindow.state = .on }
             if val("attach_selection") == "1" { qa.attachSelection.state = .on }
             if val("send") == "1" { qa.send(nil) }
+        // The agent preview's controls: ?take_over=1 presses Take Over (or Hand
+        // Back), ?follow=1|0 ticks Follow, as a click on each does.
+        case "/agentview":
+            let val = { (k: String) in q.first { $0.name == k }?.value }
+            if val("take_over") == "1" { AgentWatch.shared.preview.takeOverPressed(nil) }
+            if let f = val("follow") { AgentWatch.shared.preview.followBox.state = f == "1" ? .on : .off; AgentWatch.shared.preview.followPressed(nil) }
         case "/status-menu":
             if let n = Int(q.first { $0.name == "needs" }?.value ?? "") {
                 let items = (0..<n).map { ["worker": "test-w\($0 + 1)", "key": "k\($0)", "question": "Approve step \($0 + 1)?"] }

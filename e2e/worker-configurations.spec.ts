@@ -5,7 +5,8 @@
 import { test, expect } from './fixtures';
 import { getSessionsResilient } from './lifecycle/evidence';
 
-test.setTimeout(60_000);
+// Up to seven 20s waits on a loaded runner; 60s cut the run off mid-poll.
+test.setTimeout(120_000);
 
 test('worker Configurations edits the full board lifecycle and every scoped capability', async ({ page, request }, testInfo) => {
   await page.goto('/');
@@ -36,8 +37,11 @@ test('worker Configurations edits the full board lifecycle and every scoped capa
       el.style.display = 'block';
       el.innerHTML = '<div style="height:240px">Concurrent permission request</div>';
     });
+    // The reload's first sessions read waits on the same list build the polls
+    // below give 20s; at 10s a loaded gate runner showed "No workers yet" and
+    // failed for four lanes' lands on 2026-12-20 before any setting was touched.
     const card = page.locator(`.card[data-session="${name}"]`).locator('visible=true').first();
-    await expect(card).toBeVisible({ timeout: 10_000 });
+    await expect(card).toBeVisible({ timeout: 20_000 });
     await card.locator('.card-menu-btn').click();
     await page.locator('.card-menu.open .card-menu-item', { hasText: 'Peek terminal' }).click();
 
@@ -53,7 +57,7 @@ test('worker Configurations edits the full board lifecycle and every scoped capa
     const configWrite = () => page.waitForResponse((r) =>
       r.url().includes(`/api/sessions/${name}/config`) && r.request().method() === 'PATCH');
     await expect(panel).toContainText('Every durable worker setting');
-    // Board automation moved to the worker's Board tab (7f9c835f, Ethan
+    // Board automation moved to the worker's Board tab (7f9c835f, the owner
     // 2026-09-24: "all board configurations should be toggles on the worker
     // details board tab contents"); it is asserted there below.
     await expect(panel).not.toContainText('Task lifecycle');
@@ -122,7 +126,7 @@ test('worker Configurations edits the full board lifecycle and every scoped capa
         worker?.auto_pickup, worker?.auto_pickup_own];
     }, settled).toEqual([false, true, false, true]);
 
-    // ONE BOARD SWITCH (Ethan, 2026-10-17: "a single toggle enable/disable
+    // ONE BOARD SWITCH (owner, 2026-10-17: "a single toggle enable/disable
     // board. that should do all the board stuff"). The Board tab shows one
     // switch; On turns on every board key and Off turns every one off.
     await page.locator('#peek-tab-issues').click();
@@ -138,7 +142,7 @@ test('worker Configurations edits the full board lifecycle and every scoped capa
     const agrees = async (on: boolean) => {
       await expect(sw).toHaveText(on ? 'On' : 'Off');
       await expect(sw).toHaveAttribute('aria-checked', String(on));
-      // It looks like a switch (Ethan, 2026-10-21): a track, accent when on,
+      // It looks like a switch (owner, 2026-10-21): a track, accent when on,
       // with the knob moved across; never a filled button.
       await expect(sw).not.toHaveClass(/primary/);
       const look = await sw.evaluate(el => {

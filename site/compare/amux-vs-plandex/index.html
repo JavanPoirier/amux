@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#1e2330">
   <title>amux vs Plandex — AI Coding Agent Fleet vs Single-Task Engine (2026)</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
-  <meta name="description" content="amux vs Plandex: compare the open-source multi-agent control plane with Plandex's single-task AI coding engine. Parallel fleet vs sequential execution, mobile-first vs CLI-only, usage-limit resume vs manual restart.">
+  <meta name="description" content="amux vs Plandex: compare the self-hosted multi-agent control plane with Plandex's single-task AI coding engine. Parallel fleet vs sequential execution, mobile-first vs CLI-only, usage-limit resume vs manual restart.">
   <meta name="keywords" content="amux vs plandex, plandex alternative, plandex ai coding, plandex vs claude code, open source ai coding agent comparison, ai coding agent fleet vs single task, plandex 2026">
   <link rel="canonical" href="https://amux.io/compare/amux-vs-plandex/">
   <meta property="og:title" content="amux vs Plandex — AI Coding Agent Fleet vs Single-Task Engine (2026)">
@@ -22,9 +22,6 @@
   <meta name="twitter:description" content="amux runs a fleet of 10-50 parallel coding agents with usage-limit resume, mobile monitoring, and built-in CRM. Plandex manages long-running single tasks. Compare.">
   <meta name="twitter:image" content="https://amux.io/og/compare-amux-vs-plandex.jpg">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css?v=20261212">
 
   <script type="application/ld+json">
@@ -104,7 +101,7 @@
         "name": "What is the cost of amux vs Plandex?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "Both are open-source and free to self-host. With amux you pay only for the AI API calls your agents make (Anthropic, OpenAI, or Google). With Plandex you similarly pay only for LLM API usage. The difference is that amux's parallel fleet model can process many tasks per hour, while Plandex's sequential model processes one deep task at a time."
+          "text": "Both are free to self-host. With amux you pay only for the AI API calls your agents make (Anthropic, OpenAI, or Google). With Plandex you similarly pay only for LLM API usage. The difference is that amux's parallel fleet model can process many tasks per hour, while Plandex's sequential model processes one deep task at a time."
         }
       },
       {
@@ -118,13 +115,15 @@
     ]
   }
   </script>
-  <link rel="stylesheet" href="/nav.css?v=20261212">
+  <link rel="stylesheet" href="/nav.css?v=20261224">
   <meta property="og:site_name" content="amux">
-  <script src="/site.js?v=20261212"></script>
+  <link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/site.js?v=20261224"></script>
+  <link rel="stylesheet" href="/stage.css?v=20261224">
 </head>
 <body>
   <header class="site-header">
-    <a class="logo" href="/">amux</a>
+    <a class="logo" href="/" aria-label="amux home"><svg class="logo-mark" viewBox="0 0 64 64" aria-hidden="true"><defs><mask id="amux-hdr-m"><rect width="64" height="64" fill="#fff"/><rect x="9.5" y="34" width="45" height="12" rx="6" fill="#000"/></mask></defs><path mask="url(#amux-hdr-m)" d="M32 9 L11 55 M32 9 L53 55" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="12" y="36.5" width="11" height="7" rx="3.5"/><rect x="26.5" y="36.5" width="11" height="7" rx="3.5"/><rect x="41" y="36.5" width="11" height="7" rx="3.5"/></svg>amux</a>
     <nav aria-label="Main">
       <details class="nav-drop" data-cta-loc="nav-solutions">
         <summary><span class="nd-label">solutions</span><span class="nd-sr">Menu</span><svg class="nd-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="nd-burger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
@@ -137,6 +136,7 @@
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
           <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
           <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
+          <a href="/solutions/law-firms/" data-cta-loc="nav-solutions-law-firms">Law firms</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
           <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
@@ -155,7 +155,8 @@
       <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
-  <main>
+  <main class="has-rail">
+    <aside class="rail"><div class="rail-in"><img class="rail-print" src="/art/prints/versus-2.svg" width="1200" height="900" alt=""></div></aside>
     <div class="breadcrumb"><a href="/">amux</a> <span class="sep">›</span> <a href="/compare/">Compare</a> <span class="sep">›</span> <span>amux vs Plandex</span></div>
 
     <h1>amux vs Plandex</h1>
@@ -293,7 +294,7 @@
 
     <div class="cta-box">
       <h3>Try amux — run your AI engineering team tonight</h3>
-      <p>Open source, MIT + Commons Clause, single Rust binary, zero external dependencies. Runs on any Mac or Linux machine.</p>
+      <p>Source-available (MIT + Commons Clause), single Rust binary. Runs on any Mac or Linux machine.</p>
       <pre><code>curl -fsSL https://amux.io/install.sh | bash
 amux register myproject --dir ~/Dev/myproject --yolo
 amux serve  # → https://localhost:8824</code></pre>

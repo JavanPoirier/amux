@@ -11,7 +11,7 @@ import { join } from 'node:path';
 const W = 'md-tag-w';
 const DIR = mkdtempSync(join(tmpdir(), 'amux-e2e-mdw-'));
 const FILE = join(DIR, 'plan.md');
-writeFileSync(FILE, '# Plan\n\nAsk @' + W + ' about the launch.\n\nMail ethan@example.com, not @nobody-here.\n\nIn code: `@' + W + '` stays.\n');
+writeFileSync(FILE, '# Plan\n\nAsk @' + W + ' about the launch.\n\nMail owner@example.com, not @nobody-here.\n\nIn code: `@' + W + '` stays.\n');
 
 const TASK = 'S3 EventBridge notifications';
 const TODO = join(DIR, 'To-Do.md');
@@ -21,10 +21,8 @@ async function boot(page: Page) {
   await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({ json: [{ name: W, running: true, status: 'active', dir: DIR,
     desc: 'The md tag test worker', task_name: TASK, task_source: 'board' }] }));
   await page.route(/\/api\/sessions\/md-tag-w\/peek\?/, r => r.fulfill({ json: { name: W, live: 'ready', history: '' } }));
-  await page.route(/\/api\/sessions\/md-tag-w\/subagents$/, r => r.fulfill({ json: { session: W, subagents: [] } }));
   // Only the test that opens the worker reads these.
   allowUnusedRoute(page, /\/api\/sessions\/md-tag-w\/peek\?/);
-  allowUnusedRoute(page, /\/api\/sessions\/md-tag-w\/subagents$/);
   await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
   await page.goto('/');
   await page.waitForFunction(w => typeof (window as any).openFilePreview === 'function'
@@ -39,7 +37,7 @@ test('a worker tagged in a markdown file is a link in Preview, and opens the wor
   await expect(links).toHaveCount(1);
   await expect(links.first()).toHaveText('@' + W);
   // Not links: an email, an @word that is no worker, a tag inside code.
-  await expect(page.locator('#file-body')).toContainText('ethan@example.com');
+  await expect(page.locator('#file-body')).toContainText('owner@example.com');
   await expect(page.locator('#file-body')).toContainText('@nobody-here');
   await expect(page.locator('#file-body code')).toHaveText('@' + W);
   // A plain click opens the task card (next test); ⌘/Ctrl-click opens the worker.
@@ -75,12 +73,10 @@ test('Edit and Raw show the tag as text, and Edit offers workers after @', async
   await expect(list).toContainText(W);
   await page.keyboard.press('Enter');
   await expect(ta).toHaveValue(new RegExp('Then @' + W + ' $'));
-  // Back in Preview the new tag is a link too.
-  await page.evaluate(() => {
-    const w = window as any;
-    w.eval('_fileData').content = (document.getElementById('file-edit-ta') as HTMLTextAreaElement).value;
-    w.setFileViewMode('preview');
-  });
+  // Back in Preview the new tag is a link too. Preview draws what is typed. This once
+  // also set the page's copy of the saved file to the typed text, which told the file's
+  // live room, when it answered late, that nothing was typed: it put the file's text back.
+  await page.evaluate(() => (window as any).setFileViewMode('preview'));
   await expect(page.locator('#file-body .md-worker-link')).toHaveCount(2);
 });
 

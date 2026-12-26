@@ -58,7 +58,7 @@ enum AmuxStore {
         set { defaults.set(newValue, forKey: lastWorkerKey) }
     }
 
-    // SHARE SHEET MEMORY (Ethan, 2026-09-29: "default sort by the most commonly
+    // SHARE SHEET MEMORY (owner, 2026-09-29: "default sort by the most commonly
     // shared", "cache workers so it doesn't take a while").
 
     /// The last worker list the share sheet loaded, encoded by the extension.
@@ -86,7 +86,7 @@ enum AmuxStore {
         (defaults.dictionary(forKey: shareLastKey) as? [String: Double]) ?? [:]
     }
     /// Rewrite the worker names stored here after workers were renamed
-    /// (2026-11-06: `workflows` became `wexus`, and a phone kept addressing
+    /// (2026-11-06: `workflows` became `contoso`, and a phone kept addressing
     /// the old name). `map` is GET /api/session-renames: old name -> current.
     /// The last-shared worker follows; share counts and times move to the new
     /// name and merge with any it already had. Returns how many names moved.

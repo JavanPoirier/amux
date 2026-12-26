@@ -48,8 +48,8 @@ function fixture(names = [], shared = {}) {
   };
   const ctx = vm.createContext(sandbox);
   // Load production dependencies too: replay must execute, not fail on a stale fixture.
-  for (const name of ['_DELIVERY_STEAL_MS', '_STORAGE_STEAL_MS', '_syncBannerShownAt', '_RECEIPT_TIMEOUT_MSG', '_geoFix', '_GEO_FIX_MAX_AGE_MS', '_OUTBOX_DECIDE_AFTER_MS', '_OUTBOX_STALE_SEND_MS', '_SYNC_STALL_MS', '_SYNC_LOCK_STEAL_MS', '_upqResetSinceOk', '_UPQ_DEAD_MS', '_UPQ_REPORT_EVERY_MS', '_upqEpisode', '_syncPhase', '_outboxOwned', '_outboxAckedMsgIds', '_OUTBOX_SETTLED_KEY']) vm.runInContext(declaration(name), ctx);
-  for (const name of ['_outboxDeliveryLock', '_outboxStorageLock', '_syncSetPhase', '_syncLockRequest', '_upqTimeoutReport', '_upqReadOk', '_upqListBounded', '_syncBannerBeacon', '_sendContext', '_pendingStop', '_localStorageBytes', '_writeUserStorage', '_beaconGate', '_outboxDiagnostic', '_outboxAgeMs', '_outboxIsStalled', '_outboxAgeLabel', '_outboxNeedsAttention', '_localWriteNotice', '_localMessageRequest', '_validateMessageAcknowledgement', '_validateBoardAcknowledgement', '_readQueue', '_lockRequest', '_outboxLock', '_outboxSettledRead', '_outboxRestoreOwned', '_outboxOwnedMissing', '_mutateQueue', '_outboxViewsRefresh', '_outboxQueueable', '_outboxMessageId', '_outboxMessageProgress', '_outboxUncertainMessage', '_outboxConfirmMessage', '_queueOp', '_boundedMutationFetch', '_syncOneDraft', '_syncBackoffReset', '_scheduleSyncRetry', '_clearSyncTransientToast', '_outboxPermanentRefusal', '_runSyncBanner', 'runSyncBanner', ...names, '_outboxIsMessage', '_outboxNeedsDecision', '_outboxMarkDecision', '_outboxServerAnswered', '_outboxBlockedMessageDecision', '_outboxRearmUnreached', '_outboxSettleDecisions']) vm.runInContext(code(name), ctx);
+  for (const name of ['_DELIVERY_STEAL_MS', '_LIFECYCLE_KEEP_MS', '_BLANK_SEND_KEEP_MS', '_OUTBOX_MAX_RELEASES', '_STORAGE_STEAL_MS', '_syncBannerShownAt', '_RECEIPT_TIMEOUT_MSG', '_geoFix', '_GEO_FIX_MAX_AGE_MS', '_OUTBOX_DECIDE_AFTER_MS', '_OUTBOX_STALE_SEND_MS', '_SYNC_STALL_MS', '_SYNC_LOCK_STEAL_MS', '_upqResetSinceOk', '_UPQ_DEAD_MS', '_UPQ_REPORT_EVERY_MS', '_upqEpisode', '_syncPhase', '_outboxOwned', '_outboxAckedMsgIds', '_OUTBOX_SETTLED_KEY']) vm.runInContext(declaration(name), ctx);
+  for (const name of ['_outboxDeliveryLock', '_lifecyclePress', '_outboxBlankSend', '_outboxDropLifecycle', '_outboxSettleLifecycle', '_ageLabel', '_outboxStorageLock', '_syncSetPhase', '_syncLockRequest', '_upqTimeoutReport', '_upqReadOk', '_upqListBounded', '_syncBannerBeacon', '_sendContext', '_pendingStop', '_localStorageBytes', '_writeUserStorage', '_beaconGate', '_outboxDiagnostic', '_outboxAgeMs', '_outboxIsStalled', '_outboxAgeLabel', '_outboxNeedsAttention', '_localWriteNotice', '_localMessageRequest', '_validateMessageAcknowledgement', '_validateBoardAcknowledgement', '_readQueue', '_lockRequest', '_outboxLock', '_outboxSettledRead', '_outboxRestoreOwned', '_outboxOwnedMissing', '_mutateQueue', '_outboxViewsRefresh', '_outboxQueueable', '_outboxMessageId', '_outboxMessageProgress', '_outboxUncertainMessage', '_outboxConfirmMessage', '_queueOp', '_boundedMutationFetch', '_syncOneDraft', '_syncBackoffReset', '_scheduleSyncRetry', '_outboxNetworkError', '_clearSyncTransientToast', '_outboxPermanentRefusal', '_runSyncBanner', 'runSyncBanner', ...names, '_outboxIsMessage', '_outboxNeedsDecision', '_outboxMarkDecision', '_outboxServerAnswered', '_outboxBlockedMessageDecision', '_outboxRearmUnreached', '_outboxSettleDecisions']) vm.runInContext(code(name), ctx);
   return {ctx, stored, timers, timerDelays, element};
 }
 const patch = {method:'PATCH', body:'{"title":"saved","expect_rev":1}'};
@@ -75,7 +75,11 @@ test('500 and restart retain exact intent; a later acknowledged retry drains it'
   await first.ctx.runSyncBanner();
   const bytes = first.stored.get('amux_offline_queue');
   assert.equal(JSON.parse(bytes)[0].options.body, patch.body);
-  assert.match(first.ctx._writeError, /timed out/);
+  // A 500 is the server being busy: it waits quietly, costs no attempt, and
+  // raises no write error (owner, 2026-12-25: sync "should just continue until it succeeds").
+  assert.equal(first.ctx._writeError, '');
+  assert.equal(JSON.parse(bytes)[0].attempts || 0, 0);
+  assert.equal(first.element('sync-title-text').textContent, '0 synced, 1 waiting to send');
   const restarted = fixture(); restarted.ctx.offlineQueue = JSON.parse(bytes); restarted.stored.set('amux_offline_queue', bytes);
   await restarted.ctx.runSyncBanner();
   assert.equal(restarted.ctx.offlineQueue.length, 0);
@@ -105,6 +109,22 @@ test('409 retains a visible blocked intent and automatic retries do not overwrit
   assert.equal(calls, 1);
   assert.equal(ctx.offlineQueue[0].state, 'blocked');
   assert.match(ctx.offlineQueue[0].error, /rev conflict/);
+});
+
+test('an old Pause or Resume press leaves unsent, the newest recent one is sent (MSG-156279)', async () => {
+  const {ctx} = fixture(); const sent = [];
+  ctx.sessions = [{name:'a', lifecycle:'paused'}, {name:'b', lifecycle:'paused'}];
+  const said = []; ctx.showToast = m => said.push(m);
+  ctx._origFetch = async url => { sent.push(String(url)); return new Response('{}', {status:200}); };
+  for (const [url, ageMin] of [['/api/workers/a/resume', 5037], ['/api/workers/b/pause', 5], ['/api/workers/b/resume', 1]]) {
+    assert.equal(await ctx._queueOp(url, {method:'POST', body:'{}'}), true);
+    const i = ctx.offlineQueue.findIndex(q => q.url === url);
+    await ctx._mutateQueue(list => { list[i].timestamp = Date.now() - ageMin * 60000; });
+  }
+  await ctx.runSyncBanner();
+  assert.deepEqual(sent.filter(u => /workers/.test(u)).map(u => u.replace(/^.*\/api/, '/api')), ['/api/workers/b/resume']);
+  assert.equal(ctx.offlineQueue.length, 0);
+  assert.match(said.join(' '), /Resume a from 3d 11h ago was never sent/);
 });
 
 test('full device storage refuses a new queue entry without false acceptance', async () => {
@@ -181,7 +201,7 @@ test('editor keeps its draft on failed save and reports Saved only after acknowl
 });
 
 test('connection status follows reads while pending write errors remain visible on their operations', () => {
-  const {ctx, element} = fixture(['updateConnectionStatus']);
+  const {ctx, element} = fixture(['updateConnectionStatus', '_proxyLoginExpired']);
   const connection = element('connection');
   ctx.document.querySelectorAll = () => [connection];
   Object.assign(ctx, {_sessionLoadError:null, _boardReadError:'', _syncReadError:'',
@@ -193,7 +213,7 @@ test('connection status follows reads while pending write errors remain visible 
   ctx.offlineQueue = [{url:'/api/board/TASK-1',timestamp:Date.now(),error:ctx._writeError}];
   ctx.updateConnectionStatus(); assert.equal(connection.textContent, '1 pending');
   // Failed ops moved from the homepage banner to the status modal (07b42586,
-  // Ethan 2026-09-24). The error stays on the op the modal renders; the
+  // The owner 2026-09-24). The error stays on the op the modal renders; the
   // banner stays hidden and empty.
   assert.equal(ctx.offlineQueue[0].error, '500: pool timeout', 'the failed operation retains its actionable error');
   assert.equal(element('offline-ops').innerHTML, '');
@@ -203,6 +223,10 @@ test('connection status follows reads while pending write errors remain visible 
   ctx.updateConnectionStatus(); assert.equal(connection.textContent, 'Sync error');
   ctx._sessionLoadError = {status:401};
   ctx.updateConnectionStatus(); assert.equal(connection.textContent, 'Access required');
+  ctx._sessionLoadError = {status:0, reason:'network_error'};
+  ctx.updateConnectionStatus(); assert.equal(connection.textContent, 'Sync error');
+  ctx._sessionLoadError = {status:0, reason:'proxy_login'};
+  ctx.updateConnectionStatus(); assert.equal(connection.textContent, 'Sign in again');
 });
 
 function sharedStorage() {
@@ -376,7 +400,7 @@ test('a board poll during hydration cannot make stale controls look like user ed
     boardItems:[{id:'TASK-1', title:'Old snapshot', status:'todo'}],
     _bdReadSnapshot:() => new Promise(resolve => {finish = resolve;}),
     _bdDraftHasActiveEdits:() => false, _renderDetailStatusBtns() {}, _bdRenderHistory() {},
-    _bdRenderStatusBanner() {}, _bdRenderMeta() {}, _populateSessionSelect() {}, _bdConfigureGo() {},
+    _bdRenderStatusBanner() {}, _bdRenderMeta() {}, _bdDescFold() {}, _populateSessionSelect() {}, _bdConfigureGo() {},
     _beTagRenderChips() {}, _beTagInputUpdate() {}});
   element('bd-title').value = 'Old snapshot';
   const hydration = ctx._bdHydrate('TASK-1');
@@ -459,7 +483,7 @@ test('replay retries a durable message even while connectivity is believed offli
 
 test('a newly queued send stays quiet while a stuck send shows its waiting state', () => {
   // Waiting state lives in the status badge, never the homepage banner
-  // (07b42586, Ethan 2026-09-24: "it takes up too much real estate").
+  // (07b42586, the owner 2026-09-24: "it takes up too much real estate").
   const {ctx, element} = fixture(['updateConnectionStatus']);
   const badge = element('conn-status'); badge.id = 'conn-status';
   ctx.document.querySelectorAll = () => [badge];
@@ -484,7 +508,7 @@ test('Send and Queue use durable local acceptance before any network attempt', a
   const {ctx, stored} = fixture(['_isLocallyQueued', 'doSend', 'steerSession']);
   let direct = 0;
   ctx._origFetch = async () => { direct++; return new Response('{"ok":true,"submitted":true,"id":"server-steer"}'); };
-  ctx.showSendingIndicator = () => {};
+  ctx.showSendingIndicator = () => {}; ctx._workWaking = () => {};
   ctx._stampSendTime = text => text;
   ctx._cloudEmail = ''; ctx._localMemberEmail = '';
   ctx.sessions = []; ctx.peekSession = null; ctx._steeringUpdateBadge = () => {}; ctx.render = () => {};
@@ -584,7 +608,7 @@ test('a refused message waits for a decision and no longer holds later messages 
   assert.equal(ctx.offlineQueue.length,1);
 });
 
-test('a message refused in an earlier session (Ethan, 2026-10-03) stops blocking the ones queued after it',async()=>{
+test('a message refused in an earlier session (owner, 2026-10-03) stops blocking the ones queued after it',async()=>{
   const {ctx}=fixture();
   await ctx._queueOp('/api/sessions/worker/send',{method:'POST',body:'{"text":"old refused","msg_id":"o1"}'});
   await ctx._queueOp('/api/sessions/worker/send',{method:'POST',body:'{"text":"note","msg_id":"o2"}'});
@@ -774,7 +798,7 @@ test('quiet batches show individual receipts while one ordinary send stays quiet
     for(let i=0;i<count;i++)await ctx._queueOp('/api/board/TASK-'+i,patch);
     ctx._origFetch=async url=>new Response(JSON.stringify({id:url.split('/').pop()}),{status:200});
     await ctx.runSyncBanner(true);
-    // The checklist no longer opens on its own for any batch size (Ethan
+    // The checklist no longer opens on its own for any batch size (The owner
     // 2026-09-24: "keep it in the pending/live status at the top"); progress
     // is the connection pill, and a tap on it opens the list.
     assert.equal(shown,false);
@@ -839,7 +863,7 @@ test('file reconnect checks only a confirmed durable receipt and retains failed 
   assert.doesNotMatch(element('sync-items').innerHTML, /sync-item done/);
   confirm(); await replay;
   assert.equal(rows.length, 1);
-  assert.equal(element('sync-title-text').textContent, '0 synced, 1 failed');
+  assert.equal(element('sync-title-text').textContent, '0 synced, 1 waiting to send');
   assert.ok(timers.size, 'an upload-only failure schedules an automatic retry');
   ctx._runUpload=async f => {f.path='/tmp/evidence.bin'; f.url='/api/upload/evidence.bin';};
   await ctx.runSyncBanner();
@@ -873,7 +897,7 @@ test('reconnect retries retain completed file checkmarks without uploading those
     _syncOneUpload:async () => {uploadsSent++; uploads=[];},
     _origFetch:async () => new Response('unavailable',{status:503})});
   await ctx.runSyncBanner();
-  assert.equal(element('sync-title-text').textContent,'1 synced, 1 failed');
+  assert.equal(element('sync-title-text').textContent,'1 synced, 1 waiting to send');
   ctx._origFetch=async () => new Response('{"id":"TASK-1"}');
   await ctx.runSyncBanner();
   assert.equal(element('sync-title-text').textContent,'2 synced');
@@ -928,7 +952,7 @@ test('successful sync clears stale offline feedback without hiding unrelated fai
 test('repeated Stop clicks across tabs retain one durable intent and one replay', async () => {
   const shared = sharedStorage();
   const a = fixture([], shared), b = fixture([], shared);
-  const url = '/api/sessions/tubescience/stop';
+  const url = '/api/sessions/tailspin/stop';
   await Promise.all([a.ctx._queueOp(url, {method:'POST'}), b.ctx._queueOp(url, {method:'POST'})]);
   assert.equal(JSON.parse(a.stored.get('amux_offline_queue')).length, 1);
   let calls = 0;
@@ -964,7 +988,7 @@ test('identity arriving after settings opened refreshes billing without another 
     fetch:async()=>({ok:true,status:200,json:async()=>({is_cloud:true,email:'owner@example.test',has_api_key:true})}),
     // _initIdentity calls these too (2aa72c6b6 added _cloudOfferInit); a missing
     // one throws inside its try and the billing refresh this test pins never runs.
-    _applyIdentityToSettings(){},_cloudOfferInit(){},loadTeamSection(){},_loadGatewayOrgs(){},
+    _applyIdentityToSettings(){},_cloudOfferInit(){},_applyMemberLimit(){},_hdrSave(){},loadTeamSection(){},_loadGatewayOrgs(){},
     _loadCloudPlan(){calls.push('plan')},loadBillingSection(){calls.push('billing')}});
   vm.runInContext(code('_initIdentity'),ctx);await ctx._initIdentity();
   assert.deepEqual(calls,['plan','billing']);assert.equal(ctx._cloudEmail,'owner@example.test');
@@ -973,7 +997,7 @@ test('identity arriving after settings opened refreshes billing without another 
 // A lock stub with Web Locks' steal: a {steal:true} request is granted at once,
 // and the request it took the lock from rejects with an AbortError while that
 // holder's callback keeps running. That rejection is WebKit's "lock was stolen
-// by another request" (Ethan, 2026-10-25).
+// by another request" (owner, 2026-10-25).
 function stealingLocks() {
   const holders = new Map();
   return {request(name, options, work) {
@@ -1019,7 +1043,7 @@ test('a lock stolen from a holder that already ran resolves with its own work, o
 
 // Web Locks with a queue, and WebKit's gap between granting a lock and calling
 // its callback: a steal in that gap rejects a request whose work never ran
-// (Ethan, 2026-10-25, "still" after the stolen-while-held fix).
+// (owner, 2026-10-25, "still" after the stolen-while-held fix).
 function queuedStealingLocks() {
   const held = new Map(), queues = new Map();
   const next = name => { const q = queues.get(name) || []; if (!held.has(name) && q.length) q.shift()(); };
@@ -1147,4 +1171,39 @@ test('worker deletes already queued are dropped at load and the count is reporte
   await ctx._outboxDropAnswerNow();
   assert.deepEqual(ctx._readQueue().map(q => q.id), ['b1']);
   assert.ok(beacons.some(b => b.verdict === 'answer_now_dropped' && b.dropped === 2 && b.n_considered === 3), JSON.stringify(beacons));
+});
+
+// Owner, 2026-12-25: "offline sync needs to feel like magic it should just
+// continue until it succeeds". A phone that keeps failing with "Load failed"
+// for a long outage never gives up, never shows a failure, and sends the
+// change the first time the network answers.
+test('a long outage of "Load failed" never gives up or shows failed, and the next answer drains it', async () => {
+  const {ctx, element, timers} = fixture(); await enqueue(ctx);
+  const said = [];
+  ctx._outboxDiagnostic = (verdict, fields) => said.push({verdict, ...fields});
+  ctx._origFetch = async () => { throw new TypeError('Load failed'); };
+  for (let i = 0; i < 12; i++) await ctx.runSyncBanner();
+  assert.equal(ctx.offlineQueue.length, 1);
+  const q = ctx.offlineQueue[0];
+  assert.equal(q.attempts || 0, 0, 'a dropped connection costs no attempt');
+  assert.notEqual(q.state, 'blocked');
+  assert.equal(ctx._writeError, '');
+  assert.equal(element('sync-title-text').textContent, '0 synced, 1 waiting to send');
+  assert.doesNotMatch(element('sync-items').innerHTML, /sync-item failed/);
+  assert.match(element('sync-items').innerHTML, /sends when the connection is back/);
+  assert.ok(timers.size, 'a retry is scheduled');
+  assert.ok(said.some(d => d.verdict === 'outbox_waiting_for_connection' && d.misses >= 1), 'each waiting pass is logged');
+  ctx._origFetch = async () => new Response('{"id":"TASK-1"}', {status:200});
+  await ctx.runSyncBanner();
+  assert.equal(ctx.offlineQueue.length, 0);
+  assert.equal(element('sync-title-text').textContent, '1 synced');
+});
+
+test('a change that gave up on a dropped connection before this fix goes back in line and is sent', async () => {
+  const {ctx, element} = fixture(); await enqueue(ctx);
+  await ctx._mutateQueue(current => Object.assign(current[0], {state: 'blocked', attempts: 5, error: 'Gave up after 5 failed attempts', timestamp: Date.now()}));
+  ctx._origFetch = async () => new Response('{"id":"TASK-1"}', {status:200});
+  await ctx.runSyncBanner();
+  assert.equal(ctx.offlineQueue.length, 0, 'the old give-up is re-armed and delivered');
+  assert.equal(element('sync-title-text').textContent, '1 synced');
 });

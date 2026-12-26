@@ -1,8 +1,11 @@
 //! Migration runner (RR-0019).
 //!
-//! Migrations are numbered SQL files embedded at compile time from
+//! Migrations are SQL files embedded at compile time from
 //! `crates/amux-server/migrations/`. Applied in order inside one exclusive
-//! transaction each, tracked in `_amux_migrations`. Two special forms:
+//! transaction each, tracked in `_amux_migrations` by version, so one that
+//! lands after a later-dated one still runs. A new one is
+//! `YYYYMMDDHHMMSS_name.sql` and needs no entry here (migration_files.rs).
+//! Two special forms:
 //!
 //! - Plain SQL statements: executed as a batch.
 //! - `-- ADDCOL: <table> <column> <decl...>` directive lines: applied as
@@ -17,6 +20,7 @@
 
 use rusqlite::{Connection, OptionalExtension};
 
+#[derive(Clone, Copy)]
 struct Migration {
     version: i64,
     name: &'static str,
@@ -49,7 +53,24 @@ fn known_name_alias(version: i64, recorded: &str, registered: &str) -> bool {
 
 // Embedded at compile time so the binary is self-contained (single-artifact
 // deploy is one of the four reasons this rewrite exists).
-const MIGRATIONS: &[Migration] = &[
+include!(concat!(env!("OUT_DIR"), "/timestamped_migrations.rs"));
+
+/// Every migration, in the order they apply: the numbered ones, then the
+/// timestamped ones.
+const MIGRATIONS: &[Migration] = &{
+    let mut all = [NUMBERED[0]; NUMBERED.len() + TIMESTAMPED.len()];
+    let mut i = 0;
+    while i < all.len() {
+        all[i] = if i < NUMBERED.len() { NUMBERED[i] } else { TIMESTAMPED[i - NUMBERED.len()] };
+        i += 1;
+    }
+    all
+};
+
+/// The migrations from before 2026-12-23, by number. Add no more here: this
+/// array is one line every waiting change edited, so each conflicted with the
+/// next. Name a new file by time instead.
+const NUMBERED: &[Migration] = &[
     Migration {
         version: 1,
         name: "0001_baseline",
@@ -1064,6 +1085,66 @@ const MIGRATIONS: &[Migration] = &[
         name: "0200_dictation_history_clip",
         sql: include_str!("../../migrations/0200_dictation_history_clip.sql"),
     },
+    Migration {
+        version: 201,
+        name: "0201_bluetooth_samples",
+        sql: include_str!("../../migrations/0201_bluetooth_samples.sql"),
+    },
+    Migration {
+        version: 202,
+        name: "0202_health_samples",
+        sql: include_str!("../../migrations/0202_health_samples.sql"),
+    },
+    Migration {
+        version: 203,
+        name: "0203_dictation_history_source",
+        sql: include_str!("../../migrations/0203_dictation_history_source.sql"),
+    },
+    Migration {
+        version: 204,
+        name: "0204_owner_sessions",
+        sql: include_str!("../../migrations/0204_owner_sessions.sql"),
+    },
+    Migration {
+        version: 205,
+        name: "0205_mfa_attempts",
+        sql: include_str!("../../migrations/0205_mfa_attempts.sql"),
+    },
+    Migration {
+        version: 206,
+        name: "0206_org_teams_provisioned_by",
+        sql: include_str!("../../migrations/0206_org_teams_provisioned_by.sql"),
+    },
+    Migration {
+        version: 207,
+        name: "0207_state_events_actor",
+        sql: include_str!("../../migrations/0207_state_events_actor.sql"),
+    },
+    Migration {
+        version: 208,
+        name: "0208_dictation_snippets",
+        sql: include_str!("../../migrations/0208_dictation_snippets.sql"),
+    },
+    Migration {
+        version: 209,
+        name: "0209_page_api_calls",
+        sql: include_str!("../../migrations/0209_page_api_calls.sql"),
+    },
+    Migration {
+        version: 210,
+        name: "0210_conversation_reminders",
+        sql: include_str!("../../migrations/0210_conversation_reminders.sql"),
+    },
+    Migration {
+        version: 211,
+        name: "0211_conversation_collab",
+        sql: include_str!("../../migrations/0211_conversation_collab.sql"),
+    },
+    Migration {
+        version: 212,
+        name: "0212_ledger_client",
+        sql: include_str!("../../migrations/0212_ledger_client.sql"),
+    },
 ];
 
 /// The migration that drops `interaction_log`. Before it runs,
@@ -1498,7 +1579,30 @@ pub fn apply_all(conn: &mut Connection) -> anyhow::Result<()> {
 
 /// [`apply_all`], with the amux home a migration may archive rows into before
 /// it drops them (the database's directory; None for an in-memory database).
+///
+/// A debug build copies a database these migrations already made when this one
+/// is empty (`db_template.rs`), so a test suite does not replay the chain for
+/// every test. Any other build runs [`run_migrations`].
 pub fn apply_all_with_home(conn: &mut Connection, home: Option<&std::path::Path>) -> anyhow::Result<()> {
+    #[cfg(debug_assertions)]
+    {
+        super::db_template::apply(conn, home)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        run_migrations(conn, home)
+    }
+}
+
+/// Every registered migration as (version, name, SQL), for the template's key.
+#[cfg(debug_assertions)]
+pub(super) fn registered() -> impl Iterator<Item = (i64, &'static str, &'static str)> {
+    MIGRATIONS.iter().map(|m| (m.version, m.name, m.sql))
+}
+
+/// Run every migration this database has not recorded, whatever the build. A
+/// test about the migrations themselves calls this, never [`apply_all`].
+pub fn run_migrations(conn: &mut Connection, home: Option<&std::path::Path>) -> anyhow::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _amux_migrations (
             version    INTEGER PRIMARY KEY,
@@ -1815,7 +1919,7 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> anyhow::Result
 
 #[cfg(test)]
 mod registration_guard {
-    use super::MIGRATIONS;
+    use super::{MIGRATIONS, NUMBERED, TIMESTAMPED};
 
     /// A `.sql` file nobody registered is a migration that NEVER RUNS, and
     /// nothing anywhere says so (AF-99).
@@ -1863,7 +1967,7 @@ mod registration_guard {
             "migration file(s) on disk but NOT in the MIGRATIONS array: {unregistered:?}. \
              An unregistered migration never runs: the server boots clean, the schema \
              silently lags the code, and the first symptom is a query failing somewhere \
-             far away. Add a Migration{{version, name, sql: include_str!(..)}} entry. \
+             far away. Name it YYYYMMDDHHMMSS_what.sql and it registers itself. \
              (If this is not your file, a peer is mid-work — tell them rather than \
              registering it for them.)"
         );
@@ -1873,11 +1977,22 @@ mod registration_guard {
         );
     }
 
-    /// Versions must be dense and ascending, or `apply_all`'s ordering and the
-    /// `_amux_migrations` bookkeeping stop lining up with the filenames.
+    /// A timestamped migration's version is its filename's time, after every
+    /// numbered one, so a fresh database applies them in the order written.
+    #[test]
+    fn timestamped_versions_ascend_and_match_their_filenames() {
+        assert_eq!(MIGRATIONS.len(), NUMBERED.len() + TIMESTAMPED.len());
+        assert!(MIGRATIONS.windows(2).all(|w| w[0].version < w[1].version), "applied in version order");
+        for m in TIMESTAMPED {
+            assert!(m.name.starts_with(&format!("{:014}_", m.version)), "{}", m.name);
+        }
+    }
+
+    /// Numbered versions must be dense and ascending, or `apply_all`'s ordering
+    /// and the `_amux_migrations` bookkeeping stop lining up with the filenames.
     #[test]
     fn versions_are_dense_and_match_their_filenames() {
-        for (i, m) in MIGRATIONS.iter().enumerate() {
+        for (i, m) in NUMBERED.iter().enumerate() {
             let expected = i as i64 + 1;
             assert_eq!(
                 m.version, expected,
@@ -1887,7 +2002,7 @@ mod registration_guard {
                  against origin/main, this branch runs ahead of it, and a number that is free \
                  from outside can already be taken here. CI cannot see it (their branch builds \
                  against origin/main, where there is no conflict), so this guard is the first \
-                 thing that can. Renumber the incoming migration and its MIGRATIONS entry; do \
+                 thing that can. Rename the incoming file by time and drop its NUMBERED entry; do \
                  not send it back as their bug. Twice on PR #160; see CONTRIBUTING.md.",
                 m.name
             );
@@ -1904,6 +2019,21 @@ mod registration_guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // These tests are about the migrations, so here the usual names run them
+    // for real and never copy the template (db_template.rs).
+    fn apply_all_with_home(conn: &mut Connection, home: Option<&std::path::Path>) -> anyhow::Result<()> {
+        run_migrations(conn, home)
+    }
+    fn apply_all(conn: &mut Connection) -> anyhow::Result<()> {
+        run_migrations(conn, None)
+    }
+    fn test_memdb() -> Connection {
+        let mut conn = Connection::open_in_memory().expect("in-memory db");
+        apply_all(&mut conn).expect("migrations must apply cleanly to a fresh db");
+        conn
+    }
+
 
     fn apply_history_through(conn: &Connection, through: i64) {
         conn.execute_batch(
@@ -2785,7 +2915,7 @@ mod tests {
         conn.execute(
             "INSERT INTO org_members (id,email,role,joined_at,scope_level,scope_name) \
              VALUES ('member-group','g@example.com','member',1,'group','research'), \
-                    ('member-worker','w@example.com','member',2,'worker','tubescience'), \
+                    ('member-worker','w@example.com','member',2,'worker','tailspin'), \
                     ('member-global','a@example.com','member',3,'global','')",
             [],
         )
@@ -2823,7 +2953,7 @@ mod tests {
                 (
                     "member-worker".into(),
                     "worker".into(),
-                    "tubescience".into()
+                    "tailspin".into()
                 ),
             ]
         );

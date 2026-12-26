@@ -42,7 +42,12 @@ struct WebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
-        webView.customUserAgent = (webView.value(forKey: "userAgent") as? String ?? "") + " AmuxApp"
+        // "AmuxApp/<build>": every page request and beacon then says which app
+        // build sent it. A native bug report could not tell an old TestFlight
+        // build from current code (2026-12-22). Readers match the "AmuxApp"
+        // substring, and location.rs already parses "AmuxApp/<n>".
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        webView.customUserAgent = (webView.value(forKey: "userAgent") as? String ?? "") + " AmuxApp/" + build
         // .never, NOT .automatic. The dashboard ships `viewport-fit=cover` and
         // 39 `env(safe-area-inset-*)` rules, so it already carves the notch and
         // the home indicator itself. `.automatic` makes UIKit inset the scroll
@@ -55,7 +60,17 @@ struct WebView: UIViewRepresentable {
         // side that knows which of its elements are pinned to an edge.
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 0.129, green: 0.129, blue: 0.129, alpha: 1) // #212121, amux graphite
+        webView.backgroundColor = UIColor(red: 0.165, green: 0.176, blue: 0.196, alpha: 1) // #2A2D32, amux dark bg
+        // The status bar's text color follows the page (PageAppearance.swift).
+        // Only the page on screen decides it: a second server's pane in the
+        // background must not flip the status bar under the one shown.
+        context.coordinator.themeObservation = webView.observe(\.themeColor, options: [.initial, .new]) { [weak coordinator = context.coordinator] view, _ in
+            let color = view.themeColor
+            DispatchQueue.main.async {
+                guard coordinator?.parent.isActive ?? false else { return }
+                PageAppearance.shared.follow(color)
+            }
+        }
 
         // A TWO-FINGER TAP opens Settings. It was a one-finger long press, which
         // is also how iOS starts a text selection, so selecting any text opened
@@ -73,11 +88,11 @@ struct WebView: UIViewRepresentable {
         twoFinger.delegate = context.coordinator
         webView.addGestureRecognizer(twoFinger)
 
-        // Pull-to-refresh
+        // Pull-to-refresh, only where a reload helps (Coordinator.applyPull).
         let refresh = UIRefreshControl()
         refresh.addTarget(context.coordinator, action: #selector(Coordinator.handleRefresh(_:)), for: .valueChanged)
-        webView.scrollView.addSubview(refresh)
         context.coordinator.refreshControl = refresh
+        context.coordinator.applyPull(webView, wanted: offline != nil || loadError != nil || offDashboard)
         context.coordinator.webView = webView
         DispatchQueue.main.async { onWebView(webView) }
         #if DEBUG && targetEnvironment(simulator)
@@ -119,6 +134,11 @@ struct WebView: UIViewRepresentable {
         config.userContentController.add(context.coordinator, name: "amuxConverse")
         // Messages notifications (NotifyBridge.swift).
         config.userContentController.add(context.coordinator, name: "amuxNotify")
+        // Messages reminders, scheduled as local notifications so they fire with
+        // the app suspended (NotifyBridge.remind).
+        config.userContentController.add(context.coordinator, name: "amuxRemind")
+        // The Bluetooth tab's sensors, streamed natively (BluetoothBridge.swift).
+        config.userContentController.add(context.coordinator, name: "amuxBluetooth")
         // Teleprompter selfie takes go to Photos through this bridge (AA-39).
         config.userContentController.addScriptMessageHandler(MediaBridge(), contentWorld: .page, name: "amuxMedia")
         // The dashboard's Switch server and amux Cloud account buttons (app.js _appBridge).
@@ -165,7 +185,12 @@ struct WebView: UIViewRepresentable {
         let previous = context.coordinator.parent.url
         let wasActive = context.coordinator.parent.isActive
         context.coordinator.parent = self
-        if isActive && !wasActive { context.coordinator.takeBridges(webView) }
+        context.coordinator.applyPull(webView, wanted: offline != nil || loadError != nil || offDashboard)
+        if isActive && !wasActive {
+            context.coordinator.takeBridges(webView)
+            // The pane brought forward says the status bar's color now.
+            PageAppearance.shared.follow(webView.themeColor)
+        }
         if context.coordinator.requestedURL != url {
             context.coordinator.requestedURL = url
             if DashboardPage.root(of: previous) != DashboardPage.root(of: url) {
@@ -189,6 +214,8 @@ struct WebView: UIViewRepresentable {
     class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate {
         var parent: WebView
         weak var webView: WKWebView?
+        /// Watches the page's theme-color (PageAppearance.swift).
+        var themeObservation: NSKeyValueObservation?
         var refreshControl: UIRefreshControl?
         /// The URL we last ASKED the web view to load. Compared against the
         /// desired URL in updateUIView; see the note there for why the web
@@ -413,6 +440,7 @@ struct WebView: UIViewRepresentable {
             ScreenRecorderBridge.shared.setUp(webView: webView)
             ConverseBridge.shared.setUp(webView: webView)
             NotifyBridge.shared.setUp(webView: webView)
+            BluetoothBridge.shared.setUp(webView: webView)
         }
 
         // JS console → os_log bridge
@@ -429,8 +457,16 @@ struct WebView: UIViewRepresentable {
                 parent.onAppBridge(op)
                 return
             }
+            if message.name == "amuxBluetooth" {
+                BluetoothBridge.shared.handle(message.body as? [String: Any] ?? [:])
+                return
+            }
             if message.name == "amuxNotify" {
                 NotifyBridge.shared.handle(message.body as? [String: Any] ?? [:])
+                return
+            }
+            if message.name == "amuxRemind" {
+                NotifyBridge.shared.remind(message.body as? [String: Any] ?? [:])
                 return
             }
             if message.name == "amuxScreenRecorder" {
@@ -509,7 +545,9 @@ struct WebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
             let cd = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
-            let save = DownloadPlacement.isAttachment(contentDisposition: cd, canShow: navigationResponse.canShowMIMEType)
+            let save = DownloadPlacement.isAttachment(contentDisposition: cd, canShow: navigationResponse.canShowMIMEType,
+                                                      mimeType: navigationResponse.response.mimeType,
+                                                      mainFrame: navigationResponse.isForMainFrame)
             decisionHandler(save ? .download : .allow)
         }
 
@@ -683,6 +721,10 @@ struct WebView: UIViewRepresentable {
             refreshControl?.endRefreshing()
             let nsError = error as NSError
             logger.error("Navigation failed: \(error.localizedDescription)")
+            if DownloadPlacement.isPluginHandledLoad(nsError) {
+                logger.info("ios_plugin_load verdict=not_a_failure where=did_fail url=\(webView.url?.absoluteString ?? "nil", privacy: .public)")
+                return
+            }
             // Don't show cancellation errors (e.g. user tapped a link before page loaded)
             if nsError.code != NSURLErrorCancelled,
                !handleFailure(webView, navigation: navigation, error: nsError) {
@@ -696,6 +738,10 @@ struct WebView: UIViewRepresentable {
             refreshControl?.endRefreshing()
             let nsError = error as NSError
             logger.error("Provisional navigation failed: \(error.localizedDescription) url=\(webView.url?.absoluteString ?? "nil")")
+            if DownloadPlacement.isPluginHandledLoad(nsError) {
+                logger.info("ios_plugin_load verdict=not_a_failure where=did_fail_provisional url=\(webView.url?.absoluteString ?? "nil", privacy: .public)")
+                return
+            }
             if nsError.code != NSURLErrorCancelled,
                !handleFailure(webView, navigation: navigation, error: nsError) {
                 parent.loadError = error.localizedDescription + noCopySuffix(nsError)
@@ -737,7 +783,22 @@ struct WebView: UIViewRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
 
+        /// THE DASHBOARD HAS NO PULL-TO-REFRESH. It scrolls inside its own
+        /// panes, so the web view's outer scroll view always sits at its top:
+        /// every downward drag a pane did not take (a list already at its top,
+        /// a drag that starts on the header) pulled the whole page and reloaded
+        /// it (owner, 2026-12-22: "scroll down from the top keeps hijacking").
+        /// The page reconnects by itself (watchdog, reconnect probe), so the
+        /// pull stays only where a reload is the way out: offline, an error,
+        /// or a page that is not the dashboard. The outer bounce goes with it,
+        /// so a drag at the top no longer drags the whole page.
+        func applyPull(_ webView: WKWebView, wanted: Bool) {
+            guard PullRefresh.set(webView.scrollView, refresh: refreshControl, wanted: wanted) else { return }
+            logger.info("verdict=pull_refresh_\(wanted ? "on" : "off", privacy: .public) host=\(webView.url?.host ?? "-", privacy: .public)")
+        }
+
         @objc func handleRefresh(_ sender: UIRefreshControl) {
+            logger.info("verdict=pull_refresh_reload host=\(self.webView?.url?.host ?? "-", privacy: .public)")
             triedSavedCopy = false
             webView?.reload()
             armWatchdog(host: webView?.url?.host ?? parent.url.host)
@@ -812,11 +873,23 @@ final class AmuxWebView: WKWebView {
         systemMenuWanted ? super.canPerformAction(action, withSender: sender) : false
     }
 
+    /// Over page text the menu is emptied, WebKit's own "Copy Link with
+    /// Highlight" menu included: removing the standard identifiers alone left
+    /// that item as the only one (owner, 2026-12-23, Outbound on his iPhone).
+    /// In a text box the system menu stays, Copy and Paste with it, minus that
+    /// item (EditMenuFilter). Logs `edit_menu verdict=` with what was removed.
     override func buildMenu(with builder: UIMenuBuilder) {
         super.buildMenu(with: builder)
-        guard !systemMenuWanted else { return }
-        for menu: UIMenu.Identifier in [.standardEdit, .lookup, .share, .learn, .replace, .format, .speech] {
-            builder.remove(menu: menu)
+        let before = builder.menu(for: .root)?.children.count ?? 0
+        if systemMenuWanted {
+            builder.replaceChildren(ofMenu: .root) { EditMenuFilter.dropLinkWithHighlight($0) }
+        } else {
+            for menu: UIMenu.Identifier in [.standardEdit, .lookup, .share, .learn, .replace, .format, .speech] {
+                builder.remove(menu: menu)
+            }
+            builder.replaceChildren(ofMenu: .root) { _ in [] }
         }
+        let after = builder.menu(for: .root)?.children.count ?? 0
+        logger.debug("edit_menu verdict=built mode=\(self.systemMenuWanted ? "system" : "amux_only", privacy: .public) root_before=\(before) root_after=\(after)")
     }
 }

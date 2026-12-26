@@ -63,9 +63,12 @@ pub mod commit_mention_notes;
 pub mod context_health;
 pub mod subscription_relaunch;
 pub mod converse_retention;
+pub mod versions_sweep;
+pub mod converse_sidecars;
 pub mod contract_watch;
 pub mod land_queue;
 pub mod deploy_wake;
+pub mod land_recover;
 pub mod memory_dream;
 pub mod disk_watch;
 pub mod decision_digest;
@@ -81,13 +84,18 @@ pub mod goal_check;
 pub mod goal_keeper;
 pub mod task_titles;
 pub mod desc_refresh;
+pub mod request_rollup;
 pub mod email_events;
 pub mod linkedin_events;
+pub mod conversation_schedule;
 pub mod crm_sender;
 pub mod outbound_sender;
 pub mod crm_watch;
 pub mod event_dispatch;
 pub mod host_guard;
+pub mod host_profile;
+pub mod idle_reaper;
+pub mod process_starts;
 pub mod clipboard;
 pub mod host_metrics;
 mod log_retention;
@@ -120,6 +128,7 @@ pub mod storage;
 pub mod trace_archive;
 pub mod ledger_checkpoint;
 pub mod tailnet_watch;
+pub mod tools_sync;
 pub mod telegram_poll;
 pub mod token_ledger;
 pub mod tunnel;
@@ -151,6 +160,9 @@ const BOOT_STAGGER: &[(&str, u64)] = &[
     (BOOT_CODEX_LEDGER, 240),
     // The storage sweep, which runs log retention and its reference scan.
     ("storage", 300),
+    // Optional tools (AMUX_TOOLS): the first sync waits about two minutes after a
+    // start, in a slot of its own.
+    ("tools-sync", 150),
 ];
 pub(crate) const BOOT_ROUTE_WINDOW: &str = "route-window";
 pub(crate) const BOOT_CODEX_LEDGER: &str = "codex-ledger";
@@ -362,7 +374,7 @@ where
         // with a rapid-fire catch-up volley (the spin-catcher lesson — a
         // detector/maintainer must not amplify the load it exists to manage).
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        // MANUAL TRIGGER (AMUX-4046). Ethan: "make it so i can manually run a
+        // MANUAL TRIGGER (AMUX-4046). The owner: "make it so i can manually run a
         // system schedule right then and there so that i can test it."
         //
         // ONE seam for all 31 jobs. Because this is the only constructor of a

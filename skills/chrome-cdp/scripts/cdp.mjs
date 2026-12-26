@@ -10,15 +10,15 @@
 // real Chrome, and Chrome offers no way to remember it. So every connection to
 // the real Chrome goes through relay.mjs, which holds ONE approved connection
 // for as long as Chrome runs and multiplexes every daemon and `list` over it:
-// one click per Chrome launch instead of one per tab (Ethan, 2026-09-28).
+// one click per Chrome launch instead of one per tab (owner, 2026-09-28).
 // CDP_NO_RELAY=1 connects directly. amux saved profiles (AMUX_PROFILE/CDP_PORT)
 // never show the modal and never use the relay.
 
-import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, openSync, realpathSync } from 'fs';
+import { readFileSync, writeFileSync, appendFileSync, unlinkSync, existsSync, mkdirSync, openSync, realpathSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
-import { resolve } from 'path';
-import { spawn, execFileSync } from 'child_process';
+import { basename, dirname, resolve } from 'path';
+import { spawn, execFileSync, spawnSync } from 'child_process';
 import net from 'net';
 import { syncSite, siteOf, fingerprint, profilesIndex, coveringProfile, isSessionBound, log as syncLog } from './profile-sync.mjs';
 
@@ -59,6 +59,48 @@ function workerTabs() {
 function saveWorkerTabs(ids) {
   if (TABS_FILE) writeFileSync(TABS_FILE, JSON.stringify(ids), { mode: 0o600 });
 }
+// The windows a worker's tabs opened in. A sign-in popup or a target=_blank
+// tab is a NEW target the worker never recorded, so close-mine left "Login"
+// and "Appian" windows open off-screen, where they looked like the owner's own
+// sign-in (AF-1947). close-mine closes every page in these windows too.
+const WINDOWS_FILE = WORKER ? resolve(RUNTIME_DIR, `windows-${WORKER}.json`) : '';
+function workerWindows() {
+  try { return JSON.parse(readFileSync(WINDOWS_FILE, 'utf8')); } catch { return []; }
+}
+function saveWorkerWindows(ids) {
+  if (WINDOWS_FILE) writeFileSync(WINDOWS_FILE, JSON.stringify(ids), { mode: 0o600 });
+}
+
+// Which page targets close-mine closes: the tabs the worker opened, every
+// page they opened in turn (openerId, followed to any depth), and every page
+// in a window the worker's tabs opened. Pure, so it is tested without Chrome.
+export function targetsToClose(pages, mine, windows = [], windowOf = {}) {
+  const close = new Set(mine.filter(id => pages.some(p => p.targetId === id)));
+  const wins = new Set(windows);
+  for (const p of pages) if (wins.has(windowOf[p.targetId])) close.add(p.targetId);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const p of pages) {
+      if (!close.has(p.targetId) && p.openerId && close.has(p.openerId)) { close.add(p.targetId); grew = true; }
+    }
+  }
+  return [...close];
+}
+
+// What `open` says when the page it loaded is a sign-in form. signed_in comes
+// from THIS page, which just asked for a sign-in, never from a saved profile
+// merely existing: "verdict=cdp_signin_page_saved_profile signed_in=true" was
+// printed over Appian's Username/Password form because an "appiancloud"
+// profile had been auto-saved from a signed-out tab (AF-1947). Where the login
+// lives, if anywhere, is `amux browser where`'s answer, quoted as evidence.
+export function signinReport(url, where) {
+  const lines = [`[amux] verdict=cdp_signin_page signed_in=false: ${url} shows a sign-in page in the owner's Chrome.`];
+  const out = (where && where.stdout || '').trim();
+  if (out) lines.push(...out.split('\n').map(l => `[amux]   ${l}`));
+  if (where && where.status === 0) lines.push(`[amux] A store above holds login cookies (names only, unproven). Copy and prove it: amux browser sync '${url}' --reason "<the owner's message>"`);
+  else lines.push(`[amux] No profile proves a login here. Check ~/.amux/server.env for a login, then ask the owner to sign in where 'amux browser where' says.`);
+  return lines.join('\n') + '\n';
+}
 
 // The daemon protocol's version, in its socket name. A tab daemon outlives
 // the script it started from (20 min idle, forever on a busy tab), so a
@@ -74,7 +116,7 @@ function sockPath(targetId) {
 
 // DRIVE AN AMUX SAVED PROFILE (AMUX-3674).
 //
-// Ethan, 2026-08-24: "i have saved profiles in amux browser — use those saved
+// The owner, 2026-08-24: "i have saved profiles in amux browser — use those saved
 // profiles to do chrome cdp." They were unreachable from here: this script
 // finds its port through `DevToolsActivePort`, which Chrome writes only when
 // launched with `--remote-debugging-port=0`. amux launches with an EXPLICIT
@@ -100,7 +142,7 @@ function amuxCdpPort() {
   } catch {
     base = (process.env.AMUX_URL || 'https://localhost:8824').trim();
   }
-  // CDP ONLY WHEN A ROUTE CANNOT DO IT (Ethan, 2026-10-27: "i prefer using
+  // CDP ONLY WHEN A ROUTE CANNOT DO IT (owner, 2026-10-27: "i prefer using
   // amux browser and only cdp if we cannot accomplish"). amux withholds the
   // port unless you say why `amux browser route` cannot do this job, and the
   // port it then gives is a logged proxy, so the reason and every command you
@@ -371,6 +413,53 @@ async function getPages(cdp) {
   return targetInfos.filter(t => t.type === 'page' && !t.url.startsWith('chrome://'));
 }
 
+// WHICH CHROME PROFILE THIS IS (amux-consulting-ops, 2026-12-23). Chrome shares
+// ONE profile over its debugging connection, and a Chrome restart can come back
+// sharing another: the amux.io sign-ins were there at 11:30 and gone at 12:24,
+// and `list` said nothing. chrome://version is the only page that names the
+// profile, so it is read once per Chrome launch, in a minimized window that is
+// closed at once, and remembered. Never fails the command it runs beside.
+const PROFILE_CACHE = resolve(RUNTIME_DIR, 'chrome-profile.json');
+async function chromeProfileNote(cdp) {
+  if (process.env.CDP_PORT || process.env.AMUX_PROFILE) return; // an amux profile: the caller named it
+  let targetId = '';
+  try {
+    const { defaultBrowserContextId } = await cdp.send('Target.getBrowserContexts');
+    const key = `${directWsUrl(null)} ${defaultBrowserContextId || ''}`;
+    let was = null;
+    try { was = JSON.parse(readFileSync(PROFILE_CACHE, 'utf8')); } catch {}
+    let now = was;
+    if (was?.key !== key) {
+      ({ targetId } = await cdp.send('Target.createTarget', { url: 'chrome://version', newWindow: true, background: true }));
+      try {
+        const { windowId } = await cdp.send('Browser.getWindowForTarget', { targetId });
+        await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+      } catch {}
+      const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+      let path = '';
+      for (let i = 0; i < 20 && !path; i++) {
+        const r = await cdp.send('Runtime.evaluate', { expression: `document.querySelector('#profile_path')?.textContent || ''`, returnByValue: true }, sessionId);
+        path = String(r.result?.value || '').trim();
+        if (!path) await sleep(150);
+      }
+      if (!path) throw new Error('chrome://version named no profile');
+      let info = {};
+      try { info = JSON.parse(readFileSync(resolve(dirname(path), 'Local State'), 'utf8')).profile?.info_cache?.[basename(path)] || {}; } catch {}
+      now = { key, dir: basename(path), name: info.name || '', account: info.user_name || '', since: new Date().toISOString() };
+      writeFileSync(PROFILE_CACHE, JSON.stringify(now), { mode: 0o600 });
+    }
+    const say = p => `"${p.name || p.dir}" (${p.dir}${p.account ? `, signed in as ${p.account}` : ''})`;
+    process.stderr.write(`[amux] Chrome profile: ${say(now)}. Chrome shares only this one here; tabs and sign-ins of its other profiles are out of reach.\n`);
+    if (was && was.dir !== now.dir) {
+      process.stderr.write(`[amux] verdict=cdp_chrome_profile_changed: it was ${say(was)} until Chrome restarted. Sign-ins you used there are not here.\n`);
+    }
+  } catch (e) {
+    process.stderr.write(`[amux] verdict=cdp_chrome_profile_unknown: ${e.message}\n`);
+  } finally {
+    if (targetId) await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+  }
+}
+
 function formatPageList(pages) {
   const prefixLen = getDisplayPrefixLength(pages.map(p => p.targetId));
   return pages.map(p => {
@@ -538,10 +627,15 @@ async function navStr(cdp, sid, url) {
   }
   await cdp.send('Page.enable', {}, sid);
   const loadEvent = cdp.waitForEvent('Page.loadEventFired', NAVIGATION_TIMEOUT);
-  const result = await cdp.send('Page.navigate', { url }, sid);
-  if (result.errorText) {
+  let result;
+  try {
+    result = await cdp.send('Page.navigate', { url }, sid);
+    if (result.errorText) throw new Error(result.errorText);
+  } catch (e) {
+    // Left waiting, its own timeout rejects with nobody listening 15 s later
+    // and takes the tab's daemon down with it.
     loadEvent.cancel();
-    throw new Error(result.errorText);
+    throw e;
   }
   if (result.loaderId) {
     await loadEvent.promise;
@@ -562,8 +656,11 @@ async function netStr(cdp, sid) {
   ).join('\n');
 }
 
-// Click element by CSS selector
-async function clickStr(cdp, sid, selector) {
+// Click element by CSS selector. A script click does not move focus, so a
+// click on a text field (or the wrapper around a rich editor, as Slack's
+// composer is) left focus where it was and the next `type` went nowhere.
+// Focus the field the click was aimed at, and say which one.
+export async function clickStr(cdp, sid, selector) {
   if (!selector) throw new Error('CSS selector required');
   const expr = `
     (function() {
@@ -571,13 +668,19 @@ async function clickStr(cdp, sid, selector) {
       if (!el) return { ok: false, error: 'Element not found: ' + ${JSON.stringify(selector)} };
       el.scrollIntoView({ block: 'center' });
       el.click();
-      return { ok: true, tag: el.tagName, text: el.textContent.trim().substring(0, 80) };
+      const editable = e => e && (e.isContentEditable || /^(INPUT|TEXTAREA)$/.test(e.tagName));
+      let focused = null;
+      if (!editable(document.activeElement)) {
+        const field = editable(el) ? el : el.querySelector('[contenteditable="true"], textarea, input:not([type=hidden])');
+        if (field) { field.focus(); if (document.activeElement === field) focused = field.tagName; }
+      }
+      return { ok: true, tag: el.tagName, text: el.textContent.trim().substring(0, 80), focused };
     })()
   `;
   const result = await evalStr(cdp, sid, expr);
   const r = JSON.parse(result);
   if (!r.ok) throw new Error(r.error);
-  return `Clicked <${r.tag}> "${r.text}"`;
+  return `Clicked <${r.tag}> "${r.text}"` + (r.focused ? `; focused the <${r.focused}> field` : '');
 }
 
 // Click at CSS pixel coordinates using Input.dispatchMouseEvent
@@ -593,11 +696,43 @@ async function clickXyStr(cdp, sid, x, y) {
   return `Clicked at CSS (${cx}, ${cy})`;
 }
 
-// Type text using Input.insertText (works in cross-origin iframes, unlike eval)
-async function typeStr(cdp, sid, text) {
+// What has focus and how much it holds: the field `type` writes into.
+const FOCUS_PROBE = `(() => {
+  const a = document.activeElement;
+  if (!a || a === document.body || a === document.documentElement) return { editable: false, tag: a ? a.tagName : null };
+  if (a.tagName === 'IFRAME') return { frame: true, tag: 'IFRAME' };
+  const field = /^(INPUT|TEXTAREA)$/.test(a.tagName);
+  const v = field ? a.value : a.innerText;
+  // A hash of the WHOLE value, so a same-length replacement anywhere reads as a change.
+  let h = 5381;
+  const t = v || '';
+  for (let i = 0; i < t.length; i++) h = ((h * 33) ^ t.charCodeAt(i)) >>> 0;
+  return { editable: field || a.isContentEditable, tag: a.tagName, len: t.length, hash: h };
+})()`;
+
+// Type text using Input.insertText (works in cross-origin iframes, unlike eval).
+// insertText answers {} whether or not anything took the text, so `type`
+// reported "Typed N characters" into a page whose focus was on <body>: on
+// 12-14 a worker typed an owner-approved Slack message six times into a
+// composer that read back empty (mxp-tailspin, OUT-25). It now refuses
+// when nothing editable has focus, and fails when the focused field did not
+// grow. Focus inside an iframe cannot be read from here and says so.
+export async function typeStr(cdp, sid, text) {
   if (text == null || text === '') throw new Error('text required');
+  const before = JSON.parse(await evalStr(cdp, sid, FOCUS_PROBE));
+  if (!before.frame && !before.editable) {
+    throw new Error(`nothing editable has focus (focus is on ${before.tag || 'nothing'}), so the text would go nowhere. `
+      + 'Focus the field first: click <selector> on the field, or clickxy on it (verdict=cdp_type_no_focus)');
+  }
   await cdp.send('Input.insertText', { text }, sid);
-  return `Typed ${text.length} characters`;
+  if (before.frame) return `Typed ${text.length} characters into a frame (not verified: focus is inside an iframe)`;
+  const after = JSON.parse(await evalStr(cdp, sid, FOCUS_PROBE));
+  // Changed, not grown: typing over a selection can leave the length equal or shorter.
+  if (!after.editable || (after.len === before.len && after.hash === before.hash)) {
+    throw new Error(`typed ${text.length} characters but the focused <${before.tag}> did not take them `
+      + `(length ${before.len} -> ${after.editable ? after.len : 'focus lost'}) (verdict=cdp_type_not_landed)`);
+  }
+  return `Typed ${text.length} characters into <${after.tag}> (length ${before.len} -> ${after.len})`;
 }
 
 // Load-more: repeatedly click a button/selector until it disappears
@@ -629,8 +764,8 @@ async function loadAllStr(cdp, sid, selector, intervalMs = 1500) {
 
 // Send a raw CDP command and return the result as JSON
 // ---------------------------------------------------------------------------
-// The outbound hold (owner, 12-11 via mxp-tubescience: "make sure responses go
-// thru the amux outbound approval flow"). A worker posted to Slack as Ethan
+// The outbound hold (owner, 12-11 via mxp-tailspin: "make sure responses go
+// thru the amux outbound approval flow"). A worker posted to Slack as the owner
 // through `cdp eval` (a fetch to chat.postMessage with the page's token) and
 // nothing held it: the hold covered only the amux browser. Every command that
 // can put words on a page now asks amux first, as the calling worker, with the
@@ -645,12 +780,22 @@ async function loadAllStr(cdp, sid, selector, intervalMs = 1500) {
 export function outboundAction(cmd, args) {
   if (cmd === 'type') return { action: 'type', script: '' };
   if (cmd === 'eval') return { action: 'eval', script: String(args[0] || '') };
+  // A click or an Enter may submit a website form (api/outbound_form.rs).
+  if (cmd === 'click' || cmd === 'loadall') return { action: 'click', selector: String(args[0] || '') };
+  if (cmd === 'nav' || cmd === 'navigate') return { action: 'navigate', to: String(args[0] || '') };
+  if (cmd === 'clickxy') return { action: 'click', x: parseFloat(args[0]), y: parseFloat(args[1]) };
   if (cmd !== 'evalraw') return null;
   const method = String(args[0] || '');
   const params = String(args[1] || '');
+  // First: an Enter that also carries text ("\r") is a submit, not typing.
+  if (method === 'Input.dispatchKeyEvent' && /"Enter"|"\\r"|"windowsVirtualKeyCode"\s*:\s*13\b/.test(params)) return { action: 'key', key: 'Enter' };
+  if (method === 'Page.navigate') { try { return { action: 'navigate', to: String(JSON.parse(params).url || '') }; } catch { return null; } }
   if (method === 'Input.insertText' || method.startsWith('DOM.set') || method === 'DOM.removeNode'
       || (method === 'Input.dispatchKeyEvent' && /"text"\s*:/.test(params))) {
     return { action: 'type', script: '' };
+  }
+  if (method === 'Input.dispatchMouseEvent' && /"mousePressed"/.test(params)) {
+    try { const p = JSON.parse(params); return { action: 'click', x: p.x, y: p.y }; } catch { return null; }
   }
   if (method.startsWith('Runtime.') || method.startsWith('Network.') || method.startsWith('Fetch.')
       || method.startsWith('Page.addScript')) {
@@ -665,26 +810,44 @@ function amuxBase() {
 }
 
 /// Null when amux lets `worker` run this command on `url`; else the refusal.
-function outboundRefusal(worker, url, gate) {
+/// `probe` runs the server's form check in the page and returns its answer.
+async function outboundRefusal(worker, url, gate, probe) {
+  const first = outboundCheck(worker, url, gate);
+  if (first.refused || !first.probe) return first.refused;
+  let form;
+  try { form = JSON.parse(await probe(first.probe)); } catch (e) { form = { form: false, error: String(e.message || e) }; }
+  return outboundCheck(worker, url, { ...gate, form }).refused;
+}
+
+/// One POST /api/outbound/check: {refused, probe}.
+function outboundCheck(worker, url, gate) {
   let status = '', body = '';
   try {
     const out = execFileSync('curl', ['-sk', '--max-time', '10', '-w', '\n%{http_code}', '-X', 'POST',
       '-H', 'Content-Type: application/json', '-H', `X-Amux-Session: ${worker}`,
       '--data-binary', '@-', `${amuxBase()}/api/outbound/check`],
-      { encoding: 'utf8', timeout: 15000, input: JSON.stringify({ url, action: gate.action, script: gate.script, via: 'cdp' }) });
+      { encoding: 'utf8', timeout: 15000, input: JSON.stringify({ url, ...gate, via: 'cdp' }) });
     const nl = out.lastIndexOf('\n');
     body = out.slice(0, nl); status = out.slice(nl + 1).trim();
   } catch (e) {
     status = '000'; body = String(e.message || e);
   }
-  if (status === '200') return null;
+  if (status === '200') {
+    try { return { refused: null, probe: JSON.parse(body).probe || null }; } catch { return { refused: null, probe: null }; }
+  }
+  // A click is checked only for the forms it may submit, so with no amux to ask
+  // it goes through; typing and script stay refused.
+  if (status !== '403' && status !== '409' && ['click', 'key', 'navigate'].includes(gate.action)) {
+    process.stderr.write(`[amux] verdict=cdp_form_unchecked worker=${worker} http=${status}\n`);
+    return { refused: null, probe: null };
+  }
   let msg = `amux could not check the outbound hold (HTTP ${status}), so this write is refused`;
   try {
     const v = JSON.parse(body);
     if (v.code) msg = `${v.code}: ${v.error || ''}${v.next ? `\nNext: ${v.next}` : ''}`;
   } catch {}
   process.stderr.write(`[amux] verdict=cdp_outbound_refused worker=${worker} http=${status}\n`);
-  return msg;
+  return { refused: msg, probe: null };
 }
 
 async function evalRawStr(cdp, sid, method, paramsJson) {
@@ -701,6 +864,30 @@ async function evalRawStr(cdp, sid, method, paramsJson) {
 // ---------------------------------------------------------------------------
 // Per-tab daemon
 // ---------------------------------------------------------------------------
+
+// FOCUS EMULATION (2026-12-23). A worker's tab sits in a minimized window of
+// the owner's Chrome (see `open`), and Chrome throttles a page that is not
+// focused: a Google sign-in hung, a page rendered blank and buttons did
+// nothing until `Emulation.setFocusEmulationEnabled {enabled:true}` was sent
+// by hand. The daemon of a tab a worker opened sends it right after it attaches
+// (see keepAwake), so every command there runs as if the page had focus. CDP_FOCUS_EMULATION=0
+// turns it off. Each attach writes its verdict (cdp_focus_emulation_on, _off
+// or _failed) to ~/.amux/logs/cdp-helper.log.
+export async function emulateFocus(cdp, sid, env = process.env) {
+  if (env.CDP_FOCUS_EMULATION === '0') return { verdict: 'cdp_focus_emulation_off' };
+  try {
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sid);
+    return { verdict: 'cdp_focus_emulation_on' };
+  } catch (e) {
+    return { verdict: 'cdp_focus_emulation_failed', error: String(e && e.message || e) };
+  }
+}
+
+function helperLog(obj) {
+  const dir = resolve(homedir(), '.amux', 'logs');
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {}
+  try { appendFileSync(resolve(dir, 'cdp-helper.log'), JSON.stringify({ at: new Date().toISOString(), ...obj }) + '\n'); } catch {}
+}
 
 async function runDaemon(targetId) {
   const sp = sockPath(targetId);
@@ -723,11 +910,21 @@ async function runDaemon(targetId) {
     process.exit(1);
   }
 
-  // SAVE LOGINS TO AN AMUX PROFILE (Ethan, 2026-09-28). When a worker drives
+  // Focus for the tabs a worker opened or navigates, never for a tab the owner
+  // has open: told it has focus, a chat there would mark his messages read.
+  let awake = false;
+  async function keepAwake() {
+    if (awake) return;
+    awake = true;
+    helperLog({ ...(await emulateFocus(cdp, sessionId)), target: targetId, session: process.env.AMUX_SESSION || '' });
+  }
+  if (workerTabs().includes(targetId)) await keepAwake();
+
+  // SAVE LOGINS TO AN AMUX PROFILE (owner, 2026-09-28). When a worker drives
   // a site in the real Chrome, carry that site's logins into an amux saved
   // profile so the next worker reaches it natively: once if no profile covers
   // the site yet, and again whenever its login cookies change during this
-  // session (Ethan signed in, or handed over credentials). Runs after the
+  // session (The owner signed in, or handed over credentials). Runs after the
   // command has answered, and once more at shutdown. Off for amux profiles
   // themselves (they are already the native path) and with CDP_PROFILE_SYNC=0.
   const AUTO_SYNC = process.env.CDP_PROFILE_SYNC !== '0' && !process.env.CDP_PORT && !process.env.AMUX_PROFILE;
@@ -837,7 +1034,8 @@ async function runDaemon(targetId) {
       const gate = outboundAction(cmd, args);
       if (gate) {
         const info = await cdp.send('Target.getTargetInfo', { targetId });
-        const refused = outboundRefusal(worker || 'unattributed-cdp', info?.targetInfo?.url || '', gate);
+        const refused = await outboundRefusal(worker || 'unattributed-cdp', gate.to || info?.targetInfo?.url || '', gate,
+          js => evalStr(cdp, sessionId, js));
         if (refused) return { ok: false, error: refused };
       }
       switch (cmd) {
@@ -855,7 +1053,7 @@ async function runDaemon(targetId) {
         case 'eval': result = await evalStr(cdp, sessionId, args[0]); break;
         case 'shot': case 'screenshot': result = await shotStr(cdp, sessionId, args[0], targetId); break;
         case 'html': result = await htmlStr(cdp, sessionId, args[0]); break;
-        case 'nav': case 'navigate': result = await navStr(cdp, sessionId, args[0]); break;
+        case 'nav': case 'navigate': await keepAwake(); result = await navStr(cdp, sessionId, args[0]); break;
         case 'net': case 'network': result = await netStr(cdp, sessionId); break;
         case 'click': result = await clickStr(cdp, sessionId, args[0]); break;
         case 'clickxy': result = await clickXyStr(cdp, sessionId, args[0], args[1]); break;
@@ -1032,7 +1230,8 @@ const USAGE = `cdp - lightweight Chrome DevTools Protocol CLI (no Puppeteer)
 
 Usage: cdp <command> [args]
 
-  list                              List open pages (shows unique target prefixes)
+  list                              List open pages (shows unique target prefixes) and, on stderr,
+                                    which Chrome profile they are in
   relay                             Status of the shared connection (one "Allow" per Chrome launch)
   save-profile <target> [profile]   Save the tab's site logins into an amux profile (appends to the
                                     profile already registered for the site). Done automatically
@@ -1056,6 +1255,9 @@ Usage: cdp <command> [args]
   close-mine                        Close every tab this worker (AMUX_SESSION) opened
                                     Note: each new tab triggers a fresh "Allow debugging?" prompt
   stop  [target]                    Stop daemon(s)
+
+Every tab this helper attaches to runs with focus emulation on, so a page in a
+minimized window is not throttled; CDP_FOCUS_EMULATION=0 turns it off.
 
 <target> is a unique targetId prefix from "cdp list". If a prefix is ambiguous,
 use more characters.
@@ -1187,6 +1389,7 @@ async function main() {
   if (cmd === 'list' || cmd === 'ls') {
     const cdp = new CDP();
     await cdp.connect(getWsUrl());
+    await chromeProfileNote(cdp);
     const pages = await getPages(cdp);
     cdp.close();
     writeFileSync(PAGES_CACHE, JSON.stringify(pages), { mode: 0o600 });
@@ -1202,14 +1405,15 @@ async function main() {
     const cdp = new CDP();
     await cdp.connect(getWsUrl());
     // A worker's tab goes in a new background window. A plain createTarget lands
-    // in whichever window Ethan last used, whatever Chrome profile that is, and
+    // in whichever window the owner last used, whatever Chrome profile that is, and
     // pulls it forward: a social-activities lookup opened inside his Work window
     // with the automation banner on top (2026-10-20). Run by hand (no
     // AMUX_SESSION) it still opens where you are looking.
     const worker = !!process.env.AMUX_SESSION;
+    await chromeProfileNote(cdp);
     const { targetId } = await cdp.send('Target.createTarget', worker ? { url, newWindow: true, background: true } : { url });
     // OFF THE OWNER'S SCREEN (owner, 12-11: "worker clicks and typing never
-    // land on the screen Ethan is using"). The background window is minimized
+    // land on the screen the owner is using"). The background window is minimized
     // at once, so it never sits in front of him; CDP input and screenshots
     // reach the page without the window being shown.
     let desktop = 'owner Chrome, active window';
@@ -1217,6 +1421,7 @@ async function main() {
       desktop = 'owner Chrome, background window';
       try {
         const { windowId } = await cdp.send('Browser.getWindowForTarget', { targetId });
+        saveWorkerWindows([...new Set([...workerWindows(), windowId])]);
         await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
         desktop = 'owner Chrome, minimized window';
       } catch (e) {
@@ -1249,6 +1454,30 @@ async function main() {
         return;
       }
       console.log(`Opened new tab: ${targetId.slice(0, 8)}  ${url}  (loaded in ${Date.now() - started} ms)`);
+      // A sign-in page in the owner's Chrome is often a site a saved amux
+      // profile is already signed in to: say which, so a worker does not stop
+      // and ask the owner for a password (2026-12-16: the Apple developer
+      // portal was signed out here while the saved "apple" profile was in).
+      //
+      // Not only a password box: Slack's signed-out page asks for the
+      // WORKSPACE ADDRESS ("Find your workspace", app.slack.com/workspace-
+      // signin), so the field test missed it and three workers concluded
+      // "Slack is signed out" and asked the owner, while the saved "ethan"
+      // profile was signed in to Slack all along (owner, 2026-12-16). The
+      // page also redirects there after load, so it is read again shortly.
+      const SIGNIN_PROBE = `(() => { const u = location.href, t = document.title || '';
+        return !!document.querySelector('input[type=password], input[autocomplete~=username], iframe[src*="signin" i], iframe[src*="idmsa" i], iframe[src*="login" i]')
+          || /[/.](workspace-signin|signin|sign-in|login|log-in)([/?#.]|$)|accounts\\.google\\.com\\/(v3\\/)?signin/i.test(u)
+          || /^(sign in|log in|find your workspace)\\b|\\b(sign in to|log in to)\\b/i.test(t); })()`;
+      let login = await sendCommand(await getOrStartTabDaemon(targetId), { cmd: 'eval', args: [SIGNIN_PROBE] });
+      if (!(login.ok && String(login.result) === 'true')) {
+        await new Promise(r => setTimeout(r, 2500));
+        login = await sendCommand(await getOrStartTabDaemon(targetId), { cmd: 'eval', args: [SIGNIN_PROBE] });
+      }
+      if (login.ok && String(login.result) === 'true') {
+        const where = spawnSync('amux', ['browser', 'where', url], { encoding: 'utf8', timeout: 60000 });
+        process.stderr.write(signinReport(url, where));
+      }
     } else {
       console.log(`Opened new tab: ${targetId.slice(0, 8)}  ${url}`);
     }
@@ -1260,20 +1489,38 @@ async function main() {
   if (cmd === 'close-mine') {
     if (!WORKER) { console.error('close-mine needs AMUX_SESSION (the worker whose tabs to close)'); process.exit(1); }
     const mine = workerTabs();
+    const windows = workerWindows();
     const cdp = new CDP();
     await cdp.connect(getWsUrl());
-    const live = new Set((await getPages(cdp)).map(p => p.targetId));
+    // Every page, chrome:// ones included: a window the worker opened is closed whole.
+    const pages = (await cdp.send('Target.getTargets')).targetInfos.filter(t => t.type === 'page');
+    const windowOf = {};
+    if (windows.length) {
+      for (const p of pages) {
+        try { windowOf[p.targetId] = (await cdp.send('Browser.getWindowForTarget', { targetId: p.targetId })).windowId; } catch {}
+      }
+    }
+    const doomed = targetsToClose(pages, mine, windows, windowOf);
     let closed = 0;
-    for (const id of mine) {
-      if (!live.has(id)) continue;
+    for (const id of doomed) {
       try { await cdp.send('Target.closeTarget', { targetId: id }); closed++; } catch {}
     }
-    const closedSet = new Set(mine);
+    const opened = doomed.filter(id => mine.includes(id)).length;
+    // A recorded window still answering after its pages closed holds tabs this
+    // connection cannot see: name it rather than report it closed.
+    await new Promise(r => setTimeout(r, 300));
+    const left = [];
+    for (const w of windows) {
+      try { await cdp.send('Browser.getWindowBounds', { windowId: w }); left.push(w); } catch {}
+    }
+    const closedSet = new Set(doomed);
     writeFileSync(PAGES_CACHE, JSON.stringify((await getPages(cdp)).filter(p => !closedSet.has(p.targetId))), { mode: 0o600 });
     cdp.close();
     saveWorkerTabs([]);
-    process.stderr.write(`[amux] verdict=cdp_tabs_closed worker=${WORKER} closed=${closed} recorded=${mine.length}\n`);
-    console.log(`Closed ${closed} tab(s) ${WORKER} opened (${mine.length - closed} were already gone)`);
+    saveWorkerWindows(left);
+    process.stderr.write(`[amux] verdict=cdp_tabs_closed worker=${WORKER} closed=${closed} recorded=${mine.length} opened_by_them=${closed - opened} windows_left=${left.length}\n`);
+    if (left.length) process.stderr.write(`[amux] WARN ${left.length} window(s) this worker opened are still open and show no tab over CDP (verdict=cdp_worker_window_left): windowId ${left.join(', ')}\n`);
+    console.log(`Closed ${closed} tab(s) ${WORKER} opened (${opened} recorded, ${closed - opened} popups or tabs they opened; ${mine.length - opened} were already gone)`);
     setTimeout(() => process.exit(0), 100);
     return;
   }

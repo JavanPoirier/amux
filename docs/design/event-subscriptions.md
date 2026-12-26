@@ -1,6 +1,6 @@
 # Event subscriptions: workers and people subscribe to amux activity
 
-Ethan, 2026-11-11: "workers can 'subscribe' to events and there's a list of
+The owner, 2026-11-11: "workers can 'subscribe' to events and there's a list of
 events across every piece of activity it can listen to and define its own
 natural language -> filters criteria." First use case: get told when a browser
 session hits a CAPTCHA and cannot continue.
@@ -85,9 +85,9 @@ because isolation means no amux routing.
    a challenge page (Cloudflare's "Just a moment", a `/sorry/` interstitial).
    The same event covers `login`, `2fa` and `rate_limit`, which
    `amux browser route advance` already reasons about.
-2. **Subscription.** Ethan types "tell me when any browser hits a captcha". It
+2. **Subscription.** the owner types "tell me when any browser hits a captcha". It
    compiles to `browser.blocked` with `reason = captcha`, action `notify`.
-3. **Fire.** A post in Ethan's Messages thread names the worker, profile and URL
+3. **Fire.** A post in the owner's Messages thread names the worker, profile and URL
    and links the browser view. It is deduped per profile and URL for 10
    minutes. The worker that was driving gets the same event as `send`, so it
    stops retrying.
@@ -122,6 +122,12 @@ disable disables it, delete removes it. The dispatcher posts the event to
 event as JSON at the end of its prompt, and a shell schedule gets `AMUX_EVENT`
 and `AMUX_EVENT_TYPE`. The run's source is `event:<type>`. Code:
 `api/schedule_trigger.rs`; test: `tests/schedule_event_trigger.rs`.
+
+An event-triggered shell run is one run per event, even while an earlier run
+of the same schedule is still going: the subscription already deduped the
+event, so the overlap lock that attaches a second Run now tap to the first
+does not apply (`scheduler::claim_shell_run`). `worker.deleted` uses this as
+the owner's on-delete hook: `docs/worker-lifecycle-hooks.md`.
 
 LinkedIn activity comes from `runtime_jobs/linkedin_events.rs`:
 `linkedin.message_received`, `linkedin.notification` (comments, reactions,

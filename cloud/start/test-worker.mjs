@@ -4,8 +4,21 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 
-const src = fs.readFileSync(new URL('./worker.mjs', import.meta.url), 'utf8');
-const { default: worker } = await import('data:text/javascript;base64,' + Buffer.from(src).toString('base64'));
+const { default: worker, Once } = await import('./worker.mjs');
+const { DatabaseSync } = await import('node:sqlite');
+
+// The slice of a Durable Object namespace once.mjs uses: one in-memory SQLite object per name.
+function durable() {
+  const objs = new Map();
+  return { idFromName: n => n, get(name) {
+    if (!objs.has(name)) {
+      const db = new DatabaseSync(':memory:');
+      const exec = (q, ...a) => { const st = db.prepare(q); return /^\s*SELECT/i.test(q) ? st.all(...a) : (st.run(...a), []); };
+      objs.set(name, new Once({ storage: { sql: { exec } } }));
+    }
+    return { fetch: (u, i) => objs.get(name).fetch(new Request(u, i)) };
+  } };
+}
 
 function world() {
   const w = { servers: [], dns: [], subs: {}, sessions: [], mail: [], logs: [], images: [],
@@ -13,6 +26,10 @@ function world() {
   w.env = { MODE: 'test', TEST_KEY: 'k', GOLDEN_IMAGE: '1', CF_ZONE_ID: 'z', GMAIL_OAUTH: btoa(JSON.stringify({})),
             STRIPE_WEBHOOK_SECRET: crypto.randomBytes(16).toString('hex'),
             PLANS: JSON.stringify({ plans: [{ id: 'team', server_type: 'cx43', stripe_lookup_key: 'team' }] }) };
+  // A KV namespace per world, so rate limits never leak between tests.
+  const kv = new Map();
+  w.env.RATE_KV = { get: async k => kv.get(k) ?? null, put: async (k, v) => { kv.set(k, v); } };
+  w.env.ONCE = durable();
   const ok = d => Response.json(d);
   w.fetch = async (url, o = {}) => {
     const u = new URL(String(url)), m = o.method || 'GET', p = u.pathname;
@@ -77,6 +94,7 @@ function world() {
         (w.appleLinks ||= {})[cm[1]] = f.get('metadata[apple_sub]'); return ok({ id: cm[1] });
       }
       if (p === '/v1/prices') return ok({ data: [{ id: 'price_team' }] });
+      if ((cm = p.match(/^\/v1\/payment_intents\/([^/]+)$/)) && m === 'GET') return ok({ id: cm[1], customer: (w.pis || {})[cm[1]] || null, metadata: {} });
       if (p === '/v1/checkout/sessions' && m === 'POST') {
         const meta = {}; for (const [k, v] of f) { const x = k.match(/^metadata\[(.+)\]$/); if (x) meta[x[1]] = v; }
         const s = { id: 'cs_test_' + (++w.n), url: 'https://checkout.test/' + w.n, status: 'open', created: Math.floor(Date.now() / 1000), metadata: meta,
@@ -91,7 +109,7 @@ function world() {
         return s ? ok(s) : Response.json({ error: { message: `No such checkout.session: ${mm[1]}` } }, { status: 404 });
       }
       if (p === '/v1/subscriptions' && m === 'GET')
-        return ok({ data: Object.values(w.subs).filter(s => (f.get('status') === 'all' || s.status === 'active') && (!f.get('customer') || s.customer_id === f.get('customer'))).map(s => ({ ...s, customer: { id: s.customer_id, email: s.email } })) });
+        return ok({ data: Object.values(w.subs).filter(s => (f.get('status') === 'all' || s.status === (f.get('status') || 'active')) && (!f.get('customer') || s.customer_id === f.get('customer'))).map(s => ({ ...s, customer: { id: s.customer_id, email: s.email } })) });
       if ((mm = p.match(/^\/v1\/subscriptions\/([^/]+)$/)) && m === 'POST') {
         const s = w.subs[mm[1]]; for (const [k, v] of f) { const x = k.match(/^metadata\[(.+)\]$/); if (x) { if (v === '') delete s.metadata[x[1]]; else s.metadata[x[1]] = v; } }
         return ok(s);
@@ -308,8 +326,23 @@ await test('C12 delete: link, confirm with the wrong name refused, right name er
   const t = decodeURIComponent(text.match(/\?t=([^&\s]+)/)[1]);
   eq((await api(w, '/api/delete/confirm', { t, slug: 'other' })).status, 400, 'wrong name');
   eq(w.servers.length, 1, 'still there');
+  eq((await (await api(w, '/api/delete/confirm?peek=1', { t })).json()).servers, ['gone.amux.io'], 'offered before');
   const r = await api(w, '/api/delete/confirm', { t, slug: 'gone' });
   eq([r.status, w.servers.length, w.dns.length, w.subs[sub].status], [200, 0, 0, 'canceled'], 'after confirm');
+  // Opening the link again offered to delete the deleted server (first real customer run, 2026-12-19).
+  eq((await (await api(w, '/api/delete/confirm?peek=1', { t })).json()).servers, [], 'nothing left to offer');
+});
+
+await test('C12-5 an account that only canceled can still delete its kept snapshot, once', async () => {
+  const w = world(); const sub = paid(w, 'kept'); await webhook(w, sub);
+  w.subs[sub].status = 'canceled';
+  await api(w, '/api/delete', { email: 'hello+kept@amux.io' });
+  const text = Buffer.from(w.mail.at(-1).raw.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString();
+  const t = decodeURIComponent(text.match(/\?t=([^&\s]+)/)[1]);
+  const peek = async () => (await (await api(w, '/api/delete/confirm?peek=1', { t })).json()).servers;
+  eq(await peek(), ['kept.amux.io'], 'still offered');
+  eq((await api(w, '/api/delete/confirm', { t, slug: 'kept' })).status, 200, 'deleted');
+  eq(await peek(), [], 'then gone');
 });
 
 await test('C12-4 delete after the webhook already removed the server still removes the address', async () => {
@@ -522,21 +555,79 @@ await test('C13 canceled: snapshot kept 30 days, server and address go, then the
   eq(w.images.length, 0, 'snapshot deleted at expiry');
 });
 
-await test('C10/C13 resubscribing within 30 days restores the last server, under a new name too', async () => {
-  const w = world(); const old = paid(w, 'comeback');
+const mails = w => w.mail.map(x => Buffer.from(x.raw.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString());
+const restoreMails = w => mails(w).filter(t => /Subject: Restore your previous amux server\?/.test(t));
+const linkToken = t => decodeURIComponent(t.match(/\/start\/restore\/\?t=([^&\s]+)/)[1]);
+const GOOD_PW = 'scrypt$' + 'R'.repeat(24) + '$' + 'S'.repeat(44);
+// A former customer whose server was canceled 0 days ago (snapshot kept), and a new paid order with the same email.
+async function comeback(w, oldSlug, newSlug) {
+  const old = paid(w, oldSlug);
   await webhook(w, old); await ended(w, old); await cron(w);
-  const snap = w.images[0].id;
-  const again = paid(w, 'comeback2'); sameOwner(w, old, again);
+  const again = paid(w, newSlug); sameOwner(w, old, again);
+  return { old, again, snap: w.images[0] };
+}
+
+await test('C10 F1 a signup with a former customer\'s email gets a fresh server; the restore offer goes to the old address only', async () => {
+  const w = world(); const { old, again, snap } = await comeback(w, 'victim1', 'attacker1');
   await webhook(w, again);
-  eq([w.servers.length, w.servers[0].image, w.servers[0].labels['amux-restored-from']], [1, snap, String(snap)], 'booted from the snapshot');
-  eq(/AMUX_WEB_USERS='hello\+comeback@amux\.io:scrypt/.test(w.servers[0].user_data), true, 'the new signup password applies');
-  w.up = true; await cron(w);
-  eq(w.images.length, 0, 'snapshot deleted once the restored server is ready');
-  const mail = w.mail.map(x => Buffer.from(x.raw, 'base64').toString()).find(t => /server is ready/.test(t)) || '';
-  eq(/restored from your previous server/.test(mail), true, 'ready email says it was restored');
+  eq([w.servers.length, w.servers[0].image, w.servers[0].labels['amux-restored-from']], [1, 1, undefined], 'golden image, nothing restored');
+  eq(/AMUX_WEB_USERS='hello\+victim1@amux\.io:scrypt\$x\$y:/.test(w.servers[0].user_data), true, 'the checkout password is on a FRESH server only');
+  const offers = restoreMails(w);
+  eq(offers.length, 1, 'one restore offer');
+  eq(/^To: hello\+victim1@amux\.io\r?$/m.test(offers[0]), true, 'sent to the snapshot owner\'s address');
+  eq(mails(w).filter(t => /restore\/\?t=/.test(t)).length, 1, 'no restore link anywhere else');
+  for (const t of offers) eq([t.includes('\u2014'), /\bnot\b[^.]*,\s*it'?s\b/i.test(t)], [false, false], 'no em dash, no "not X, it is Y"');
+  eq(w.logs.some(l => l.event === 'restore.offered' && l.image === snap.id), true, 'restore.offered logged');
+  eq(w.images.some(i => i.id === snap.id), true, 'snapshot kept');
+  w.subs[again].metadata.pw_hash = 'scrypt$x$y'; await webhook(w, again);   // Stripe redelivers
+  eq([restoreMails(w).length, w.servers.length], [1, 1], 'a redelivery sends no second offer and builds nothing');
+  eq(old in w.subs, true, 'old subscription untouched');
 });
 
-await test('a snapshot from before the Stripe account move is restored through its customer', async () => {
+await test('C10 F1 the restore link restores only onto a live subscription, once, with the password chosen on the page', async () => {
+  const w = world(); const { again, snap } = await comeback(w, 'mine1', 'mine2');
+  await webhook(w, again);
+  const fresh = w.servers[0], t = linkToken(restoreMails(w)[0]);
+  w.subs[again].status = 'canceled';
+  const dead = await api(w, '/api/restore/confirm', { t, pw_hash: GOOD_PW });
+  eq([dead.status, w.servers.length, w.servers[0].id], [409, 1, fresh.id], 'a canceled subscription gets nothing');
+  eq(w.logs.some(l => l.event === 'restore.refused' && l.why === 'subscription_not_live'), true, 'restore.refused logged');
+  w.subs[again].status = 'active';
+  const peek = await (await api(w, '/api/restore/confirm?peek=1', { t })).json();
+  eq([peek.server, peek.from], ['mine2.amux.io', 'mine1.amux.io'], 'peek describes it');
+  eq(w.servers[0].id, fresh.id, 'peek changes nothing');
+  eq((await api(w, '/api/restore/confirm', { t, pw_hash: 'scrypt$x$y' })).status, 400, 'a malformed password hash is refused');
+  const r = await api(w, '/api/restore/confirm', { t, pw_hash: GOOD_PW });
+  eq(r.status, 200, 'confirm');
+  const s = w.servers[0];
+  eq([w.servers.length, s.image, s.labels['amux-restored-from'], s.labels['amux-slug']], [1, snap.id, String(snap.id), 'mine2'], 'booted from the snapshot under the new name');
+  eq([s.user_data.includes(GOOD_PW), s.user_data.includes('scrypt$x$y')], [true, false], 'the restore page\'s password, never the checkout one');
+  eq([w.dns.length, w.dns[0].content], [1, s.public_net.ipv4.ip], 'address moved to the restored server');
+  eq([w.subs[again].metadata.pw_hash, w.subs[again].metadata.restore_done], [undefined, String(snap.id)], 'finished');
+  eq(w.logs.some(l => l.event === 'restore.done' && l.image === String(snap.id)), true, 'restore.done logged');
+  const twice = await (await api(w, '/api/restore/confirm', { t, pw_hash: GOOD_PW })).json();
+  eq([twice.already, w.servers.length, w.servers[0].id], [true, 1, s.id], 'a second click is idempotent');
+  w.up = true; await cron(w);
+  eq(w.images.some(i => i.id === snap.id), true, 'snapshot kept until it expires');
+  eq(mails(w).some(t => /restored from your previous server/.test(t) && /chose when restoring/.test(t)), true, 'ready email says restored');
+});
+
+await test('C10 F1 restore links: forged, used, swapped with a deletion link, or for another snapshot are refused', async () => {
+  const w = world(); const { again } = await comeback(w, 'tok1', 'tok2');
+  await webhook(w, again);
+  const t = linkToken(restoreMails(w)[0]);
+  eq((await api(w, '/api/restore/confirm', { t: 'e30.AAAA', pw_hash: GOOD_PW })).status, 400, 'forged');
+  eq((await api(w, '/api/delete/confirm', { t, slug: 'tok2' })).status, 400, 'a restore link cannot delete');
+  eq(w.servers.length, 1, 'still there');
+  await api(w, '/api/delete', { email: 'hello+tok1@amux.io' });
+  const del = decodeURIComponent(mails(w).at(-1).match(/\?t=([^&\s]+)/)[1]);
+  eq((await api(w, '/api/restore/confirm', { t: del, pw_hash: GOOD_PW })).status, 400, 'a deletion link cannot restore');
+  w.subs[again].metadata.restore_nonce = 'other';   // a newer offer replaced this one
+  eq((await api(w, '/api/restore/confirm', { t, pw_hash: GOOD_PW })).status, 400, 'a replaced link');
+  eq([w.servers.length, w.servers[0].image], [1, 1], 'nothing restored');
+});
+
+await test('C10 a snapshot from before the Stripe account move is offered and restored through its customer', async () => {
   const w = world(); const old = paid(w, 'moved1');
   await webhook(w, old); await ended(w, old); await cron(w);
   const img = w.images[0];
@@ -547,26 +638,95 @@ await test('a snapshot from before the Stripe account move is restored through i
   const again = paid(w, 'moved2'); w.subs[again].email = email; w.subs[again].metadata.email = email;
   w.subs.cust_only = { id: 'cust_only', status: 'canceled', customer_id: cust, email, metadata: {} };
   await webhook(w, again);
-  eq(w.servers[0].image, img.id, 'booted from the old snapshot');
+  eq(w.servers[0].image, 1, 'fresh server first');
   eq(w.logs.some(l => l.event === 'restore.by_customer' && l.found), true, 'logged');
+  eq((await api(w, '/api/restore/confirm', { t: linkToken(restoreMails(w)[0]), pw_hash: GOOD_PW })).status, 200, 'confirm');
+  eq(w.servers[0].image, img.id, 'booted from the old snapshot');
 });
 
-await test('C10 another email never gets someone else\'s snapshot', async () => {
+await test('C10 another email never gets someone else\'s snapshot, nor an offer', async () => {
   const w = world(); const old = paid(w, 'private1');
   await webhook(w, old); await ended(w, old); await cron(w);
   const other = paid(w, 'stranger1'); w.subs[other].email = 'stranger@example.com'; w.subs[other].metadata.email = 'stranger@example.com';
   await webhook(w, other);
-  eq([w.servers.length, w.servers[0].image, w.images.length], [1, 1, 1], 'golden image, snapshot untouched');
+  eq([w.servers.length, w.servers[0].image, w.images.length, restoreMails(w).length], [1, 1, 1, 0], 'golden image, snapshot untouched, no offer');
 });
 
 await test('C10 a snapshot that cannot boot on the new plan falls back to a fresh server', async () => {
-  const w = world(); const old = paid(w, 'shrink');
-  await webhook(w, old); await ended(w, old); await cron(w);
-  const again = paid(w, 'shrink2'); sameOwner(w, old, again);
-  w.faults.bootImage = 1;
+  const w = world(); const { again } = await comeback(w, 'shrink', 'shrink2');
   await webhook(w, again);
+  w.faults.bootImage = 1;
+  eq((await api(w, '/api/restore/confirm', { t: linkToken(restoreMails(w)[0]), pw_hash: GOOD_PW })).status, 200, 'confirm');
   eq([w.servers.length, w.servers[0].image, w.servers[0].labels['amux-restored-from']], [1, 1, undefined], 'golden image');
   eq(w.logs.some(l => JSON.stringify(l).includes('provision.restore_failed')), true, 'logged');
+});
+
+await test('C10 a restore interrupted by no capacity is finished by the cron', async () => {
+  const w = world(); const { again, snap } = await comeback(w, 'cap1', 'cap2');
+  await webhook(w, again);
+  w.subs[again].created -= 600;   // older than the webhook's 90 seconds
+  w.faults.capacity = 3;
+  eq((await api(w, '/api/restore/confirm', { t: linkToken(restoreMails(w)[0]), pw_hash: GOOD_PW })).status, 200, 'confirm answers');
+  eq([w.servers.length, w.logs.some(l => l.event === 'restore.pending')], [0, true], 'fresh server gone, restore pending');
+  await cron(w);
+  eq([w.servers.length, w.servers[0].image, w.dns.length], [1, snap.id, 1], 'the cron finished the restore');
+});
+
+await test('F2 /api/billing and /api/delete: per-address, per-IP and global hourly limits', async () => {
+  const w = world(); paid(w, 'rl1');
+  const ask = (path, email, ip) => api(w, path, { email }, { 'cf-connecting-ip': ip });
+  const codes = [];
+  for (let i = 0; i < 5; i++) codes.push((await ask(i % 2 ? '/api/delete' : '/api/billing', 'hello+rl1@amux.io', `203.0.113.${i}`)).status);
+  eq(codes, [200, 200, 200, 200, 429], 'one address, across both routes and many IPs');
+  eq(w.mail.length, 4, 'four emails, then none');
+  eq(w.logs.some(l => l.event === 'ratelimit.refused' && l.scope === 'email'), true, 'logged');
+  const ipCodes = [];
+  for (let i = 0; i < 11; i++) ipCodes.push((await ask('/api/billing', `x${i}@example.com`, '198.51.100.9')).status);
+  eq([ipCodes.slice(0, 10).every(c => c === 200), ipCodes[10]], [true, 429], 'one IP, many addresses');
+  const w2 = world(); paid(w2, 'rl2');
+  await w2.env.RATE_KV.put(`rl:mail:g:${Math.floor(Date.now() / 3600e3)}`, '60');
+  const r = await api(w2, '/api/billing', { email: 'nobody@example.com' }, { 'cf-connecting-ip': '192.0.2.50' });
+  eq([r.status, w2.mail.length], [429, 0], 'global cap reached: refused, the same for an unknown address');
+  const w3 = world(); paid(w3, 'rl3');
+  await api(w3, '/api/billing', { email: 'hello+rl3@amux.io' }, { 'cf-connecting-ip': '192.0.2.51' });
+  eq(await w3.env.RATE_KV.get(`rl:mail:g:${Math.floor(Date.now() / 3600e3)}`), '1', 'a send counts against the global cap');
+  await api(w3, '/api/billing', { email: 'nobody@example.com' }, { 'cf-connecting-ip': '192.0.2.52' });
+  eq(await w3.env.RATE_KV.get(`rl:mail:g:${Math.floor(Date.now() / 3600e3)}`), '1', 'a request that sends nothing does not');
+  const w4 = world(); delete w4.env.RATE_KV; paid(w4, 'rl4');
+  const mem = [];
+  for (let i = 0; i < 5; i++) mem.push((await api(w4, '/api/billing', { email: 'hello+rl4@amux.io' }, { 'cf-connecting-ip': `192.0.2.${60 + i}` })).status);
+  eq(mem.at(-1), 429, 'with no KV bound, memory still limits');
+});
+
+await test('F3 a checkout for a name does not cancel a different buyer\'s open checkout', async () => {
+  const w = world(); const pw = 'scrypt$' + 'A'.repeat(24) + '$' + 'B'.repeat(44);
+  const ask = (email, ip) => api(w, '/api/checkout', { plan: 'team', slug: 'contested', email, pw_hash: pw }, { 'x-test-key': 'k', 'cf-connecting-ip': ip });
+  const a1 = await (await ask('alice@example.com', '198.51.100.1')).json();
+  const b1 = await (await ask('mallory@example.com', '198.51.100.2')).json();
+  const st = u => w.sessions.find(s => s.url === u).status;
+  eq([st(a1.url), st(b1.url)], ['open', 'open'], 'another buyer leaves the first session open');
+  const m1 = await (await ask('alice@example.com', '198.51.100.66')).json();
+  eq(st(a1.url), 'open', 'the same email from another IP is a different buyer');
+  const a2 = await (await ask('alice@example.com', '198.51.100.1')).json();
+  eq([st(a1.url), st(a2.url), st(b1.url), st(m1.url)], ['expired', 'open', 'open', 'open'], 'the same buyer\'s older session is replaced');
+  eq('buyer' in w.sessions[0].metadata && !Object.values(w.sessions[0].metadata).some(v => /alice|198\.51/.test(v) && v !== 'alice@example.com'), true, 'buyer marker reveals neither');
+});
+
+await test('F4 a hostile email or hash never reaches user_data', async () => {
+  for (const [field, bad] of [['email', "a'$(reboot)@x.io"], ['email', 'a@x.io\nAMUX_EVIL=1'], ['email', 'a:b@x.io'], ['pw_hash', "scrypt$a$b';reboot;'"]]) {
+    const w = world(); const sub = paid(w, 'hostile');
+    if (field === 'email') { w.subs[sub].email = bad; w.subs[sub].metadata.email = bad; } else w.subs[sub].metadata.pw_hash = bad;
+    eq((await webhook(w, sub)).status, 500, `${JSON.stringify(bad)}: refused`);
+    eq(w.servers.length, 0, `${JSON.stringify(bad)}: no server`);
+    eq(w.logs.some(l => l.event === 'provision.refused_unsafe' && l.field === field), true, `${JSON.stringify(bad)}: logged`);
+  }
+  // reconcile: a customer email edited in the portal does not replace the address checkout validated.
+  const w = world(); const sub = paid(w, 'portal', 120); w.subs[sub].email = "x'$(id)@evil.io";
+  await cron(w);
+  eq([w.servers.length, /AMUX_WEB_USERS='hello\+portal@amux\.io:/.test(w.servers[0]?.user_data || ''), (w.servers[0]?.user_data || '').includes('evil')], [1, true, false], 'checkout email used');
+  // Every env line is one shell-quoted assignment.
+  const lines = w.servers[0].user_data.split('\n').filter(l => /^\s+AMUX_/.test(l)).map(l => l.trim());
+  eq(lines.every(l => /^AMUX_[A-Z_]+=('[^']*'|1)$/.test(l)), true, 'quoted env lines');
 });
 
 await test('C9 a certificate that is not renewing reaches the operator before it expires', async () => {
@@ -693,6 +853,21 @@ await test('nudges: held while NUDGES is off (nothing reaches the customer)', as
   eq(w.logs.some(l => l.event === 'nudge.held' && l.why === 'NUDGES is not on' && l.kind === 'm'), true, 'held and logged');
 });
 
+// The unpaid-card check runs only in minute 30 of the hour, so the clock is set there.
+await test('overdue: at half past, a customer who has paid gets no payment email, and one whose card failed gets one', async () => {
+  const RealDate = Date, half = Math.floor(RealDate.now() / 3600e3) * 3600e3 + 30 * 60e3;
+  globalThis.Date = class extends RealDate { constructor(...a) { if (a.length) super(...a); else super(half); } static now() { return half; } };
+  try {
+    const w = world(); const { sub } = await readyServer(w, 'card', 80);
+    const told = () => customerMail(w).filter(t => /payment did not go through/.test(t)).length;
+    await cron(w);
+    eq(told(), 0, 'paid up');
+    w.subs[sub].status = 'past_due';
+    await cron(w);
+    eq(told(), 1, 'card failed');
+  } finally { globalThis.Date = RealDate; }
+});
+
 await test('nudges: with NUDGES=on, day 1 no model sends the model email once; day 3 no worker sends the worker email once', async () => {
   const w = world(); const { s } = await readyServer(w, 'nudgy', 30); w.env.NUDGES = 'on';
   w.report = report({ model: false });
@@ -751,6 +926,73 @@ await test('audit: activation table and friction for a stuck customer; the daily
   eq(ops.length, 1, 'one operator email');
   eq([/Subject: \[amux cloud test\] 1 stuck customer\(s\)/.test(ops[0]), /Customers stuck in setup:/.test(ops[0]), /- stuckco \(72h, not_signed_in\): signed in no/.test(ops[0])],
      [true, true, true], 'subject, friction and activation table');
+});
+
+
+// ------------------------------------------------------------------ bring your own AI
+await test('BYO AI: a new server is given no AI token or AI address, and the AI routes are gone', async () => {
+  const w = world(); w.env.SELF_URL = 'https://w.test'; const sub = paid(w, 'byo');
+  eq((await webhook(w, sub)).status, 200, 'provisioned');
+  eq([w.servers.length, /AMUX_AI_(URL|TOKEN)/.test(w.servers[0].user_data)], [1, false], 'no AI credentials in the server setup');
+  for (const [path, body] of [['/ai/v1/responses', { model: 'x' }], ['/ai/portal', {}], ['/api/credits', { t: 'x' }], ['/api/credits/topup', { t: 'x', amount: 10 }]])
+    eq((await api(w, path, body, { authorization: 'Bearer amxk_x' })).status, 404, path);
+});
+
+await test('a disputed server payment ends that subscription and tells the operator', async () => {
+  const w = world(); const sub = paid(w, 'disputer'); await webhook(w, sub);
+  (w.pis ||= {}).pi_d = 'cus_disputer';
+  const body = JSON.stringify({ type: 'charge.dispute.created', data: { object: { id: 'dp_1', payment_intent: 'pi_d', amount: 6900 } } });
+  const t = Math.floor(Date.now() / 1000), sig = crypto.createHmac('sha256', w.env.STRIPE_WEBHOOK_SECRET).update(`${t}.${body}`).digest('hex');
+  eq((await call(w, () => worker.fetch(new Request('https://w.test/webhooks/stripe', { method: 'POST', body, headers: { 'stripe-signature': `t=${t},v1=${sig}` } }), w.env))).status, 200, 'webhook');
+  eq(w.subs[sub].status, 'canceled', 'subscription ended');
+  eq(w.logs.some(l => l.event === 'dispute.server_ended' || l.msg === 'dispute.server_ended' || JSON.stringify(l).includes('dispute.server_ended')), true, 'logged');
+});
+
+// ------------------------------------------------------------------ the operator's page (admin.mjs)
+const O = { origin: 'https://w.test', 'content-type': 'application/json' };
+const mailText = m => Buffer.from(m.raw || '', 'base64url').toString();
+async function operator(w, email = 'op@x.co') {
+  await api(w, '/api/admin/login', { email }, { origin: 'https://w.test' });
+  const m = w.mail.map(mailText).filter(x => /admin link/.test(x)).at(-1); if (!m) return null;
+  const t = m.match(/#t=([\w.-]+)/)[1], r = await api(w, '/api/admin/session', { t }, { origin: 'https://w.test' });
+  return { t, status: r.status, set: r.headers.get('set-cookie') || '', headers: { origin: 'https://w.test', cookie: (r.headers.get('set-cookie') || '').split(';')[0] } };
+}
+const PW = 'scrypt$' + 'A'.repeat(24) + '$' + 'B'.repeat(44);
+const adminGet = (w, path, headers) => call(w, () => worker.fetch(new Request('https://w.test' + path, { headers }), w.env));
+
+await test('the admin page: only a listed address, a link that works once, and no change without the cookie and origin', async () => {
+  const w = world(); w.env.ADMIN_EMAILS = 'op@x.co'; w.env.DOOR_ENTRY_SECRET = 'entry-root';
+  eq(await operator(w, 'stranger@x.co'), null, 'a stranger gets no mail');
+  const a = await operator(w);
+  eq([a.status, /HttpOnly; Secure; SameSite=Strict/.test(a.set), a.set.startsWith('__Host-')], [200, true, true], 'cookie');
+  eq((await api(w, '/api/admin/session', { t: a.t }, { origin: 'https://w.test' })).status, 401, 'the link works once');
+  eq((await adminGet(w, '/api/admin/customers', { cookie: '__Host-amux_admin=' + a.t })).status, 401, 'a link is not a session');
+  const b = { name: 'acme', email: 'c@acme.co', plan: 'team', pw_hash: PW };
+  eq([(await api(w, '/api/admin/concierge', b, { origin: 'https://w.test' })).status, (await api(w, '/api/admin/concierge', b, { ...a.headers, origin: 'https://evil.co' })).status], [401, 403], 'no cookie, other origin');
+  w.env.ADMIN_EMAILS = 'new@x.co';
+  eq((await adminGet(w, '/api/admin/customers', a.headers)).status, 401, 'a removed admin is out at once');
+  eq(w.servers.length, 0, 'nothing created');
+});
+
+await test('concierge: created without Stripe or AI, listed, and deleted from the page', async () => {
+  const w = world(); w.env.ADMIN_EMAILS = 'op@x.co'; w.env.DOOR_ENTRY_SECRET = 'entry-root'; w.env.SELF_URL = 'https://w.test';
+  const a = await operator(w);
+  for (const bad of [{ plan: 'x' }, { email: "a'; rm@x" }, { name: 'admin' }, { pw_hash: 'plain' }])
+    eq((await api(w, '/api/admin/concierge', { name: 'acme', email: 'c@acme.co', plan: 'team', pw_hash: PW, ...bad }, a.headers)).status, 400, JSON.stringify(bad));
+  const r = await (await api(w, '/api/admin/concierge', { name: 'acme', email: 'c@acme.co', plan: 'team', pw_hash: PW }, a.headers)).json();
+  const s = w.servers[0];
+  eq([r.url, s.labels['amux-sub'] === r.sub, s.labels['amux-concierge'], /^con_acme-[0-9a-f]{8}$/.test(r.sub)], ['https://acme.amux.io', true, '1', true], 'server');
+  eq(/AMUX_AI_(URL|TOKEN)/.test(s.user_data), false, 'no AI credentials: the customer brings their own');
+  eq(w.mail.map(mailText).some(m => /^To: c@acme.co/m.test(m)), false, 'the customer is never emailed');
+  eq(w.mail.map(mailText).some(m => /bring their own AI/.test(m)), true, 'the operator is told the customer brings their own AI');
+  const list = await (await adminGet(w, '/api/admin/customers', a.headers)).json();
+  eq([list.customers.length, list.customers[0].name, list.customers[0].concierge, 'credits' in list.customers[0], 'house' in list], [1, 'acme', true, false, false], 'listed');
+  eq((await api(w, '/api/admin/credits', { sub: r.sub, allowance: 3 }, a.headers)).status, 404, 'no AI allowance to set');
+  eq((await api(w, '/api/admin/delete', { sub: r.sub, name: 'wrong', keep_snapshot: false }, a.headers)).status, 400, 'the name must match');
+  eq((await api(w, '/api/admin/delete', { sub: 'sub_real', name: 'x' }, a.headers)).status, 400, 'never a self-service customer');
+  eq((await api(w, '/api/admin/delete', { sub: r.sub, name: 'acme', keep_snapshot: false }, a.headers)).status, 200, 'deleted');
+  await cron(w);
+  eq(w.servers.length, 0, 'server gone');
 });
 
 process.exitCode = failures;

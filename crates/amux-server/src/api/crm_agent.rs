@@ -17,6 +17,7 @@
 //!   POST   /api/crm/touches/{id}/approve   owner only
 //!   POST   /api/crm/touches/{id}/done      {result?, result_url?, failed?}
 //!   POST   /api/crm/touches/{id}/accepted  a sent LinkedIn connect was accepted
+//!   DELETE /api/crm/touches/{id}/accepted  that accept was recorded by mistake
 //!
 //! Activity: the CRM events themselves, newest first, as a worker's subscription sees them.
 //!   GET    /api/crm/activity[?limit=&type=]
@@ -67,7 +68,7 @@ pub fn routes() -> Router<AppState> {
         .route("/touches/{id}", axum::routing::patch(patch_touch))
         .route("/touches/{id}/approve", post(approve_touch))
         .route("/touches/{id}/done", post(done_touch))
-        .route("/touches/{id}/accepted", post(accepted_touch))
+        .route("/touches/{id}/accepted", post(accepted_touch).delete(unaccept_touch))
         .route("/activity", get(activity))
 }
 
@@ -542,7 +543,10 @@ async fn patch_touch_impl(state: AppState, headers: HeaderMap, id: String, body:
     let owner_proven = owner
         && (super::auth::has_owner_token(&state, &headers, &axum::http::Uri::from_static("/"))
             || matches!(super::human_proof::proven(&headers), Some(super::human_proof::Proven::Owner)));
-    if owner && !owner_proven && body.get("body").is_some() {
+    // A signed-in teammate's edit is told to the worker too; only the owner's
+    // is kept as an example of the owner's voice.
+    let person_proven = owner_proven || matches!(super::human_proof::proven(&headers), Some(super::human_proof::Proven::Member(_)));
+    if owner && !person_proven && body.get("body").is_some() {
         tracing::warn!(target: "amux::crm", touch = %id, measured = true, n_considered = 1, verdict = "crm_owner_edit_unproven_not_learned",
             "a touch edit with no worker header and no owner proof is saved but not taken as the owner's feedback or voice example");
     }
@@ -604,20 +608,26 @@ async fn patch_touch_impl(state: AppState, headers: HeaderMap, id: String, body:
         }));
     }
     let skipping = body.get("status").and_then(Value::as_str) == Some("skipped");
+    let why = body.get("result").and_then(Value::as_str).map(str::to_string);
+    let by = super::email::hdr_worker(&headers).unwrap_or_else(|| super::attribution::decider(&headers));
+    let (who, trace) = (super::attribution::current(), super::trace::current());
     let res = state
         .store
         .write_async(move |conn| {
-            if let (true, Some(after)) = (owner_proven, &new_text) {
+            if let (true, Some(after)) = (person_proven, &new_text) {
                 let prev: Option<(String, String, String, i64, String)> = conn
                     .query_row("SELECT body, status, channel, action, step, assignee FROM crm_touches WHERE id=?1 AND deleted IS NULL", [&id],
                         |r| Ok((r.get(0)?, r.get(1)?, format!("{}/{}", r.get::<_, String>(2)?, r.get::<_, String>(3)?), r.get(4)?, r.get(5)?))).ok();
                 if let Some((before, _, key, step, assignee)) = prev.filter(|p| matches!(p.1.as_str(), "drafted" | "approved") && !p.0.trim().is_empty()) {
                     let (ch, ac) = key.split_once('/').unwrap_or((&key, ""));
-                    super::crm_voice::keep_example(conn, &voice_id, &super::crm_voice::key_of(ch, ac, step.max(1)), "owner_edit", &before, after, &id)?;
+                    if owner_proven {
+                        super::crm_voice::keep_example(conn, &voice_id, &super::crm_voice::key_of(ch, ac, step.max(1)), "owner_edit", &before, after, &id)?;
+                    }
                     // The worker that drafted it hears the change too, not only the voice's examples.
                     super::edit_feedback::note(&assignee, &format!("CRM touch ({ch} {ac})"), &id, &before, after);
                 }
             }
+            let was: Option<String> = conn.query_row("SELECT body FROM crm_touches WHERE id=?1", [&id], |r| r.get(0)).ok();
             let mut params: Vec<SqlValue> = sets.iter().map(|(_, v)| v.clone()).collect();
             let set_sql: Vec<String> = sets.iter().enumerate().map(|(i, (f, _))| format!("{f}=?{}", i + 1)).collect();
             params.push(SqlValue::Integer(now_secs()));
@@ -627,6 +637,14 @@ async fn patch_touch_impl(state: AppState, headers: HeaderMap, id: String, body:
                     set_sql.join(", "), params.len() - 1, params.len()),
                 rusqlite::params_from_iter(params.iter()),
             )?;
+            // A first draft is the request itself; only a change to one is an edit.
+            let edited = new_text.as_ref().zip(was.as_ref()).is_some_and(|(a, b)| !b.trim().is_empty() && a.trim() != b.trim());
+            if n > 0 && edited {
+                super::attribution::note_in(conn, who.as_ref(), trace.as_ref(), "crm", &id, "edited", &by, None);
+            }
+            if n > 0 && skipping {
+                super::attribution::note_in(conn, who.as_ref(), trace.as_ref(), "crm", &id, "rejected", &by, why.as_deref());
+            }
             // A skipped sequence touch whose person cannot be reached frees them
             // to be enrolled again (amux-gtm, 2026-11-28).
             if n > 0 && skipping {
@@ -650,7 +668,7 @@ async fn patch_touch_impl(state: AppState, headers: HeaderMap, id: String, body:
 /// Approve one touch as the approve route does (crm_approvals.rs, a batch card).
 pub(crate) async fn approve_one(state: &AppState, headers: &HeaderMap, id: &str) -> Result<(), String> {
     let uri: axum::http::Uri = format!("/api/crm/touches/{id}/approve").parse().map_err(|e| format!("{e}"))?;
-    answer(approve_touch_impl(state.clone(), uri, headers.clone(), id.to_string(), false).await).await
+    answer(approve_touch_impl(state.clone(), uri, headers.clone(), id.to_string(), false, None).await).await
 }
 
 /// Decline one draft with a note its worker reads, as Skip with a note does.
@@ -752,11 +770,14 @@ pub(crate) fn approve_in_as(conn: &rusqlite::Connection, id: &str, by: &str) -> 
     Ok(Ok(n))
 }
 
-async fn approve_touch(State(state): State<AppState>, OriginalUri(uri): OriginalUri, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    approve_touch_impl(state, uri, headers, id, true).await
+async fn approve_touch(State(state): State<AppState>, OriginalUri(uri): OriginalUri, headers: HeaderMap, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
+    // `from`: the address the owner picked for a one-off email.
+    let from = serde_json::from_slice::<Value>(&body).ok()
+        .and_then(|b| b["from"].as_str().map(|f| f.trim().to_lowercase())).filter(|f| !f.is_empty());
+    approve_touch_impl(state, uri, headers, id, true, from).await
 }
 
-async fn approve_touch_impl(state: AppState, uri: axum::http::Uri, headers: HeaderMap, id: String, sync: bool) -> Response {
+async fn approve_touch_impl(state: AppState, uri: axum::http::Uri, headers: HeaderMap, id: String, sync: bool, from: Option<String>) -> Response {
     if let Err(r) = super::land_approvals::owner_only(&state, &headers, &uri, "crm_touch_approve_refused", "approve an outreach touch") {
         return *r;
     }
@@ -774,6 +795,8 @@ async fn approve_touch_impl(state: AppState, uri: axum::http::Uri, headers: Head
     if let Some(c) = unchecked {
         super::crm_close::check_and_store(&state, &c).await;
     }
+    let by = super::attribution::decider(&headers);
+    let (who, trace) = (super::attribution::current(), super::trace::current());
     let out: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let w = out.clone();
     let refused: Arc<Mutex<Option<super::crm_outbound::Refusal>>> = Arc::new(Mutex::new(None));
@@ -781,9 +804,18 @@ async fn approve_touch_impl(state: AppState, uri: axum::http::Uri, headers: Head
     let res = state
         .store
         .write_async(move |conn| {
-            let n = match approve_in(conn, &id)? {
+            if let Some(f) = &from {
+                if let Err((code, why)) = super::crm_mailboxes::choose_one_off(conn, &id, f)? {
+                    *slot(&wr) = Some((code, why, String::new()));
+                    return Ok(WriteOutcome { applied: false, events: vec![] });
+                }
+            }
+            let n = match approve_in_as(conn, &id, &by)? {
                 Ok(n) => n,
                 Err(r) => {
+                    if from.is_some() {
+                        conn.execute("UPDATE crm_touches SET mailbox='' WHERE id=?1 AND status IN ('planned','drafted')", [&id])?;
+                    }
                     *slot(&wr) = Some(r);
                     return Ok(WriteOutcome { applied: false, events: vec![] });
                 }
@@ -791,6 +823,9 @@ async fn approve_touch_impl(state: AppState, uri: axum::http::Uri, headers: Head
             // The rest of this person's own copy is approved with it, as written
             // (an Instantly campaign's one activation; crm_outbound::plan_step_due).
             let later = if n > 0 { super::crm_outbound::approve_copy(conn, &id)? } else { 0 };
+            if n > 0 {
+                super::attribution::note_in(conn, who.as_ref(), trace.as_ref(), "crm", &id, "approved", &by, None);
+            }
             *slot(&w) = if n > 0 { touch_row(conn, &id)?.map(|mut t| { t["later_steps_approved"] = json!(later); t }) } else { None };
             // What the owner approves is the voice too.
             if let Some(t) = slot(&w).as_ref() {
@@ -868,6 +903,50 @@ async fn accepted_touch(State(state): State<AppState>, Path(id): Path<String>) -
         }
         Some(Err("not_found")) => err(StatusCode::NOT_FOUND, json!({ "error": "no touch with that id", "code": "not_found" })),
         _ => err(StatusCode::CONFLICT, json!({ "error": "only a sent LinkedIn connect can be accepted: record the connect done first", "code": "crm_touch_not_a_sent_connect" })),
+    }
+}
+
+/// DELETE /touches/{id}/accepted: the accept was recorded by mistake. It is
+/// cleared, and the unsent step it planned is removed, so a real accept plans
+/// it again. Recording an accept approves a DM, and there was no way back: on
+/// 2026-12-16 a hidden "1st" on a profile was read as an accept, and the DM
+/// thanking her for connecting was approved and due (TCH-1012).
+async fn unaccept_touch(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let by = headers.get("x-amux-session").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    type Undone = Result<(Value, Vec<String>), &'static str>;
+    let out: Arc<Mutex<Option<Undone>>> = Arc::new(Mutex::new(None));
+    let (w, touch) = (out.clone(), id.clone());
+    let res = state
+        .store
+        .write_async(move |conn| {
+            let (done, events) = match super::crm_outbound::undo_accept(conn, &id)? {
+                Err(why) => (Err(why), vec![]),
+                Ok(removed) => {
+                    let mut events = vec![ev("crm_touch", &id, MutationKind::Updated)];
+                    events.extend(removed.iter().map(|t| ev("crm_touch", t, MutationKind::Deleted)));
+                    (Ok((touch_row(conn, &id)?.unwrap_or(Value::Null), removed)), events)
+                }
+            };
+            let applied = done.is_ok();
+            *slot(&w) = Some(done);
+            Ok(WriteOutcome { applied, events })
+        })
+        .await;
+    if let Err(e) = res {
+        return internal(e);
+    }
+    let taken = slot(&out).take();
+    match taken {
+        Some(Ok((t, removed))) => {
+            tracing::warn!(target: "amux::crm", touch = %touch, by = %by, removed = ?removed, measured = true, n_considered = 1,
+                verdict = "crm_accept_undone", "an accept recorded by mistake was cleared; the unsent step it planned is removed");
+            super::crm_approvals::sync(&state).await;
+            super::crm_close::emit_funnel_changed(&state, "accepted", t["contact_id"].as_str().unwrap_or("")).await;
+            Json(json!({ "ok": true, "touch": t, "removed": removed })).into_response()
+        }
+        Some(Err("not_found")) => err(StatusCode::NOT_FOUND, json!({ "error": "no touch with that id", "code": "not_found" })),
+        Some(Err("step_sent")) => err(StatusCode::CONFLICT, json!({ "error": "the message planned by this accept was already sent, so the accept stays on record", "code": "crm_accept_step_sent" })),
+        _ => err(StatusCode::CONFLICT, json!({ "error": "no accept is recorded on this touch", "code": "crm_touch_not_accepted" })),
     }
 }
 
@@ -1205,7 +1284,7 @@ pub(crate) fn capture_events(conn: &rusqlite::Connection) -> rusqlite::Result<(u
             }
             let addr = d.get("from_address").and_then(Value::as_str).unwrap_or("").to_lowercase();
             // Our own mail is no reply (AF-1693, gtm-engine 12-08): a GTM digest
-            // from info@ to ethan@ fired crm.contact.replied on the info@
+            // from info@ to owner@ fired crm.contact.replied on the info@
             // contact. Mail from the receiving inbox's own domain, or from one
             // of the CRM's sending inboxes, is internal and attaches to no one.
             let inbox = d.get("account").and_then(Value::as_str).unwrap_or("").to_lowercase();
@@ -1223,7 +1302,7 @@ pub(crate) fn capture_events(conn: &rusqlite::Connection) -> rusqlite::Result<(u
                 continue;
             }
             let Some((cid, name)) = conn.query_row("SELECT id,name FROM crm_contacts WHERE lower(email)=?1 AND deleted IS NULL", [&addr], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok() else { continue };
-            // Gmail's snippet is HTML-escaped (`we&#39;re`, `&lt;ethan@...&gt;`).
+            // Gmail's snippet is HTML-escaped (`we&#39;re`, `&lt;owner@...&gt;`).
             (cid, name, "email", unescape_html(d.get("subject").and_then(Value::as_str).unwrap_or("")),
                 unescape_html(d.get("snippet").and_then(Value::as_str).unwrap_or("")), d.get("message_id").and_then(Value::as_str).unwrap_or("").to_string())
         } else {
@@ -1268,8 +1347,8 @@ pub(crate) fn capture_events(conn: &rusqlite::Connection) -> rusqlite::Result<(u
 /// The sending inbox a bounce belongs to: the inbox it landed in when that
 /// is one of the CRM's sending inboxes, else the sending inbox it is addressed
 /// to. A pool inbox that is an alias delivers into another inbox (live,
-/// 2026-12-09: mail to ethan@trymixpeek.com and five more arrives in
-/// ethan@mixpeek.com), so reading only the receiving account charged its
+/// 2026-12-09: mail to owner@trymixpeek.com and five more arrives in
+/// owner@mixpeek.com), so reading only the receiving account charged its
 /// bounces to no sending inbox and the bounce-rate pause could never fire.
 pub(crate) fn bounced_inbox(conn: &rusqlite::Connection, d: &Value) -> String {
     let account = d.get("account").and_then(Value::as_str).unwrap_or("").to_lowercase();
@@ -1292,8 +1371,8 @@ pub(crate) fn bounced_inbox(conn: &rusqlite::Connection, d: &Value) -> String {
 /// Mail sent by us: from the inbox that received it, from another address on
 /// that inbox's domain, or from one of the CRM's own sending inboxes (they sit
 /// on other domains, so the domain test alone misses them), or from any mailbox
-/// connected to amux (`own`). 12-09: a probe from ethan@mixpeek.com to the pool
-/// inbox ethan@runmixpeek.com fired crm.contact.replied on Ethan's own contact,
+/// connected to amux (`own`). 12-09: a probe from owner@mixpeek.com to the pool
+/// inbox owner@runmixpeek.com fired crm.contact.replied on the owner's own contact,
 /// as amux's connection checks from hello@amux.io had on PPL-5754 all week.
 fn internal_mail(conn: &rusqlite::Connection, from: &str, inbox: &str, own: &[String]) -> bool {
     let domain = |a: &str| a.rsplit_once('@').map(|(_, d)| d.to_string()).filter(|d| !d.is_empty());
@@ -1459,17 +1538,17 @@ mod tests {
     fn a_bounce_that_landed_in_another_inbox_is_charged_to_the_pool_inbox_it_names() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::migrate::apply_all(&mut conn).unwrap();
-        conn.execute("INSERT INTO crm_mailboxes (address,domain,status,created,updated) VALUES ('ethan@trymixpeek.com','trymixpeek.com','active',1,1)", []).unwrap();
-        conn.execute("INSERT INTO crm_mailboxes (address,domain,status,created,updated) VALUES ('ethan@usemixpeek.com','usemixpeek.com','active',1,1)", []).unwrap();
+        conn.execute("INSERT INTO crm_mailboxes (address,domain,status,created,updated) VALUES ('owner@trymixpeek.com','trymixpeek.com','active',1,1)", []).unwrap();
+        conn.execute("INSERT INTO crm_mailboxes (address,domain,status,created,updated) VALUES ('owner@usemixpeek.com','usemixpeek.com','active',1,1)", []).unwrap();
         // Delivered into the alias's host inbox: charged to the alias it is addressed to.
-        let fwd = json!({"account": "ethan@mixpeek.com", "to": "Ethan <ETHAN@trymixpeek.com>"});
-        assert_eq!(bounced_inbox(&conn, &fwd), "ethan@trymixpeek.com");
+        let fwd = json!({"account": "owner@mixpeek.com", "to": "The owner <OWNER@trymixpeek.com>"});
+        assert_eq!(bounced_inbox(&conn, &fwd), "owner@trymixpeek.com");
         // Landed in a pool inbox's own mailbox: that inbox, whatever the To says.
-        let own = json!({"account": "ethan@usemixpeek.com", "to": "ethan@trymixpeek.com"});
-        assert_eq!(bounced_inbox(&conn, &own), "ethan@usemixpeek.com");
+        let own = json!({"account": "owner@usemixpeek.com", "to": "owner@trymixpeek.com"});
+        assert_eq!(bounced_inbox(&conn, &own), "owner@usemixpeek.com");
         // Neither: the receiving account, as before.
-        let other = json!({"account": "ethan@mixpeek.com", "to": "someone@else.com"});
-        assert_eq!(bounced_inbox(&conn, &other), "ethan@mixpeek.com");
+        let other = json!({"account": "owner@mixpeek.com", "to": "someone@else.com"});
+        assert_eq!(bounced_inbox(&conn, &other), "owner@mixpeek.com");
     }
 
     #[test]
@@ -1677,14 +1756,14 @@ mod tests {
         assert_eq!(capture_events(&conn).unwrap(), (0, vec![]), "a worker cannot make a contact reply");
 
         // AF-1693: our own mail is no reply. A digest from info@ (a contact by
-        // accident) to ethan@ on the same domain, and mail from a CRM sending
+        // accident) to owner@ on the same domain, and mail from a CRM sending
         // inbox on another domain, attach to no one and emit nothing.
         conn.execute("INSERT INTO crm_contacts (id,name,email,created,updated) VALUES ('PPL-9','info','info@mixpeek.com',?1,?1)", [now]).unwrap();
-        conn.execute("INSERT INTO crm_contacts (id,name,email,created,updated) VALUES ('PPL-10','ethan','ethan@runmixpeek.com',?1,?1)", [now]).unwrap();
-        conn.execute("INSERT INTO crm_mailboxes (address,domain,created,updated) VALUES ('ethan@runmixpeek.com','runmixpeek.com',?1,?1)", [now]).unwrap();
+        conn.execute("INSERT INTO crm_contacts (id,name,email,created,updated) VALUES ('PPL-10','owner','owner@runmixpeek.com',?1,?1)", [now]).unwrap();
+        conn.execute("INSERT INTO crm_mailboxes (address,domain,created,updated) VALUES ('owner@runmixpeek.com','runmixpeek.com',?1,?1)", [now]).unwrap();
         for data in [
-            json!({"account": "ethan@mixpeek.com", "from_address": "info@mixpeek.com", "subject": "GTM cockpit", "snippet": "digest", "message_id": "<i1>"}),
-            json!({"account": "ethan@mixpeek.com", "from_address": "ethan@runmixpeek.com", "subject": "warmup", "snippet": "hi", "message_id": "<i2>"}),
+            json!({"account": "owner@mixpeek.com", "from_address": "info@mixpeek.com", "subject": "GTM cockpit", "snippet": "digest", "message_id": "<i1>"}),
+            json!({"account": "owner@mixpeek.com", "from_address": "owner@runmixpeek.com", "subject": "warmup", "snippet": "hi", "message_id": "<i2>"}),
         ] {
             conn.execute("INSERT INTO session_events (ts,type,data,source) VALUES (?1,'email.received',?2,'x')", rusqlite::params![now as f64, data.to_string()]).unwrap();
         }
@@ -1692,14 +1771,14 @@ mod tests {
         assert_eq!((n_int, replied_int.len()), (0, 0), "internal mail is no contact's reply");
         let ours: i64 = conn.query_row("SELECT COUNT(*) FROM crm_interactions WHERE contact_id IN ('PPL-9','PPL-10')", [], |r| r.get(0)).unwrap();
         assert_eq!(ours, 0);
-        assert!(!internal_mail(&conn, "ada@acme.io", "ethan@mixpeek.com", &[]), "an outside sender is not internal");
-        let own = vec!["ethan@mixpeek.com".to_string(), "hello@amux.io".to_string()];
-        assert!(internal_mail(&conn, "hello@amux.io", "ethan@runmixpeek.com", &own), "a connected mailbox writing to another of ours is internal");
-        assert!(internal_mail(&conn, "Ethan@Mixpeek.com", "ethan@runmixpeek.com", &own));
-        assert!(!internal_mail(&conn, "ada@acme.io", "ethan@runmixpeek.com", &own), "a person stays a person");
+        assert!(!internal_mail(&conn, "ada@acme.io", "owner@mixpeek.com", &[]), "an outside sender is not internal");
+        let own = vec!["owner@mixpeek.com".to_string(), "hello@amux.io".to_string()];
+        assert!(internal_mail(&conn, "hello@amux.io", "owner@runmixpeek.com", &own), "a connected mailbox writing to another of ours is internal");
+        assert!(internal_mail(&conn, "Owner@Mixpeek.com", "owner@runmixpeek.com", &own));
+        assert!(!internal_mail(&conn, "ada@acme.io", "owner@runmixpeek.com", &own), "a person stays a person");
         conn.execute("INSERT INTO crm_contacts (id,name,company,email,created,updated) VALUES ('PPL-11','notifications','Calendly','notifications@calendly.com',?1,?1)", [now]).unwrap();
         conn.execute("INSERT INTO session_events (ts,type,data,source) VALUES (?1,'email.received',?2,'x')", rusqlite::params![now as f64,
-            json!({"account": "ethan@mixpeek.com", "from_address": "notifications@calendly.com", "subject": "New Event: Demo", "snippet": "booked", "message_id": "<c1>"}).to_string()]).unwrap();
+            json!({"account": "owner@mixpeek.com", "from_address": "notifications@calendly.com", "subject": "New Event: Demo", "snippet": "booked", "message_id": "<c1>"}).to_string()]).unwrap();
         assert_eq!(capture_events(&conn).unwrap().0, 0, "a Calendly notice is no reply");
         for (a, want) in [("no.reply+x@vendor.io", true), ("mailer-daemon@googlemail.com", true), ("ada@acme.io", false), ("info-team@acme.io", false), ("notify-me@acme.io", false)] {
             assert_eq!(automated_sender(a), want, "{a}");

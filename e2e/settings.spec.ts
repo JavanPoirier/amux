@@ -1,4 +1,4 @@
-// Settings-panel end-to-end suite (Ethan, 2026-08-09: "make sure you update all
+// Settings-panel end-to-end suite (owner, 2026-08-09: "make sure you update all
 // the settings on right settings button — some could not be relevant anymore but
 // they should all be tested e2e and verified").
 //
@@ -209,7 +209,7 @@ test('settings_select_tabs_display', async ({ page, request }) => {
   await openSettings(page);
 
   const sel = page.locator('#tabs-display-select');
-  await expect(sel).toHaveValue('both'); // default
+  await expect(sel).toHaveValue('text'); // default
 
   const [res] = await Promise.all([
     waitForPrefWrite(page, 'tabs_display'),
@@ -492,18 +492,18 @@ test('settings_theme_toggle', async ({ page }, testInfo) => {
   await settle(page);
   await openSettings(page);
 
-  await expect(page.locator('body')).not.toHaveClass(/light/); // default dark
-  await page.locator('#theme-checkbox + .theme-track').click();
-  await expect(page.locator('body')).toHaveClass(/light/);
+  await expect(page.locator('body')).toHaveClass(/light/); // light is the default, whatever the device prefers
   await expect(page.locator('#theme-label')).toHaveText('Light mode');
-
-  await settle(page); // initTheme reads localStorage before first paint
-  await expect(page.locator('body')).toHaveClass(/light/);
-
-  // Restore dark.
-  await openSettings(page);
   await page.locator('#theme-checkbox + .theme-track').click();
   await expect(page.locator('body')).not.toHaveClass(/light/);
+
+  await settle(page); // initTheme reads localStorage before first paint
+  await expect(page.locator('body')).not.toHaveClass(/light/);
+
+  // Restore light.
+  await openSettings(page);
+  await page.locator('#theme-checkbox + .theme-track').click();
+  await expect(page.locator('body')).toHaveClass(/light/);
 });
 
 test('settings_zoom_controls', async ({ page }, testInfo) => {
@@ -594,7 +594,7 @@ test('settings_about_modal_open_close', async ({ page }) => {
   await settle(page);
   await openSettings(page);
 
-  await page.locator('#settings-menu span', { hasText: 'About amux' }).click();
+  await page.locator('#settings-menu span', { hasText: 'About & token stats' }).click();
   await expect(page.locator('#settings-menu')).not.toHaveClass(/open/);
   const overlay = page.locator('#about-overlay');
   await expect(overlay).toHaveClass(/active/);
@@ -679,7 +679,18 @@ test('settings_usage_meter', async ({ page, request }) => {
   // So if you are here because you shipped a provider: add it, that is the
   // intended maintenance. The comment above says "all shipped providers have a
   // compact row", and this list is what makes that claim checkable.
-  expect(wire.providers.map((provider: any) => provider.id).sort()).toEqual([
+  //
+  // A second Claude login (another CLAUDE_CONFIG_DIR on this host, e.g. a Teams
+  // profile in ~/.claude-team) is one more row of the SAME provider, not a new
+  // provider: it declares `provider: 'claude'` and an id `claude:<hex>`
+  // (api/usage_profiles.rs). Those are checked by shape, the rest exactly.
+  const profileRows = wire.providers.filter((provider: any) => provider.provider === 'claude' && provider.id !== 'claude');
+  for (const row of profileRows) {
+    expect(row.id, 'a Claude profile row is keyed by its keychain suffix').toMatch(/^claude:[0-9a-f]{8}$/);
+    expect(row.label).toMatch(/^Claude · /);
+  }
+  expect(wire.claude_profile_count, 'the profile scan reports how many Claude logins it read').toBe(1 + profileRows.length);
+  expect(wire.providers.filter((provider: any) => !profileRows.includes(provider)).map((provider: any) => provider.id).sort()).toEqual([
     'claude', 'codex', 'gemini', 'grok', 'muse', 'ollama', 'opencode',
   ]);
 
@@ -762,7 +773,7 @@ test('settings_alerts_config', async ({ page, request }) => {
 
 test('settings_send_test_alert', async ({ request }) => {
   // DELIBERATELY DOES NOT POST. /api/alert/owner is the fire alarm — a POST
-  // sends a real push AND a real iMessage to Ethan's phone. A test suite that
+  // sends a real push AND a real iMessage to the owner's phone. A test suite that
   // pages a human on every run is worse than no test, and CI runs this.
   //
   // So this asserts the property the fixme actually got wrong: that the route
@@ -972,7 +983,7 @@ test('settings_about_branding_editor', async ({ page, request }) => {
   const token = await appToken(page);
   // READ-ONLY on purpose. POST/DELETE here rewrite the workspace's real
   // branding (name, tagline, colour, uploaded logo), and this suite runs
-  // against the live server — a mutation that fails midway leaves Ethan's
+  // against the live server — a mutation that fails midway leaves the owner's
   // dashboard visibly wrong. The fixme's claim was "absent in Rust", and GET
   // returning branding JSON refutes exactly that without touching his data.
   const res = await request.get('/api/branding', { headers: authHeaders(token) });

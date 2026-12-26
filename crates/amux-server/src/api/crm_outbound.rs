@@ -33,6 +33,10 @@
 //!        mailbox pool counts (crm_mailboxes::pool): sent = touch done; bounced = the person's bounced_at at or
 //!        after the send; replied = an inbound interaction from them at or after the send. Opens and clicks are
 //!        not tracked, so they read null with "not_tracked", never 0. Verdict crm_sequence_progress_read.
+//!   GET  /api/crm/sequences/{id}/people/{contact}  one person step by step: the subject and text each step sent,
+//!        will send or would send them, from which inbox, when, and what came back. What happened is the progress
+//!        route's; a template field that is empty for them is named in empty_fields. Verdict on a failed read:
+//!        crm_sequence_person_unreadable.
 //!   GET  /api/crm/contacts/{id}/brief    everything a drafter needs to make a touch personal, and the voice to write it in
 //!
 //! Timely: enrolling plans step 1; a step done plans the next, due its days later;
@@ -72,7 +76,9 @@ pub fn routes() -> Router<AppState> {
         .route("/sequences/{id}/enroll", post(enroll))
         .route("/sequences/{id}/preview", get(preview_route))
         .route("/sequences/{id}/progress", get(progress_route))
+        .route("/sequences/{id}/people/{contact}", get(person_route))
         .route("/sequences/{id}/stop", post(stop))
+        .route("/sequences/{id}/reopen", post(reopen))
         .route("/sequences/{id}/replan", post(replan_route))
         .route("/contacts/{id}/brief", get(brief_route))
 }
@@ -115,6 +121,13 @@ pub(crate) type Refusal = (&'static str, String, String);
 
 /// Why an outward touch may not be planned for this person now.
 pub(crate) fn guard(conn: &rusqlite::Connection, contact: &str, channel: &str, action: &str, sequence: &str, force: bool) -> Option<Refusal> {
+    guard_before(conn, contact, channel, action, sequence, i64::MAX, force)
+}
+
+/// [`guard`] for step `step` of `sequence`: a touch that same sequence already
+/// opened for a LATER step is no duplicate, since that one waits for this step
+/// ([`earlier_open`]).
+fn guard_before(conn: &rusqlite::Connection, contact: &str, channel: &str, action: &str, sequence: &str, step: i64, force: bool) -> Option<Refusal> {
     if contact.is_empty() || !outward(action) {
         return None;
     }
@@ -140,8 +153,8 @@ pub(crate) fn guard(conn: &rusqlite::Connection, contact: &str, channel: &str, a
     let open: Option<String> = conn
         .query_row(
             &format!("SELECT id FROM crm_touches WHERE contact_id=?1 AND channel=?2 AND deleted IS NULL AND status IN ('planned','drafted','approved') \
-             AND action NOT IN ({}) LIMIT 1", auto_sql()),
-            [contact, channel],
+             AND action NOT IN ({}) AND NOT (sequence<>'' AND sequence=?3 AND step>?4) LIMIT 1", auto_sql()),
+            rusqlite::params![contact, channel, sequence, step],
             |r| r.get(0),
         )
         .ok();
@@ -296,8 +309,8 @@ pub(crate) fn repeat_first_touch(conn: &rusqlite::Connection, touch: &str) -> Op
 }
 
 /// [`guard`], and for a `comment` step the post it comments on.
-fn step_guard(conn: &rusqlite::Connection, contact: &str, channel: &str, action: &str, sequence: &str) -> Option<Refusal> {
-    guard(conn, contact, channel, action, sequence, false).or_else(|| {
+fn step_guard(conn: &rusqlite::Connection, contact: &str, channel: &str, action: &str, sequence: &str, step: usize) -> Option<Refusal> {
+    guard_before(conn, contact, channel, action, sequence, step as i64, false).or_else(|| {
         (action == "comment" && !contact.is_empty() && comment_target(conn, "contact", contact, channel).is_none()).then(|| no_comment_target(channel))
     })
 }
@@ -727,21 +740,7 @@ fn person_of(conn: &rusqlite::Connection, row: &Value, by: &str) -> rusqlite::Re
 /// The person's carried draft for this step, removed once taken. `email` only
 /// for their first email in the sequence; `connect` and `dm` for LinkedIn.
 fn take_carried_draft(conn: &rusqlite::Connection, contact: &str, seq: &str, channel: &str, action: &str) -> rusqlite::Result<Option<String>> {
-    let key = match (channel, action) {
-        ("email", _) => {
-            let earlier: bool = conn
-                .query_row("SELECT 1 FROM crm_touches WHERE contact_id=?1 AND sequence=?2 AND channel='email' AND deleted IS NULL LIMIT 1", [contact, seq], |_| Ok(true))
-                .unwrap_or(false);
-            if earlier { return Ok(None) }
-            "email"
-        }
-        ("linkedin", "connect") => "connect",
-        ("linkedin", "dm") => "dm",
-        _ => return Ok(None),
-    };
-    let ext: String = conn.query_row("SELECT external FROM crm_contacts WHERE id=?1", [contact], |r| r.get(0)).unwrap_or_else(|_| "{}".into());
-    let mut v: Value = serde_json::from_str(&ext).unwrap_or_else(|_| json!({}));
-    let Some(text) = v["drafts"][key].as_str().map(str::to_string).filter(|t| !t.trim().is_empty()) else { return Ok(None) };
+    let Some((key, text, mut v)) = carried_draft(conn, contact, seq, channel, action) else { return Ok(None) };
     if let Some(d) = v.get_mut("drafts").and_then(Value::as_object_mut) {
         d.remove(key);
     }
@@ -749,6 +748,27 @@ fn take_carried_draft(conn: &rusqlite::Connection, contact: &str, seq: &str, cha
     tracing::info!(target: "amux::crm", contact = %contact, sequence = %seq, step = key, measured = true, n_considered = 1,
         verdict = "crm_carried_draft_used", "a draft carried on the person was used for this step");
     Ok(Some(text))
+}
+
+/// The draft [`take_carried_draft`] would use, left in place: its key, its
+/// text, and the person's `external` record it sits in.
+fn carried_draft(conn: &rusqlite::Connection, contact: &str, seq: &str, channel: &str, action: &str) -> Option<(&'static str, String, Value)> {
+    let key = match (channel, action) {
+        ("email", _) => {
+            let earlier: bool = conn
+                .query_row("SELECT 1 FROM crm_touches WHERE contact_id=?1 AND sequence=?2 AND channel='email' AND deleted IS NULL LIMIT 1", [contact, seq], |_| Ok(true))
+                .unwrap_or(false);
+            if earlier { return None }
+            "email"
+        }
+        ("linkedin", "connect") => "connect",
+        ("linkedin", "dm") => "dm",
+        _ => return None,
+    };
+    let ext: String = conn.query_row("SELECT external FROM crm_contacts WHERE id=?1", [contact], |r| r.get(0)).unwrap_or_else(|_| "{}".into());
+    let v: Value = serde_json::from_str(&ext).unwrap_or_else(|_| json!({}));
+    let text = v["drafts"][key].as_str().map(str::to_string).filter(|t| !t.trim().is_empty())?;
+    Some((key, text, v))
 }
 
 /// A skipped touch's result that says its channel cannot reach the person.
@@ -816,7 +836,7 @@ pub(crate) fn advance(conn: &rusqlite::Connection, touch: &str) -> rusqlite::Res
     while n <= steps.len() {
         if planned_step(conn, &seq, &contact, n) {
             n += 1;
-        } else if waits_for_accept(&steps[n - 1]) && !connect_accepted(conn, &seq, &contact, n - 1) {
+        } else if waits_on_connection(conn, &steps, &seq, &contact, n) {
             held.get_or_insert(n);
             n += 1;
         } else if needs_address(steps[n - 1]["channel"].as_str().unwrap_or("")) && !reachable(conn, &contact, steps[n - 1]["channel"].as_str().unwrap_or("")) {
@@ -891,6 +911,15 @@ fn planned_step(conn: &rusqlite::Connection, seq: &str, contact: &str, n: usize)
         .unwrap_or(false)
 }
 
+/// Step `n` (1-based) cannot go out until a connect is accepted: it says so, or
+/// it is a LinkedIn DM after a step that does. LinkedIn takes a DM only from a
+/// connection, and a DM planned ahead of the accept stopped the sequence when
+/// the accept came (SEQ-54, 2026-12-18).
+fn waits_on_connection(conn: &rusqlite::Connection, steps: &[Value], seq: &str, contact: &str, n: usize) -> bool {
+    let dm = steps[n - 1]["channel"] == "linkedin" && steps[n - 1]["action"] == "dm";
+    (2..=n).any(|k| (k == n || dm) && waits_for_accept(&steps[k - 1]) && !connect_accepted(conn, seq, contact, k - 1))
+}
+
 /// The connect at step `n` (1-based) was accepted.
 fn connect_accepted(conn: &rusqlite::Connection, seq: &str, contact: &str, n: usize) -> bool {
     conn.query_row("SELECT 1 FROM crm_touches WHERE sequence=?1 AND contact_id=?2 AND step=?3 AND deleted IS NULL AND accepted_at IS NOT NULL",
@@ -903,24 +932,67 @@ fn enrolled(conn: &rusqlite::Connection, seq: &str, contact: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Clear an accept recorded by mistake and remove the unsent step it planned.
+/// Returns the removed touches, or why nothing was changed: "not_found",
+/// "not_accepted", or "step_sent" (that step already went out).
+pub(crate) fn undo_accept(conn: &rusqlite::Connection, touch: &str) -> rusqlite::Result<Result<Vec<String>, &'static str>> {
+    let row: Option<(String, String, i64, Option<i64>)> = conn
+        .query_row("SELECT sequence, contact_id, step, accepted_at FROM crm_touches WHERE id=?1 AND deleted IS NULL", [touch],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .ok();
+    let Some((seq, contact, step, accepted)) = row else { return Ok(Err("not_found")) };
+    if accepted.is_none() {
+        return Ok(Err("not_accepted"));
+    }
+    let n = step + 1;
+    let waited = !seq.is_empty() && steps_of(conn, &seq).and_then(|(s, _)| s.get(step as usize).cloned()).is_some_and(|s| waits_for_accept(&s));
+    let mut removed = vec![];
+    if waited {
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT id, status FROM crm_touches WHERE sequence=?1 AND contact_id=?2 AND step=?3 AND deleted IS NULL")?
+            .query_map(rusqlite::params![seq, contact, n], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.iter().any(|(_, s)| s == "done") {
+            return Ok(Err("step_sent"));
+        }
+        for (id, _) in rows.into_iter().filter(|(_, s)| matches!(s.as_str(), "planned" | "drafted" | "approved")) {
+            conn.execute("UPDATE crm_touches SET deleted=?2, updated=?2 WHERE id=?1", rusqlite::params![&id, now_secs()])?;
+            removed.push(id);
+        }
+    }
+    conn.execute("UPDATE crm_touches SET accepted_at=NULL, updated=?2 WHERE id=?1", rusqlite::params![touch, now_secs()])?;
+    Ok(Ok(removed))
+}
+
 /// Plan step `n` (1-based) for a person, after the same checks as any touch
 /// (the person may have opted out since, or another lane may have a touch open
 /// on that channel). A refused step stops the sequence for them; no step left
 /// finishes the enrollment.
 fn plan_next(conn: &rusqlite::Connection, seq: &str, contact: &str, n: usize, assignee: &str) -> rusqlite::Result<Option<String>> {
-    if let Some(open) = earlier_open(conn, seq, contact, n)? {
-        tracing::info!(target: "amux::crm", sequence = %seq, contact = %contact, step = n, waits_for = %open, measured = true, n_considered = 1,
-            verdict = "crm_sequence_step_waits_for_previous", "the next step is not planned: an earlier outward touch of this sequence is not done yet");
-        return Ok(None);
-    }
-    if let Some(next) = steps_of(conn, seq).and_then(|(s, _)| s.get(n - 1).cloned()) {
-        let (ch, ac) = (next["channel"].as_str().unwrap_or(""), next["action"].as_str().unwrap_or(""));
-        if let Some((verdict, why, existing)) = step_guard(conn, contact, ch, ac, seq) {
-            conn.execute("UPDATE crm_enrollments SET status='stopped', updated=?3 WHERE sequence_id=?1 AND contact_id=?2", rusqlite::params![seq, contact, now_secs()])?;
-            tracing::info!(target: "amux::crm", sequence = %seq, contact = %contact, step = n, refused_by = verdict, existing = %existing, measured = true, n_considered = 1,
-                verdict = "crm_sequence_stopped_by_guard", "the next step was not planned and the sequence stopped for this person: {why}");
+    let mut n = n;
+    loop {
+        if let Some(open) = earlier_open(conn, seq, contact, n)? {
+            tracing::info!(target: "amux::crm", sequence = %seq, contact = %contact, step = n, waits_for = %open, measured = true, n_considered = 1,
+                verdict = "crm_sequence_step_waits_for_previous", "the next step is not planned: an earlier outward touch of this sequence is not done yet");
             return Ok(None);
         }
+        let Some(next) = steps_of(conn, seq).and_then(|(s, _)| s.get(n - 1).cloned()) else { break };
+        let (ch, ac) = (next["channel"].as_str().unwrap_or(""), next["action"].as_str().unwrap_or(""));
+        let Some((verdict, why, existing)) = step_guard(conn, contact, ch, ac, seq, n) else { break };
+        // A comment with no post to comment on is that step's problem, not the
+        // person's: pass it over and go on. Stopping here stopped every SEQ-33
+        // and SEQ-34 enrollment waiting on a connect (12-13: 8 at 06:16, 15 at
+        // 11:06), and a stopped enrollment never gets the DM its accept plans.
+        if verdict == "crm_touch_no_comment_target" {
+            tracing::info!(target: "amux::crm", sequence = %seq, contact = %contact, step = n, measured = true, n_considered = 1,
+                verdict = "crm_sequence_step_no_target_passed", "step {n} is a comment with no post to comment on; it is passed over");
+            n += 1;
+            continue;
+        }
+        conn.execute("UPDATE crm_enrollments SET status='stopped', updated=?3 WHERE sequence_id=?1 AND contact_id=?2", rusqlite::params![seq, contact, now_secs()])?;
+        tracing::info!(target: "amux::crm", sequence = %seq, contact = %contact, step = n, refused_by = verdict, existing = %existing, measured = true, n_considered = 1,
+            verdict = "crm_sequence_stopped_by_guard", "the next step was not planned and the sequence stopped for this person: {why}");
+        return Ok(None);
     }
     let next = plan_step(conn, seq, contact, n, assignee, &format!("sequence:{seq}"))?;
     if next.is_none() {
@@ -958,6 +1030,12 @@ pub(crate) fn on_reply(conn: &rusqlite::Connection, contact: &str, text: &str) -
             tracing::info!(target: "amux::crm", contact = %contact, measured = true, n_considered = 1, verdict = "crm_contact_unsubscribed_by_reply",
                 "a reply asked to stop; the person is unsubscribed and nothing outward goes to them");
         }
+    } else if autoreply_away(&t) {
+        // An out-of-office autoreply is not the person writing back: their sequences go
+        // on (SEQ-33, 12-16). Only after the opt-out check: a request to stop always counts.
+        tracing::info!(target: "amux::crm", contact = %contact, measured = true, n_considered = 1, verdict = "crm_reply_autoreply_ignored",
+            "an out-of-office autoreply is not a reply; the person's sequences go on");
+        return Ok(0);
     }
     let stopped = conn.execute(
         "UPDATE crm_touches SET status='skipped', result='stopped: they replied', updated=?2 WHERE contact_id=?1 AND deleted IS NULL \
@@ -997,6 +1075,86 @@ pub(crate) fn on_reply(conn: &rusqlite::Connection, contact: &str, text: &str) -
             verdict = "crm_sequence_stopped_on_reply", "a reply stopped the person's sequences");
     }
     Ok(stopped)
+}
+
+/// A temporary out-of-office autoreply, from a lowercased "<subject>\n<body>": the
+/// SUBJECT opens with a mail system's autoreply marker ("Automatic reply: ...") and
+/// nothing says a long leave or a departure (those stop a sequence). Never judged from
+/// the body: a person who writes "I'm on vacation, let's talk Tuesday" has replied.
+/// An autoreply with another subject stops the sequence, the safe way to be wrong.
+pub(crate) fn autoreply_away(t: &str) -> bool {
+    let subject = t.lines().next().unwrap_or("").trim_start();
+    let auto = ["automatic reply", "automatic response", "auto-reply", "auto reply", "autoreply", "out of office", "out-of-office", "ooo:"]
+        .iter()
+        .any(|k| subject.starts_with(k));
+    let long = ["parental leave", "maternity", "paternity", "sabbatical", "no longer with", "no longer work", "has left", "left the company",
+        "is no longer", "medical leave", "extended leave"]
+        .iter()
+        .any(|k| t.contains(k));
+    auto && !long
+}
+
+/// The connect whose accept stopped this person instead of planning the step
+/// waiting for it (the planner before 2026-12-18). The stop was written with the
+/// accept, so the two times agree; a stop by hand does not carry that time, and
+/// stays stopped.
+fn stopped_by_accept(conn: &rusqlite::Connection, seq: &str, contact: &str) -> Option<String> {
+    let (id, step): (String, i64) = conn
+        .query_row("SELECT t.id, t.step FROM crm_enrollments e JOIN crm_touches t ON t.sequence=e.sequence_id AND t.contact_id=e.contact_id \
+             WHERE e.sequence_id=?1 AND e.contact_id=?2 AND e.status='stopped' AND t.deleted IS NULL AND t.status='done' AND ABS(e.updated-t.accepted_at)<=1",
+            [seq, contact], |r| Ok((r.get(0)?, r.get(1)?)))
+        .ok()?;
+    let n = step as usize + 1;
+    let waits = steps_of(conn, seq).and_then(|(s, _)| s.get(n - 1).cloned()).is_some_and(|s| waits_for_accept(&s));
+    (waits && !planned_step(conn, seq, contact, n)).then_some(id)
+}
+
+/// Put a person back in a sequence that a reply stopped (a reply that turned out
+/// not to need one): the enrollment is active again, the steps the reply skipped
+/// are planned again, and a person with nothing open gets their next step
+/// ([`replan`]). Also takes a person their own accept stopped
+/// ([`stopped_by_accept`]), and plans the step that accept was for. Every send
+/// keeps its usual approval.
+async fn reopen(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let cid = body.get("contact_id").and_then(Value::as_str).unwrap_or("").to_string();
+    if cid.is_empty() {
+        return err(StatusCode::BAD_REQUEST, json!({ "error": "contact_id is required", "code": "contact_id_required" }));
+    }
+    let out = std::sync::Arc::new(std::sync::Mutex::new((0usize, 0usize, Vec::<String>::new())));
+    let slot = out.clone();
+    let res = state
+        .store
+        .write_async(move |conn| {
+            let now = now_secs();
+            if let Some(connect) = stopped_by_accept(conn, &id, &cid) {
+                conn.execute("UPDATE crm_enrollments SET status='active', updated=?3 WHERE sequence_id=?1 AND contact_id=?2", rusqlite::params![&id, &cid, now])?;
+                let planned: Vec<String> = on_accepted(conn, &connect)?.into_iter().collect();
+                tracing::info!(target: "amux::crm", sequence = %id, contact = %cid, accepted = %connect, steps_planned = planned.len(),
+                    measured = true, n_considered = 1, verdict = "crm_sequence_reopened_after_accept", "a person their accept had stopped is back in the sequence");
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = (1, 0, planned);
+                return Ok(WriteOutcome { applied: true, events: vec![ev("crm_sequence", &id, MutationKind::Updated), ev("crm_contact", &cid, MutationKind::Updated)] });
+            }
+            let n = conn.execute("UPDATE crm_enrollments SET status='active', updated=?3 WHERE sequence_id=?1 AND contact_id=?2 AND status='replied'", rusqlite::params![&id, &cid, now])?;
+            if n > 0 {
+                let touches = conn.execute("UPDATE crm_touches SET status='planned', result='', updated=?3 WHERE sequence=?1 AND contact_id=?2 AND deleted IS NULL \
+                     AND status='skipped' AND result='stopped: they replied'", rusqlite::params![&id, &cid, now])?;
+                let planned = replan(conn, &id)?.0;
+                tracing::info!(target: "amux::crm", sequence = %id, contact = %cid, touches_replanned = touches, steps_planned = planned.len(),
+                    measured = true, n_considered = 1, verdict = "crm_sequence_reopened", "a reply-stopped person is back in the sequence");
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = (n, touches, planned);
+            }
+            Ok(WriteOutcome {
+                applied: n > 0,
+                events: if n > 0 { vec![ev("crm_sequence", &id, MutationKind::Updated), ev("crm_contact", &cid, MutationKind::Updated)] } else { vec![] },
+            })
+        })
+        .await;
+    let (n, touches, planned) = out.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match res {
+        Ok(_) if n == 0 => err(StatusCode::CONFLICT, json!({ "error": "this person is not stopped by a reply, or by their own accept, in this sequence", "code": "crm_reopen_not_replied" })),
+        Ok(_) => Json(json!({ "ok": true, "touches_replanned": touches, "steps_planned": planned })).into_response(),
+        Err(e) => internal(e),
+    }
 }
 
 /// A person booked a meeting (a /demo booking, logged as an inbound `meeting`
@@ -1352,6 +1510,186 @@ fn preview(conn: &rusqlite::Connection, seq: &str, step: usize, contact: &str) -
         "from_pool": super::crm_mailboxes::sequence_pool(conn, seq), "drafted_by_worker": template.is_empty() }))
 }
 
+/// The template fields that are empty for this person, so the text would read
+/// with a hole in it ("as  you might like this").
+fn empty_fields(conn: &rusqlite::Connection, template: &str, seq: &str, contact: &str) -> Vec<&'static str> {
+    ["{first_name}", "{name}", "{company}", "{role}", "{signal}", "{campaign}", "{deal}", "{next_step}", "{asset_url}"]
+        .into_iter()
+        .filter(|f| template.contains(f))
+        .filter(|f| {
+            let v = fill(conn, &super::crm_campaigns::fill_campaign(conn, f, seq, contact), contact);
+            v.trim().is_empty() || v == *f
+        })
+        .collect()
+}
+
+/// One person in a sequence, step by step: the message each step sent, will
+/// send, or would send, as they read it (owner, 2026-12-18: "inspect and see
+/// what each contact receives at each stage").
+///
+/// What happened comes from [`sequence_progress`], so this view and the grid
+/// never disagree. The text is the touch's own when one is planned; before that
+/// it is what [`plan_step`] would write today, in its order: their own copy,
+/// the draft carried on them, the template. `state` is one of `sent`, `failed`,
+/// `skipped`, `scheduled` (approved), `needs_approval`, `to_write` (a worker
+/// writes it), `upcoming`, `waits_for_accept`, `unreachable`, `not_sent` (the
+/// person stopped before it).
+fn sequence_person(conn: &rusqlite::Connection, seq: &str, contact: &str) -> rusqlite::Result<Option<Value>> {
+    let Some(prog) = sequence_progress(conn, seq)? else { return Ok(None) };
+    let Some(person) = prog["people"].as_array().and_then(|p| p.iter().find(|x| x["contact_id"] == contact)).cloned() else { return Ok(None) };
+    let steps = prog["steps"].as_array().cloned().unwrap_or_default();
+    let n_steps = prog["per_step"].as_array().map_or(0, Vec::len);
+    let who = query_rows_json(conn,
+        "SELECT c.name, c.email, c.role, COALESCE(NULLIF(a.name,''), c.company) AS company FROM crm_contacts c LEFT JOIN crm_accounts a ON a.id=c.account_id WHERE c.id=?1",
+        &[&contact as &dyn rusqlite::ToSql])?.into_iter().next().unwrap_or_else(|| json!({}));
+    let pool = super::crm_mailboxes::sequence_pool(conn, seq);
+    let live = matches!(person["enrollment"].as_str(), Some("active"));
+    let last_planned = person["steps"].as_object().and_then(|m| m.keys().filter_map(|k| k.parse::<usize>().ok()).max()).unwrap_or(0);
+    let mut out = Vec::new();
+    // The subject a follow-up with none of its own goes under, and the day the
+    // next step counts from (None once a date cannot be known).
+    let mut thread_subject = String::new();
+    let mut base: Option<chrono::NaiveDate> = None;
+    let mut last_mailbox = String::new();
+    for n in 1..=n_steps {
+        let def = steps.get(n - 1).cloned().unwrap_or_else(|| json!({}));
+        let cell = person["steps"].get(n.to_string()).cloned();
+        let field = |k: &str| cell.as_ref().and_then(|c| c[k].as_str()).filter(|x| !x.is_empty()).or_else(|| def[k].as_str()).unwrap_or("").to_string();
+        let (channel, action) = (field("channel"), field("action"));
+        let email = channel == "email";
+        let template = def["template"].as_str().unwrap_or("").to_string();
+        let mut due = String::new();
+        let mut estimated = false;
+        let mut empty: Vec<&'static str> = vec![];
+        let (mut from_sender, mut held) = (false, String::new());
+        let (state, source, text);
+        if let Some(c) = &cell {
+            let tid = c["touch_id"].as_str().unwrap_or("");
+            let (body, thread, reason): (String, String, String) = conn
+                .query_row("SELECT body, sent_thread, seq_held_reason FROM crm_touches WHERE id=?1", [tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap_or_default();
+            due = c["due_date"].as_str().unwrap_or("").to_string();
+            state = match c["status"].as_str().unwrap_or("") {
+                "done" => "sent",
+                "approved" => "scheduled",
+                "drafted" => "needs_approval",
+                "skipped" => "skipped",
+                "failed" => "failed",
+                _ if body.is_empty() && outward(&action) => "to_write",
+                _ => "upcoming",
+            };
+            from_sender = !thread.is_empty();
+            held = reason;
+            // Still the template's words: name the fields that filled empty.
+            if state != "sent" && !template.is_empty() && body == fill(conn, &super::crm_campaigns::fill_campaign(conn, &template, seq, contact), contact) {
+                empty = empty_fields(conn, &template, seq, contact);
+            }
+            source = "message";
+            text = body;
+            if let Some(m) = c["mailbox"].as_str() {
+                last_mailbox = m.to_string();
+            }
+            base = match c["sent_at"].as_i64().filter(|_| state == "sent") {
+                Some(t) => chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).date_naive()),
+                None => due.parse().ok(),
+            };
+        } else {
+            let own = copy_for(conn, seq, contact, n).0;
+            let carried = carried_draft(conn, contact, seq, &channel, &action).map(|d| d.1);
+            (source, text) = match (own, carried) {
+                (Some(t), _) => ("own_copy", t),
+                (None, Some(t)) => ("own_draft", t),
+                (None, None) => {
+                    empty = empty_fields(conn, &template, seq, contact);
+                    ("template", fill(conn, &super::crm_campaigns::fill_campaign(conn, &template, seq, contact), contact))
+                }
+            };
+            let waits = waits_for_accept(&def) && !(n > 1 && connect_accepted(conn, seq, contact, n - 1));
+            state = if needs_address(&channel) && !reachable(conn, contact, &channel) {
+                "unreachable"
+            } else if waits && person["enrollment"].as_str().is_some_and(|e| matches!(e, "active" | "finished")) {
+                "waits_for_accept"
+            } else if !live || n < last_planned {
+                "not_sent"
+            } else if text.is_empty() && outward(&action) {
+                "to_write"
+            } else {
+                "upcoming"
+            };
+            // Each step is planned `day` days after the one before it is done.
+            if matches!(state, "upcoming" | "to_write") {
+                base = base.and_then(|b| b.checked_add_signed(chrono::Duration::days(def["day"].as_i64().unwrap_or(0))));
+                let today = chrono::Local::now().date_naive();
+                base = base.map(|b| b.max(today));
+                if let Some(b) = base {
+                    due = b.format("%Y-%m-%d").to_string();
+                    estimated = true;
+                }
+            }
+        }
+        let (subject, body) = if email {
+            let (own, body) = super::crm_mailboxes::split_subject(&text);
+            let sent = cell.as_ref().and_then(|c| c["subject"].as_str()).unwrap_or("").to_string();
+            let subject = match own {
+                _ if !sent.is_empty() => sent,
+                Some(x) => x,
+                None if thread_subject.is_empty() || text.is_empty() => String::new(),
+                None if thread_subject.to_lowercase().starts_with("re:") => thread_subject.clone(),
+                None => format!("Re: {thread_subject}"),
+            };
+            if !subject.is_empty() && !matches!(state, "skipped" | "failed" | "not_sent" | "unreachable") {
+                thread_subject = subject.clone();
+            }
+            (subject, body)
+        } else {
+            (String::new(), text.clone())
+        };
+        // amux's own sender adds the unsubscribe line and the inbox's signature.
+        // An email sent some other way is shown with neither.
+        let adds = email && !body.trim().is_empty() && (state != "sent" || from_sender);
+        let footer = if adds && !body.contains(super::crm_email::UNSUBSCRIBE_FOOTER) { super::crm_email::UNSUBSCRIBE_FOOTER } else { "" };
+        let from: Vec<String> = match cell.as_ref().and_then(|c| c["mailbox"].as_str()) {
+            _ if !email => vec![],
+            Some(m) => vec![m.to_string()],
+            None if state == "sent" => vec![],
+            None if !last_mailbox.is_empty() => vec![last_mailbox.clone()],
+            None => pool.clone(),
+        };
+        let reply: Option<String> = cell.as_ref().and_then(|c| c["replied_at"].as_i64()).and_then(|t| {
+            conn.query_row("SELECT notes FROM crm_interactions WHERE contact_id=?1 AND direction='in' AND created>=?2 ORDER BY created LIMIT 1",
+                rusqlite::params![contact, t], |r| r.get::<_, String>(0)).ok()
+        });
+        let c = cell.unwrap_or_else(|| json!({}));
+        out.push(json!({
+            "step": n, "channel": channel, "action": action, "state": state, "source": source,
+            "subject": subject, "body": body, "footer": footer, "signature": adds, "empty_fields": empty,
+            "from": from, "to": if email { who["email"].clone() } else { Value::Null },
+            "day": def["day"], "after": def["after"], "due_date": due, "due_estimated": estimated,
+            "touch_id": c["touch_id"], "sent_at": c["sent_at"], "result": c["result"], "held": held,
+            "bounced": c["bounced"] == json!(true), "accepted_at": c["accepted_at"], "replied_at": c["replied_at"], "reply": reply,
+        }));
+    }
+    Ok(Some(json!({
+        "sequence": seq, "sequence_name": prog["name"], "contact_id": contact, "name": who["name"], "email": who["email"], "role": who["role"], "company": who["company"],
+        "enrollment": person["enrollment"], "enrolled_at": person["enrolled_at"], "steps": out, "measured": true, "n_considered": n_steps,
+    })))
+}
+
+async fn person_route(State(state): State<AppState>, Path((id, contact)): Path<(String, String)>) -> Response {
+    let store = state.store.clone();
+    let (sid, cid) = (id.clone(), contact.clone());
+    match tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Value>> { Ok(sequence_person(&*store.read()?, &sid, &cid)?) }).await {
+        Ok(Ok(Some(v))) => Json(v).into_response(),
+        Ok(Ok(None)) => err(StatusCode::NOT_FOUND, json!({ "error": "this person is not in this sequence", "measured": false, "n_considered": 0, "why_unmeasured": "no enrollment and no touch of theirs in it" })),
+        Ok(Err(e)) => {
+            tracing::warn!(target: "amux::crm", sequence = %id, contact = %contact, error = %e, measured = false, n_considered = 0,
+                verdict = "crm_sequence_person_unreadable", "what a person receives from a sequence could not be read");
+            internal(e)
+        }
+        Err(e) => internal(anyhow::anyhow!(e)),
+    }
+}
+
 #[derive(serde::Deserialize, Default)]
 struct PreviewQuery {
     #[serde(default)]
@@ -1542,7 +1880,7 @@ pub(crate) fn enroll_people_with(conn: &rusqlite::Connection, seq: &str, ids: &[
             continue;
         };
         let (ch, ac) = (steps[k]["channel"].as_str().unwrap_or(""), steps[k]["action"].as_str().unwrap_or(""));
-        if let Some((v, why, existing)) = step_guard(conn, cid, ch, ac, seq) {
+        if let Some((v, why, existing)) = step_guard(conn, cid, ch, ac, seq, k + 1) {
             skipped.push(json!({ "contact_id": cid, "verdict": v, "why": why, "existing": existing }));
             continue;
         }
@@ -2131,6 +2469,75 @@ mod tests {
         assert!(a["planned"].as_str().is_some(), "a late accept plans the held DM: {a}");
     }
 
+    /// mxp-generated-video, 2026-12-18 (SEQ-54): connect, a DM on the accept, a
+    /// second DM. The second was planned before the accept, so the accept found
+    /// it open, stopped the person, and the first DM never went out.
+    #[tokio::test]
+    async fn an_accept_plans_its_dm_when_another_dm_follows_and_reopen_takes_who_it_had_stopped() {
+        let (app, state, _) = app_with_people().await;
+        let owner = [("authorization", "Bearer owner-secret")];
+        let w = [("x-amux-session", "ops")];
+        let (_, s) = call(&app, "POST", "/sequences", &w, Some(json!({"name": "two dms", "steps": [
+            {"day": 0, "channel": "linkedin", "action": "connect", "template": "Hi {first_name}."},
+            {"day": 1, "channel": "linkedin", "action": "dm", "after": "accepted", "template": "Thanks for connecting."},
+            {"day": 4, "channel": "linkedin", "action": "dm", "template": "One more thing."}]}))).await;
+        let seq = s["id"].as_str().unwrap().to_string();
+        let sql = |q: String| { let st = state.clone(); async move {
+            st.store.write_async(move |c| { c.execute_batch(&q)?; Ok(WriteOutcome { applied: true, events: vec![] }) }).await.unwrap(); } };
+        let open = |c: String| { let app = app.clone(); async move {
+            let (_, t) = call(&app, "GET", &format!("/touches?contact_id={c}"), &[("x-amux-session", "ops")], None).await;
+            let mut v: Vec<(i64, String)> = t.as_array().unwrap().iter().filter(|x| x["status"] != "done").map(|x| (x["step"].as_i64().unwrap(), x["id"].as_str().unwrap().to_string())).collect();
+            v.sort();
+            v } };
+        let status = |c: String| { let (app, seq) = (app.clone(), seq.clone()); async move {
+            let (_, q) = call(&app, "GET", &format!("/sequences/{seq}"), &[("x-amux-session", "ops")], None).await;
+            q["enrollments"].as_array().unwrap().iter().find(|e| e["contact_id"] == c.as_str()).unwrap()["status"].as_str().unwrap().to_string() } };
+        let mut people = vec![];
+        for slug in ["ann-x", "bo-x", "cy-x"] {
+            let (_, p) = call(&app, "POST", "/contacts", &owner, Some(json!({"name": slug, "linkedin": format!("linkedin.com/in/{slug}")}))).await;
+            let id = p["id"].as_str().unwrap().to_string();
+            let (_, e) = call(&app, "POST", &format!("/sequences/{seq}/enroll"), &w, Some(json!({"contact_ids": [id]}))).await;
+            let connect = e["enrolled"][0]["touch_id"].as_str().unwrap().to_string();
+            call(&app, "POST", &format!("/touches/{connect}/approve"), &owner, None).await;
+            call(&app, "POST", &format!("/touches/{connect}/done"), &w, Some(json!({"result": "sent"}))).await;
+            assert!(open(id.clone()).await.is_empty(), "no DM is planned before the accept");
+            assert_eq!(status(id.clone()).await, "active");
+            people.push((id, connect));
+        }
+
+        // Accepted: step 2 is planned, and step 3 only once step 2 is done.
+        let (ann, c) = people[0].clone();
+        call(&app, "POST", &format!("/touches/{c}/accepted"), &w, None).await;
+        let t = open(ann.clone()).await;
+        assert_eq!((t.iter().map(|x| x.0).collect::<Vec<_>>(), status(ann.clone()).await.as_str()), (vec![2], "active"));
+        call(&app, "POST", &format!("/touches/{}/approve", t[0].1), &owner, None).await;
+        call(&app, "POST", &format!("/touches/{}/done", t[0].1), &w, Some(json!({"result": "sent"}))).await;
+        assert_eq!(open(ann.clone()).await.iter().map(|x| x.0).collect::<Vec<_>>(), vec![3]);
+
+        // A step 3 the old planner already opened: the accept still plans step 2.
+        let (bo, c) = people[1].clone();
+        sql(format!("INSERT INTO crm_touches (id,contact_id,channel,action,body,due_date,status,sequence,step,source,created,updated) \
+            VALUES ('TCH-9001','{bo}','linkedin','dm','x','2020-01-01','drafted','{seq}',3,'',1,1)")).await;
+        call(&app, "POST", &format!("/touches/{c}/accepted"), &w, None).await;
+        assert_eq!((open(bo.clone()).await.iter().map(|x| x.0).collect::<Vec<_>>(), status(bo.clone()).await.as_str()), (vec![2, 3], "active"));
+        let due = Arc::new(Mutex::new(vec![]));
+        let d = due.clone();
+        state.store.write_async(move |c| { *d.lock().unwrap() = take_due(c, "2026-12-31")?; Ok(WriteOutcome { applied: true, events: vec![] }) }).await.unwrap();
+        assert!(!due.lock().unwrap().iter().any(|t| t["id"] == "TCH-9001"), "step 3 is not handed out before step 2");
+
+        // Someone the old planner stopped comes back; someone stopped by hand does not.
+        let (cy, c) = people[2].clone();
+        sql(format!("UPDATE crm_touches SET accepted_at=1000 WHERE id='{c}'; UPDATE crm_enrollments SET status='stopped', updated=500 WHERE contact_id='{cy}'")).await;
+        let reopen_path = format!("/sequences/{seq}/reopen");
+        let reopen = || call(&app, "POST", &reopen_path, &w, Some(json!({"contact_id": cy})));
+        assert_eq!(reopen().await.0, StatusCode::CONFLICT, "stopped by hand before the accept");
+        sql(format!("UPDATE crm_enrollments SET updated=1000 WHERE contact_id='{cy}'")).await;
+        let (st, r) = reopen().await;
+        assert_eq!((st, r["steps_planned"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)), "{r}");
+        assert_eq!((open(cy.clone()).await.iter().map(|x| x.0).collect::<Vec<_>>(), status(cy.clone()).await.as_str()), (vec![2], "active"));
+        assert_eq!(reopen().await.0, StatusCode::CONFLICT, "once");
+    }
+
     #[tokio::test]
     async fn replan_plans_the_next_step_for_people_left_with_nothing_planned() {
         // People held before 5bac5d6cf had their connect done and nothing
@@ -2275,6 +2682,18 @@ mod tests {
         assert_eq!((row["action"].as_str(), row["step"].as_i64(), row["due_date"].as_str(), row["body"].as_str()),
             (Some("dm"), Some(2), Some(tomorrow.as_str()), Some("Thanks for connecting, Vi.")));
 
+        // Recorded by mistake: the accept and its unsent DM go, and a real
+        // accept plans the DM again (TCH-1012, 2026-12-16).
+        let (st, u) = call(&app, "DELETE", &format!("/touches/{connect}/accepted"), &w, None).await;
+        assert_eq!((st, &u["removed"]), (StatusCode::OK, &json!([dm])), "{u}");
+        assert!(u["touch"]["accepted_at"].is_null(), "{u}");
+        let (_, t) = call(&app, "GET", &format!("/touches?contact_id={vi}"), &w, None).await;
+        assert_eq!(t.as_array().unwrap().len(), 1, "only the connect is left: {t}");
+        let (st, u) = call(&app, "DELETE", &format!("/touches/{connect}/accepted"), &w, None).await;
+        assert_eq!((st, u["code"].as_str()), (StatusCode::CONFLICT, Some("crm_touch_not_accepted")));
+        let (_, a) = call(&app, "POST", &format!("/touches/{connect}/accepted"), &w, None).await;
+        assert!(a["planned"].as_str().is_some_and(|p| p != dm), "a real accept plans the DM again, as a new touch: {a}");
+
         // A second accept plans nothing more.
         let (_, again) = call(&app, "POST", &format!("/touches/{connect}/accepted"), &w, None).await;
         assert_eq!(again["already"], true);
@@ -2297,6 +2716,33 @@ mod tests {
         let (_, t) = call(&app, "GET", &format!("/touches?contact_id={wen}"), &w, None).await;
         let dm2 = t.as_array().unwrap().iter().find(|x| x["action"] == "dm").expect("the DM is planned on a message's accept").clone();
         assert_eq!(planned, vec![dm2["id"].as_str().unwrap().to_string()]);
+    }
+
+    /// 12-13: a comment step with no post to comment on stopped the whole
+    /// enrollment after the connect, so the accept planned no DM (SEQ-33's
+    /// Katie Rowley). The comment is passed over; the person stays enrolled and
+    /// the accept plans the DM.
+    #[tokio::test]
+    async fn a_comment_with_no_post_is_passed_over_and_the_accept_still_plans_the_dm() {
+        let (app, _state, _) = app_with_people().await;
+        let owner = [("authorization", "Bearer owner-secret")];
+        let w = [("x-amux-session", "ops")];
+        let (_, p) = call(&app, "POST", "/contacts", &owner, Some(json!({"name": "Kay Rowe", "linkedin": "linkedin.com/in/kay-rowe"}))).await;
+        let kay = p["id"].as_str().unwrap().to_string();
+        let (st, s) = call(&app, "POST", "/sequences", &w, Some(json!({"name": "connect then dm", "steps": [
+            {"day": 0, "channel": "linkedin", "action": "connect", "template": "Hi {first_name}."},
+            {"day": 1, "channel": "linkedin", "action": "dm", "after": "accepted", "template": "Thanks for connecting, {first_name}."},
+            {"day": 2, "channel": "linkedin", "action": "comment", "template": "Nice post."}]}))).await;
+        assert_eq!(st, StatusCode::CREATED, "{s}");
+        let seq = s["id"].as_str().unwrap().to_string();
+        let (_, e) = call(&app, "POST", &format!("/sequences/{seq}/enroll"), &w, Some(json!({"contact_ids": [kay]}))).await;
+        let connect = e["enrolled"][0]["touch_id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/touches/{connect}/approve"), &owner, None).await;
+        call(&app, "POST", &format!("/touches/{connect}/done"), &w, Some(json!({"result": "sent"}))).await;
+        let (_, sq) = call(&app, "GET", &format!("/sequences/{seq}"), &w, None).await;
+        assert_ne!(sq["enrollments"][0]["status"], "stopped", "a comment with no post must not stop the person: {sq}");
+        let (_, a) = call(&app, "POST", &format!("/touches/{connect}/accepted"), &w, None).await;
+        assert!(a["planned"].as_str().is_some(), "the accept plans the DM: {a}");
     }
 
     #[tokio::test]
@@ -2352,6 +2798,72 @@ mod tests {
         assert_eq!((v["reached"].as_i64(), v["reply_rate"].as_f64()), (Some(1), Some(1.0)));
         let (st, r) = call(&app, "POST", "/touches", &w, Some(json!({"contact_id": ids[0], "channel": "x", "action": "dm", "body": "hi"}))).await;
         assert_eq!((st, r["code"].as_str()), (StatusCode::CONFLICT, Some("crm_touch_suppressed")), "nothing outward after an unsubscribe");
+    }
+
+    #[test]
+    fn an_out_of_office_autoreply_is_not_a_reply_and_a_long_leave_still_stops() {
+        for t in ["Automatic reply: Re: quick question\nI am out of the office until Monday",
+                  "Automatic reply: your 27 videos\nOOO! I am currently out of the elffice today. My response may be delayed.",
+                  "Out of Office: Re: hello\nlimited access to email"] {
+            assert!(autoreply_away(&t.to_lowercase()), "{t}");
+        }
+        for t in ["Automatic reply: your 27 videos\nI'm currently on maternity leave. Please email Sam", "Out of office: hello\non parental leave until March",
+                  "Auto-reply: hello\nJane is no longer with the company", "Re: hello\nsounds interesting, can we talk Tuesday?",
+                  // A person, not a mail system, whatever the words.
+                  "Re: hello\nI'm on vacation, let's talk Tuesday", "Re: hello\nSorry, I was out of office. Not interested.", "thanks, not now"] {
+            assert!(!autoreply_away(&t.to_lowercase()), "{t}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_autoreply_that_asks_to_stop_still_unsubscribes() {
+        let (app, state, ids) = app_with_people().await;
+        let ada = ids[0].clone();
+        state.store.write_async(move |c| { on_reply(c, &ada, "Automatic reply: hello\nI am away. Please remove me from your list")?; Ok(WriteOutcome { applied: true, events: vec![] }) }).await.unwrap();
+        let w = [("x-amux-session", "gtm")];
+        let (st, r) = call(&app, "POST", "/touches", &w, Some(json!({"contact_id": ids[0], "channel": "email", "action": "email", "body": "hi"}))).await;
+        assert_eq!((st, r["code"].as_str()), (StatusCode::CONFLICT, Some("crm_touch_suppressed")), "an opt-out counts even inside an autoreply");
+    }
+
+    #[tokio::test]
+    async fn an_autoreply_keeps_the_sequence_going_and_a_reply_stopped_person_can_be_reopened() {
+        let (app, state, ids) = app_with_people().await;
+        let owner = [("authorization", "Bearer owner-secret")];
+        let w = [("x-amux-session", "amux-gtm")];
+        let (_, s) = call(&app, "POST", "/sequences", &w, Some(json!({"name": "reopen", "steps": [
+            {"day": 0, "channel": "email", "action": "email", "template": "Hi {first_name}"},
+            {"day": 3, "channel": "linkedin", "action": "dm"}]}))).await;
+        let seq = s["id"].as_str().unwrap().to_string();
+        let (_, e) = call(&app, "POST", &format!("/sequences/{seq}/enroll"), &w, Some(json!({"filter": {"grade": "AB"}}))).await;
+        let first = e["enrolled"].as_array().unwrap().iter().find(|x| x["contact_id"] == ids[0].as_str()).unwrap()["touch_id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/touches/{first}/approve"), &owner, None).await;
+        call(&app, "POST", &format!("/touches/{first}/done"), &w, Some(json!({"result": "sent"}))).await;
+        let status = |v: &Value| v["enrollments"].as_array().unwrap().iter().find(|x| x["contact_id"] == ids[0].as_str()).unwrap()["status"].as_str().unwrap().to_string();
+        let open = |t: &Value| t.as_array().unwrap().iter().filter(|x| x["step"] == 2 && x["status"] == "planned").count();
+
+        // An out-of-office autoreply: nothing stops.
+        let ada = ids[0].clone();
+        state.store.write_async(move |c| { on_reply(c, &ada, "Automatic reply: Out of office until Monday")?; Ok(WriteOutcome { applied: true, events: vec![] }) }).await.unwrap();
+        let (_, v) = call(&app, "GET", &format!("/sequences/{seq}"), &w, None).await;
+        assert_eq!(status(&v), "active", "an autoreply is not a reply");
+        let (_, t) = call(&app, "GET", &format!("/touches?contact_id={}", ids[0]), &w, None).await;
+        assert_eq!(open(&t), 1, "step 2 still planned: {t}");
+
+        // A real reply stops her; reopening puts her back with step 2 planned again.
+        let ada = ids[0].clone();
+        state.store.write_async(move |c| { on_reply(c, &ada, "thanks, not now")?; Ok(WriteOutcome { applied: true, events: vec![] }) }).await.unwrap();
+        let (_, v) = call(&app, "GET", &format!("/sequences/{seq}"), &w, None).await;
+        assert_eq!(status(&v), "replied");
+        let (st, r) = call(&app, "POST", &format!("/sequences/{seq}/reopen"), &w, Some(json!({"contact_id": ids[0]}))).await;
+        assert_eq!((st, r["touches_replanned"].as_i64()), (StatusCode::OK, Some(1)), "{r}");
+        let (_, v) = call(&app, "GET", &format!("/sequences/{seq}"), &w, None).await;
+        assert_eq!(status(&v), "active");
+        let (_, t) = call(&app, "GET", &format!("/touches?contact_id={}", ids[0]), &w, None).await;
+        assert_eq!(open(&t), 1, "the step the reply skipped is planned again: {t}");
+        let (st, r) = call(&app, "POST", &format!("/sequences/{seq}/reopen"), &w, Some(json!({"contact_id": ids[0]}))).await;
+        assert_eq!((st, r["code"].as_str()), (StatusCode::CONFLICT, Some("crm_reopen_not_replied")), "only a reply-stopped person reopens");
+        let (st, _) = call(&app, "POST", &format!("/sequences/{seq}/reopen"), &w, Some(json!({}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 
     /// The mailto List-Unsubscribe makes a mail whose subject is "unsubscribe"
@@ -2622,7 +3134,10 @@ mod tests {
         let (st, _) = call(&app, "POST", "/touches", &w, Some(json!({"contact_id": ids[1], "channel": "linkedin", "action": "comment", "target_url": "https://x.io/p/1"}))).await;
         assert_eq!(st, StatusCode::CREATED);
 
-        // A comment as a later step: refused at its turn, and the sequence stops for them, saying why.
+        // A comment as a later step with no post to comment on: passed over at
+        // its turn (no touch is made), and with no step left the enrollment
+        // finishes rather than stopping (12-14: stopping killed the DMs that
+        // wait for an accept; mxp-brand-a-day asked for the pass-over).
         let (_, sq) = call(&app, "POST", "/sequences", &w, Some(json!({"name": "dm then comment", "steps": [
             {"day": 0, "channel": "linkedin", "action": "dm", "template": "Hi {first_name}"}, {"day": 1, "channel": "linkedin", "action": "comment"}]}))).await;
         let seq2 = sq["id"].as_str().unwrap().to_string();
@@ -2636,11 +3151,66 @@ mod tests {
         let (status, n): (String, i64) = state.store.read().unwrap().query_row(
             "SELECT e.status, (SELECT COUNT(*) FROM crm_touches t WHERE t.sequence=e.sequence_id AND t.contact_id=e.contact_id AND t.step=2) \
              FROM crm_enrollments e WHERE e.sequence_id=?1 AND e.contact_id=?2", [&s2, &cy], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!((status.as_str(), n), ("stopped", 0));
+        assert_eq!((status.as_str(), n), ("finished", 0));
     }
 
     // Owner, 2026-12-08: per person and step, what happened in a sequence, and
     // per step the totals and rates, counted as the mailbox pool counts.
+    // Owner, 2026-12-18: "inspect and see what each contact receives at each
+    // stage": the text that went out, the text waiting, and the text a step not
+    // planned yet would carry, with the state that explains each.
+    #[tokio::test]
+    async fn a_person_in_a_sequence_reads_every_step_as_they_receive_it() {
+        let (app, state, ids) = app_with_people().await;
+        let owner = [("authorization", "Bearer owner-secret")];
+        let w = [("x-amux-session", "amux-gtm")];
+        let (_, s) = call(&app, "POST", "/sequences", &w, Some(json!({"name": "Inspect", "mailboxes": ["a@try.io"], "steps": [
+            {"day": 0, "channel": "email", "action": "email", "template": "Subject: Search {company}\n\nHi {first_name}"},
+            {"day": 3, "channel": "email", "action": "followup", "template": "Still {role} there? {deal}"},
+            {"day": 1, "channel": "linkedin", "action": "connect", "template": "Hi {first_name}"},
+            {"day": 1, "channel": "linkedin", "action": "dm", "after": "accepted", "template": "Thanks {first_name}"},
+            {"day": 2, "channel": "sms", "action": "text", "template": "Call?"}]}))).await;
+        let seq = s["id"].as_str().expect("a sequence").to_string();
+        let (ada, bo) = (ids[0].clone(), ids[1].clone());
+        let (_, outsider) = call(&app, "POST", "/contacts", &owner, Some(json!({"name": "Out Sider", "email": "o@out.io"}))).await;
+        let (sq, a, b) = (seq.clone(), ada.clone(), bo.clone());
+        state.store.write_async(move |c| {
+            c.execute("INSERT INTO crm_enrollments (sequence_id,contact_id,status,step,created,updated,copy) VALUES (?1,?2,'active',1,1,1,'{\"3\":\"My own note\"}')", [&sq, &a])?;
+            c.execute("INSERT INTO crm_enrollments (sequence_id,contact_id,status,step,created,updated) VALUES (?1,?2,'replied',1,1,1)", [&sq, &b])?;
+            for who in [&a, &b] {
+                c.execute("INSERT INTO crm_touches (id,contact_id,channel,action,status,sequence,step,done_at,mailbox,body,sent_subject,sent_thread,created,updated) \
+                    VALUES (?1,?2,'email','email','done',?3,1,1000,'a@try.io','Subject: Edited\n\nHi, edited before it went','Edited','th1',1,1)", rusqlite::params![format!("TP-{who}"), who, sq])?;
+            }
+            c.execute("INSERT INTO crm_interactions (id,contact_id,date,created,updated,direction,notes) VALUES ('IX-P',?1,'2026-12-08',1500,1500,'in','Tell me more')", [&b])?;
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).await.unwrap();
+
+        let (st, v) = call(&app, "GET", &format!("/sequences/{seq}/people/{ada}"), &w, None).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let states: Vec<&str> = v["steps"].as_array().unwrap().iter().map(|x| x["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["sent", "upcoming", "upcoming", "waits_for_accept", "unreachable"], "{v}");
+        let s = |n: usize| v["steps"][n - 1].clone();
+        // Sent: the words that went, not the template as it reads now.
+        assert_eq!((s(1)["subject"].clone(), s(1)["body"].clone()), (json!("Edited"), json!("Hi, edited before it went")), "{v}");
+        assert_eq!((s(1)["from"].clone(), s(1)["footer"].clone()), (json!(["a@try.io"]), json!(crate::api::crm_email::UNSUBSCRIBE_FOOTER)));
+        // Not planned yet: filled for her, threaded under step 1, from the same inbox, and the hole is named.
+        assert_eq!((s(2)["subject"].clone(), s(2)["body"].clone()), (json!("Re: Edited"), json!("Still CTO there? ")), "{v}");
+        assert_eq!((s(2)["empty_fields"].clone(), s(2)["due_estimated"].clone(), s(2)["from"].clone()), (json!(["{deal}"]), json!(true), json!(["a@try.io"])), "{v}");
+        // Her own copy beats the template.
+        assert_eq!((s(3)["source"].clone(), s(3)["body"].clone()), (json!("own_copy"), json!("My own note")));
+        assert_eq!((s(4)["body"].clone(), s(4)["due_date"].clone()), (json!("Thanks Ada"), json!("")), "no date is promised for a step that waits");
+
+        // Bo replied: nothing after step 1 goes out, and the reply is shown.
+        let (_, v) = call(&app, "GET", &format!("/sequences/{seq}/people/{bo}"), &w, None).await;
+        assert_eq!((v["steps"][0]["reply"].clone(), v["steps"][1]["state"].clone()), (json!("Tell me more"), json!("not_sent")), "{v}");
+        assert_eq!(v["steps"][3]["state"], "not_sent", "a reply ends the wait for an accept too: {v}");
+        // Reading plans nothing and takes no one's draft.
+        let (_, t) = call(&app, "GET", &format!("/touches?sequence={seq}"), &w, None).await;
+        assert_eq!(t.as_array().unwrap().len(), 2, "{t}");
+        let (st, _) = call(&app, "GET", &format!("/sequences/{seq}/people/{}", outsider["id"].as_str().unwrap()), &w, None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn progress_shows_each_person_by_step_with_totals_and_rates_and_touches_filter_by_sequence() {
         let (app, state, mut ids) = app_with_people().await;

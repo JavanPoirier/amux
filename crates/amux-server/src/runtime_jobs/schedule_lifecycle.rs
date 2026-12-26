@@ -172,7 +172,7 @@ pub fn is_fixed_date_cron(expr: &str) -> bool {
 ///
 /// Since 2026-10-19 such a row fires ONCE and ends (see [`Bounds::end_reason`]):
 /// the note used to say it "fires every YEAR", and that was what happened, so
-/// SCHED-694, a one-shot TubeScience production roll that ran on 10-16, sat
+/// SCHED-694, a one-shot Tailspin production roll that ran on 10-16, sat
 /// enabled with its next fire on 2027-10-16. A yearly reminder is still a
 /// legitimate thing to want; an explicit `max_runs` keeps it.
 pub fn fixed_date_note(expr: &str) -> String {
@@ -348,7 +348,79 @@ pub fn pause_for_retired_worker(
     }
     tracing::info!(session, why, paused = rows.len(), measured = true, n_considered = rows.len(),
         verdict = "schedule_retired_worker_sweep", "checked a retired worker's schedules");
+    schedules_naming_retired_worker(conn, session, why)?;
     Ok(rows)
+}
+
+/// Enabled schedules on OTHER workers whose title or command names a retired
+/// worker. They are not paused: they belong to their own worker, which may
+/// still want them (a check written for the gone worker can be repointed).
+/// Each one is named in a WARN line so a sweep sees it. Velocity audit
+/// 2026-12-20 B4: mongo-sec's SCHED-3201 read the deleted `mongo-harness`
+/// every 10 minutes and got 404 448 times in a day, 13% of all logged errors.
+pub fn schedules_naming_retired_worker(
+    conn: &Connection,
+    session: &str,
+    why: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    if session.trim().is_empty() {
+        tracing::info!(why, measured = false, n_considered = 0, found = 0,
+            why_unmeasured = "no worker name was given, so no schedule could be matched",
+            verdict = "schedule_names_retired_worker_sweep",
+            "skipped the search for other workers' schedules naming a retired worker");
+        return Ok(vec![]);
+    }
+    let like = format!("%{}%", session.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let candidates: Vec<(String, String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, session, title, command FROM schedules WHERE deleted IS NULL AND enabled=1 \
+             AND session<>?1 AND (command LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\') ORDER BY id",
+        )?;
+        let it = stmt.query_map(rusqlite::params![session, like], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            ))
+        })?;
+        it.collect::<rusqlite::Result<_>>()?
+    };
+    let considered = candidates.len();
+    let named: Vec<(String, String)> = candidates
+        .into_iter()
+        .filter(|(_, _, title, command)| names_worker(title, session) || names_worker(command, session))
+        .map(|(id, owner, _, _)| (id, owner))
+        .collect();
+    for (id, owner) in &named {
+        tracing::warn!(schedule = %id, owner = %owner, retired = session, why,
+            verdict = "schedule_names_retired_worker", measured = true, n_considered = considered,
+            "an enabled schedule of another worker names a retired worker; it was left enabled for its owner to repoint or delete");
+    }
+    // One line per sweep, found or not, so "none" is told apart from "never ran".
+    tracing::info!(retired = session, why, measured = true, n_considered = considered, found = named.len(),
+        verdict = "schedule_names_retired_worker_sweep",
+        "searched other workers' enabled schedules for a retired worker's name");
+    Ok(named)
+}
+
+/// `name` appears in `text` as a whole worker name: the characters on either
+/// side are not ones a worker name can hold, so `mongo-harness2` does not
+/// match `mongo-harness`.
+fn names_worker(text: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@');
+    let mut from = 0;
+    while let Some(i) = text[from..].find(name) {
+        let start = from + i;
+        let end = start + name.len();
+        let before_ok = text[..start].chars().next_back().is_none_or(|c| !part(c));
+        let after_ok = text[end..].chars().next().is_none_or(|c| !part(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + name.len().max(1);
+    }
+    false
 }
 
 /// The sentence the archive/delete response carries about schedules.
@@ -362,6 +434,70 @@ pub fn retired_sentence(paused: &[(String, String)]) -> String {
         paused.len(),
         ids.join(", ")
     )
+}
+
+/// The reason a schedule held for its worker's pause carries (#574). Resume
+/// turns back on exactly the schedules that still carry it, so one the owner
+/// turned off for another reason meanwhile stays off.
+pub fn pause_hold_reason(session: &str) -> String {
+    format!("held while its worker {session} is paused; resuming the worker turns it back on")
+}
+
+/// A worker's enabled schedules, for the pause answer to list: (id, title, kind).
+pub fn enabled_schedules_of(conn: &Connection, session: &str) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, COALESCE(kind,'tmux') FROM schedules WHERE deleted IS NULL AND enabled=1 AND session=?1 ORDER BY id",
+    )?;
+    let it = stmt.query_map([session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    it.collect()
+}
+
+/// Hold a paused worker's enabled schedules until it is resumed (#574: 32
+/// paused workers still had 68 enabled schedules, and what their scripts sent
+/// peers was refused 2,265 times a day). Returns (id, title) of each held one.
+pub fn hold_for_pause(conn: &Connection, session: &str, by: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    if session.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let rows: Vec<(String, String)> =
+        enabled_schedules_of(conn, session)?.into_iter().map(|(id, title, _)| (id, title)).collect();
+    let (now, reason) = (chrono::Utc::now().timestamp(), pause_hold_reason(session));
+    for (id, title) in &rows {
+        conn.execute(
+            "UPDATE schedules SET enabled=0, disabled_reason=?2, updated=?3 WHERE id=?1",
+            rusqlite::params![id, reason, now],
+        )?;
+        insert_audit(conn, id, "enabled", "1", "0", "harness:worker-paused", by)?;
+        tracing::info!(schedule = %id, title = %title, session, by, verdict = "schedule_held_for_pause",
+            measured = true, n_considered = rows.len(), "worker paused; its schedule is held until resume");
+    }
+    Ok(rows)
+}
+
+/// Turn back on the schedules a pause held, and only those. Returns (id, title).
+pub fn release_after_resume(conn: &Connection, session: &str, by: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    if session.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let reason = pause_hold_reason(session);
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, title FROM schedules WHERE deleted IS NULL AND enabled=0 AND session=?1 AND disabled_reason=?2 ORDER BY id",
+        )?;
+        let it = stmt.query_map(rusqlite::params![session, reason], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect::<rusqlite::Result<_>>()?
+    };
+    let now = chrono::Utc::now().timestamp();
+    for (id, title) in &rows {
+        conn.execute(
+            "UPDATE schedules SET enabled=1, disabled_reason=NULL, updated=?2 WHERE id=?1",
+            rusqlite::params![id, now],
+        )?;
+        insert_audit(conn, id, "enabled", "0", "1", "harness:worker-resumed", by)?;
+        tracing::info!(schedule = %id, title = %title, session, by, verdict = "schedule_released_on_resume",
+            measured = true, n_considered = rows.len(), "worker resumed; the schedule its pause held is back on");
+    }
+    Ok(rows)
 }
 
 /// Error text that means an expired or revoked USER credential (gcloud user
@@ -678,5 +814,74 @@ mod tests {
                 Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
             })
             .unwrap();
+    }
+
+    /// #574: a pause that holds schedules holds the worker's enabled ones, and
+    /// resume turns back on exactly those.
+    #[test]
+    fn a_pause_holds_its_workers_schedules_and_resume_releases_only_those() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::db::Store::open(&dir.path().join("t.db")).unwrap();
+        store
+            .write(|conn| {
+                for (id, sess, en, kind) in [("S1", "w", 1, "shell"), ("S2", "w", 0, "tmux"), ("S3", "peer", 1, "shell"), ("S4", "w", 1, "tmux")] {
+                    conn.execute(
+                        "INSERT INTO schedules (id,title,session,command,enabled,kind,created,updated) VALUES (?1,?1,?2,'x',?3,?4,0,0)",
+                        rusqlite::params![id, sess, en, kind],
+                    )?;
+                }
+                let listed = enabled_schedules_of(conn, "w")?;
+                assert_eq!(listed.iter().map(|r| (r.0.as_str(), r.2.as_str())).collect::<Vec<_>>(), [("S1", "shell"), ("S4", "tmux")]);
+                let held = hold_for_pause(conn, "w", "owner")?;
+                assert_eq!(held.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["S1", "S4"]);
+                let enabled = |id: &str| conn.query_row("SELECT enabled FROM schedules WHERE id=?1", [id], |r| r.get::<_, i64>(0)).unwrap();
+                assert_eq!((enabled("S1"), enabled("S4"), enabled("S3")), (0, 0, 1), "held, and a peer's is untouched");
+                // The owner turns S4 off for a reason of their own while paused: resume leaves it off.
+                conn.execute("UPDATE schedules SET disabled_reason='owner: broken' WHERE id='S4'", [])?;
+                let released = release_after_resume(conn, "w", "owner")?;
+                assert_eq!(released.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["S1"]);
+                assert_eq!((enabled("S1"), enabled("S2"), enabled("S4")), (1, 0, 0), "only what the pause held comes back");
+                assert!(release_after_resume(conn, "w", "owner")?.is_empty(), "a second resume changes nothing");
+                Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn another_workers_schedule_that_names_a_retired_worker_is_found_and_left_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::db::Store::open(&dir.path().join("t.db")).unwrap();
+        store
+            .write(|conn| {
+                for (id, sess, title, cmd, en) in [
+                    ("S1", "mongo-sec", "Goal check: mongo-harness", "x", 1),
+                    ("S2", "ops", "probe", "curl \"$U/api/sessions/mongo-harness\"", 1),
+                    ("S3", "ops", "probe", "curl \"$U/api/sessions/mongo-harness2\"", 1),
+                    ("S4", "ops", "mongo-harness off", "x", 0),
+                    ("S5", "mongo-harness", "its own", "x", 1),
+                ] {
+                    conn.execute(
+                        "INSERT INTO schedules (id,title,session,command,enabled,created,updated) VALUES (?1,?2,?3,?4,?5,0,0)",
+                        rusqlite::params![id, title, sess, cmd, en],
+                    )?;
+                }
+                let paused = pause_for_retired_worker(conn, "mongo-harness", "deleted", "owner")?;
+                assert_eq!(paused.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["S5"]);
+                let named = schedules_naming_retired_worker(conn, "mongo-harness", "deleted")?;
+                assert_eq!(
+                    named,
+                    vec![("S1".to_string(), "mongo-sec".to_string()), ("S2".to_string(), "ops".to_string())],
+                    "a title or command naming the worker is found; a longer name, a disabled one and its own are not"
+                );
+                let enabled: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM schedules WHERE id IN ('S1','S2') AND enabled=1", [], |r| r.get(0))?;
+                assert_eq!(enabled, 2, "another worker's schedule is reported, never paused");
+                Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+            })
+            .unwrap();
+        assert!(names_worker("check mongo-harness.", "mongo-harness"), "a full stop ends a name");
+        assert!(names_worker("check mongo-harness now", "mongo-harness"));
+        assert!(!names_worker("check xmongo-harness", "mongo-harness"));
+        assert!(!names_worker("check mongo-harness_v2", "mongo-harness"));
     }
 }

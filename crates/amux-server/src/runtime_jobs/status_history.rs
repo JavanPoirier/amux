@@ -3,7 +3,7 @@
 //!
 //! # The question this exists to answer
 //!
-//! Ethan screenshotted a lane reading WORKING + AGENTS with "Last interaction
+//! The owner screenshotted a lane reading WORKING + AGENTS with "Last interaction
 //! 31m ago", over a pane whose visible text was the agent saying it had no task
 //! queued and "Worked for 9s" — a finished turn — and asked whether that was
 //! accurate. By the time the screenshot arrived the badge read `idle`,
@@ -30,7 +30,7 @@
 //!
 //! Sampling `/api/sessions` every 15s for 306s over 52 running lanes: **7
 //! status changes, 82.4/hour, ~1,978 rows/day**, concentrated in four lanes
-//! (nissan 3, radio-canada 2, tubescience 1, gtm-engine 1). That is a LOWER
+//! (fourthcoffee 3, humongous 2, tailspin 1, gtm-engine 1). That is a LOWER
 //! BOUND on status alone — this job also records a change of `decided_by` at an
 //! unchanged status, which is the more interesting case and adds rows — and an
 //! UPPER bound in the other direction, because a 20s tick misses flips a 15s

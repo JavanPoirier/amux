@@ -24,7 +24,7 @@ async function openTeam(page: Page): Promise<void> {
     await page.click('#settings-btn');
   }
   await expect(menu).toHaveClass(/open/);
-  await page.locator('#settings-tabs [data-stab=account]').click();
+  await page.locator('#settings-menu [data-stab=account]:visible').first().click();
   await expect(page.locator('#settings-team-section')).toBeVisible();
 }
 
@@ -73,6 +73,8 @@ test('local invitee joins, shares work, uses worker APIs, appears in logs, and c
   });
   const guest = await guestContext.newPage();
   const createdWorkers: string[] = [];
+  const createdInvites: string[] = [];
+  let bodyFailed = false;
   const createdTeams: string[] = [];
   const createdCards: string[] = [];
   let memberWorker: string | undefined;
@@ -244,6 +246,7 @@ test('local invitee joins, shares work, uses worker APIs, appears in logs, and c
     ]);
     expect(scopedInviteResponse.status()).toBe(201);
     const scopedInvite = await scopedInviteResponse.json();
+    createdInvites.push(scopedInvite.token);
     expect(scopedInvite).toMatchObject({
       scope_level: 'group',
       scope_name: 'e2e-multiplayer',
@@ -311,10 +314,11 @@ test('local invitee joins, shares work, uses worker APIs, appears in logs, and c
         { timeout: 5_000 },
       )
       .toBe(true);
-    // The board defaults to "Working now"; a human-owned unclaimed card is
-    // intentionally in Unowned, so select that real view before asserting the
-    // owner can see the invitee's card in the UI.
-    await owner.locator('.board-view-chip', { hasText: 'Unowned' }).click();
+    // A human-owned unclaimed card is in the Unowned view, which lives behind
+    // Display, so select that real view before asserting the owner can see the
+    // invitee's card in the UI.
+    await owner.locator('#board-display-btn').click();
+    await owner.locator('#board-display .board-view-chip', { hasText: 'Unowned' }).click();
     await expect(owner.locator('#board-view')).toContainText(title);
 
     // Observability is shared too: the owner can see which member performed
@@ -464,6 +468,9 @@ test('local invitee joins, shares work, uses worker APIs, appears in logs, and c
     expect(await guest.evaluate(() => (window as any)._AMUX_AUTH_TOKEN)).toBe('');
     const afterReload = await guest.evaluate(async () => (await fetch('/api/org/members')).status);
     expect(afterReload).toBe(401);
+  } catch (e) {
+    bodyFailed = true;
+    throw e;
   } finally {
     // The test's request fixture is already disposed after a timeout. Cleanup
     // needs its own context so a failed UI assertion cannot poison later specs.
@@ -478,11 +485,17 @@ test('local invitee joins, shares work, uses worker APIs, appears in logs, and c
       for (const worker of createdWorkers) await remove(`/api/sessions/${encodeURIComponent(worker)}`, { ...ownerHeaders, 'X-Amux-UI-Token': ownerUiToken });
       const remaining = await (await cleanup.get('/api/org/members', { headers: ownerHeaders })).json();
       for (const member of remaining.filter((entry: any) => entry.email === 'guest@example.com')) await remove(`/api/org/members/${encodeURIComponent(member.id)}`);
+      // Before the teams: a pending invite holds its team (409), and one left
+      // behind shows up in settings_team_section on the same server.
+      for (const invite of createdInvites) await remove(`/api/org/invites/${encodeURIComponent(invite)}`);
       for (const team of createdTeams) await remove(`/api/org/teams/${encodeURIComponent(team)}`);
     } finally {
       await cleanup.dispose();
       await guestContext.close();
     }
-    expect(failures, 'run-owned multiplayer fixtures must be removed').toEqual([]);
+    // A throw here would replace the error that failed the test: CI reported
+    // "team ...: 409" for a revoke that never reached the server (2026-12-18).
+    if (bodyFailed && failures.length) console.warn(`teardown after a failed test left: ${failures.join(', ')}`);
+    else expect(failures, 'run-owned multiplayer fixtures must be removed').toEqual([]);
   }
 });

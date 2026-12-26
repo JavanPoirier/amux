@@ -46,6 +46,32 @@ final class RecorderCoreTests: XCTestCase {
         XCTAssertEqual(m.gaps.count, 0, "\(m.gaps)")
     }
 
+    /// Audio that arrives late after a call begins does not take the call's
+    /// label from the silence that follows it. Fixed times, no real clock.
+    func testLateAudioDoesNotTakeTheInterruptionsLabel() throws {
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: recorderSampleRate, channels: 1)!
+        func gaps(_ deliveries: [(arrived: Int64, source: Double)]) throws -> [RecGap] {
+            let w = TrackWriter(track: "mic", dir: spool, startedAt: 0, firstSeq: Int.random(in: 1...90_000))
+            var out: [RecGap] = []
+            w.onGap = { out.append($0) }
+            for (i, d) in deliveries.enumerated() {
+                let b = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(recorderSampleRate / 10)))
+                b.frameLength = b.frameCapacity
+                if i == 2 { w.expectGap("interruption") }
+                w.append(b, arrivedMs: d.arrived, sourceMs: d.source)
+            }
+            w.queue.sync {}
+            return out
+        }
+        let late = try gaps([(1000, 0), (1100, 100), (1500, 200), (4700, 3300)])
+        XCTAssertEqual(late.map(\.why), ["interruption"], "\(late)")
+        XCTAssertGreaterThanOrEqual(late.first?.dur_ms ?? 0, 2900, "\(late)")
+        // A source whose clock stopped with the machine still has its gap.
+        let slept = try gaps([(1000, 0), (1100, 100), (6200, 200)])
+        XCTAssertEqual(slept.map(\.why), ["interruption"], "\(slept)")
+        XCTAssertGreaterThanOrEqual(slept.first?.dur_ms ?? 0, 4900, "\(slept)")
+    }
+
     func testAPhoneCallInterruptionIsAGapNotSilence() throws {
         let r = NativeRecorder.shared
         XCTAssertNil(r.start(sources: ["tone"]))
@@ -53,8 +79,12 @@ final class RecorderCoreTests: XCTestCase {
         wait(1.5)
         // The audio session was taken: the handler iOS calls, then no audio.
         r.interrupted(true)
-        r.sources.compactMap { $0 as? ToneSource }.forEach { $0.stall(2) }
-        wait(3.5)
+        // Longer than the tone source's 2 s catch-up window (a backlog under it is
+        // produced late, not skipped): a 2 s stall sat on that edge, and a slow CI
+        // runner measured 1388 ms (red on 12-13, 12-15 and 12-16). 3 s, as the
+        // desktop sleep test uses.
+        r.sources.compactMap { $0 as? ToneSource }.forEach { $0.stall(3) }
+        wait(4.5)
         r.interrupted(false)
         wait(1)
         r.stop()

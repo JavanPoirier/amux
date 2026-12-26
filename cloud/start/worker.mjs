@@ -11,12 +11,23 @@
 //   POST /api/delete         {email} -> emails a one-hour link to /start/delete/?t=...
 //   POST /api/delete/confirm {t, slug} -> ends the subscription now and erases the server,
 //                            its address, backups and snapshots (no 30-day keep)
+//   POST /api/restore/confirm {t, pw_hash} -> restores a previous server's final snapshot onto a
+//                            live subscription's server, from a one-time link emailed to the
+//                            snapshot owner's address (?peek=1 describes it without acting)
 //   POST /webhooks/stripe    checkout.session.completed: create the server and its DNS record
 //                            customer.subscription.deleted: snapshot it, then (cron) delete it
+//                            charge.dispute.created on a server payment: end that subscription
+//   GET  /account            one sign-in for a customer's servers (account.mjs; only with ACCOUNTS=on)
+//   GET  /admin              the operator's page: create and delete concierge servers (admin.mjs)
+//
+// Customers bring their own AI: each signs in to Claude, ChatGPT or Gemini, or adds an API key, on
+// their own server. Nothing here pays for or relays AI calls.
 //   GET  /api/ops            (x-ops-key) the operator audit: books against servers, margin, funnel
 //   cron 13:00 UTC daily     the operator audit; emails hello@amux.io only when something is wrong (and Mondays)
-//                            A new subscription from the same email within those 30 days boots
-//                            from that snapshot: the customer's data comes back, with the new password.
+//                            A new subscription from the same email within those 30 days gets a
+//                            fresh server, and the snapshot owner's address gets a one-time link
+//                            that restores the snapshot onto it (Stripe never verifies an email,
+//                            so a signup alone is no proof of owning the old server).
 //   cron every minute        ready emails; delete servers whose final snapshot is done;
 //                            delete snapshots older than 30 days; finish any paid signup the
 //                            webhook did not (reconcile); check each server every 10 minutes;
@@ -25,7 +36,11 @@
 //
 // Bindings (cloud/start/deploy.sh): STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, HCLOUD_TOKEN,
 // APPLE_BUNDLE_ID, DOOR_ENTRY_SECRET, CF_TOKEN, CF_ZONE_ID, GMAIL_OAUTH, GOLDEN_IMAGE, PLANS (JSON), MODE (live|test), TEST_KEY,
-// OPS_KEY, POSTHOG_KEY and POSTHOG_PROJECT (the operator audit), NUDGES (on = send activation emails to customers; default off).
+// OPS_KEY, POSTHOG_KEY and POSTHOG_PROJECT (the operator audit), NUDGES (on = send activation emails to customers; default off),
+// RATE_KV (a KV namespace for the mail endpoints' rate limits; without it they count per isolate).
+
+import { adminRoute, isConcierge } from './admin.mjs';
+export { Once } from './once.mjs';
 
 const SITE = 'https://amux.io';
 const DOMAIN = 'amux.io';
@@ -58,11 +73,11 @@ function form(obj, prefix = '', out = []) {
   return out;
 }
 
-async function stripe(env, method, path, params) {
+async function stripe(env, method, path, params, idem) {
   const q = params ? new URLSearchParams(form(params)).toString() : '';
   const url = 'https://api.stripe.com/v1' + path + (method === 'GET' && q ? '?' + q : '');
   const r = await fetch(url, { method, headers: { authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
-    'content-type': 'application/x-www-form-urlencoded' }, body: method === 'GET' ? undefined : q });
+    'content-type': 'application/x-www-form-urlencoded', ...(idem ? { 'idempotency-key': idem } : {}) }, body: method === 'GET' ? undefined : q });
   const d = await r.json();
   if (!r.ok) throw new Error(`stripe ${r.status}: ${d.error?.message || JSON.stringify(d)}`);
   return d;
@@ -95,6 +110,55 @@ async function gone(f) {
 const plans = env => JSON.parse(env.PLANS).plans;
 const host = slug => `${slug}.${DOMAIN}`;
 const log = (event, fields = {}) => console.log(JSON.stringify({ event, ...fields }));
+const sha = async s => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))]
+  .map(b => b.toString(16).padStart(2, '0')).join('');
+
+// What checkout accepts. user_data re-checks the email and hash against these before a value
+// reaches the env file root sources, so a value that changed after checkout (Stripe metadata, a
+// customer email edited in the billing portal) cannot become shell.
+const EMAIL_RE = /^[a-z0-9._+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+const PW_HASH_RE = /^scrypt\$[A-Za-z0-9+/=]{20,40}\$[A-Za-z0-9+/=]{40,50}$/;
+
+// ------------------------------------------------------------------ rate limits (mail endpoints)
+// /api/billing and /api/delete answer anyone and make hello@amux.io send mail, so each request
+// counts against its address and its client IP, and every send against a global hourly cap that
+// keeps the Gmail quota for real customers. Counts live in the RATE_KV namespace when it is bound
+// (shared across Cloudflare locations; eventually consistent, so a burst can overshoot by a few).
+// Without it they live in this isolate's memory only, which is logged as ratelimit.memory_only.
+const MAIL_LIMITS = { email: 4, ip: 10, global: 60 };   // per hour
+const memRate = new Map();
+let memOnlyLogged = false;
+async function rlGet(env, key) {
+  if (env.RATE_KV) return Number(await env.RATE_KV.get(key)) || 0;
+  if (!memOnlyLogged) { memOnlyLogged = true; log('ratelimit.memory_only', {}); }
+  const e = memRate.get(key);
+  return e && e.exp > Date.now() ? e.n : 0;
+}
+async function rlPut(env, key, n) {
+  if (env.RATE_KV) return env.RATE_KV.put(key, String(n), { expirationTtl: 7200 });
+  if (memRate.size > 5000) for (const [k, e] of memRate) if (e.exp <= Date.now()) memRate.delete(k);
+  memRate.set(key, { n, exp: Date.now() + 7200e3 });
+}
+const globalMailKey = () => `rl:mail:g:${Math.floor(Date.now() / 3600e3)}`;
+// Counts this request against its address and IP. Returns the scope that is over its limit, or ''.
+// The global cap is checked for every request (before any lookup), so a refusal says nothing about
+// whether the address has an account.
+async function mailLimited(env, route, email, ip) {
+  const h = Math.floor(Date.now() / 3600e3);
+  const keys = { email: `rl:mail:e:${(await sha('e|' + email)).slice(0, 32)}:${h}`,
+                 ip: `rl:mail:i:${(await sha('i|' + ip)).slice(0, 32)}:${h}` };
+  const n = { email: await rlGet(env, keys.email), ip: await rlGet(env, keys.ip), global: await rlGet(env, globalMailKey()) };
+  const over = ['global', 'ip', 'email'].find(k => n[k] >= MAIL_LIMITS[k]) || '';
+  if (over) { log('ratelimit.refused', { route, scope: over, count: n[over] }); return over; }
+  await rlPut(env, keys.email, n.email + 1);
+  await rlPut(env, keys.ip, n.ip + 1);
+  return '';
+}
+async function mailCounted(env) {
+  const k = globalMailKey();
+  await rlPut(env, k, (await rlGet(env, k)) + 1);
+}
+const tooMany = req => json({ error: 'Too many requests. Try again in an hour, or write to hello@amux.io.' }, 429, cors(req));
 
 // ------------------------------------------------------------------ funnel events
 // The signup page puts its PostHog visitor id (ph) and A/B variants (ab) in the order's metadata, so
@@ -209,14 +273,17 @@ async function sendMail(env, to, subject, text) {
 }
 
 // ------------------------------------------------------------------ provisioning
-// First boot runs the bootstrap from main, fetched over the image's own checkout, so a server
-// created from an older golden image still gets today's setup. The image's copy is the fallback.
+// First boot runs the bootstrap from main, out of a clone only root can write (bootstrap.sh refuses
+// one a worker could edit), so a server created from an older golden image still gets today's setup.
+// The image's copy is the fallback. No quotes of either kind in these lines: both callers quote them.
 const BOOT = [
   'set -a; . /etc/amux/standalone.env; set +a',
-  'H=$(getent passwd amux | cut -d: -f6); B=$H/Dev/amux/cloud/desktop/bootstrap.sh',
-  'runuser -u amux -- git -C $H/Dev/amux pull -q --ff-only >/var/log/amux-standalone.log 2>&1 || echo CHECKOUT_PULL_FAILED >>/var/log/amux-standalone.log',
+  'H=$(getent passwd amux | cut -d: -f6); S=/opt/amux/src; B=$S/cloud/desktop/bootstrap.sh; L=/var/log/amux-standalone.log',
+  'runuser -u amux -- git -C $H/Dev/amux pull -q --ff-only >$L 2>&1 || echo CHECKOUT_PULL_FAILED >>$L',
+  '[ ! -d $H/Dev/amux ] || [ -d $S/.git ] || { install -d -m 755 /opt/amux; rm -rf $S; git clone -q --depth 1 --branch main https://github.com/mixpeek/amux.git $S >>$L 2>&1; }',
+  '[ ! -d $S/.git ] || { git -C $S fetch -q --depth 1 origin main && git -C $S reset -q --hard FETCH_HEAD; } >>$L 2>&1 || echo ROOT_CHECKOUT_STALE >>$L',
   '[ -f $B ] || B=/opt/amux/bootstrap.sh',
-  'bash $B >>/var/log/amux-standalone.log 2>&1 || echo BOOTSTRAP_FAILED >>/var/log/amux-standalone.log',
+  'bash $B >>$L 2>&1 || echo BOOTSTRAP_FAILED >>$L',
 ].join('; ');
 // The page where a server's owner manages billing or deletes the account, linked from the
 // server's Settings. A test-mode server's link carries the test function's address.
@@ -225,15 +292,32 @@ function accountUrl(env, email) {
   if (env.MODE === 'test' && env.SELF_URL) q.set('api', env.SELF_URL);
   return `${SITE}/start/billing/?${q}`;
 }
+// A value for the env file root sources, single-quoted for the shell. A value with a control
+// character is refused outright: a newline would end the YAML block and the env line both.
+function shq(v) {
+  const s = String(v);
+  if (/[\x00-\x1f\x7f]/.test(s)) throw new Error('control character in a user_data value');
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+// Why these values must not reach a server's user_data, or ''. The email is the login name and
+// part of AMUX_WEB_USERS (colon separated), so it must be exactly what checkout accepts.
+function userDataProblem(slug, email, pwHash) {
+  if (!/^[a-z][a-z0-9-]{2,34}$/.test(slug || '')) return 'slug';
+  if (!EMAIL_RE.test(email || '')) return 'email';
+  if (!/^scrypt\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$/.test(pwHash || '')) return 'pw_hash';
+  return '';
+}
 function userData(env, slug, email, pwHash, entryKey, allowIp) {
   // Standalone: the golden image's bootstrap gets its domain and its one owner login. The
   // password arrives already hashed (door.py scrypt format); nothing else about the customer.
   // `owner`: no member token, so amux treats this login as the host owner (Settings can invite teammates).
-  const envFile = [`AMUX_DOMAIN='${host(slug)}'`, `AMUX_WEB_USERS='${email}:${pwHash}:${email}:owner'`,
-    `AMUX_ACCOUNT_URL='${accountUrl(env, email)}'`,
-    `AMUX_SKIP_PACKAGES=1`, ...(entryKey ? [`AMUX_ENTRY_SECRET='${entryKey}'`] : []),
+  const bad = userDataProblem(slug, email, pwHash);
+  if (bad) throw new Error(`refusing user_data: ${bad} is not in its checkout format`);
+  const envFile = [`AMUX_DOMAIN=${shq(host(slug))}`, `AMUX_WEB_USERS=${shq(`${email}:${pwHash}:${email}:owner`)}`,
+    `AMUX_ACCOUNT_URL=${shq(accountUrl(env, email))}`,
+    `AMUX_SKIP_PACKAGES=1`, ...(entryKey ? [`AMUX_ENTRY_SECRET=${shq(entryKey)}`] : []),
     // "Only let my current address reach my server" at signup: the door's allowlist starts on, with it.
-    ...(validIp(allowIp) ? [`AMUX_IP_ALLOWLIST='${allowIp}'`] : [])].join('\n');
+    ...(validIp(allowIp) ? [`AMUX_IP_ALLOWLIST=${shq(allowIp)}`] : [])].join('\n');
   return `#cloud-config
 write_files:
   - path: /etc/amux/standalone.env
@@ -257,31 +341,76 @@ async function goldenImage(env) {
   return d.images[0].id;
 }
 
-// The newest unexpired final snapshot of a server this email owned. Matched through the old
+// The email of the customer whose server a final snapshot was taken from. Matched through the old
 // subscription's customer, because a canceled name is free for anyone after its server is gone.
+async function snapshotOwner(env, i) {
+  const old = await stripe(env, 'GET', `/subscriptions/${i.labels['amux-sub']}`, { expand: ['customer'] }).catch(() => null);
+  // A snapshot from before the move to amux Cloud's own Stripe account names a subscription this
+  // account never had; stripe_account_move.py relabel gave it the customer, whose id the copy kept.
+  let owner = old?.customer?.email;
+  if (!owner && i.labels['amux-cust']) {
+    owner = (await stripe(env, 'GET', `/customers/${i.labels['amux-cust']}`).catch(() => null))?.email;
+    log('restore.by_customer', { image: i.id, found: Boolean(owner) });
+  }
+  return (owner || '').toLowerCase();
+}
+const restorableNow = i => i && i.status === 'available' && i.labels?.['amux-cloud-final'] === '1' &&
+  Number(i.labels['amux-expires'] || 0) * 1000 > Date.now();
+
+// The newest unexpired final snapshot of a server this email owned, or null.
 async function finalSnapshotFor(env, email) {
   if (!email) return null;
   const imgs = await hetzner(env, 'GET', '/images?type=snapshot&label_selector=amux-cloud-final=1');
   const mine = [];
   for (const i of imgs.images) {
-    if (i.status !== 'available' || Number(i.labels['amux-expires'] || 0) * 1000 < Date.now()) continue;
-    const old = await stripe(env, 'GET', `/subscriptions/${i.labels['amux-sub']}`, { expand: ['customer'] }).catch(() => null);
-    // A snapshot from before the move to amux Cloud's own Stripe account names a subscription this
-    // account never had; stripe_account_move.py relabel gave it the customer, whose id the copy kept.
-    let owner = old?.customer?.email;
-    if (!owner && i.labels['amux-cust']) {
-      owner = (await stripe(env, 'GET', `/customers/${i.labels['amux-cust']}`).catch(() => null))?.email;
-      log('restore.by_customer', { image: i.id, found: Boolean(owner) });
-    }
-    if ((owner || '').toLowerCase() === email.toLowerCase()) mine.push(i);
+    if (!restorableNow(i)) continue;
+    const owner = await snapshotOwner(env, i);
+    if (owner && owner === email.toLowerCase()) mine.push({ image: i, owner });
   }
-  return mine.sort((a, b) => Date.parse(b.created) - Date.parse(a.created))[0] || null;
+  return mine.sort((a, b) => Date.parse(b.image.created) - Date.parse(a.image.created))[0] || null;
+}
+
+// A snapshot a confirmed restore may boot from: still kept, and still owned by the address that
+// received the link. Returns the image, or a reason it cannot be used.
+async function restorable(env, imageId, email) {
+  const i = (await gone(() => hetzner(env, 'GET', `/images/${Number(imageId)}`)))?.image;
+  if (!restorableNow(i)) return { why: 'snapshot_gone' };
+  if ((await snapshotOwner(env, i)) !== String(email || '').toLowerCase()) return { why: 'owner_mismatch' };
+  return { image: i };
+}
+
+// A signup never restores by itself: Checkout takes any email without proving it, so a stranger
+// paying with a former customer's address would otherwise boot that customer's server under the
+// stranger's password. The snapshot's owner gets a one-time link instead (restore.offered); the
+// restore happens only when that link is opened, for a live subscription, with a password chosen
+// on that page. Idempotent per subscription and snapshot (restore_offered in its metadata).
+const RESTORE_LINK_HOURS = 24;
+async function offerRestore(env, sub, slug, email, live) {
+  if (live.restore_offered || live.restore_image) return;
+  const prior = await finalSnapshotFor(env, email);
+  if (!prior) return;
+  const n = crypto.randomUUID();
+  await stripe(env, 'POST', `/subscriptions/${sub}`, { metadata: { restore_offered: String(prior.image.id), restore_nonce: n } });
+  const t = await signToken(env, { purpose: 'restore', email: prior.owner, sub, image: prior.image.id, n,
+                                   exp: Date.now() + RESTORE_LINK_HOURS * 3600e3 });
+  const until = new Date(Number(prior.image.labels['amux-expires']) * 1000).toISOString().slice(0, 10);
+  const sent = await sendMail(env, prior.owner, 'Restore your previous amux server?',
+    `A new amux Cloud subscription for https://${host(slug)} was started with this email address. ` +
+    `Your previous server, ${host(prior.image.labels['amux-slug'])}, has a snapshot that we keep until ${until}.\r\n\r\n` +
+    `If you started this subscription and want your previous server back on it, open this link within ${RESTORE_LINK_HOURS} hours. ` +
+    `You choose the restored server's password on that page. Restoring replaces everything on the new server.\r\n\r\n` +
+    `${SITE}/start/restore/?t=${encodeURIComponent(t)}${env.MODE === 'test' && env.SELF_URL ? '&api=' + encodeURIComponent(env.SELF_URL) : ''}\r\n\r\n` +
+    `If you did not start this subscription, ignore this link and write to hello@amux.io. ` +
+    `Your snapshot stays private and is deleted on ${until}.`);
+  log(sent ? 'restore.offered' : 'restore.offer_failed', { sub, slug, image: prior.image.id });
 }
 
 // Idempotent, and safe to run again after a partial failure: the webhook calls it, Stripe
 // redelivers it, and the cron's reconcile() calls it for any paid subscription whose signup is
 // not finished (pw_hash still in its metadata). Each step checks before it acts, and pw_hash is
-// cleared only after the server, its backups and its DNS record all exist.
+// cleared only after the server, its backups and its DNS record all exist. A confirmed restore
+// (restore_image in the subscription's metadata) runs through here too: it replaces the fresh
+// server with one booted from the snapshot.
 async function provision(env, { sub, meta, email }) {
   if (!sub || !meta?.slug || !meta?.pw_hash) throw new Error(`subscription ${sub} lacks signup data`);
   // Stripe redelivers a checkout event for up to 3 days, and the event still carries the signup
@@ -293,28 +422,53 @@ async function provision(env, { sub, meta, email }) {
     log('provision.skipped_ended', { sub, slug: meta.slug, status: current.status, erase: current.metadata?.erase === '1' });
     return null;
   }
+  // The subscription's own metadata is the truth: the checkout event's copy predates any restore.
+  const live = current.metadata || {};
+  // The address checkout validated comes first; a customer email can change later in the portal.
+  email = String(live.email || meta.email || email || '').toLowerCase();
   const existing = await hetzner(env, 'GET', `/servers?label_selector=amux-sub=${sub}`);
   if (existing.servers.length) {
     const srv = existing.servers[0];
-    log('provision.resume', { sub, server: srv.id });   // a redelivery, or a retry after a partial failure
-    return finish(env, sub, srv.labels['amux-slug'], srv);
+    if (!live.restore_image || srv.labels['amux-restored-from'] === String(live.restore_image)) {
+      log('provision.resume', { sub, server: srv.id });   // a redelivery, or a retry after a partial failure
+      const done = await finish(env, sub, srv.labels['amux-slug'], srv, email);
+      if (!live.restore_image) await offerRestore(env, sub, srv.labels['amux-slug'], email, live)
+        .catch(e => log('restore.offer_failed', { sub, error: String(e).slice(0, 200) }));
+      return done;
+    }
+    // A confirmed restore: the fresh server goes, and the snapshot's server takes its name.
+    for (const s of existing.servers) await gone(() => hetzner(env, 'DELETE', `/servers/${s.id}`));
+    log('restore.replacing', { sub, server: srv.id, image: live.restore_image });
   }
-  let slug = meta.slug;
-  if (await slugTaken(env, slug)) slug = `${slug}-${sub.slice(-4).toLowerCase()}`;   // lost a race since checkout
-  const plan = plans(env).find(p => p.id === meta.plan) || plans(env)[0];
+  let slug = live.restore_image ? (live.slug || meta.slug) : meta.slug;
+  if (!live.restore_image && await slugTaken(env, slug)) slug = `${slug}-${sub.slice(-4).toLowerCase()}`;   // lost a race since checkout
+  const pwHash = live.pw_hash || meta.pw_hash;
+  const unsafe = userDataProblem(slug, email, pwHash);
+  if (unsafe) {   // never reaches user_data; the cron retries and the operator is emailed after 10 minutes
+    log('provision.refused_unsafe', { sub, slug, field: unsafe });
+    throw new Error(`subscription ${sub}: ${unsafe} is not in its checkout format, no server created`);
+  }
+  const plan = plans(env).find(p => p.id === (meta.plan || live.plan)) || plans(env)[0];
   const golden = await goldenImage(env);
-  const prior = await finalSnapshotFor(env, email || meta.email);
+  let prior = null;
+  if (live.restore_image) {
+    const r = await restorable(env, live.restore_image, email);
+    if (r.image) prior = r.image;
+    else log('restore.refused', { sub, slug, image: live.restore_image, why: r.why, at: 'provision' });
+  }
   const labels = { 'amux-cloud': '1', 'amux-standalone': '1', 'amux-sub': sub, 'amux-slug': slug,
                    'amux-plan': plan.id, 'amux-mode': env.MODE, ...(prior ? { 'amux-restored-from': String(prior.id) } : {}) };
   let image = prior ? prior.id : golden;
   let srv, lastErr;
+  const create = async location => (await hetzner(env, 'POST', '/servers', { name: `amux-${slug}`, server_type: plan.server_type, image,
+    location, labels, user_data: userData(env, slug, email, pwHash, await entryKey(env, slug), meta.allow_ip || live.allow_ip),
+    start_after_create: true })).server;
   // Hetzner sometimes has no capacity for a type in a location (412 resource_unavailable, seen
   // 2026-10-17 for cx43 in all three at once). Try each; if all refuse, throw, and the cron
   // retries every minute until one has room, emailing the operator if it takes over 10 minutes.
   for (const location of ['fsn1', 'nbg1', 'hel1']) {
     try {
-      srv = (await hetzner(env, 'POST', '/servers', { name: `amux-${slug}`, server_type: plan.server_type, image,
-        location, labels, user_data: userData(env, slug, email, meta.pw_hash, await entryKey(env, slug), meta.allow_ip), start_after_create: true })).server;
+      srv = await create(location);
       break;
     } catch (e) {
       lastErr = e;
@@ -324,8 +478,7 @@ async function provision(env, { sub, meta, email }) {
         log('provision.restore_failed', { sub, slug, image, error: String(e).slice(0, 200) });
         image = golden; delete labels['amux-restored-from'];
         try {
-          srv = (await hetzner(env, 'POST', '/servers', { name: `amux-${slug}`, server_type: plan.server_type, image,
-            location, labels, user_data: userData(env, slug, email, meta.pw_hash, await entryKey(env, slug), meta.allow_ip), start_after_create: true })).server;
+          srv = await create(location);
           break;
         } catch (e2) { lastErr = e2; if (!['resource_unavailable', 'placement_error'].includes(e2.code)) throw e2; continue; }
       }
@@ -334,23 +487,30 @@ async function provision(env, { sub, meta, email }) {
   }
   if (!srv) { log('provision.no_capacity', { sub, slug, type: plan.server_type, error: String(lastErr).slice(0, 200) }); throw lastErr; }
   log('provision.created', { sub, slug, server: srv.id, plan: plan.id, mode: env.MODE, restored_from: labels['amux-restored-from'] || null });
-  return finish(env, sub, slug, srv);
+  if (labels['amux-restored-from']) log('restore.done', { sub, slug, server: srv.id, image: labels['amux-restored-from'] });
+  const done = await finish(env, sub, slug, srv, email);
+  if (!live.restore_image) await offerRestore(env, sub, slug, email, live)
+    .catch(e => log('restore.offer_failed', { sub, error: String(e).slice(0, 200) }));
+  return done;
 }
 
-async function finish(env, sub, slug, srv) {
+async function finish(env, sub, slug, srv, email) {
   // Hetzner's daily backups (7 kept, +20% of the server price): a restorable copy of the whole disk
   // without anything on the server to maintain. The monitor re-enables them if this fails.
   if (!srv.backup_window)
     await hetzner(env, 'POST', `/servers/${srv.id}/actions/enable_backup`).catch(e => log('backup.enable_failed', { slug, error: String(e).slice(0, 200) }));
   await ensureDns(env, sub, slug, srv);
   // The hash has done its job (it is on the server now); an empty value removes it from Stripe and
-  // marks the signup finished, so reconcile() stops looking at this subscription.
-  await stripe(env, 'POST', `/subscriptions/${sub}`, { metadata: { slug, hetzner_id: srv.id, pw_hash: '', allow_ip: '' } });
+  // marks the signup finished, so reconcile() stops looking at this subscription. A restore is
+  // finished too: restore_done keeps a second click on its link answering "already restored".
+  const restored = srv.labels?.['amux-restored-from'];
+  await stripe(env, 'POST', `/subscriptions/${sub}`, { metadata: { slug, hetzner_id: srv.id, pw_hash: '', allow_ip: '',
+    restore_image: '', ...(restored ? { restore_done: restored } : {}) } });
   log('provision.finished', { sub, slug, server: srv.id });
   return srv;
 }
 
-// Every server is behind Cloudflare (Ethan, 2026-10-31: "yes re: ts, and all new cloud instances").
+// Every server is behind Cloudflare (owner, 2026-10-31: "yes re: ts, and all new cloud instances").
 // A proxied record is all a server needs: cloud/desktop/edge-harden.sh, on its next self-update,
 // sees its name resolve to Cloudflare and admits web traffic from Cloudflare only. Let's Encrypt
 // still reaches Caddy, since Cloudflare passes plain-HTTP challenge requests through.
@@ -377,14 +537,15 @@ async function ensureDns(env, sub, slug, srv) {
 async function reconcile(env) {
   const since = Math.floor(Date.now() / 1000) - 7 * 86400;
   const subs = (await stripe(env, 'GET', '/subscriptions', { status: 'active', 'created[gte]': since, limit: 100,
-                                                              expand: ['data.customer'] })).data;
+                                                              expand: ['data.customer', 'data.latest_invoice'] })).data;
   for (const s of subs) {
     const m = s.metadata || {};
     if (!m.slug || !m.pw_hash) continue;
+    if (s.latest_invoice?.amount_paid === 0 && env.PROMO_CODES !== 'on') { log('reconcile.unpaid', { sub: s.id, slug: m.slug }); continue; }
     const age = Date.now() / 1000 - s.created;
     if (age < 90) continue;
     try {
-      await provision(env, { sub: s.id, meta: m, email: (s.customer?.email || m.email || '').toLowerCase() });
+      await provision(env, { sub: s.id, meta: m, email: (m.email || s.customer?.email || '').toLowerCase() });
       log('reconcile.provisioned', { sub: s.id, slug: m.slug, age_s: Math.round(age) });
     } catch (e) {
       log('reconcile.failed', { sub: s.id, slug: m.slug, age_s: Math.round(age), error: String(e.message || e).slice(0, 200) });
@@ -448,7 +609,10 @@ async function status(env, sessionId) {
   if (!d.servers.length) return { state: 'creating', waited_s };
   const srv = d.servers[0], slug = srv.labels['amux-slug'], url = `https://${host(slug)}`;
   if (srv.labels['amux-ready'] === '1') return { state: 'ready', url, email: s.customer_details?.email };
-  return { state: (await isUp(slug)) ? 'ready' : 'booting', url, email: s.customer_details?.email, waited_s };
+  // From the server's own start: the checkout session's clock also runs while the card form is open,
+  // so a slow typist was told at once that setup was taking longer than usual (2026-12-19).
+  const building_s = Math.max(0, Math.round((Date.now() - Date.parse(srv.created || '')) / 1000));
+  return { state: (await isUp(slug)) ? 'ready' : 'booting', url, email: s.customer_details?.email, waited_s: Number.isFinite(building_s) ? building_s : waited_s };
 }
 
 // Ready means usable: the door answers, amux-server answers behind it, its dashboard loads, and the
@@ -477,30 +641,34 @@ async function tick(env) {
       }
       continue;
     }
-    if (s.labels['amux-ready'] !== '1' && await isUp(slug)) {
+    if (s.labels['amux-ready'] !== '1' && isConcierge(s.labels['amux-sub'])) {
+      if (!(await isUp(slug))) continue;
+      await hetzner(env, 'PUT', `/servers/${s.id}`, { labels: { ...s.labels, 'amux-ready': '1' } });
+      await sendMail(env, OPERATOR, `[amux cloud ${env.MODE}] ${slug} is ready`, `Concierge server https://${host(slug)} is ready. The customer has not been emailed.`);
+      log('provision.ready', { slug, concierge: true, ms_since_create: Date.now() - Date.parse(s.created) });
+    } else if (s.labels['amux-ready'] !== '1' && await isUp(slug)) {
       const sub = await stripe(env, 'GET', `/subscriptions/${s.labels['amux-sub']}`, { expand: ['customer'] });
       const email = sub.customer?.email;
       if (email && !email.startsWith('synthetic+')) {
         await sendMail(env, email, 'Your amux server is ready',
           `Your server is ready: https://${host(slug)}\r\n\r\n` +
-          (s.labels['amux-restored-from'] ? `It was restored from your previous server, with your workers, board and files. ` : '') +
-          `Sign in with this email address and the password you chose at signup. ` +
+          (s.labels['amux-restored-from'] ? `It was restored from your previous server, with your workers, board and files. ` +
+            `Sign in with this email address and the password you chose when restoring it. ` :
+            `Sign in with this email address and the password you chose at signup. `) +
           `Then connect a model: sign in with Claude, ChatGPT or Google, or paste an API key.\r\n\r\n` +
           `Billing and cancellation: ${SITE}/start/billing/`);
       }
       await hetzner(env, 'PUT', `/servers/${s.id}`, { labels: { ...s.labels, 'amux-ready': '1' } });
       await track(env, 'cloud_ready', 'ready:' + s.labels['amux-sub'], sub.metadata,
                   { minutes_to_ready: Math.round((Date.now() - Date.parse(s.created)) / 60000) });
-      // The data is live again, so the snapshot it came from is no longer the customer's only copy.
-      if (s.labels['amux-restored-from']) {
-        await gone(() => hetzner(env, 'DELETE', `/images/${s.labels['amux-restored-from']}`));
-        log('restore.snapshot_deleted', { slug, image: s.labels['amux-restored-from'] });
-      }
+      // The snapshot a restored server came from is kept until it expires, like any final snapshot.
       log('provision.ready', { slug, ms_since_create: Date.now() - Date.parse(s.created) });
     }
   }
   await monitor(env, d.servers);
   await reconcile(env);
+  const minute = new Date().getUTCMinutes();
+  if (minute === 30) await overdue(env).catch(e => log('overdue.failed', { error: String(e).slice(0, 200) }));
   const imgs = await hetzner(env, 'GET', '/images?type=snapshot&label_selector=amux-cloud-final=1');
   for (const i of imgs.images) {
     if (Number(i.labels['amux-expires'] || 0) * 1000 < Date.now()) {
@@ -510,6 +678,45 @@ async function tick(env) {
   }
 }
 
+// ------------------------------------------------------------------ disputes
+// A dispute of the server's monthly payment ends the subscription (its snapshot is kept 30 days, as
+// with any cancellation), so a charged-back card does not keep a server running.
+async function paymentDisputed(env, o) {
+  const pay = typeof o.payment_intent === 'string' ? o.payment_intent : o.payment_intent?.id;
+  if (!pay) return;
+  const pi = await stripe(env, 'GET', `/payment_intents/${pay}`);
+  if (!pi.customer) return;
+  for (const s of (await stripe(env, 'GET', '/subscriptions', { customer: pi.customer, status: 'all', limit: 20 })).data) {
+    if (!s.metadata?.slug || !LIVE.includes(s.status)) continue;
+    await stripe(env, 'DELETE', `/subscriptions/${s.id}`);
+    log('dispute.server_ended', { sub: s.id, slug: s.metadata.slug });
+    await sendMail(env, OPERATOR, `[amux cloud ${env.MODE}] ${s.metadata.slug}: payment disputed, subscription ended`,
+      `The customer disputed a server payment (${pay}).\r\n\r\nThe subscription is canceled and the server is being snapshotted; the snapshot is kept for 30 days.`);
+  }
+}
+// A server whose monthly payment fails keeps running for a week, with an email on the first day, and
+// then ends like any cancellation. Without this it ran for as long as Stripe kept the subscription.
+const OVERDUE_DAYS = 7;
+async function overdue(env) {
+  const now = Math.floor(Date.now() / 1000);
+  for (const status of ['past_due', 'unpaid'])
+    for (const s of (await stripe(env, 'GET', '/subscriptions', { status, limit: 100, expand: ['data.customer', 'data.latest_invoice'] })).data) {
+      const m = s.metadata || {};
+      if (!m.slug || m.overdue_ok) continue;                      // overdue_ok: an arrangement the operator made
+      const since = Number(m.overdue_at || 0);
+      if (!since || since < (s.latest_invoice?.created || 0)) {
+        const ends = new Date((now + OVERDUE_DAYS * 86400) * 1000).toISOString().slice(0, 10);
+        if (!(await sendMail(env, (m.email || s.customer?.email || '').toLowerCase(), 'Your amux Cloud payment did not go through',
+          `We could not charge your card for https://${host(m.slug)}.\r\n\r\nUpdate your card here: ${SITE}/start/billing/\r\n\r\n` +
+          `If it is not paid by ${ends}, the server stops. We then keep a snapshot of it for 30 days, so nothing is lost straight away.`))) continue;
+        await stripe(env, 'POST', `/subscriptions/${s.id}`, { metadata: { overdue_at: String(now) } });
+        log('overdue.told', { sub: s.id, slug: m.slug });
+      } else if (now - since > OVERDUE_DAYS * 86400) {
+        await stripe(env, 'DELETE', `/subscriptions/${s.id}`);     // the webhook snapshots and deletes the server
+        log('overdue.ended', { sub: s.id, slug: m.slug, days: Math.round((now - since) / 86400) });
+      }
+    }
+}
 // ------------------------------------------------------------------ monitor
 // Each ready server is checked every 10 minutes (staggered by id) through its public, secret-free
 // /_door/status: is it reachable, did its last self-update succeed, is the updater still running,
@@ -659,6 +866,7 @@ function nudgeText(kind, slug) {
     `To stop these setup emails, reply "stop".`];
 }
 async function nudge(env, s, rep, labels) {
+  if (isConcierge(s.labels['amux-sub'])) return;      // we talk to a concierge customer ourselves
   const slug = s.labels['amux-slug'], ageH = ageHours(s), now = Math.floor(Date.now() / 1000);
   const sent = new Set((labels['amux-nudged'] || '').split('-').filter(Boolean));
   let due = '';
@@ -724,6 +932,11 @@ async function audit(env) {
     const price = (s.server_type?.prices || []).find(x => x.location === s.datacenter?.location?.name) || (s.server_type?.prices || [])[0];
     const monthly = Number(price?.price_monthly?.gross || 0);
     cost += monthly;
+    if (isConcierge(s.labels['amux-sub'])) {          // paid by contract, so there is nothing in Stripe to match
+      if (Number(s.labels['amux-fail'] || 0) >= 2) problems.push(`${slug}: failing its checks (${s.labels['amux-fail']} in a row)`);
+      if (s.labels['amux-ready'] === '1') activation.push(activationRow(slug, ageHours(s), await fetchReport(env, slug)));
+      continue;
+    }
     if (!sub) { problems.push(`${slug}: server ${s.id} has no subscription Stripe knows (${s.labels['amux-sub']})`); continue; }
     if (['canceled', 'incomplete_expired'].includes(sub.status) && sub.metadata?.erase === '1') {
       await erase(env, sub.id, slug);   // the customer deleted the account: no snapshot is kept
@@ -842,10 +1055,10 @@ async function entryKey(env, slug) {
   const mac = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode('amux-entry|' + slug)));
   return [...mac].map(x => x.toString(16).padStart(2, '0')).join('');
 }
-async function entryLink(env, slug, email) {
+async function entryLink(env, slug, email, via = 'apple') {
   const key = await entryKey(env, slug);
   if (!key) return '';
-  const body = b64u(new TextEncoder().encode(JSON.stringify({ sub: email, aud: slug, exp: Math.floor(Date.now() / 1000) + 120, via: 'apple' })));
+  const body = b64u(new TextEncoder().encode(JSON.stringify({ sub: email, aud: slug, exp: Math.floor(Date.now() / 1000) + 120, via })));
   const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   return `https://${host(slug)}/_door/enter?t=${body}.${b64u(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(body)))}`;
 }
@@ -898,11 +1111,22 @@ async function verifyToken(env, t) {
 }
 
 // ------------------------------------------------------------------ routes
-async function route(req, env) {
+async function route(req, env, ctx) {
   const url = new URL(req.url);
   const p = url.pathname;
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(req) });
   if (p === '/health') return json({ ok: true, mode: env.MODE, measured: true });
+
+  if (p === '/admin/scrypt.js' && req.method === 'GET')      // the browser's password hashing (site/start/scrypt.js, packed by deploy.sh)
+    return new Response((await import('./scrypt-text.mjs')).default, { headers: { 'content-type': 'text/javascript', 'cache-control': 'public, max-age=3600', 'x-content-type-options': 'nosniff' } });
+  if (p === '/admin' || p.startsWith('/api/admin/'))
+    return adminRoute(req, env, p, { log, host, plans, hetzner, sendMail, mailLimited, signToken, verifyToken, slugProblem, slugTaken, paidOrder, userData, entryKey,
+                                     goldenImage, ensureDns, deprovision, EMAIL_RE, PW_HASH_RE });
+
+  // One amux Cloud account (account.mjs), only where it is turned on. Off, its module is not even uploaded.
+  if (env.ACCOUNTS === 'on' && env.ACCOUNT_DB && (p === '/account' || p.startsWith('/account/')))
+    return (await import('./account.mjs')).accountRoute(req, env, p, { log, json, host, accountSubs, entryLink, sendMail, mailLimited, mailCounted },
+                                                        w => (ctx?.waitUntil ? ctx.waitUntil(w) : w));
 
   if (p === '/api/slug' && req.method === 'GET') {
     const name = (url.searchParams.get('name') || '').toLowerCase();
@@ -922,6 +1146,10 @@ async function route(req, env) {
       (!/^[a-z0-9._+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(email) && 'Enter a valid email address.') ||
       (!/^scrypt\$[A-Za-z0-9+/=]{20,40}\$[A-Za-z0-9+/=]{40,50}$/.test(b.pw_hash || '') && 'Password could not be prepared; reload and try again.');
     if (problem) return json({ error: problem }, 400, cors(req));
+    const buyerIp = req.headers.get('cf-connecting-ip') || '';
+    const rk = `rl:checkout:${(await sha('i|' + buyerIp)).slice(0, 32)}:${Math.floor(Date.now() / 3600e3)}`, tries = await rlGet(env, rk);
+    if (tries >= 20) { log('ratelimit.refused', { route: 'checkout', scope: 'ip', count: tries }); return tooMany(req); }
+    await rlPut(env, rk, tries + 1);
     if (await slugTaken(env, slug)) return json({ error: 'That name is taken.' }, 409, cors(req));
     const prior = await paidOrder(env, slug);
     if (prior) {
@@ -938,18 +1166,24 @@ async function route(req, env) {
                    ...(/^[A-Za-z0-9._:-]{1,100}$/.test(b.ph || '') ? { ph: b.ph } : {}),
                    ...(/^[a-z0-9_]+=[a-z0-9_-]+(,[a-z0-9_]+=[a-z0-9_-]+)*$/.test(b.ab || '') ? { ab: b.ab.slice(0, 200) } : {}) };
     const api = env.MODE === 'test' ? `&api=${encodeURIComponent(url.origin)}` : '';
+    // Who opened this checkout (same email and same client IP), keyed so neither is readable from it.
+    const buyer = (await sha(`buyer|${env.STRIPE_WEBHOOK_SECRET}|${email}|${signupIp}`)).slice(0, 24);
     const s = await stripe(env, 'POST', '/checkout/sessions', {
       mode: 'subscription', line_items: [{ price: price.id, quantity: 1 }], customer_email: email,
-      allow_promotion_codes: true, billing_address_collection: 'auto',   // no automatic tax: amux Cloud does not collect EU VAT
-      branding_settings: BRANDING, metadata: meta, subscription_data: { metadata: meta },
+      // Codes are off: FIRSTMONTH made the first month free, and Stripe counts every new email as a new
+      // customer, so one person could hold free servers for ever (owner, 2026-12-18).
+      ...(env.PROMO_CODES === 'on' ? { allow_promotion_codes: true } : {}), billing_address_collection: 'auto',   // no automatic tax: amux Cloud does not collect EU VAT
+      branding_settings: BRANDING, metadata: { ...meta, buyer }, subscription_data: { metadata: meta },
       success_url: `${SITE}/start/welcome/?session_id={CHECKOUT_SESSION_ID}${api}`,
       cancel_url: `${SITE}/start/?canceled=1`,
     });
-    // One payable checkout per server name: a double submit, a second tab or a retry would otherwise
-    // leave two open sessions that could both be paid. Keep the newest and expire the rest, so
-    // concurrent requests converge on the same session.
+    // One payable checkout per server name and buyer: a double submit, a second tab or a retry would
+    // otherwise leave two open sessions that could both be paid. Keep the newest and expire the rest,
+    // so concurrent requests converge on the same session. Only this buyer's sessions: anyone could
+    // otherwise cancel a stranger's open checkout by asking for the same name. Two buyers who both
+    // pay for one name are settled at provisioning (the later one gets a suffixed name).
     const open = (await stripe(env, 'GET', '/checkout/sessions', { status: 'open', 'created[gte]': Math.floor(Date.now() / 1000) - 86400,
-                                                                   limit: 100 })).data.filter(x => x.metadata?.slug === slug);
+                                                                   limit: 100 })).data.filter(x => x.metadata?.slug === slug && x.metadata?.buyer === buyer);
     if (!open.some(x => x.id === s.id)) open.push(s);
     open.sort((a, b) => (b.created - a.created) || (b.id < a.id ? -1 : 1));
     for (const old of open.slice(1))
@@ -968,6 +1202,7 @@ async function route(req, env) {
   if (p === '/api/billing' && req.method === 'POST') {
     // The answer is the same whether or not the address has an account, so it reveals nothing.
     const email = ((await req.json().catch(() => ({}))).email || '').trim().toLowerCase();
+    if (email && await mailLimited(env, 'billing', email, req.headers.get('cf-connecting-ip') || '')) return tooMany(req);
     const custs = email ? (await stripe(env, 'GET', '/customers', { email, limit: 10 })).data : [];
     for (const c of custs) {
       const subs = (await stripe(env, 'GET', '/subscriptions', { customer: c.id, status: 'all', limit: 10 })).data;
@@ -978,6 +1213,7 @@ async function route(req, env) {
       if (!(await sendMail(env, email, 'Manage your amux Cloud billing',
         `Open this link within an hour to change your card, see invoices or cancel:\r\n\r\n${portal.url}`)))
         return json({ error: 'email could not be sent' }, 502, cors(req));
+      await mailCounted(env);
       break;
     }
     return json({ ok: true }, 200, cors(req));
@@ -1015,15 +1251,17 @@ async function route(req, env) {
   if (p === '/api/delete' && req.method === 'POST') {
     // Same answer whether or not the address has an account. The link proves the person reads that inbox.
     const email = ((await req.json().catch(() => ({}))).email || '').trim().toLowerCase();
+    if (email && await mailLimited(env, 'delete', email, req.headers.get('cf-connecting-ip') || '')) return tooMany(req);
     const subs = email ? await accountSubs(env, email) : [];
     if (subs.length) {
-      const t = await signToken(env, { email, exp: Date.now() + 3600e3 });
+      const t = await signToken(env, { purpose: 'delete', email, exp: Date.now() + 3600e3 });
       const sent = await sendMail(env, email, 'Delete your amux Cloud account',
         `Someone (we hope you) asked to delete the amux Cloud account for this address.\r\n\r\n` +
         `Open this link within an hour to confirm. Nothing is deleted until you confirm on that page:\r\n\r\n` +
         `${SITE}/start/delete/?t=${encodeURIComponent(t)}${env.MODE === 'test' ? '&api=' + encodeURIComponent(url.origin) : ''}\r\n\r\n` +
         `If this was not you, ignore this email.`);
       if (!sent) return json({ error: 'email could not be sent' }, 502, cors(req));
+      await mailCounted(env);
     }
     log('delete.requested', { known: subs.length > 0 });
     return json({ ok: true }, 200, cors(req));
@@ -1032,13 +1270,19 @@ async function route(req, env) {
   if (p === '/api/delete/confirm' && req.method === 'POST') {
     const b = await req.json().catch(() => ({}));
     const claims = await verifyToken(env, b.t || '');
-    if (!claims) return json({ error: 'This link has expired. Ask for a new one on the billing page.' }, 400, cors(req));
+    // A restore link is signed with the same key; only a deletion link deletes.
+    if (!claims || (claims.purpose && claims.purpose !== 'delete'))
+      return json({ error: 'This link has expired. Ask for a new one on the billing page.' }, 400, cors(req));
     const subs = await accountSubs(env, claims.email);
     // One host per name: a canceled earlier subscription for a name bought again is still erased
     // below, but listing it twice read as two servers (codex e2e round 3, C12-3).
     const hosts = [...new Set(subs.map(s => host(s.metadata.slug)))];
-    if (url.searchParams.get('peek') === '1')
-      return json({ servers: hosts }, 200, cors(req));
+    // The link still opens after the deletion. An account already erased has nothing to offer again;
+    // one that only canceled does, because its 30-day snapshot is still kept.
+    if (url.searchParams.get('peek') === '1') {
+      const left = subs.filter(s => !(s.status === 'canceled' && s.metadata.erase === '1'));
+      return json({ servers: [...new Set(left.map(s => host(s.metadata.slug)))] }, 200, cors(req));
+    }
     if (!subs.some(s => s.metadata.slug === String(b.slug || '').trim().toLowerCase()))
       return json({ error: 'Type your server name exactly as shown to confirm.' }, 400, cors(req));
     for (const s of subs) {
@@ -1047,6 +1291,8 @@ async function route(req, env) {
         await stripe(env, 'DELETE', `/subscriptions/${s.id}`);   // the webhook erases; doing it here too is idempotent
       }
       await erase(env, s.id, s.metadata?.slug);
+      if (s.status === 'canceled' && s.metadata.erase !== '1')
+        await stripe(env, 'POST', `/subscriptions/${s.id}`, { metadata: { erase: '1' } }).catch(e => log('delete.mark_failed', { sub: s.id, error: String(e).slice(0, 200) }));
     }
     await sendMail(env, claims.email, 'Your amux Cloud account is deleted',
       `Your server${hosts.length > 1 ? 's are' : ' is'} deleted, with ${hosts.length > 1 ? 'their' : 'its'} backups and snapshots, ` +
@@ -1055,13 +1301,44 @@ async function route(req, env) {
     return json({ ok: true, deleted: hosts }, 200, cors(req));
   }
 
+  if (p === '/api/restore/confirm' && req.method === 'POST') {
+    // The link was emailed to the snapshot owner's address (offerRestore). It works once, for 24
+    // hours, only while the new subscription is live and its email is still the owner's, and the
+    // restored server gets the password chosen on the restore page, never the one from checkout.
+    const b = await req.json().catch(() => ({}));
+    const peek = url.searchParams.get('peek') === '1';
+    const refuse = (why, status, error) => { log('restore.refused', { why, sub: claims?.sub, image: claims?.image, peek }); return json({ error }, status, cors(req)); };
+    const claims = await verifyToken(env, b.t || '').catch(() => null);
+    if (!claims || claims.purpose !== 'restore') return refuse('bad_token', 400, 'This link has expired or is not valid.');
+    const s = await stripe(env, 'GET', `/subscriptions/${claims.sub}`, { expand: ['customer'] }).catch(() => null);
+    const m = s?.metadata || {}, server = host(m.slug || '');
+    if (String(m.restore_done || '') === String(claims.image)) return json({ ok: true, already: true, server }, 200, cors(req));
+    if (String(m.restore_image || '') === String(claims.image)) return json({ ok: true, in_progress: true, server }, 200, cors(req));
+    if (!s || !LIVE.includes(s.status) || m.erase === '1') return refuse('subscription_not_live', 409, 'That subscription is no longer active, so there is nothing to restore onto.');
+    if (!m.restore_nonce || m.restore_nonce !== claims.n || String(m.restore_offered) !== String(claims.image))
+      return refuse('used_or_replaced', 400, 'This link was already used or replaced by a newer one.');
+    if (String(m.email || s.customer?.email || '').toLowerCase() !== String(claims.email).toLowerCase())
+      return refuse('email_changed', 409, 'The subscription\'s email changed since this link was sent. Write to hello@amux.io.');
+    const r = await restorable(env, claims.image, claims.email);
+    if (!r.image) return refuse(r.why, 410, 'That snapshot is no longer kept, so it cannot be restored.');
+    if (peek) return json({ server, from: host(r.image.labels['amux-slug']),
+                            expires: new Date(Number(r.image.labels['amux-expires']) * 1000).toISOString() }, 200, cors(req));
+    if (!PW_HASH_RE.test(b.pw_hash || '')) return json({ error: 'Password could not be prepared; reload and try again.' }, 400, cors(req));
+    // Recorded before anything is deleted, so a failure part way is finished by reconcile() (pw_hash is back).
+    await stripe(env, 'POST', `/subscriptions/${claims.sub}`, { metadata: { restore_image: String(r.image.id), restore_nonce: '', pw_hash: b.pw_hash } });
+    log('restore.confirmed', { sub: claims.sub, image: r.image.id });
+    try { await provision(env, { sub: claims.sub, meta: { ...m, restore_image: String(r.image.id), pw_hash: b.pw_hash }, email: claims.email }); }
+    catch (e) { log('restore.pending', { sub: claims.sub, error: String(e.message || e).slice(0, 200) }); }
+    return json({ ok: true, server }, 200, cors(req));
+  }
+
   if (p === '/webhooks/stripe' && req.method === 'POST') {
     const body = await req.text();
     if (!(await verifyStripe(env, body, req.headers.get('stripe-signature')))) return json({ error: 'bad signature' }, 400);
     const ev = JSON.parse(body);
     const o = ev.data.object;
     if (ev.type === 'checkout.session.completed' && o.mode === 'subscription' && o.metadata?.pw_hash &&
-        ['paid', 'no_payment_required'].includes(o.payment_status)) {
+        (o.payment_status === 'paid' || (o.payment_status === 'no_payment_required' && env.PROMO_CODES === 'on'))) {
       const sub = typeof o.subscription === 'string' ? o.subscription : o.subscription?.id;
       await track(env, 'cloud_paid', 'paid:' + sub, o.metadata, { amount_usd: (o.amount_total || 0) / 100 });
       await provision(env, { sub, meta: o.metadata, email: (o.customer_details?.email || o.metadata?.email || '').toLowerCase() });
@@ -1069,6 +1346,8 @@ async function route(req, env) {
       await track(env, 'cloud_canceled', 'canceled:' + o.id, o.metadata,
                   { days_active: Math.round((Date.now() / 1000 - (o.created || Date.now() / 1000)) / 86400), erase: o.metadata?.erase === '1' });
       await deprovision(env, o.id, o.metadata?.erase === '1', o.metadata?.slug);
+    } else if (ev.type === 'charge.dispute.created') {
+      await paymentDisputed(env, o);
     }
     return json({ received: true });
   }
@@ -1079,8 +1358,8 @@ async function route(req, env) {
 }
 
 export default {
-  async fetch(req, env) {
-    try { return await route(req, env); }
+  async fetch(req, env, ctx) {
+    try { return await route(req, env, ctx); }
     catch (e) { log('error', { path: new URL(req.url).pathname, error: String(e.message || e).slice(0, 300) });
                 return json({ error: 'Something went wrong on our side. Please try again.' }, 500, cors(req)); }
   },

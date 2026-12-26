@@ -18,7 +18,6 @@ const W = 'split-pane-w';
 async function boot(page: Page, bridge: boolean) {
   await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({ json: [{ name: W, running: true, status: 'idle', dir: DIR }] }));
   await page.route(/\/api\/sessions\/split-pane-w\/peek\?/, r => r.fulfill({ json: { name: W, live: 'see ' + FILE + ' for it\n', history: '' } }));
-  await page.route(/\/api\/sessions\/split-pane-w\/subagents$/, r => r.fulfill({ json: { session: W, subagents: [] } }));
   await page.addInitScript(([on, w]) => {
     localStorage.setItem('amux_walkthrough_done', '1');
     // A worker that had the old split open, Files beside the terminal.
@@ -28,6 +27,11 @@ async function boot(page: Page, bridge: boolean) {
   }, [bridge, W]);
   await page.goto('/');
   await page.waitForFunction(() => typeof (window as any).openPeek === 'function');
+  // Which call closed the worker, for a failure that says it was closed.
+  await page.evaluate(() => {
+    const w = window as any, close = w.closePeek;
+    w.closePeek = function () { w.__closedBy = String(new Error().stack).slice(0, 900); return close.apply(this, arguments); };
+  });
   await page.evaluate(n => (window as any).openPeek(n), W);
   await expect(page.locator('#peek-overlay')).toHaveCSS('opacity', '1');
 }
@@ -37,7 +41,20 @@ test('in the Mac app, Split opens this page again in a new pane', async ({ page 
   await boot(page, true);
   const btn = page.locator('#peek-split-toggle');
   await expect(btn).toBeVisible();
-  await btn.click();
+  // Red twice on CI with the button hidden again after this point, and never
+  // here: say what hid it, since "not visible" does not.
+  await btn.click({ timeout: 15_000 }).catch(async e => {
+    const why = await page.evaluate(() => {
+      const hid: string[] = [];
+      for (let el = document.getElementById('peek-split-toggle'); el; el = el.parentElement) {
+        const c = getComputedStyle(el), r = el.getBoundingClientRect();
+        if (c.display === 'none' || c.visibility === 'hidden' || !r.width || !r.height) hid.push(`${el.id || el.className || el.tagName} ${c.display}/${c.visibility} ${Math.round(r.width)}x${Math.round(r.height)}`);
+      }
+      return JSON.stringify({ hid, overlay: document.getElementById('peek-overlay')?.className, body: document.body.className, hash: location.hash, closedBy: (window as any).__closedBy,
+        view: (0, eval)('activeView'), worker: (0, eval)('peekSession'), workers: (0, eval)('sessions.map(s => s.name)') });
+    });
+    throw new Error('Split was hidden: ' + why + '\n' + e);
+  });
   const s = await splits(page);
   expect(s.length).toBe(1);
   expect(s[0].op).toBe('split');
@@ -93,7 +110,7 @@ test('a browser shows no Split button and never opens the old split, even a reme
 // naming the joined file.
 test('wrapped path: a path wrapped onto an indented line is one link with a split item', async ({ page }) => {
   await boot(page, true);
-  const head = DIR + '/customers/tubescience/stratrat/';
+  const head = DIR + '/customers/tailspin/stratrat/';
   const got = await page.evaluate(h => {
     const body = document.getElementById('peek-body')!;
     body.innerHTML = (window as any)._peekHtml('  Saved to\n  ' + h + '\n  BACKEND-GAP-2026-12-10.md\n');

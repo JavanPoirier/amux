@@ -4,6 +4,7 @@
 # and no process works inside it (2026-10-04: 101 GB idle in lane TMPDIRs),
 # and never an entry a live schedule names or a small file (2026-10-06).
 set -uo pipefail
+. "$(dirname "$0")/mac-cleanup-test-env.sh"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d "${TMPDIR:-/tmp}/lt.XXXXXX")"; R="$T/root"
 mkdir -p "$R/lane1/oldidle/sub" "$R/lane1/fresh" "$R/lane1/oldtopfreshinside/deep" "$R/lane2/inuse" "$R/lane4/scheddir"
@@ -13,11 +14,21 @@ head -c 2000000 /dev/zero > "$R/lane4/big.bin"
 echo x > "$R/lane4/scheddir/run.sh"
 touch -t 202609300000 "$R/lane4/sched.sh" "$R/lane4/kc" "$R/lane4/big.bin" "$R/lane4/scheddir/run.sh" "$R/lane4/scheddir"
 DB="$T/amux.db"
-sqlite3 "$DB" "CREATE TABLE schedules (id TEXT, command TEXT, enabled INTEGER, deleted INTEGER);
-  INSERT INTO schedules VALUES ('S1', 'bash ~/.amux/tmp/lane4/sched.sh >> ~/.amux/tmp/lane4/out.jsonl 2>&1', 1, NULL);
-  INSERT INTO schedules VALUES ('S2', 'cd \$HOME/.amux/tmp/lane4/scheddir; ./run.sh', 1, NULL);
-  INSERT INTO schedules VALUES ('S3', 'bash ~/.amux/tmp/lane1/oldidle/x.sh', 0, NULL);"
+sqlite3 "$DB" "CREATE TABLE schedules (id TEXT, command TEXT, enabled INTEGER, deleted INTEGER, when_check TEXT);
+  INSERT INTO schedules (id, command, enabled, deleted, when_check) VALUES ('S4', 'report it', 1, NULL, 'bash ~/.amux/tmp/lane4/whendir/check.sh');
+  INSERT INTO schedules (id, command, enabled, deleted) VALUES ('S1', 'bash ~/.amux/tmp/lane4/sched.sh >> ~/.amux/tmp/lane4/out.jsonl 2>&1', 1, NULL);
+  INSERT INTO schedules (id, command, enabled, deleted) VALUES ('S2', 'cd \$HOME/.amux/tmp/lane4/scheddir; ./run.sh', 1, NULL);
+  INSERT INTO schedules (id, command, enabled, deleted) VALUES ('S3', 'bash ~/.amux/tmp/lane1/oldidle/x.sh', 0, NULL);"
 export LANE_TMP_SCHED_DB="$DB"
+# A check an enabled schedule runs first, in a big old folder.
+mkdir -p "$R/lane4/whendir"; head -c 2000000 /dev/zero > "$R/lane4/whendir/data"; echo 'exit 0' > "$R/lane4/whendir/check.sh"
+touch -t 202609300000 "$R/lane4/whendir"/* "$R/lane4/whendir"
+# Tiering's link to a folder it moved to the cold drive, and a lane's own old link.
+mkdir -p "$T/cold/tier/ro" "$T/elsewhere" "$R/lane9"; head -c 2000000 /dev/zero > "$T/cold/tier/ro/f"; head -c 2000000 /dev/zero > "$T/elsewhere/f"
+ln -s "$T/cold/tier/ro" "$R/lane9/ro"; ln -s "$T/elsewhere" "$R/lane9/ownlink"
+touch -h -t 202609300000 "$R/lane9/ro" "$R/lane9/ownlink"; touch -t 202609300000 "$T/cold/tier/ro/f" "$T/elsewhere/f"
+printf '{\n  "cold_root": "%s",\n  "folders": []\n}\n' "$T/cold/tier" > "$T/tiering.json"
+export LANE_TMP_TIERING="$T/tiering.json"
 # A cell with STATE_DIR tells lanes about held entries; never a real amux send.
 export LANE_TMP_NOTICE_CMD="true TARGET FILE"
 # The cells below use a few small files to stand for idle build output, so they
@@ -48,14 +59,17 @@ out="$(LANE_TMP_ROOT="$R" LANE_TMP_IDLE_MIN=1440 bash -c ". '$F'; reap_lane_tmp 
 [ -d "$R/lane1/fresh" ] && echo "ok   a fresh entry is kept" || { echo "FAIL fresh entry removed"; fail=1; }
 [ -d "$R/lane1/oldtopfreshinside" ] && echo "ok   an old directory with a fresh file deep inside is kept" || { echo "FAIL in-use cargo-style dir removed"; fail=1; }
 [ -d "$R/lane2/inuse" ] && echo "ok   an old entry a process works in is kept" || { echo "FAIL cwd entry removed"; fail=1; }
-printf '%s' "$out" | grep -q 'lane tmp: removed 3 entries' && echo "ok   the tick logs the count" || { echo "FAIL log: $out"; fail=1; }
+printf '%s' "$out" | grep -q 'lane tmp: removed 4 entries' && echo "ok   the tick logs the count" || { echo "FAIL log: $out"; fail=1; }
 [ -f "$R/lane6/mvs-drill/standby_ok" ] && echo "ok   a directory of a few small files (a manual gate) is kept" || { echo "FAIL small gate dir reaped"; fail=1; }
 [ ! -e "$R/lane6/many" ] && echo "ok   a directory of many small files is still reaped" || { echo "FAIL many-small-files dir kept"; fail=1; }
 printf '%s' "$out" | grep -q '1 small dir(s)' && echo "ok   kept small dirs are counted in the log" || { echo "FAIL small dir count: $out"; fail=1; }
 [ -f "$R/lane4/sched.sh" ] && [ -d "$R/lane4/scheddir" ] && echo "ok   entries an enabled schedule names are kept (~ and \$HOME forms)" || { echo "FAIL a schedule's file was reaped"; fail=1; }
+[ -f "$R/lane4/whendir/check.sh" ] && echo "ok   a folder an enabled schedule's when check is in is kept" || { echo "FAIL a when check's folder was reaped"; fail=1; }
+[ -L "$R/lane9/ro" ] && printf '%s' "$out" | grep -q '1 moved to the cold drive (verdict=lane_tmp_cold_link_kept)' && echo "ok   tiering's link to a cold folder is kept and counted" || { echo "FAIL cold link reaped: $out"; fail=1; }
+[ ! -L "$R/lane9/ownlink" ] && echo "ok   a lane's own old link is still reaped" || { echo "FAIL own link kept"; fail=1; }
 [ -f "$R/lane4/kc" ] && echo "ok   a small old file is kept" || { echo "FAIL small file reaped"; fail=1; }
 [ ! -e "$R/lane4/big.bin" ] && echo "ok   a large old file is still reaped" || { echo "FAIL large idle file kept"; fail=1; }
-printf '%s' "$out" | grep -q 'kept 2 named by an enabled schedule, 1 small file' && echo "ok   the keeps are counted in the log" || { echo "FAIL keep counts: $out"; fail=1; }
+printf '%s' "$out" | grep -q 'kept 3 named by an enabled schedule, 1 small file' && echo "ok   the keeps are counted in the log" || { echo "FAIL keep counts: $out"; fail=1; }
 # 2026-11-16: S1-investigation results, a few files over 1 MB in a 9-12 MB dir,
 # were reaped. With the default keep they stay; a dir past 64 MB still goes.
 mkdir -p "$R/lane7/s1-blast" "$R/lane7/extract"
@@ -280,6 +294,61 @@ e13=$(( SECONDS - s13 ))
   && echo "ok   a held entry whose delete hangs is cut at the step floor and left for the next tick (${e13}s)" || { echo "FAIL purge rm bound: ${e13}s; $(printf '%s' "$o13" | tail -1 | cut -c1-200)"; fail=1; }
 o13b="$(tick11 env LSOF_BIN="$T/fast-lsof")"
 [ ! -e "$R11/.held/pre/SLOWRM.1000" ] && printf '%s' "$o13b" | grep -qF "deleted held $R11/.held/pre/SLOWRM.1000" && echo "ok   the next tick deletes it" || { echo "FAIL slow purge never finished: $(printf '%s' "$o13b" | tail -1 | cut -c1-200)"; fail=1; }
+# amux-app, 2026-12-17: worktrees made straight in the root (~/.amux/tmp/wt-x)
+# were read as lanes, and their idle folders were held one by one mid-land.
+R14="$T/root14"; mkdir -p "$R14/wt-x/node_modules/pkg" "$R14/lane/junk"
+echo 'gitdir: /nowhere' > "$R14/wt-x/.git"
+head -c 2000000 /dev/zero > "$R14/wt-x/node_modules/pkg/big"; head -c 2000000 /dev/zero > "$R14/lane/junk/big"
+find "$R14" -exec touch -t 202609300000 {} +
+o14="$(LANE_TMP_ROOT="$R14" LANE_TMP_IDLE_MIN=1440 bash -c ". '$F'; reap_lane_tmp 0")"
+[ -f "$R14/wt-x/node_modules/pkg/big" ] && [ ! -e "$R14/lane/junk" ] && [ "$(printf '%s\n' "$o14" | grep -c 'verdict=lane_tmp_checkout_left_whole')" = 1 ] \
+  && echo "ok   a checkout sitting in the root is left whole and named once; a lane's junk still goes" || { echo "FAIL checkout taken apart: $o14"; fail=1; }
+# 2026-12-23: 3,060 links to folders on the cold drive each cost a find, a grep
+# and a readlink, every hour, to be kept. More of them, or of entries somebody
+# is writing, must not start more programs. Counted at perl and grep, the two an
+# entry used to go through.
+CSTUB="$T/countstub"; mkdir -p "$CSTUB"
+for p in perl grep; do printf '#!/bin/sh\necho x >> "%s/calls"\nexec %s "$@"\n' "$T" "$(command -v $p)" > "$CSTUB/$p"; chmod +x "$CSTUB/$p"; warm "$CSTUB/$p"; done
+calls15() { # <cold links> <entries just written, and as many old small files>: programs started
+  local r="$T/root15.$1" i; mkdir -p "$r/lane"
+  for ((i=0; i<$1; i++)); do ln -s "$T/cold/tier/ro" "$r/lane/cold$i"; done
+  touch -h -t 202609300000 "$r"/lane/cold*
+  for ((i=0; i<$2; i++)); do mkdir "$r/lane/new$i"; echo note > "$r/lane/small $i.txt"; touch -t 202609300000 "$r/lane/small $i.txt"; done
+  mkdir "$r/lane/junk"; head -c 2000000 /dev/zero > "$r/lane/junk/big"; touch -t 202609300000 "$r/lane/junk/big" "$r/lane/junk"
+  : > "$T/calls"
+  PATH="$CSTUB:$PATH" LSOF_BIN="$T/fast-lsof" LANE_TMP_ROOT="$r" LANE_TMP_IDLE_MIN=1440 bash -c ". '$F'; reap_lane_tmp 0" > "$T/o15" 2>&1
+  wc -l < "$T/calls" | tr -d ' '
+}
+few=$(calls15 1 1); many=$(calls15 40 40)
+[ "$few" -gt 0 ] && [ "$many" -le $((few + 2)) ] && grep -q '40 moved to the cold drive (verdict=lane_tmp_cold_link_kept)' "$T/o15" \
+  && [ -L "$T/root15.40/lane/cold39" ] && [ -d "$T/root15.40/lane/new39" ] && [ -f "$T/root15.40/lane/small 39.txt" ] && grep -q '40 small file(s)' "$T/o15" && [ ! -e "$T/root15.40/lane/junk" ] \
+  && echo "ok   117 more kept entries start $((many - few)) more programs, and junk among them still goes" || { echo "FAIL per-entry programs: $few then $many; $(tail -1 "$T/o15" | cut -c1-300)"; fail=1; }
+grep -q '; 121 entries, 1 need a full look and 1 got one, 0 not judged yet,' "$T/o15" && ! grep -q lane_tmp_batch_lookup_failed "$T/o15" \
+  && echo "ok   the summary counts what was set aside and what was looked into" || { echo "FAIL set-aside count: $(tail -1 "$T/o15" | cut -c1-900)"; fail=1; }
+# A lookup that fails is said out loud, and the pass still keeps what it should.
+printf '#!/bin/sh\ncase "$*" in *NAMED*) exit 3 ;; esac\nexec %s "$@"\n' "$(command -v perl)" > "$CSTUB/perl"; warm "$CSTUB/perl"
+calls15 5 5 > /dev/null
+grep -q 'WARN the one-program look at all entries failed (rc=3), so they are asked one by one with programs of their own (verdict=lane_tmp_batch_lookup_failed)' "$T/o15" \
+  && [ -L "$T/root15.5/lane/cold4" ] && [ -d "$T/root15.5/lane/new4" ] && [ -f "$T/root15.5/lane/small 4.txt" ] && [ ! -e "$T/root15.5/lane/junk" ] \
+  && echo "ok   a failed lookup is named, and nothing it would have kept is removed" || { echo "FAIL failed lookup: $(tail -2 "$T/o15" | cut -c1-400)"; fail=1; }
+# Verdicts are remembered: the next pass reuses them, looks at what is new, and
+# removes what is idle junk even when most of the folder was not looked at again.
+R16="$T/root16"; S16="$T/state16"; mkdir -p "$R16/lane/junk1"
+for ((i=0; i<30; i++)); do echo note > "$R16/lane/s$i"; done
+pass16() { LSOF_BIN="$T/fast-lsof" STATE_DIR="$S16" LANE_TMP_ROOT="$R16" LANE_TMP_IDLE_MIN=1440 bash -c ". '$F'; reap_lane_tmp 0" 2>&1; }
+head -c 2000000 /dev/zero > "$R16/lane/junk1/big"; find "$R16/lane" -exec touch -t 202609300000 {} +
+o16="$(pass16)"; k16=$(grep -c . "$S16/lane-tmp.kept")
+mkdir "$R16/lane/junk2"; head -c 2000000 /dev/zero > "$R16/lane/junk2/big"; touch -t 202609300000 "$R16/lane/junk2/big" "$R16/lane/junk2"
+o16b="$(pass16)"
+[ "$k16" = 30 ] && [ ! -e "$R16/lane/junk1" ] && printf '%s' "$o16" | grep -q ' 0 kept on an earlier verdict;' \
+  && [ ! -e "$R16/lane/junk2" ] && [ -f "$R16/lane/s29" ] && printf '%s' "$o16b" | grep -q '30 small file(s).* 30 kept on an earlier verdict;' \
+  && echo "ok   verdicts are reused, and new junk beside them still goes" || { echo "FAIL reuse: $k16; $(printf '%s' "$o16b" | tail -1 | cut -c1-900)"; fail=1; }
+# A remembered verdict only keeps: one for a file since grown large delays it, and expires.
+printf 's\t%s\tlane/grown\n' "$(date +%s)" >> "$S16/lane-tmp.kept"; head -c 2000000 /dev/zero > "$R16/lane/grown"; touch -t 202609300000 "$R16/lane/grown"
+pass16 > /dev/null; g1=$([ -e "$R16/lane/grown" ] && echo kept || echo gone)
+awk -F'\t' 'BEGIN { OFS="\t" } { $2=1; print }' "$S16/lane-tmp.kept" > "$S16/k" && mv "$S16/k" "$S16/lane-tmp.kept"
+pass16 > /dev/null; g2=$([ -e "$R16/lane/grown" ] && echo kept || echo gone)
+[ "$g1 $g2" = "kept gone" ] && [ -f "$R16/lane/s0" ] && echo "ok   an old verdict delays a removal and then expires" || { echo "FAIL expiry: $g1 $g2"; fail=1; }
 kill "$holder" 2>/dev/null; wait 2>/dev/null
 rm -f "$F"; rm -rf -- "${T:?}"
 exit $fail

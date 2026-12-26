@@ -3,9 +3,9 @@ import XCTest
 /// Copied file links open the file in the app (DeepLink.swift).
 final class DeepLinkTests: XCTestCase {
     func testAUniversalFileLinkOpensThatFileOnThatServer() {
-        let l = DeepLink.parse(URL(string: "https://sandbox.amux.io/f/home/amux/rothco/deck%20v2.html")!)
+        let l = DeepLink.parse(URL(string: "https://sandbox.amux.io/f/home/amux/fabrikam/deck%20v2.html")!)
         XCTAssertEqual(l?.server.absoluteString, "https://sandbox.amux.io")
-        XCTAssertEqual(l?.load.absoluteString, "https://sandbox.amux.io/#path=/home/amux/rothco/deck%20v2.html")
+        XCTAssertEqual(l?.load.absoluteString, "https://sandbox.amux.io/#path=/home/amux/fabrikam/deck%20v2.html")
     }
 
     func testThePortIsKeptAndHashAndQuestionMarksStayInThePath() {
@@ -22,8 +22,8 @@ final class DeepLinkTests: XCTestCase {
     }
 
     func testAWorkerLinkOpensThatWorker() {
-        let l = DeepLink.parse(URL(string: "https://sandbox.amux.io/w/mtp-demo")!)
-        XCTAssertEqual(l?.load.absoluteString, "https://sandbox.amux.io/#peek=mtp-demo")
+        let l = DeepLink.parse(URL(string: "https://sandbox.amux.io/w/lakeshore-demo")!)
+        XCTAssertEqual(l?.load.absoluteString, "https://sandbox.amux.io/#peek=lakeshore-demo")
         XCTAssertNil(DeepLink.parse(URL(string: "https://sandbox.amux.io/w/a%26tab=x")!))
         XCTAssertNil(DeepLink.parse(URL(string: "https://sandbox.amux.io/w/")!))
     }
@@ -34,5 +34,16 @@ final class DeepLinkTests: XCTestCase {
                   "ftp://x/f/y"] {
             XCTAssertNil(DeepLink.parse(URL(string: s)!), s)
         }
+    }
+
+    /// Doron, 2026-12-18: a acmeproperty.amux.io link in sandbox.amux.io's
+    /// Messages switched the app to Acme Property's sign-in with no way back.
+    func testALinkToAnotherServerRemembersTheOneToGoBackTo() {
+        let sandbox = URL(string: "https://sandbox.amux.io/#view=messages")!
+        let bsp = URL(string: "https://acmeproperty.amux.io")!
+        XCTAssertEqual(DeepLink.returnTo(before: sandbox, opened: bsp)?.absoluteString, "https://sandbox.amux.io")
+        XCTAssertNil(DeepLink.returnTo(before: URL(string: "https://Sandbox.amux.io/f/x")!, opened: URL(string: "https://sandbox.amux.io")!),
+                     "a link to the same server needs no way back")
+        XCTAssertNil(DeepLink.returnTo(before: nil, opened: bsp), "no server was open: nothing to go back to")
     }
 }

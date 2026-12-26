@@ -1,6 +1,6 @@
 // A worker's groups are a multiselect in the edit modal: each group is a chip
 // that can be removed, existing groups are offered to add, a new name can be
-// typed, and Save updates the worker at once (Ethan, 2026-10-20: "i can remove
+// typed, and Save updates the worker at once (owner, 2026-10-20: "i can remove
 // groups and it'll update. also make groups multiselect not just comma
 // separated").
 import { test, expect, Page } from './fixtures';
@@ -47,6 +47,15 @@ test('groups: remove a chip, add an existing group and a new one, Save updates t
     await expect(gammaBtn).toBeVisible({ timeout: 15_000 });
     await gammaBtn.click();
     await expect(chips(page)).toHaveText([`${a}×`, `${c}×`]);
+
+    // The arrows pick too: Enter on a highlighted group adds it rather than saving.
+    await page.locator('#eg-tag-input').fill('');
+    await page.locator('#eg-tag-input').press('ArrowDown');
+    const picked = (await page.locator('#eg-tag-suggestions .be-tag-suggestion.active').getAttribute('data-tag'))!;
+    await page.locator('#eg-tag-input').press('Enter');
+    await expect(page.locator('#edit-overlay')).toHaveClass(/active/);
+    await expect(chips(page)).toHaveText([`${a}×`, `${c}×`, `${picked}×`]);
+    await page.locator('#eg-tag-input').press('Backspace');
 
     // A brand-new group by name, then Backspace takes it back off.
     await page.locator('#eg-tag-input').fill('brandnew');

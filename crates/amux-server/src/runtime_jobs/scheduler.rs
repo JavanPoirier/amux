@@ -95,7 +95,7 @@ pub fn firing_from(v: Option<&str>) -> bool {
 ///
 /// `schedule_runs.status` was a free `&str` and both rust fire paths passed the
 /// literal `"ok"` — run-now included, which delivered nothing whatsoever and
-/// said so in its own comment while writing the success row anyway. Ethan
+/// said so in its own comment while writing the success row anyway. The owner
 /// pressed Run now, the dashboard toasted "Ran · no output", and the command
 /// never reached the session (ethos rule 6: an audit trail that asserts what it
 /// cannot evidence).
@@ -191,7 +191,7 @@ impl RunOutcome {
 
     /// The human-readable note stored on the row and shown in the run history
     /// and the run-now toast. Never empty for a non-delivery: "it did not
-    /// happen" without a reason is what sent Ethan pressing the button again.
+    /// happen" without a reason is what sent the owner pressing the button again.
     pub fn note(&self) -> Option<String> {
         match self {
             RunOutcome::Delivered { detail, .. } | RunOutcome::Queued { detail, .. } => {
@@ -1892,8 +1892,8 @@ const SHELL_STARTUP_FILES: &[&str] = &[
 /// Is this line a shell-startup complaint rather than the command's output?
 ///
 /// SCHED-494's command is `bash -lc "..."`, so a login shell sources
-/// ~/.bash_profile first and prints "/Users/ethan/.bash_profile: line 32:
-/// /Users/ethan/google-cloud-sdk/path.bash.inc: No such file or directory" to
+/// ~/.bash_profile first and prints "/Users/owner/.bash_profile: line 32:
+/// /Users/owner/google-cloud-sdk/path.bash.inc: No such file or directory" to
 /// stderr on EVERY run. The note kept stderr's head, so three hours of preflight
 /// failures all read as that one line (AMUX-5241). The command owns `-l`, so
 /// the spawn cannot drop it; the fix is to recognise the noise.
@@ -2085,6 +2085,27 @@ pub fn claim_manual_shell_run(
     schedule_id: &str,
     source: &str,
 ) -> rusqlite::Result<ShellRunClaim> {
+    claim_shell_run(conn, schedule_id, source, false)
+}
+
+/// [`claim_manual_shell_run`], and for an event-triggered run (`per_event`)
+/// a run of its own even while another is in flight.
+///
+/// The overlap lock exists so a second Run now tap attaches to the run already
+/// going instead of repeating its side effect. An event is not a repeat: the
+/// subscription engine already deduped it (dedupe key and cooldown), so a
+/// DIFFERENT event arriving while the first one's run is still going is a new
+/// occurrence. Attaching it to the running row dropped it: the run handler
+/// answered 202 "attached to the existing run", the fire read `triggered`, and
+/// the second event's command never ran (two workers deleted back to back
+/// cleaned up only the first, 2026-12-15). Each event now gets its own row; a
+/// hook that must not overlap itself serializes inside its script (`flock`).
+pub fn claim_shell_run(
+    conn: &Connection,
+    schedule_id: &str,
+    source: &str,
+    per_event: bool,
+) -> rusqlite::Result<ShellRunClaim> {
     let now = chrono::Utc::now().timestamp();
     // A goal check may run longer than the default (shell_timeout_for), and a
     // Run now pressed during it must not mark that live run as dead.
@@ -2114,8 +2135,14 @@ pub fn claim_manual_shell_run(
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
         Err(e) => return Err(e),
     };
-    if let Some((run_id, ran_at)) = existing {
-        return Ok(ShellRunClaim::AlreadyRunning { run_id, ran_at });
+    match existing {
+        Some((run_id, ran_at)) if !per_event => return Ok(ShellRunClaim::AlreadyRunning { run_id, ran_at }),
+        Some((run_id, _)) => {
+            tracing::info!(schedule = schedule_id, source, overlaps_run = run_id, measured = true, n_considered = 1,
+                verdict = "schedule_event_run_overlaps",
+                "an event-triggered shell run started while another run of the same schedule is going");
+        }
+        None => {}
     }
 
     let source: String = source.chars().take(64).collect();
@@ -2273,6 +2300,16 @@ pub struct ShellReconcile {
     pub watched: Vec<(i64, String)>,
 }
 
+/// The `+` keeps the order without offering the id to the planner. Plain
+/// `ORDER BY r.id` made SQLite walk every run in id order to save a sort: 648,000
+/// rows to find one, with the writer held 51 to 63 s at each start, until the
+/// watchdog restarted the server and it began again (2026-12-25).
+const RUNNING_SHELL_RUNS: &str = "SELECT r.id, r.schedule_id, r.delivery, r.note FROM schedule_runs r
+             LEFT JOIN schedules s ON s.id = r.schedule_id
+             WHERE r.status='running'
+               AND (r.delivery='shell' OR (r.delivery IS NULL AND s.kind='shell'))
+             ORDER BY +r.id";
+
 /// THE STARTUP SWEEP FOR SHELL RUNS (cicd-two-minutes item 1). A shell run is
 /// a detached process with its result in files (shell_detached.rs), so a
 /// `running` shell row at startup is usually NOT lost: if its process is alive
@@ -2287,11 +2324,7 @@ pub struct ShellReconcile {
 pub fn reconcile_shell_runs_at_startup(conn: &Connection) -> rusqlite::Result<ShellReconcile> {
     let rows: Vec<(i64, String, Option<String>, Option<String>)> = {
         let mut stmt = conn.prepare(
-            "SELECT r.id, r.schedule_id, r.delivery, r.note FROM schedule_runs r
-             LEFT JOIN schedules s ON s.id = r.schedule_id
-             WHERE r.status='running'
-               AND (r.delivery='shell' OR (r.delivery IS NULL AND s.kind='shell'))
-             ORDER BY r.id",
+            RUNNING_SHELL_RUNS,
         )?;
         let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         it.collect::<rusqlite::Result<_>>()?
@@ -2479,7 +2512,7 @@ impl LiveDeliverer {
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_default();
 
-        // OUTPUT IS STREAMED TO A FILE AS IT IS PRODUCED (Ethan 2026-09-25:
+        // OUTPUT IS STREAMED TO A FILE AS IT IS PRODUCED (The owner 2026-09-25:
         // "i need to be able to see it ... maybe there should be a shell tab
         // assigned to each worker"). Each run's stdout and stderr are copied,
         // redacted, to ~/.amux/shell-runs/<schedule>/<start_ms>.log, which the
@@ -2561,6 +2594,7 @@ impl LiveDeliverer {
                     None => {
                         let files = det::new_run_files(&shell_runs_dir(&sid), SHELL_RUN_LOGS_KEPT)
                             .ok_or_else(|| format!("could not create {}", shell_runs_dir(&sid).display()))?;
+                        let cmd = crate::api::customer_isolation::server_command(&owner, &cmd, None)?;
                         let mut command = det::detached_command(&cmd, &files)
                             .map_err(|e| format!("could not prepare the run's output files: {e}"))?;
                         // The lane's env first, so the owner's secrets and the
@@ -2912,7 +2946,7 @@ pub fn schedule_message_origin(title: &str, id: &str, source: &str) -> String {
 ///
 /// Extracted so the rule is testable without a live usage probe — `deliver`
 /// asks the network, this asks the string, and the string is the whole
-/// decision (Ethan, 2026-08-26: "if i manually send a scheduler to run now it
+/// decision (owner, 2026-08-26: "if i manually send a scheduler to run now it
 /// should override this").
 ///
 /// `manual:` WITH THE PREFIX. `run_now` builds `format!("manual:{by}")` so the
@@ -2936,6 +2970,10 @@ impl Deliverer for LiveDeliverer {
     }
 
     async fn deliver(&self, sched: &DurableSchedule, source: &str) -> RunOutcome {
+        // Inspect the full command before a long brief becomes a pointer.
+        // Adoption of an already-running shell never calls deliver again.
+        crate::api::owner_direction::review_schedule(&self.state, sched.str_field("session").trim(),
+            sched.id(), sched.str_field("command")).await;
         if sched.str_field("kind") == "shell" {
             // NOT GATED BY THE RESERVE, and the exemption is the point: a shell
             // schedule wakes no model turn, so it consumes none of the plan
@@ -2944,7 +2982,7 @@ impl Deliverer for LiveDeliverer {
             // AMUX-3546's cadence note both draw.
             return self.run_shell(sched).await;
         }
-        // THE BACKGROUND RESERVE (AMUX-3545). Ethan's call: 30%, so a tmux
+        // THE BACKGROUND RESERVE (AMUX-3545). The owner's call: 30%, so a tmux
         // schedule stops firing once the plan window is 70% used.
         //
         // PAUSE, NOT THROTTLE. A throttle spreads the same total spend over more
@@ -2954,7 +2992,7 @@ impl Deliverer for LiveDeliverer {
         //
         // Refused, not Err: nothing is broken, and a failure count would make a
         // working reserve look like an outage.
-        // A MANUAL RUN-NOW IS NOT BACKGROUND WORK (Ethan, 2026-08-26: "if i
+        // A MANUAL RUN-NOW IS NOT BACKGROUND WORK (owner, 2026-08-26: "if i
         // manually send a scheduler to run now it should override this").
         //
         // The reserve protects the human's plan window FROM AUTOMATION — its own
@@ -4202,7 +4240,7 @@ mod shell_output_tests {
     use super::*;
 
     /// The exact stderr SCHED-494 stored as its whole run record on 2026-09-26.
-    const BASH_PROFILE_NOISE: &str = "/Users/ethan/.bash_profile: line 32: /Users/ethan/google-cloud-sdk/path.bash.inc: No such file or directory\n/Users/ethan/.bash_profile: line 33: /Users/ethan/google-cloud-sdk/completion.bash.inc: No such file or directory\n";
+    const BASH_PROFILE_NOISE: &str = "/Users/owner/.bash_profile: line 32: /Users/owner/google-cloud-sdk/path.bash.inc: No such file or directory\n/Users/owner/.bash_profile: line 33: /Users/owner/google-cloud-sdk/completion.bash.inc: No such file or directory\n";
 
     #[test]
     fn startup_noise_is_recognised_narrowly() {
@@ -4301,7 +4339,7 @@ mod tests {
         let owner = Principal { actor: "owner".into(), claimed: None, on_behalf_of: None, authority: "owner_credential".into() };
         // Assembled at runtime so the source holds no key-shaped literal.
         let secret = format!("export CLERK_SECRET_KEY={}{}", "sk_li", "ve_abcdefghijklmnop1234567890");
-        super::insert_audit_as(&conn, "SCHED-7", "command", "old cmd", &secret, "api-patch", "ethan", Some(&owner)).unwrap();
+        super::insert_audit_as(&conn, "SCHED-7", "command", "old cmd", &secret, "api-patch", "owner", Some(&owner)).unwrap();
 
         let rows: Vec<(i64, String, String)> = conn
             .prepare("SELECT id, field, COALESCE(new_value,'') FROM schedule_audit WHERE schedule_id='SCHED-7' ORDER BY id")
@@ -4354,6 +4392,7 @@ mod tests {
             "SELECT schedule_id, COUNT(*) FROM schedule_runs WHERE status='running' GROUP BY schedule_id ORDER BY schedule_id",
             "UPDATE schedule_runs SET status='interrupted' WHERE status='running' AND delivery IS NULL",
             "UPDATE schedule_runs SET status='interrupted' WHERE status='running' AND delivery='shell'",
+            RUNNING_SHELL_RUNS,
         ] {
             let plan: Vec<String> = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -4364,6 +4403,16 @@ mod tests {
                 .unwrap();
             assert!(plan.iter().any(|p| p.contains("idx_schedule_runs_running")), "{sql}: {plan:?}");
         }
+        // The other read of that write: from a week of steering rows to their
+        // messages, never through every message ever sent (167,006, 11 s).
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::api::session_verbs::INTERRUPTED_RECEIPTS))
+            .unwrap()
+            .query_map([0.0], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(plan[0].contains("idx_steering_history_queued_at") && !plan.iter().any(|p| p.starts_with("SCAN")), "{plan:?}");
     }
 
     #[test]
@@ -4982,7 +5031,7 @@ mod tests {
     #[test]
     fn a_manual_run_now_is_exempt_from_the_reserve_but_cron_is_not() {
         // The exact string run_now builds.
-        assert!(!reserve_applies_to("manual:esteininger"));
+        assert!(!reserve_applies_to("manual:owner-gh"));
         assert!(!reserve_applies_to("manual:amux"));
         // The exact strings the cron path passes. These MUST stay gated —
         // nobody typed them, and exempting them would delete the reserve.
@@ -6074,6 +6123,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_event_run_gets_its_own_row_while_a_tap_attaches() {
+        let (store, _dir) = store();
+        let claims = store
+            .write_async(|conn| {
+                let mut row = make_row("SCHED-HOOK", "hook", None, "2026-12-15T00:00");
+                row.raw.insert("kind".into(), Value::from("shell"));
+                insert_schedule(conn, &row)?;
+                let first = claim_shell_run(conn, "SCHED-HOOK", "event:worker.deleted", true)?;
+                let second = claim_shell_run(conn, "SCHED-HOOK", "event:worker.deleted", true)?;
+                let tap = claim_shell_run(conn, "SCHED-HOOK", "manual:browser", false)?;
+                assert!(first.started() && second.started(), "a second event while the first runs is its own run");
+                assert_ne!(first.run_id(), second.run_id());
+                assert!(!tap.started(), "a Run now tap still attaches to the run in flight");
+                let running: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM schedule_runs WHERE schedule_id='SCHED-HOOK' AND status='running'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(running, 2);
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .await;
+        claims.unwrap();
+    }
+
+    #[tokio::test]
     async fn manual_shell_claim_is_visible_immediately_and_dedupes_overlap() {
         let (store, _dir) = store();
         store
@@ -7053,7 +7128,7 @@ mod tests {
             assert!(!o.landed(), "{o:?} did not land anywhere");
             assert!(
                 o.note().is_some(),
-                "{o:?} must carry a reason — silence is what sent Ethan pressing again"
+                "{o:?} must carry a reason — silence is what sent the owner pressing again"
             );
         }
         // Queued is PENDING, and the trap is that it feels like success.
@@ -7229,7 +7304,7 @@ mod tests {
                     conn,
                     &make_row(
                         "SCHED-419",
-                        "tubescience",
+                        "tailspin",
                         Some("0 * * * *"),
                         "2020-01-01T00:00",
                     ),
@@ -7450,8 +7525,8 @@ mod tests {
         assert_eq!(delivered_text("do the thing", "cron-rs"), "do the thing");
         assert_eq!(delivered_text("do the thing", "cron"), "do the thing");
 
-        let manual = delivered_text("do the thing", "manual:ethan");
-        assert!(manual.contains("Run-now, triggered by ethan"), "{manual}");
+        let manual = delivered_text("do the thing", "manual:owner");
+        assert!(manual.contains("Run-now, triggered by owner"), "{manual}");
         assert!(manual.ends_with("do the thing"), "{manual}");
         let trig = delivered_text("do the thing", "trigger:board");
         assert!(trig.contains("Off-cadence fire (trigger:board)"), "{trig}");
@@ -7464,8 +7539,8 @@ mod tests {
             "[SCHED-9] Nightly sync"
         );
         assert_eq!(
-            schedule_message_origin("Nightly sync", "SCHED-9", "manual:ethan"),
-            "[SCHED-9] [manual:ethan] Nightly sync"
+            schedule_message_origin("Nightly sync", "SCHED-9", "manual:owner"),
+            "[SCHED-9] [manual:owner] Nightly sync"
         );
         assert_eq!(
             schedule_message_origin("", "SCHED-9", "cron-rs"),

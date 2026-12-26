@@ -54,6 +54,14 @@ pub fn check(store: Option<&crate::db::SharedStore>, id: &str) -> Result<(), Val
     }
     let Some(store) = store.or_else(|| STORE.get()) else { return Ok(()) };
     let Ok(conn) = store.read() else { return Ok(()) };
+    let own: Option<String> = conn
+        .query_row("SELECT mailbox FROM crm_touches WHERE id=?1 AND deleted IS NULL AND status='approved' AND channel='email' AND mailbox<>'' AND COALESCE(sequence,'')=''", [id], |r| r.get(0))
+        .ok();
+    if let Some(from) = own {
+        tracing::info!(target: "amux::crm", touch = %id, mailbox = %from, measured = true, n_considered = 1, verdict = "crm_touch_sent_by_crm",
+            "a worker's send was refused: the owner picked the address and the CRM sends this email itself");
+        return Err(json!({ "error": format!("the owner approved CRM touch {id} to go from {from}, and the CRM sends it itself; nothing more was sent"), "code": "crm_touch_sent_by_crm" }));
+    }
     let row: Option<(String, String)> = conn
         .query_row("SELECT status, channel FROM crm_touches WHERE id=?1 AND deleted IS NULL", [id], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok();
@@ -293,9 +301,9 @@ mod unsubscribe_tests {
         assert!(b.ends_with("quick question.\n\nReply unsubscribe to stop these emails"), "{b}");
         assert_eq!(with_unsubscribe_footer(&b), b, "added once");
         assert_eq!(
-            unsubscribe_headers("touch-1", "ethan@mixpeek.com"),
-            vec![("List-Unsubscribe".to_string(), "<mailto:ethan@mixpeek.com?subject=unsubscribe>".to_string())]
+            unsubscribe_headers("touch-1", "owner@mixpeek.com"),
+            vec![("List-Unsubscribe".to_string(), "<mailto:owner@mixpeek.com?subject=unsubscribe>".to_string())]
         );
-        assert!(unsubscribe_headers("", "ethan@mixpeek.com").is_empty(), "ordinary email gets no header");
+        assert!(unsubscribe_headers("", "owner@mixpeek.com").is_empty(), "ordinary email gets no header");
     }
 }

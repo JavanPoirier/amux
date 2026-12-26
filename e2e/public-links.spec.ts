@@ -12,7 +12,7 @@ import type { AddressInfo } from 'net';
 
 test('Apps provisions an app and a file inside amux, a public app and a public folder', async ({ page, playwright }, testInfo) => {
   const app = http.createServer((req, res) => {
-    // Like mtp-demo's sign-in page: an app that forbids framing still shows in Apps.
+    // Like lakeshore-demo's sign-in page: an app that forbids framing still shows in Apps.
     res.writeHead(200, { 'Content-Type': 'text/html', 'X-Frame-Options': 'SAMEORIGIN' });
     res.end(`<h1>shared app</h1><p id="cookie">${(req.headers.cookie || '').replace(/</g, '')}</p>`);
   });
@@ -22,7 +22,7 @@ test('Apps provisions an app and a file inside amux, a public app and a public f
   const dir = fs.mkdtempSync(path.join(os.homedir(), 'pagesfiles-'));
   fs.writeFileSync(path.join(dir, 'report.txt'), 'quarterly report');
   fs.writeFileSync(path.join(dir, '.secret'), 'never public');
-  // A deck in its own folder, beside its build script (sandbox rothco, 2026-10-26).
+  // A deck in its own folder, beside its build script (sandbox fabrikam, 2026-10-26).
   const deckDir = fs.mkdtempSync(path.join(os.homedir(), 'pagesdeck-'));
   fs.writeFileSync(path.join(deckDir, 'deck.html'), '<h1>the deck</h1>');
   fs.writeFileSync(path.join(deckDir, 'build_deck.py'), 'print(1)');
@@ -41,15 +41,21 @@ test('Apps provisions an app and a file inside amux, a public app and a public f
     await page.goto('/?_token=' + encodeURIComponent(token));
     await page.waitForURL(/_fresh=1/, { timeout: 20000 });
     await page.goto('/#view=apps');
-    for (const h of ['Inside amux', 'Public apps', 'Public files']) await expect(page.getByRole('heading', { name: h })).toBeVisible();
+    // One list (docs/design/apps-redesign/1-apps-list.png): the Apps heading, its one main action,
+    // the filter chips, the grid, and the shared files folded below.
+    await expect(page.getByRole('heading', { name: 'Apps', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Ask a worker for an app' })).toBeVisible();
+    await expect(page.locator('#apps-grid')).toBeAttached();
+    await expect(page.locator('#apps-files summary')).toContainText('Files shared outside amux');
 
     // 1. Inside amux: listed, and opens in the amux UI.
-    await page.getByRole('button', { name: 'Add app' }).click();
+    await page.getByRole('button', { name: 'Add a running app' }).click();
     await page.locator('#pub-new-target').fill(String(port));
     await page.locator('#pub-new-title').fill(`inside ${tag}`);
     await modalBtn('Add').click();
     const inside = page.locator('#pub-internal .pub-card', { hasText: `inside ${tag}` });
-    await expect(inside).toContainText(/\/app\/[0-9a-f]{32}\//);
+    await expect(inside).toContainText(/\/i\/[0-9a-f]{32}/);
+    await expect(inside.locator('.pub-status')).toHaveText('Running');
     await inside.click();
     await expect(page.locator('#pages-open')).toBeVisible();
     await expect(page.frameLocator('.pub-app-frame').locator('h1')).toHaveText('shared app');
@@ -73,7 +79,7 @@ test('Apps provisions an app and a file inside amux, a public app and a public f
 
     // 1b. A file inside amux, added by path: shown in the amux UI with no
     // server started, and only that file.
-    await page.getByRole('button', { name: 'Add app' }).click();
+    await page.getByRole('button', { name: 'Add a running app' }).click();
     await page.locator('#pub-new-target').fill(path.join(deckDir, 'deck.html'));
     await page.locator('#pub-new-title').fill(`deck ${tag}`);
     await modalBtn('Add').click();
@@ -93,7 +99,7 @@ test('Apps provisions an app and a file inside amux, a public app and a public f
     // is what real Chrome follows (checked live on the sandbox). The dashboard
     // must be dark for it to mean anything: a light one is inherited as light.
     await page.evaluate(() => (window as any).themeActivate('amux-dark'));
-    await page.getByRole('button', { name: 'Add app' }).click();
+    await page.getByRole('button', { name: 'Add a running app' }).click();
     await page.locator('#pub-new-target').fill(path.join(deckDir, 'notes.txt'));
     await page.locator('#pub-new-title').fill(`notes ${tag}`);
     await modalBtn('Add').click();
@@ -114,7 +120,8 @@ test('Apps provisions an app and a file inside amux, a public app and a public f
     await modalBtn('Create link').click();
     const pub = page.locator('#pub-apps .pub-card', { hasText: `public ${tag}` });
     const appHref = await pub.locator('.pub-url').getAttribute('href');
-    expect(appHref).toMatch(/\/pub\/[0-9a-f]{32}\/$/);
+    // The card links the short /a/ address, which forwards to /pub/<id>/.
+    expect(appHref).toMatch(/\/a\/[0-9a-f]{32}\/$/);
     const appUrl = new URL(appHref!, base()).toString();
     const opened = await anon.get(appUrl, { headers: { Cookie: 'amux_member=m; appsid=1' } });
     expect(opened.status()).toBe(200);
@@ -122,11 +129,13 @@ test('Apps provisions an app and a file inside amux, a public app and a public f
     expect(body).toContain('<h1>shared app</h1>');
     expect(body).not.toContain('amux_member');
     expect(opened.headers()['content-security-policy']).toContain('sandbox');
+    // Previews load as their card scrolls into view: one grid holds every app now.
+    await pub.scrollIntoViewIfNeeded();
     await expect(pub.locator('.pub-preview iframe')).toHaveAttribute('src', /\/pub\/[0-9a-f]{32}\/$/);
     await expect(pub.locator('.pub-preview iframe')).toHaveAttribute('sandbox', 'allow-scripts');
 
     // An app that is not running shows a placeholder instead of a preview.
-    await page.getByRole('button', { name: 'Add app' }).click();
+    await page.getByRole('button', { name: 'Add a running app' }).click();
     await page.locator('#pub-new-target').fill('65002');
     await page.locator('#pub-new-title').fill(`stopped ${tag}`);
     await modalBtn('Add').click();
@@ -198,6 +207,13 @@ test('Apps provisions an app and a file inside amux, a public app and a public f
       }).toBe('fits');
     }
 
+    // A refresh that changes nothing leaves the cards alone. Drawn again between a press
+    // and its release, a tap on ⋮ opened no menu (ios-safari, 2026-12-23).
+    await page.evaluate(() => (window as any)._pubList());
+    await inside.evaluate(e => { (e as any).__same = true; });
+    await page.evaluate(() => (window as any)._pubList());
+    expect(await inside.evaluate(e => (e as any).__same === true), 'the card is the same element').toBe(true);
+
     // Turned off from the card's menu (where it lives on a phone), gone for everyone.
     const viaMenu = async (row: typeof pub, item: string) => {
       await row.locator('.pub-more').click();
@@ -227,7 +243,7 @@ test('Apps provisions an app and a file inside amux, a public app and a public f
   }
 });
 
-// Ethan, 2026-10-28: "Not approved: only the owner, signed in to the dashboard,
+// The owner, 2026-10-28: "Not approved: only the owner, signed in to the dashboard,
 // can approve an Apps link" on his own click. A browser on this Mac gets the
 // owner bearer in the page and never the owner-session cookie approval takes,
 // unless it went through ?_token= first (the test above does; the owner does

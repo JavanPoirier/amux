@@ -17,6 +17,7 @@ pub mod boundaries;
 pub mod bridge;
 pub mod contract;
 pub mod deep_links;
+pub mod desktop_handoff;
 pub mod discover;
 pub mod scratchpad;
 pub(crate) mod send_profile;
@@ -24,17 +25,35 @@ pub(crate) mod board_groom;
 pub mod prompt_block;
 pub mod land_approvals;
 pub mod calls;
+pub mod calls_bridge;
+pub mod calls_live;
 pub mod land_queue;
 pub mod land_red;
+pub mod worker_control;
 pub mod worker_identity;
+pub mod app_cicd;
 pub mod app_identity;
+pub mod app_land;
+pub mod app_packages;
+pub mod app_release;
+pub mod app_run;
+pub mod app_sandbox;
 pub mod capabilities;
 pub mod cli_sandbox;
+pub mod turn_checkpoints;
+pub mod iterm2;
+pub mod outside_sessions;
 pub mod customer_isolation;
 pub mod at_rest;
 pub mod approval_cards;
+pub mod decision_record;
+pub mod replay_store;
+pub mod turn_capture;
 pub mod outbound;
+pub mod outbound_files;
+pub mod outbound_form;
 pub mod outbound_pace;
+pub mod dictation_clean;
 pub mod dictation_events;
 pub mod outbound_feed;
 pub mod whatsapp;
@@ -44,10 +63,15 @@ pub mod connector_scope;
 pub mod email_scope;
 pub mod email_welcome;
 pub mod human_proof;
+// Apple Health data (docs/design/health-data.md).
+pub mod healthkit;
 pub mod loopback_trust;
 pub mod contract_fresh;
 pub mod prod_change;
 pub mod runner;
+pub mod doc_api;
+pub mod doc_edits;
+pub mod doc_merge;
 pub mod done_line;
 pub mod board_intake;
 pub mod board_lifecycle;
@@ -57,16 +81,26 @@ pub mod brex;
 pub mod browser;
 pub mod browser_import;
 pub mod browser_watch;
+pub mod attribution;
 pub mod audit;
 pub mod browser_routing;
 pub mod cdp_proxy;
 pub mod browser_scope;
+pub mod browser_live;
+pub mod browser_batch;
+pub mod browser_next;
+pub mod browser_takeover;
+pub mod browser_trace;
 pub mod calendar;
 pub mod calendar_upcoming;
 pub mod chat_stream;
 pub mod chat_delegate;
 pub mod chat_context;
 pub mod chat_worker;
+pub mod chat_threads;
+pub mod sidecar_scope;
+pub mod sealed_routes;
+pub mod sidecars;
 pub mod commit_mentions;
 pub mod computer;
 pub mod computer_mac;
@@ -102,6 +136,9 @@ pub mod email_links;
 pub mod email_prior;
 pub mod email_intel;
 pub mod env_config;
+pub(crate) mod env_view;
+pub mod file_pins;
+pub mod file_openers;
 pub mod file_viewer;
 pub mod media_hls;
 pub mod files;
@@ -113,6 +150,8 @@ pub mod gmail_auth;
 pub mod google_sa;
 pub mod grants;
 pub mod vault;
+pub mod versions;
+pub mod record_versions;
 pub mod vault_secrets;
 pub mod vault_spend;
 pub mod chatgpt_app;
@@ -121,6 +160,7 @@ pub mod groups;
 pub mod habits;
 pub mod harness;
 pub mod health;
+pub mod idle_workers;
 pub mod history;
 pub mod history_ask;
 pub mod history_ask_rank;
@@ -129,6 +169,7 @@ pub mod interactions;
 pub mod ledger;
 pub mod ledger_checkpoint;
 pub mod trace;
+pub mod request_status;
 pub mod instruction_provenance;
 pub mod mcp_lineage;
 pub mod agent_commit;
@@ -139,6 +180,8 @@ pub mod launch_context;
 pub mod layout_presets;
 pub mod social;
 pub mod social_browser;
+pub mod social_threads;
+pub mod social_tiktok;
 pub mod social_account;
 pub mod social_api;
 pub mod social_verbs;
@@ -155,7 +198,9 @@ pub mod sso;
 pub mod log_search;
 pub mod lookup;
 pub mod location;
+pub mod bluetooth;
 pub mod map;
+pub mod models;
 pub mod map_store;
 pub mod mcp;
 pub mod mdai;
@@ -165,6 +210,7 @@ pub mod decision_digest;
 pub mod directive;
 pub mod needs_input;
 pub mod needs_input_auto;
+pub mod notetaker;
 pub mod memories;
 pub mod accountability;
 pub(crate) mod native_status;
@@ -176,16 +222,33 @@ pub mod observability;
 pub mod offline_origin;
 pub mod orchestrate;
 pub mod orchestrations;
+pub(crate) mod opportunities;
 pub mod org;
+mod org_sessions;
+pub mod org_people;
 pub(crate) mod pane_prompts;
 pub mod pages;
+mod page_admin;
+pub mod page_api;
+mod page_files;
+mod page_parts;
 pub mod photos;
+mod photos_import;
+mod photos_places;
+mod photos_query;
 pub mod palette;
 pub mod palette_history;
 pub mod pinned;
 pub mod planning;
 pub mod policy;
 pub mod boxes;
+pub mod pipelines;
+pub(crate) mod pipelines_data;
+pub(crate) mod pipelines_bottleneck;
+pub(crate) mod pipelines_changes;
+pub(crate) mod pipelines_releases;
+pub(crate) mod pipelines_spend;
+pub mod box_ui;
 pub mod prefs;
 pub mod py_proxy;
 pub mod recipient_history;
@@ -193,9 +256,15 @@ pub mod reclaim;
 pub(crate) mod reclaim_owner;
 pub mod tiering;
 pub mod reconciliation;
+pub mod recording_ask;
+pub mod recording_blocks;
+pub mod recording_insights;
 pub mod recording_live;
 pub mod recording_sessions;
+pub mod recording_sound;
+pub mod recording_stream;
 pub mod recordings;
+pub(crate) mod stt;
 pub(crate) mod transcription;
 pub mod reports;
 pub mod request_log;
@@ -210,17 +279,27 @@ pub mod self_update;
 pub(crate) mod repeat_ask;
 pub(crate) mod send_probe;
 pub mod session_verbs;
+#[cfg(test)]
+mod shell_owner_proof_independent;
 pub mod sessions_git;
+pub mod worker_worktrees;
+pub(crate) mod owner_sessions;
+pub(crate) mod owner_direction;
+mod peer_update;
 pub mod sessions_legacy;
 pub mod worker_files;
 pub mod artifacts;
 pub mod worker_projection;
 pub mod settings;
+pub mod analytics;
+pub mod bookings;
 pub mod simple;
 pub mod skill_examples;
 pub mod skills;
 pub mod signals;
+pub mod signatures;
 pub mod event_subs;
+pub mod worker_deleted;
 pub mod standing_approvals;
 pub mod skin;
 pub mod speedtest;
@@ -229,10 +308,19 @@ pub mod live;
 pub mod sse;
 pub mod typing;
 pub mod rt;
+mod rt_screen;
+pub mod rt_y;
 pub mod conversations;
 /// The one writer of `steering_queue` rows (primitive integrity audit 2026-11-26).
 pub(crate) mod steering_store;
+pub(crate) mod conversation_carry;
 pub mod converse;
+mod converse_live;
+mod converse_models;
+pub mod converse_session;
+mod converse_log;
+mod converse_sideband;
+mod converse_sidecar;
 pub mod converse_tools;
 pub mod static_files;
 pub mod stats;
@@ -241,6 +329,8 @@ pub mod sync;
 pub mod telegram;
 pub mod tailnet_join;
 pub mod terminal;
+// Outside apps: installed list and each app's browser build (docs/design/external-tools.md).
+pub mod tools;
 pub mod torrents;
 pub mod tts;
 pub mod tunnel;
@@ -250,15 +340,20 @@ pub(crate) mod turn_end;
 pub mod upload;
 pub mod usage;
 pub mod usage_accounts;
+pub(crate) mod usage_profiles;
 pub mod verify;
 pub mod why;
 pub mod worker_create;
+pub(crate) mod worktree_profiles;
 pub mod outcome_plan;
+pub mod workspace_plan;
 pub mod intent;
 pub mod intent_store;
+pub mod work;
 pub mod intent_items;
 pub mod intent_record;
 pub mod worker_exec;
+pub(crate) mod lifecycle_turns;
 pub mod workers;
 mod worker_messaging;
 mod mention_grants;
@@ -267,7 +362,7 @@ pub mod workers_deadletters;
 use crate::db::SharedStore;
 use axum::Router;
 use std::{sync::Arc, time::Instant};
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::{predicate::{DefaultPredicate, Predicate}, CompressionLayer};
 
 /// Shared application state for handlers.
 #[derive(Clone)]
@@ -310,10 +405,13 @@ pub fn router_with_connector_transport(
     // `.with_state` before the outermost wrap.
     let store_for_reqlog = state.store.clone();
     capabilities::install_store(state.store.clone());
+    doc_edits::install_store(state.store.clone());
     approval_cards::install_store(state.store.clone());
     crm_email::install_store(state.store.clone());
     schedule_authority::install_store(state.store.clone());
+    page_api::install_state(state.clone());
     let state_for_member_identity = state.clone();
+    let state_for_sidecars = state.clone();
     let protected = Router::new()
         .route("/api/sync", axum::routing::get(sync::delta_sync))
         .route("/api/events", axum::routing::get(sse::events))
@@ -371,6 +469,7 @@ pub fn router_with_connector_transport(
         )
         .nest("/api/policy", policy::routes())
         .nest("/api/boxes", boxes::routes())
+        .merge(pipelines::routes())
         .nest("/api/prefs", prefs::routes())
         .nest("/api/clipboard", clipboard::routes())
         .nest("/api/brex", brex::routes())
@@ -417,6 +516,11 @@ pub fn router_with_connector_transport(
         // guard moved into the module's dispatch.
         // The Photos tab's BYO Mixpeek connection (api/photos.rs).
         .merge(photos::routes())
+        // Documents to sign: the sender at /api/signatures, the signer at /pub/sign.
+        .merge(signatures::routes(signatures::Parts::live()))
+        // Craft > Scheduling (guests at /pub/book) and the Analytics tab (events at /pub/t).
+        .merge(bookings::routes())
+        .merge(analytics::routes(crate::config::amux_home()))
         .merge(palette::routes())
         .merge(palette_history::routes())
         .merge(session_verbs::routes())
@@ -445,6 +549,8 @@ pub fn router_with_connector_transport(
         // Rung 3 of the access ladder (AMUX-5300): CUA computer-use sandboxes,
         // one Docker desktop per lane. api/computer.rs.
         .nest("/api/computer", computer::routes())
+        // Which running workers are idle, and stopping the longest idle.
+        .nest("/api/idle-workers", idle_workers::routes())
         // Server-machine screen capture (AMUX-4661): a real macOS Screen
         // Recording permission grant needs the OS's own native prompt, not a
         // manually-added System Settings entry — see screen.rs header for why.
@@ -454,6 +560,11 @@ pub fn router_with_connector_transport(
         // streaming + vtt + ffmpeg prepare/transcode with durable job state
         // (api/file_viewer.rs; was PROXIED_FAMILIES' /api/file namespace row).
         .nest("/api/file", file_viewer::routes())
+        // File opener routing: which app or viewer to use (api/file_openers.rs).
+        // Separate prefix because file_viewer has a /{*rest} catch-all.
+        .nest("/api/file-openers", file_openers::routes())
+        // Outside apps the installer put on this machine (api/tools.rs).
+        .nest("/api/tools", tools::routes())
         // Ebook library index (calibre metadata.db / opf scan) — top-level
         // path in python, so top-level here.
         .route("/api/library", axum::routing::any(file_viewer::library))
@@ -476,8 +587,14 @@ pub fn router_with_connector_transport(
         // paths), the one browse API. NATIVE port of the python handlers
         // (api/fs.rs), same wire shapes.
         .nest("/api/fs", fs::routes().layer(axum::middleware::from_fn(capabilities::fs_gate)))
+        .nest("/api/versions", versions::routes().layer(axum::middleware::from_fn(capabilities::fs_gate)))
+        // Edit a text file as a participant in its room (api/doc_api.rs).
+        .nest("/api/doc", doc_api::routes().layer(axum::middleware::from_fn(capabilities::fs_gate)))
+        .nest("/api/record-versions", record_versions::routes())
         .route("/api/workers/{name}/capabilities", axum::routing::get(capabilities::view))
         .route("/api/workers/{name}/sandbox", axum::routing::get(cli_sandbox::view))
+        .route("/api/workers/{name}/checkpoints", axum::routing::get(turn_checkpoints::list_handler))
+        .route("/api/workers/{name}/checkpoints/{n}/restore", axum::routing::post(turn_checkpoints::restore_handler))
         .route("/api/workers/{name}/isolation", axum::routing::get(customer_isolation::view))
         .route("/api/security/at-rest", axum::routing::get(at_rest::view))
         .route("/api/security/at-rest/decrypt", axum::routing::post(at_rest::decrypt))
@@ -508,13 +625,18 @@ pub fn router_with_connector_transport(
         // Social posting and results (AA-42): YouTube first, the rest report their gate.
         .nest("/api/social", social::routes())
         .nest("/api/pinned", pinned::routes())
+        .nest("/api/file-pins", file_pins::routes())
         // The New Worker / Connect modals' supporting reads (AMUX-2871).
         .merge(worker_create::routes())
         .merge(outcome_plan::routes())
+        .merge(workspace_plan::routes())
         .merge(intent::routes())
         .merge(intent_store::routes())
+        .merge(work::routes())
+        .merge(opportunities::routes())
         .merge(intent_items::routes())
         .merge(worker_exec::routes())
+        .merge(chat_threads::routes())
         .nest("/api/saved-messages", saved_messages::routes())
         .merge(habits::routes())
         .merge(observability::routes())
@@ -546,6 +668,8 @@ pub fn router_with_connector_transport(
         // Outbound phone calls (calls.rs, docs/design/phone-calls.md).
         .merge(calls::routes())
         .merge(approval_cards::routes())
+        .merge(decision_record::routes())
+        .merge(turn_capture::routes())
         .merge(outbound::routes())
         .merge(outbound_feed::routes())
         .merge(whatsapp::routes())
@@ -574,8 +698,16 @@ pub fn router_with_connector_transport(
         .merge(discover::routes())
         .nest("/api/sql", sql::routes())
         .nest("/api/pages", pages::api_routes())
+        .nest("/api/page-api", page_api::routes())
+        .nest("/api/app-cicd", app_cicd::routes())
         .nest("/api/slash-commands", skills::slash_routes())
         .nest("/api/map", map::routes())
+        // Models: one inference API for Ollama on this server and on-device runners (models.rs).
+        .nest("/api/inference", models::routes())
+        // Bluetooth: any BLE device's raw values, to one bounded file and live subscribers (bluetooth.rs).
+        .nest("/api/bluetooth", bluetooth::routes())
+        // Apple Health data from the iPhone app (api/healthkit.rs): owner-only writes, readable by workers.
+        .nest("/api/healthkit", healthkit::routes())
         // A device's push notification, fetched once by its token
         // (push/mod.rs: the push payload itself carries no content).
         .route("/api/share/push/{token}", axum::routing::get(crate::push::shared_notification))
@@ -601,6 +733,7 @@ pub fn router_with_connector_transport(
         .merge(interactions::routes())
         .merge(ledger::routes())
         .merge(trace::routes())
+        .merge(request_status::routes())
         .merge(cli_telemetry::routes())
         .nest("/api/settings", settings::routes())
         .nest("/api/push", crate::push::routes())
@@ -612,6 +745,7 @@ pub fn router_with_connector_transport(
         .merge(converse::routes())
         .nest("/api/dictation", dictation::routes())
         .merge(transcription::routes())
+        .merge(stt::routes())
         // Transcription lives at the TOP-LEVEL /api/dictate (python parity);
         // the dictation module owns it and answers NATIVELY (AMUX-2598:
         // whisper worker + gemini fallback in this process). Body limit off:
@@ -643,6 +777,10 @@ pub fn router_with_connector_transport(
         .route(
             "/api/sessions-git",
             axum::routing::get(sessions_git::sessions_git),
+        )
+        .route(
+            "/api/worker-worktrees",
+            axum::routing::get(worker_worktrees::worker_worktrees),
         )
         .route(
             "/api/board/themes",
@@ -730,7 +868,7 @@ pub fn router_with_connector_transport(
         // phone, every payload discarded. The numbers these beacons exist to
         // carry (the rect the menu ACTUALLY landed at, visualViewport offset,
         // innerHeight) never survived the receiver, so the one instrument built
-        // to answer "why does this render off-screen on Ethan's iPhone but not
+        // to answer "why does this render off-screen on the owner's iPhone but not
         // in any simulator" could not answer it. A beacon whose payload is
         // dropped is the same as no beacon, and it costs more, because it
         // reads as covered (ethos rule 4).
@@ -765,6 +903,15 @@ pub fn router_with_connector_transport(
             "/api/page-links/{id}/approve",
             axum::routing::post(static_files::public_links::approve),
         )
+        // An app's own hostnames (static_files/domains.rs).
+        .route(
+            "/api/page-links/{id}/domains",
+            axum::routing::get(static_files::domains::list).post(static_files::domains::add),
+        )
+        .route(
+            "/api/page-links/{id}/domains/{host}",
+            axum::routing::post(static_files::domains::change).delete(static_files::domains::remove),
+        )
         // A published app's own amux access and credential (app_identity.rs).
         .route(
             "/api/page-links/{id}/api",
@@ -787,6 +934,14 @@ pub fn router_with_connector_transport(
         )
         // The address copied links are built on (deep_links.rs).
         .merge(deep_links::routes())
+        // A retry of an already-applied command gets its receipt instead of a
+        // second run (interactions.rs). Innermost, so every gate below admits it first.
+        .layer(axum::middleware::from_fn(interactions::replay_prior))
+        // Who may act on a worker, and which names may address one.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            worker_control::guard,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             policy::enforce,
@@ -797,6 +952,9 @@ pub fn router_with_connector_transport(
         // Contract rule 10 (AH-387): a claimed worker identity carries that
         // worker's minted token. Inside require_bearer, so it sees only
         // admitted requests.
+        // What a worker inside a customer boundary may ask for at all (sealed_routes.rs).
+        // Inside the identity check, so the name it goes by is proven.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), sealed_routes::gate))
         .layer(axum::middleware::from_fn(worker_identity::enforce))
         // The ledger's actor (ledger.rs): resolved just inside auth, so the
         // owner proof it stamps is visible, and carried out to the interaction
@@ -910,6 +1068,9 @@ pub fn router_with_connector_transport(
         // Copied file links (/f/<path>) and the file that lets the iOS app
         // claim them; neither reveals anything (deep_links.rs).
         .merge(deep_links::public_routes())
+        // The Mac app's sign-in through the person's browser; each handler
+        // checks the owner for itself (desktop_handoff.rs).
+        .merge(desktop_handoff::public_routes())
         // What amux can do, for an agent pointed at it: the guide and the family
         // index as markdown (no data in it, so no login). The API and MCP halves
         // are behind auth with everything else (discover.rs).
@@ -963,10 +1124,14 @@ pub fn router_with_connector_transport(
     let app = app.layer(axum::middleware::from_fn(cross_site::guard));
     // A chat delegate may only read (AMUX-5432): refused before any handler.
     let app = app.layer(axum::middleware::from_fn(chat_delegate::delegate_read_only));
+    // A sidecar reads only its own worker (sidecar_scope.rs; owner, 2026-12-18).
+    let app = app.layer(axum::middleware::from_fn_with_state(state_for_sidecars, sidecar_scope::enforce));
     let app = app.layer(axum::middleware::from_fn_with_state(
         store_for_reqlog.clone(),
         interactions::middleware,
     ));
+    // What a reviewer's screen reports about a review (decision_record.rs).
+    let app = app.layer(axum::middleware::from_fn(decision_record::layer));
     // Every request runs inside its trace (trace.rs): inherited from its
     // `traceparent`, else minted here at the origin. Outside the interaction
     // receipt so the ledger row it writes carries the trace.
@@ -975,7 +1140,8 @@ pub fn router_with_connector_transport(
     // Transparent gzip compression for every response whose client sends
     // Accept-Encoding: gzip. Board slim drops from 690KB to 162KB,
     // sessions from 149KB to 21KB, and the SPA shell from 215KB to 46KB.
-    let app = app.layer(CompressionLayer::new());
+    // A Craft app's program is sent as it is or already compressed (tools::AsIs).
+    let app = app.layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(tools::may_compress)));
 
     // Structured request log (AMUX-2605): the OUTERMOST wrap, so every
     // request — including alias-rewritten and fallback paths — is recorded
@@ -1350,6 +1516,24 @@ pub(crate) fn client_debug_of_kind(kind: &str) -> Option<Vec<serde_json::Value>>
     )
 }
 
+/// Beacon kinds that mean the device app itself went down.
+fn is_device_crash_kind(kind: &str) -> bool {
+    matches!(kind, "ios-crash" | "ios-hang" | "ios-exits" | "ios-webcontent-terminated")
+}
+
+#[cfg(test)]
+mod device_crash_kind_tests {
+    #[test]
+    fn crash_kinds_are_warned_and_others_are_not() {
+        for k in ["ios-crash", "ios-hang", "ios-exits", "ios-webcontent-terminated"] {
+            assert!(super::is_device_crash_kind(k), "{k}");
+        }
+        for k in ["peek-poll", "nav", "ios", ""] {
+            assert!(!super::is_device_crash_kind(k), "{k}");
+        }
+    }
+}
+
 async fn client_debug_post(
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<serde_json::Value>,
@@ -1377,6 +1561,14 @@ async fn client_debug_post(
         .map(|v| v.chars().take(160).collect::<String>())
         .unwrap_or_default();
     tracing::info!(kind = %kind, ua = %ua, client = %client, payload = %body, "client-debug beacon");
+    // The iPhone app crashed, hung or was killed (ios/AmuxApp/Sources/
+    // CrashReports.swift), or its page process was: at WARN, so the log sweep
+    // and /api/logs/analyze count it. The full report is in the INFO line above.
+    if is_device_crash_kind(&kind) {
+        let verdict = body.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
+        tracing::warn!(kind = %kind, verdict, client = %client, measured = true, n_considered = 1,
+            "device app crashed or was killed");
+    }
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1900,3 +2092,7 @@ mod public_write_tests {
         assert_ne!(st, StatusCode::UNAUTHORIZED, "GET /api/system-jobs stays public");
     }
 }
+
+#[cfg(test)]
+#[path = "config_indep_sec1223b.rs"]
+mod indep_sec1223b;

@@ -208,13 +208,16 @@ async fn a_youtube_post_uploads_records_and_reads_back_its_results() {
 }
 
 #[tokio::test]
-async fn unbuilt_platforms_say_what_gates_them_and_bad_input_is_refused() {
+async fn every_listed_platform_is_built_and_bad_input_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = SocialCtx::fake("http://127.0.0.1:9", "t", &[("AMUX_SOCIAL_PUBLIC", "1")]);
     let app = Router::new().nest("/api/social", social::routes_with(ctx)).with_state(state(&dir));
-    let (code, v) = call(&app, "POST", "/api/social/posts", Some(json!({"platform": "tiktok", "file": "/x.mp4"}))).await;
-    assert_eq!(code, StatusCode::NOT_IMPLEMENTED);
-    assert!(v["gate"].as_str().unwrap().contains("audits"), "{v}");
+    // TikTok and Threads are browser publishers: a draft that names no
+    // account is refused before any browser starts.
+    for p in ["tiktok", "threads"] {
+        let (code, v) = call(&app, "POST", "/api/social/posts", Some(json!({"platform": p, "file": "/x.mp4"}))).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{p}: {v}");
+    }
     let (code, _) = call(&app, "POST", "/api/social/posts", Some(json!({"platform": "myspace", "file": "/x.mp4"}))).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     let (code, v) = call(&app, "POST", "/api/social/posts", Some(json!({"platform": "youtube", "account": "a@b.c", "file": "/nope.mp4"}))).await;
@@ -226,8 +229,9 @@ async fn unbuilt_platforms_say_what_gates_them_and_bad_input_is_refused() {
     assert!(v["error"].as_str().unwrap().contains("videos only"), "{v}");
     let (_, d) = call(&app, "GET", "/api/social", None).await;
     assert_eq!(d["public_posting"], true);
-    assert_eq!(d["platforms"].as_array().unwrap().len(), 6);
-    assert_eq!(d["platforms"][0]["status"], "built");
+    let platforms = d["platforms"].as_array().unwrap();
+    assert_eq!(platforms.len(), 7);
+    assert!(platforms.iter().all(|p| p["status"] == "built"), "{d}");
 }
 
 async fn queue_row(app: &Router, id: i64) -> Value {
@@ -400,6 +404,36 @@ async fn a_queued_post_retries_then_fails_and_an_unanswered_one_is_never_resent(
     assert_eq!(r["status"], "uncertain", "a hung publish of this process is reported: {r}");
     assert!(r["error"].as_str().unwrap_or("").contains("30 minutes"), "{r}");
     assert_eq!(fake.lock().unwrap().devto_keys.len(), sent_before, "not re-sent");
+}
+
+/// Rows 230, 261 and 262 on 2026-12-24: a restart while the composer was open left
+/// each one "uncertain", though nothing had been sent, and it never went out. Each
+/// case has its own queue: posts of one account are spaced out, so a second one in
+/// the same queue would wait for its slot instead.
+#[tokio::test]
+async fn a_post_stopped_before_it_was_sent_goes_out_again_unless_its_time_is_long_past() {
+    use amux_server::api::social_publish;
+    for (late, want, sent) in [(0, "posted", 1), (7 * 3600, "uncertain", 0)] {
+        let (origin, fake) = fake_youtube().await;
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(&dir);
+        let ctx = SocialCtx::fake(&origin, "t", &[("DEVTO_API_KEY", "dk-1")]);
+        let app = Router::new().nest("/api/social", social::routes_with(ctx.clone())).with_state(st.clone());
+        let (_, v) = call(&app, "POST", "/api/social/posts", Some(json!({"platform": "devto", "scheduled_at": "now", "caption": "body", "title": "T"}))).await;
+        let id = v["queued"][0]["id"].as_i64().unwrap();
+        st.store
+            .write_async(move |c| {
+                c.execute("UPDATE social_queue SET status = 'publishing', claimed_by = 'a-dead-process', notes = 'composing; nothing sent yet',
+                             scheduled_at = scheduled_at - ?2 WHERE id = ?1", [id, late])?;
+                Ok(amux_server::db::WriteOutcome { applied: true, events: vec![] })
+            })
+            .await
+            .unwrap();
+        social_publish::publish_pass(&ctx, &st).await;
+        let r = queue_row(&app, id).await;
+        assert_eq!(r["status"], want, "{late} s late: {r}");
+        assert_eq!(fake.lock().unwrap().devto_keys.len(), sent, "{late} s late: sent once or not at all");
+    }
 }
 
 #[test]

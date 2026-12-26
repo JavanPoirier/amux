@@ -2,7 +2,7 @@
 // saved profile, so the next worker reaches the site on the first rung of the
 // access ladder (amux browser) instead of borrowing the real Chrome again.
 //
-// Ethan, 2026-09-28: "if im giving credentials, or overriding with context to
+// The owner, 2026-09-28: "if im giving credentials, or overriding with context to
 // CDP ... it should save the profile and or append to existing amux profiles
 // so we have a more native approach next time."
 //
@@ -60,9 +60,9 @@ export const isSessionBound = (site) => {
 // SDKs keep a REFRESH TOKEN that rotates on every refresh, and reusing a rotated
 // token revokes the whole session (Supabase "refresh token reuse detection",
 // Auth0 rotation, MSAL, Okta). Two browsers holding one copy race to refresh:
-// the loser's reuse signs out BOTH. Measured 2026-10-20: tubescience-parity
-// copied Ethan's flawless-footage.ts.app sign-in (Supabase sb-*-auth-token) from
-// his Chrome into the amux profile 'ethan-tubescience'; hours later his Chrome
+// the loser's reuse signs out BOTH. Measured 2026-10-20: tailspin-parity
+// copied the owner's sample-footage.ts.app sign-in (Supabase sb-*-auth-token) from
+// his Chrome into the amux profile 'ethan-tailspin'; hours later his Chrome
 // read signed out and the copy landed on /auth, so he was asked to sign in again.
 // The durable shape is one session per browser: sign in once inside the amux
 // profile (`amux browser start <profile> <url> --headed`), which Supabase and
@@ -144,7 +144,9 @@ export function coveringProfile(site, list) {
 // partitioned ones, whose scope would change on import) and localStorage.
 export async function capture(cdp, sessionId) {
   const r = await cdp.send('Runtime.evaluate', {
-    expression: 'JSON.stringify({href: location.href, ls: (() => { try { return Object.entries(localStorage) } catch (e) { return [] } })()})',
+    // `pw`: the page shows a password box, i.e. it IS a sign-in form even
+    // where its address does not say so (Appian's /suite/, AF-1947).
+    expression: 'JSON.stringify({href: location.href, pw: !!document.querySelector(\'input[type=password]\'), ls: (() => { try { return Object.entries(localStorage) } catch (e) { return [] } })()})',
     returnByValue: true,
   }, sessionId);
   const page = JSON.parse(r.result.value);
@@ -155,7 +157,7 @@ export async function capture(cdp, sessionId) {
   const { cookies } = await cdp.send('Storage.getCookies', {});
   const rotating = page.ls.filter(([k, v]) => isRotatingSessionEntry(k, v)).map(([k]) => k);
   return {
-    site, host: url.hostname, origin: url.origin, href: page.href,
+    site, host: url.hostname, origin: url.origin, href: page.href, signinForm: !!page.pw,
     cookies: cookies.filter(c => onSite(c, site) && !c.partitionKey),
     allCookies: cookies,
     // Never copied: see ROTATING_SESSION_KEYS. The rest of localStorage still is.
@@ -179,6 +181,8 @@ const AUTH_MARKERS = ['sess', 'auth', 'token', 'login', 'logged', 'sid', 'jwt', 
 export function isAuthCookie(name) {
   const n = String(name || '').toLowerCase();
   if (NOT_AUTH.has(n) || n.startsWith('_ga_') || n.startsWith('_hj')) return false;
+  // A CSRF token is set on the signed-out form too (Appian __appianCsrfToken, AF-1947).
+  if (n.includes('xsrf') || (n.includes('csrf') && n.includes('token'))) return false;
   return AUTH_MARKERS.some(m => n.includes(m));
 }
 
@@ -287,7 +291,11 @@ export async function syncSite(CDPClass, cdp, sessionId, { profile: explicit = '
   // it (mixpeek-finances, 2026-10-07). An explicit save-profile is honoured.
   if (reason !== 'explicit save-profile') {
     const href = cap.origin + (cap.path || '');
-    if (looksLikeLoginPage(cap.href || href)) {
+    // A password box on the page is a sign-in form wherever it lives: CDP
+    // saved an "appiancloud" profile from Appian's signed-out /suite/ page,
+    // whose JSESSIONID and CSRF token passed the cookie test, and the next
+    // worker was told the site was signed in (AF-1947).
+    if (looksLikeLoginPage(cap.href || href) || cap.signinForm) {
       log({ skipped: 'login page', site: cap.site, reason });
       return { skipped: `this is a sign-in page for ${cap.site}; nothing to save until you are signed in`, site: cap.site };
     }
@@ -315,7 +323,7 @@ export async function syncSite(CDPClass, cdp, sessionId, { profile: explicit = '
   const reg = api('POST', '/api/browser/save-profile', {
     name: profile,
     host: cap.site,
-    label: had?.label ? '' : `Logins for ${cap.site}, saved from Ethan's Chrome over CDP on ${new Date().toISOString().slice(0, 10)}.`,
+    label: had?.label ? '' : `Logins for ${cap.site}, saved from the owner's Chrome over CDP on ${new Date().toISOString().slice(0, 10)}.`,
   });
   const out = {
     profile, site: cap.site, appended_to_existing: !!had, reason, ...res,

@@ -1,4 +1,4 @@
-// MSG-92727 (Ethan, 2026-10-22): a screenshot sat at "Saving locally…" and the
+// MSG-92727 (owner, 2026-10-22): a screenshot sat at "Saving locally…" and the
 // message could not be sent. The local save (IndexedDB) never completed, which
 // WebKit does after its storage process restarts, and nothing bounded it. A save
 // with no progress for 8s is now abandoned: the attachment uploads from memory,
@@ -10,7 +10,6 @@ async function setup(page: Page, sends: string[], diag: any[]) {
   await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
   await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({json: [{name: 'up-worker', running: true, status: 'idle', dir: '/tmp/up'}]}));
   await page.route(/\/api\/sessions\/up-worker\/peek\?/, r => r.fulfill({json: {name: 'up-worker', live: 'Worker output', history: ''}}));
-  await page.route(/\/api\/sessions\/up-worker\/subagents$/, r => r.fulfill({json: {session: 'up-worker', subagents: []}}));
   await page.route(/\/api\/sessions\/up-worker\/send/, r => { sends.push(r.request().postData() || ''); return r.fulfill({json: {ok: true, delivered: true, msg_id: 'm1'}}); });
   await page.route('**/api/client-debug', r => { try { diag.push(JSON.parse(r.request().postData() || '{}')); } catch {} return r.fulfill({json: {ok: true}}); });
   await page.route(/\/api\/upload\//, async r => {

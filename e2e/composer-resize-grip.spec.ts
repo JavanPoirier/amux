@@ -1,7 +1,7 @@
 // The peek's message box can be made bigger by dragging its corner grip
-// (Ethan, 2026-10-20: "drag this input box by a corner and manually make it
+// (owner, 2026-10-20: "drag this input box by a corner and manually make it
 // bigger"). It grows as you type; a dragged size, up or down, holds for that
-// draft (Ethan, 2026-11-07: "expand vertically as i type but i can also
+// draft (owner, 2026-11-07: "expand vertically as i type but i can also
 // collapse it if i drag"). An emptied box or a double-click sizes by content.
 import { test, expect, Page } from './fixtures';
 import { cleanup } from './teardown';
@@ -20,6 +20,7 @@ async function openWorker(page: Page, request: any, name: string) {
 const h = (page: Page) => page.locator('#peek-cmd-input').evaluate(el => el.getBoundingClientRect().height);
 
 test('the message box grows as you type, a drag sizes it for the draft, an empty box grows again', async ({ page, request }, info) => {
+  test.skip(page.viewportSize()!.width <= 600, 'a phone has no resize grip (2026-12-23): the box grows as you type');
   test.setTimeout(150_000);
   await page.goto('/');
   const token = await page.evaluate(() => (window as any)._AMUX_AUTH_TOKEN);

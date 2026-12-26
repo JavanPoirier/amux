@@ -25,6 +25,37 @@
 # Usage: scripts/safe-cargo.sh <cargo subcommand and args...>
 #   scripts/safe-cargo.sh check -p amux-server
 #   scripts/safe-cargo.sh clippy -p amux-server --all-targets -- -D warnings
+# RUN NATIVE (MSG-160038, 2026-12-21). python3 on this Mac is an Intel build, and
+# whatever it starts inherits x86_64, so a script started through it ran under
+# Rosetta with everything below it. A translated bash fork cost 9 ms of CPU
+# against 1.2 ms native, and a build waiting its turn polls for as long as the
+# queue lasts. Bash's own $OSTYPE/$HOSTTYPE decide, so a native run starts
+# nothing. exec keeps the pid, so the marker stops a loop where no native slice
+# exists and is stale for a child that inherits it. AMUX_NATIVE_ARCH=0 opts out.
+if [ "${OSTYPE%%[0-9]*}:$HOSTTYPE" = darwin:x86_64 ] && [ "${AMUX_NATIVE_ARCH:-1}" != 0 ] \
+   && [ "${_AMUX_NATIVE_PID:-}" != "$$" ] && [ "${BASH_SOURCE[0]}" = "$0" ] && [ -x /usr/bin/arch ]; then
+  export _AMUX_NATIVE_PID=$$
+  shopt -s execfail
+  exec /usr/bin/arch -arm64 -x86_64 "$BASH" "$0" "$@"
+  shopt -u execfail
+fi
+
+# OWN CPU GROUP (2026-12-24, crates/amux-server/src/tool_host.rs). macOS shares CPU by
+# group, and every worker runs under one tmux server, so the whole fleet was one group: a
+# process in it got 0.08 of a core while a third of the machine sat idle, and 0.93 outside.
+# A worker started since then has its commands in a group of its own already
+# (AMUX_TOOL_IN_GROUP); this moves the build there for a worker started before.
+# AMUX_WORKER_OWN_GROUP=0 (Scope tab) turns it off. The marker stops a loop when the
+# helper cannot start and runs this script directly.
+_group_runner="${HOME:-}/.amux/bin/amux-tool-runner"
+if [ "${OSTYPE%%[0-9]*}" = darwin ] && [ -z "${AMUX_TOOL_IN_GROUP:-}${AMUX_TOOL_TRIED:-}" ] \
+   && [ "${BASH_SOURCE[0]}" = "$0" ] && [ -x "$_group_runner" ]; then
+  export AMUX_TOOL_TRIED=1
+  shopt -s execfail
+  exec "$_group_runner" tool-run --exec "$BASH" "$0" "$@"
+  shopt -u execfail
+fi
+
 set -euo pipefail
 
 # A concurrency slot bounds invocations, not rustc's internal parallelism or
@@ -78,29 +109,68 @@ export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 # which builds the library test harnesses alone; the full build then reuses
 # them and compiles the plain library, so at most one heavy compile runs at a
 # time (measured 2026-12-01: step 2 compiled lib and bins, and lib --test was
-# fresh). Its own call through this script holds and releases its own slot.
+# fresh).
+# `test -p amux-server` does the same pair unless it asks for only one of them:
+# `--lib --test vault_spend_limits` ran 11.3 GB beside 8.5 GB (family RCA
+# 20261223-191820). It is split the same way, with `-p amux-server` for
+# `--workspace`. A command with its own profile or features is left whole: the
+# first step would build something the second cannot reuse.
+# `check` and `clippy` with `--all-targets` (or `--tests`) compile the same pair:
+# 10.6 GB beside 7.4 GB from a commit hook's workspace clippy (family RCA
+# 20261224-041728). The same command with `--lib` in place of its targets goes
+# first; its result is the one the full command then finds fresh.
 # On by default when two ~10 GB compiles would pass 15% of this host's RAM
 # (under 133 GB); AMUX_CARGO_SPLIT_LIB_TESTS=1 forces it, 0 turns it off.
+# The first step runs right before the full command, in the turn that command
+# holds: as a call of its own it stood in the build line twice, 2,608 s and then
+# 2,142 s on 2026-12-24.
 _split="${AMUX_CARGO_SPLIT_LIB_TESTS:-auto}"
+_first=(); _first_says=""
 if [ "$_split" != 0 ]; then
-  _sub=""; _ws=0; _lib=0
+  _sub=""; _ws=0; _lib=0; _srv=0; _other=0; _own=0; _all=0; _prev=""
   for _a in "$@"; do
+    case "$_a" in --all-targets|--tests) _all=1 ;; esac
     case "$_a" in
+      --) break ;;
       --workspace|--all) _ws=1 ;;
       --lib|--no-run=lib) _lib=1 ;;
+      --test|--test=*|--tests|--bin|--bin=*|--bins|--all-targets|--example|--example=*|--examples|--bench|--bench=*|--benches|--doc) _other=1 ;;
+      --release|-r|--profile|--profile=*|--cargo-profile|--cargo-profile=*|--features|--features=*|-F*|--all-features|--no-default-features|--target|--target=*) _own=1 ;;
+      -pamux-server|--package=amux-server) _srv=1 ;;
+      amux-server) case "$_prev" in -p|--package) _srv=1 ;; esac ;;
     esac
+    _prev="$_a"
   done
-  case "${1:-}" in test) _sub=test ;; nextest) [ "${2:-}" = run ] && _sub=nextest ;; esac
+  # Which of the two compiles the package build needs: the library tests alone
+  # (--lib), the plain library alone (--test x), or both (both, or neither named).
+  _pair=0
+  [ "$_srv" = 1 ] && [ "$_ws" = 0 ] && [ "$_own" = 0 ] && [ "$_lib" = "$_other" ] && _pair=1
+  case "${1:-}" in
+    test) _sub=test ;;
+    nextest) [ "${2:-}" = run ] && _sub=nextest ;;
+    check|clippy) [ "$_all" = 1 ] && [ "$_own" = 0 ] && [ "$_ws$_srv" != 00 ] && _sub=check ;;
+  esac
   if [ "$_split" = auto ]; then
-    _hm="${AMUX_CARGO_HOST_MB:-$(( $( { /usr/sbin/sysctl -n hw.memsize || sysctl -n hw.memsize; } 2>/dev/null || awk '/^MemTotal:/ {print $2*1024}' /proc/meminfo 2>/dev/null || echo 0) / 1048576 ))}"
+    _hm="${AMUX_CARGO_HOST_MB:-$(( $( { /usr/sbin/sysctl -n hw.memsize || sysctl -n hw.memsize; } 2>/dev/null || awk '/^MemTotal:/ {printf "%.0f", $2*1024}' /proc/meminfo 2>/dev/null || echo 0) / 1048576 ))}"
     case "$_hm" in ''|*[!0-9]*) _hm=0 ;; esac
     [ "$_hm" -gt 0 ] && [ "$_hm" -lt 136192 ] || _sub=""
   fi
-  if [ -n "$_sub" ] && [ "$_ws" = 1 ] && [ "$_lib" = 0 ]; then
-    _t0=$(date +%s)
-    _src=0
-    AMUX_CARGO_SPLIT_LIB_TESTS=0 bash "$0" test --no-run --workspace --lib --quiet >/dev/null 2>&1 || _src=$?
-    echo "safe-cargo.sh: built the library test harnesses first in $(( $(date +%s) - _t0 ))s (rc $_src), so one heavy compile runs at a time (verdict=cargo_lib_tests_first)" >&2
+  if [ "$_sub" = check ]; then
+    _put=0; _past=0
+    for _a in "$@"; do
+      if [ "$_past" = 0 ]; then
+        case "$_a" in
+          --) _past=1 ;;
+          --all-targets|--tests|--lib|--bins|--examples|--benches) [ "$_put" = 1 ] || _first[${#_first[@]}]=--lib; _put=1; continue ;;
+        esac
+      fi
+      _first[${#_first[@]}]="$_a"
+    done
+    _first_says="ran ${1} on the libraries first|cargo_lib_check_first"
+  elif [ -n "$_sub" ] && { [ "$_ws$_lib" = 10 ] || [ "$_pair" = 1 ]; }; then
+    if [ "$_pair" = 1 ]; then _scope=(-p amux-server); else _scope=(--workspace); fi
+    _first=(test --no-run "${_scope[@]}" --lib --quiet)
+    _first_says="built the library test harnesses first|cargo_lib_tests_first"
   fi
 fi
 
@@ -196,20 +266,282 @@ case "$_throttle_max" in
   ''|*[!0-9]*|0) echo 'cargo_budget_refused: AMUX_CARGO_MAX_CONCURRENT must be positive' >&2; exit 75 ;;
 esac
 [ "$_throttle_max" -gt 0 ] || { echo 'cargo_budget_refused: concurrency must be positive' >&2; exit 75; }
+
+# A CRITICAL HOST RUNS ONE BUILD WITH ONE JOB (mixpeek-meta-worker, 12-14
+# 17:1xZ). Two slots of two jobs each held 13.7 GB of clippy-drivers while
+# the Mac sat at load 3.3 per core, memory 98% and swap 5.6 of 7 GB, and
+# every lane's land precheck queued behind them: push to production's p90
+# went from 34.7 to 46.2 min. Critical is the resources boundary's test
+# (5-min load per core at or above 2.5), read here without a server call.
+# AMUX_CARGO_LOAD_PER_CORE stands in for the measured load (tests).
+#
+# READ AGAIN ON EVERY POLL WHILE WAITING (12-18). It was read once, before the
+# wait, so a build that began waiting on a critical host kept the one-build
+# rule after the load fell: it needed both slots empty in the same poll, and
+# newer builds on the calm host kept taking them. AMUX_CARGO_LOAD_FILE names a
+# file holding the load, for a test that changes it during a wait.
+#
+# A WAITER SPAWNS NOTHING WHILE IT WAITS (amux lane, 12-21 13:14). Each 2 s poll
+# forked sysctl twice, awk twice, date, cat, mkdir and sleep: 22 waiters were
+# the parent of 197 of the 1,148 processes born in 30 s, at load 124 with the
+# CPU 31% idle and 40% in the kernel, so the queue kept the host critical and
+# held itself in one-build mode. Now a poll is builtins only: the load file and
+# pid files are read with `read`, the clock is $SECONDS, a slot that exists is
+# not re-created, and the wait is `read -t` on a private pipe. The system load
+# is read at most every AMUX_CARGO_LOAD_RECHECK_S (30) seconds.
+# _hund "4.29" sets _h=429 (hundredths); fails on anything that is not a number.
+_hund() {
+  local i="${1%%.*}" f=0
+  case "$1" in *.*) f="${1#*.}" ;; esac
+  f="${f}00"; f="${f:0:2}"; i="${i:-0}"
+  case "$i$f" in ''|*[!0-9]*) return 1 ;; esac
+  _h=$(( 10#$i * 100 + 10#$f ))
+}
+_ncpu=""; _sys_lpc=""; _sys_at=-999999; _load_reads=0
+_load_recheck="${AMUX_CARGO_LOAD_RECHECK_S:-30}"
+case "$_load_recheck" in ''|*[!0-9]*) _load_recheck=30 ;; esac
+# The 5-minute load per core, as "3.52", from the system at most every
+# _load_recheck seconds. Sets _sys_lpc ("" when unreadable).
+_sys_load() {
+  [ $(( SECONDS - _sys_at )) -ge "$_load_recheck" ] || return 0
+  _sys_at=$SECONDS; _load_reads=$(( _load_reads + 1 ))
+  local raw="" a="" b="" c=""
+  if [ -r /proc/loadavg ]; then
+    read -r a b c < /proc/loadavg || true
+    [ -n "$_ncpu" ] || _ncpu=$(nproc 2>/dev/null || echo 1)
+  else
+    raw=$({ /usr/sbin/sysctl -n vm.loadavg || sysctl -n vm.loadavg; } 2>/dev/null || true)
+    raw="${raw//[\{\}]/}"
+    read -r a b c <<< "$raw" || true
+    [ -n "$_ncpu" ] || _ncpu=$({ /usr/sbin/sysctl -n hw.ncpu || sysctl -n hw.ncpu; } 2>/dev/null || echo 0)
+  fi
+  _sys_lpc=""
+  case "$_ncpu" in ''|*[!0-9]*|0) return 0 ;; esac
+  _hund "$b" || return 0
+  local p=$(( _h / _ncpu )) f
+  f=$(( p % 100 )); [ "$f" -ge 10 ] || f="0$f"
+  _sys_lpc="$(( p / 100 )).$f"
+}
+# Sets _lpc to the load per core: AMUX_CARGO_LOAD_PER_CORE or the file named by
+# AMUX_CARGO_LOAD_FILE (tests; the file is read on every poll), else the system.
+_load_per_core() {
+  _lpc="${AMUX_CARGO_LOAD_PER_CORE:-}"
+  if [ -n "${AMUX_CARGO_LOAD_FILE:-}" ]; then
+    _lpc=""; read -r _lpc < "$AMUX_CARGO_LOAD_FILE" 2>/dev/null || true
+  elif [ -z "$_lpc" ]; then
+    _sys_load; _lpc="$_sys_lpc"
+  fi
+}
+_crit_pc="${AMUX_CARGO_CRITICAL_LOAD_PER_CORE:-2.5}"
+_crit_single=0
+_calm_max="$_throttle_max"; _calm_jobs="${CARGO_BUILD_JOBS:-2}"; _calm_threads="${RUST_TEST_THREADS:-2}"
+_is_critical() {
+  local l c
+  _hund "$1" || return 1; l=$_h
+  _hund "$_crit_pc" || return 1; c=$_h
+  [ "$l" -ge "$c" ]
+}
+_judge_load() {
+  if [ "${_is_deploy:-0}" = 1 ]; then _throttle_max=1; return 0; fi
+  _load_per_core
+  local l="$_lpc"
+  if [ -n "$l" ] && _is_critical "$l"; then
+    [ "$_crit_single" = 0 ] || return 0
+    _throttle_max=1
+    _crit_single=1
+    if [ "$_calm_jobs" -gt 1 ] 2>/dev/null; then export CARGO_BUILD_JOBS=1; fi
+    if [ "$_calm_threads" -gt 1 ] 2>/dev/null; then export RUST_TEST_THREADS=1; fi
+    echo "safe-cargo.sh: the host is critical (load ${l} per core, limit ${_crit_pc}); one build at a time with ${CARGO_BUILD_JOBS} job (verdict=cargo_host_critical_single_slot)" >&2
+    echo "safe-cargo.sh: to run it later instead, amux wait resources and end your turn: it wakes you once when the host leaves critical" >&2
+  elif [ "$_crit_single" = 1 ]; then
+    _throttle_max="$_calm_max"
+    _crit_single=0
+    export CARGO_BUILD_JOBS="$_calm_jobs" RUST_TEST_THREADS="$_calm_threads"
+    echo "safe-cargo.sh: the host is no longer critical (load ${l:-unread} per core, limit ${_crit_pc}); ${_throttle_max} build(s) at a time again (verdict=cargo_host_calm_again)" >&2
+  fi
+  return 0
+}
 _throttle_dir="$HOME/.amux/cargo-throttle"
 mkdir -p "$_throttle_dir" 2>/dev/null || true
 _throttle_slot=""
 _throttle_announced=0
+# A LAND GATE'S BUILD TAKES THE NEXT FREE TURN (velocity audit 2026-12-21).
+# Turns went to whichever process polled first, so a gate holding one of the
+# two land slots waited behind lanes' own clippy and test runs until its time
+# limit ran out: two gates spent 298 minutes and measured nothing, with up to
+# 15 lands in line. A waiting gate leaves gate-waiting-<pid>; other builds take
+# no turn while one is alive, for at most AMUX_CARGO_GATE_YIELD_MAX_S each.
+# Past that limit turns ALTERNATE (2026-12-22): every old lane build stopped
+# yielding at once and raced for a critical host's one turn, and both land gates
+# waited over an hour behind them. A build past its limit goes only when a gate
+# had the last turn; past four times the limit it goes regardless, so a gate that
+# is alive and cannot start holds nobody for good.
+# AMUX_CARGO_GATE_FIRST=0 on a build ignores the markers and leaves none.
+_gate_first="${AMUX_CARGO_GATE_FIRST:-1}"
+_gate_yield_max="${AMUX_CARGO_GATE_YIELD_MAX_S:-1800}"
+case "$_gate_yield_max" in ''|*[!0-9]*) _gate_yield_max=1800 ;; esac
+_is_gate=0
+case "${CARGO_TARGET_DIR:-}" in */land-gate-target|*/land-gate-target/) _is_gate=1 ;; esac
+# THE DEPLOY BUILD WAITS FOR NOBODY (owner, 2026-12-22: "theres a massive
+# backlog of shit that hasn't been released yet"). It is the build that makes
+# every landed commit live, and it stood in line as one more lane build: it
+# yielded to land gates for 1800 s, then raced every waiter's poll. That day it
+# waited 3,752 s for a turn with 28 commits on main behind it. The builder sets
+# AMUX_CARGO_DEPLOY_TURN=1 and takes slot-deploy, a turn of its own beside the
+# numbered ones, at the job count the builder chose. On a critical host the
+# other builds wait for it, as they wait for any other slot.
+_is_deploy=0
+# Only the build that makes a deploy: `build --profile deploy`. On 2026-12-22 a
+# lane set the variable for its test and clippy runs at 12 jobs. They passed the
+# line on a critical host, compiled the amux-server library beside its 12 GB
+# test crate (17.0 GB in one family) and held the turn a real deploy needs.
+if [ "${AMUX_CARGO_DEPLOY_TURN:-0}" = 1 ]; then
+  case " $* " in
+    " build "*"--profile deploy "*|" build "*"--profile=deploy "*) _is_deploy=1 ;;
+    *) echo "safe-cargo.sh: AMUX_CARGO_DEPLOY_TURN is for the deploy build (build --profile deploy); this '${1:-}' waits in line like any other (verdict=cargo_deploy_turn_refused)" >&2 ;;
+  esac
+fi
+_gate_marker=""
+_yielded_from=""; _yielded_s=0; _last_turn=""; _alternate_said=0
+_wait_from=$SECONDS
+_polls=0
+# The wait between polls is `read -t` on a pipe nobody writes, which sleeps in
+# this process. `sleep` is the fallback when the pipe cannot be made.
+_nap_fd=0
+_nap_fifo="$_throttle_dir/.nap-$$"
+if mkfifo "$_nap_fifo" 2>/dev/null && { exec 9<>"$_nap_fifo"; } 2>/dev/null; then _nap_fd=1; fi
+rm -f "$_nap_fifo" 2>/dev/null || true
+_nap() {
+  if [ "$_nap_fd" = 1 ]; then read -r -t "$1" -u 9 _ 2>/dev/null || true; else sleep "$1"; fi
+}
+# A WORKER'S PRIORITY ORDERS THE LINE (owner, 2026-12-25: "anything that worker does
+# (code, cicd, permissions, etc.) is elevated"). AMUX_WORKER_PRIORITY is read once, here,
+# by scripts/worker_priority.py. A waiting build leaves prio-waiting-<class>-<pid>
+# holding its worker's name, and a build takes no turn while one of a better class is
+# alive: 1 high, 2 normal, 3 low, 4 background. Each build yields for at most
+# AMUX_CARGO_PRIORITY_YIELD_MAX_S (1800) in all, so nobody starves. A high build goes
+# ahead of land gates too. A land gate is never below normal: it holds one of the
+# machine's few gate slots, and its worker's place was decided in that line.
+# AMUX_CARGO_PRIORITY=0 on a build ignores all this and leaves no marker.
+_prio=normal; _prio_who=""; _prio_class=2; _prio_marker=""
+_prio_from=""; _prio_over=0; _bw_who=""; _bw_class=""
+_prio_on="${AMUX_CARGO_PRIORITY:-1}"; [ "$_is_deploy" = 0 ] || _prio_on=0
+_prio_max="${AMUX_CARGO_PRIORITY_YIELD_MAX_S:-1800}"
+case "$_prio_max" in ''|*[!0-9]*) _prio_max=1800 ;; esac
+if [ "$_prio_on" != 0 ]; then
+  read -r _prio _ _prio_who <<< "$(python3 "$(dirname "$0")/worker_priority.py" 2>/dev/null || true)" || true
+fi
+case "$_prio" in high) _prio_class=1 ;; low) _prio_class=3 ;; background) _prio_class=4 ;; *) _prio=normal ;; esac
+if [ "$_is_gate" = 1 ] && [ "$_prio_class" -gt 2 ]; then _prio_class=2; fi
+_prio_name() { case "$1" in 1) echo high ;; 2) echo normal ;; 3) echo low ;; *) echo background ;; esac; }
+_prio_mark() {
+  [ "$_prio_on" != 0 ] && [ -z "$_prio_marker" ] || return 0
+  _prio_marker="$_throttle_dir/prio-waiting-$_prio_class-$$"
+  printf '%s\n' "${_prio_who:--}" > "$_prio_marker" 2>/dev/null || true
+}
+_prio_unmark() { [ -z "$_prio_marker" ] || rm -f "$_prio_marker" 2>/dev/null || true; _prio_marker=""; }
+# A live waiter of a better class than this build's: sets _bw_who and _bw_class.
+_better_waiting() {
+  local c=1 m p
+  while [ "$c" -lt "$_prio_class" ]; do
+    for m in "$_throttle_dir/prio-waiting-$c-"*; do
+      [ -e "$m" ] || continue
+      p="${m##*-}"
+      if kill -0 "$p" 2>/dev/null; then
+        _bw_class=$c; _bw_who=""; read -r _bw_who < "$m" 2>/dev/null || true
+        return 0
+      fi
+      rm -f "$m" 2>/dev/null || true   # its build was killed
+    done
+    c=$(( c + 1 ))
+  done
+  return 1
+}
+trap 'rm -f "${_gate_marker:-}" "${_prio_marker:-}"' EXIT
+_prio_mark
+if [ "$_gate_first" != 0 ] && [ "$_is_gate" = 1 ]; then
+  _gate_marker="$_throttle_dir/gate-waiting-$$"
+  : > "$_gate_marker" 2>/dev/null || true
+fi
+_gate_is_waiting() {
+  local m p
+  for m in "$_throttle_dir"/gate-waiting-*; do
+    [ -e "$m" ] || continue
+    p="${m##*-}"
+    if kill -0 "$p" 2>/dev/null; then return 0; fi
+    rm -f "$m" 2>/dev/null || true   # its gate was killed
+  done
+  return 1
+}
+# A BUILD THAT CANNOT START TAKES NO TURN (owner, 2026-12-22: "theres a massive
+# backlog of shit that hasn't been released yet"). One build runs at a time in a
+# target folder: cargo locks it. A build given the only turn sat 60 minutes on
+# that lock, held by a cargo started outside this wrapper, while seven land
+# gates that build in another folder waited for the turn. So with a turn free,
+# a build first tries the lock of its own folder; if another cargo has it, the
+# turn stays free for the next in line. Tried at most every 10 s, and only when
+# a turn is free, so a waiter still starts nothing. Not tried: the deploy build
+# (its own turn) and a cargo call that builds nothing.
+_lock_at=-10; _lock_busy=0; _lock_said=0
+_folder_locked() {
+  [ "$_is_deploy" = 0 ] && [ "${AMUX_CARGO_LOCK_CHECK:-1}" != 0 ] || return 1
+  if [ $(( SECONDS - _lock_at )) -ge 10 ]; then
+    _lock_at=$SECONDS; _lock_busy=0
+    local f="${CARGO_TARGET_DIR:-target}/debug/.cargo-lock"
+    if [ -f "$f" ]; then
+      # flock(2), as cargo takes it; released as this perl exits. Anything but
+      # "another process has it" reads as free.
+      perl -e 'use Fcntl ":flock"; open(my $h, "+<", $ARGV[0]) or exit 0; exit(flock($h, LOCK_EX|LOCK_NB) ? 0 : 9)' "$f" 2>/dev/null
+      [ $? != 9 ] || _lock_busy=1
+    fi
+  fi
+  [ "$_lock_busy" = 1 ] || return 1
+  if [ "$_lock_said" = 0 ]; then
+    _lock_said=1
+    echo "safe-cargo.sh: another cargo is building in ${CARGO_TARGET_DIR:-target}, so this build leaves its turn to the next in line until that ends (verdict=cargo_folder_locked_no_turn)" >&2
+  fi
+}
+_unowned_at=-30
 while [ -z "$_throttle_slot" ]; do
+  _polls=$(( _polls + 1 ))
+  _judge_load
+  if [ "$_prio_on" != 0 ] && [ "$_prio_over" = 0 ] && _better_waiting; then
+    if [ -z "$_prio_from" ]; then
+      _prio_from=$SECONDS
+      _bw_class="$(_prio_name "$_bw_class")"
+      echo "safe-cargo.sh: ${_bw_who} is waiting to build at ${_bw_class} priority and goes first; this ${_prio} priority build of ${_prio_who:--} yields for at most ${_prio_max}s (verdict=cargo_yields_to_priority worker=${_prio_who:--} priority=${_prio} to=${_bw_who} to_priority=${_bw_class})" >&2
+    fi
+    if [ $(( SECONDS - _prio_from )) -lt "$_prio_max" ]; then _nap 2; continue; fi
+    _prio_over=1
+    echo "safe-cargo.sh: yielded to higher priority builds for ${_prio_max}s, the most a build gives; ${_prio_who:--} takes turns with everyone now (verdict=cargo_priority_yield_over worker=${_prio_who:--} priority=${_prio})" >&2
+  fi
+  if [ "$_gate_first" != 0 ] && [ "$_is_gate" = 0 ] && [ "$_is_deploy" = 0 ] && [ "$_prio_class" -gt 1 ] && _gate_is_waiting; then
+    if [ -z "$_yielded_from" ]; then
+      _yielded_from=$SECONDS
+      echo "safe-cargo.sh: a land gate is waiting to build and goes first; this build yields for at most ${_gate_yield_max}s (verdict=cargo_yields_to_gate)" >&2
+    fi
+    _yielded_s=$(( SECONDS - _yielded_from )); _last_turn=""
+    [ "$_yielded_s" -lt "$_gate_yield_max" ] || read -r _last_turn < "$_throttle_dir/last-turn" 2>/dev/null || true
+    if [ "$_yielded_s" -lt "$_gate_yield_max" ] || { [ "$_last_turn" = lane ] && [ "$_yielded_s" -lt $(( _gate_yield_max * 4 )) ]; }; then
+      if [ "$_yielded_s" -ge "$_gate_yield_max" ] && [ "$_alternate_said" = 0 ]; then
+        _alternate_said=1
+        echo "safe-cargo.sh: yielded ${_yielded_s}s; a lane's build had the last turn, so the next is the land gate's and this build's comes after it (verdict=cargo_turns_alternate)" >&2
+      fi
+      _nap 2
+      continue
+    fi
+  fi
   _n=1
   while [ "$_n" -le "$_throttle_max" ]; do
     _cand="$_throttle_dir/slot-$_n"
+    [ "$_is_deploy" = 0 ] || _cand="$_throttle_dir/slot-deploy"
     _pidfile="$_cand.pid"
-    if mkdir "$_cand" 2>/dev/null; then
+    if [ ! -d "$_cand" ] && _folder_locked; then break; fi
+    if [ ! -d "$_cand" ] && mkdir "$_cand" 2>/dev/null; then
       _throttle_slot="$_cand"
       break
     elif [ -f "$_pidfile" ]; then
-      _holder="$(cat "$_pidfile" 2>/dev/null || echo)"
+      _holder=""; read -r _holder < "$_pidfile" 2>/dev/null || true
       if [ -n "$_holder" ] && ! kill -0 "$_holder" 2>/dev/null; then
         rmdir "$_cand" 2>/dev/null || true
         rm -f "$_pidfile" 2>/dev/null || true
@@ -218,26 +550,78 @@ while [ -z "$_throttle_slot" ]; do
           break
         fi
       fi
+    elif [ $(( SECONDS - _unowned_at )) -ge 30 ]; then
+      # A slot with no pid file belongs to a build about to write one, or to one
+      # killed before it could, and that slot was lost for good: only a pid file
+      # was ever checked. Over a minute old means killed. Checked every 30 s.
+      _unowned_at=$SECONDS
+      if [ -n "$(find "$_cand" -maxdepth 0 -mmin +1 2>/dev/null)" ] && [ ! -f "$_pidfile" ] && rmdir "$_cand" 2>/dev/null; then
+        echo "safe-cargo.sh: ${_cand##*/} had no owner for over a minute; taken back (verdict=cargo_slot_unowned_reclaimed)" >&2
+        if mkdir "$_cand" 2>/dev/null; then
+          _throttle_slot="$_cand"
+          break
+        fi
+      fi
     fi
     _n=$((_n + 1))
   done
+  # On a critical host one build means one: slot 1 alone does not wait for a
+  # build still running in a higher slot, so give it back and wait for that.
+  if [ -n "$_throttle_slot" ] && [ "${_crit_single:-0}" = 1 ]; then
+    for _o in "$_throttle_dir"/slot-*; do
+      [ -d "$_o" ] && [ "$_o" != "$_throttle_slot" ] || continue
+      _oh=""; read -r _oh < "$_o.pid" 2>/dev/null || true
+      if [ -n "$_oh" ] && kill -0 "$_oh" 2>/dev/null; then
+        rmdir "$_throttle_slot" 2>/dev/null || true
+        _throttle_slot=""
+        break
+      fi
+    done
+  fi
   if [ -z "$_throttle_slot" ]; then
-    if [ "$_throttle_announced" -eq 0 ]; then
+    # A build that cannot start (its folder is locked) holds nobody behind it.
+    if [ "$_lock_busy" = 1 ]; then _prio_unmark; else _prio_mark; fi
+    if [ "$_throttle_announced" -eq 0 ] && [ "$_lock_busy" = 0 ]; then
       echo "safe-cargo.sh: $_throttle_max concurrent local cargo build(s) already running" \
            "through this wrapper -- waiting for a slot (AMUX-4288: unthrottled concurrent" \
            "builds drove this box's load average past 60 and starved the production DB" \
            "pool). Set AMUX_CARGO_MAX_CONCURRENT to change the cap." >&2
       _throttle_announced=1
     fi
-    sleep 2
+    _nap 2
   fi
 done
+if [ "$_nap_fd" = 1 ]; then exec 9<&-; fi
 # The pid marker is a SIBLING file, not inside the slot dir: `rmdir` only
 # removes EMPTY directories, so a pid file living inside it would make every
 # release (and every stale-slot reclaim, which runs the identical rmdir) a
 # silent no-op forever -- confirmed live in testing before this shipped, the
 # exact bug this comment is here to stop someone re-introducing.
 echo $$ > "$_throttle_slot.pid" 2>/dev/null || true
+if [ "$_is_deploy" = 0 ]; then if [ "$_is_gate" = 1 ]; then echo gate; else echo lane; fi > "$_throttle_dir/last-turn" 2>/dev/null || true; fi
+[ "$_is_deploy" = 0 ] || echo "safe-cargo.sh: the deploy build runs in its own turn, ahead of every waiting build (verdict=cargo_deploy_turn waited_s=$(( SECONDS - _wait_from )))" >&2
+[ -z "$_gate_marker" ] || rm -f "$_gate_marker" 2>/dev/null || true
+_prio_unmark
+# Who this turn went ahead of: every live waiter of a lower class.
+if [ "$_prio_on" != 0 ]; then
+  _passed=""; _c=$(( _prio_class + 1 ))
+  while [ "$_c" -le 4 ]; do
+    for _m in "$_throttle_dir/prio-waiting-$_c-"*; do
+      [ -e "$_m" ] && kill -0 "${_m##*-}" 2>/dev/null || continue
+      _w=""; read -r _w < "$_m" 2>/dev/null || true
+      _passed="$_passed${_passed:+,}${_w:--}"
+    done
+    _c=$(( _c + 1 ))
+  done
+  [ -z "$_passed" ] || echo "safe-cargo.sh: ${_prio_who:--} builds now at ${_prio} priority, ahead of ${_passed}, still waiting at a lower one (verdict=cargo_priority_turn worker=${_prio_who:--} priority=${_prio} ahead_of=${_passed})" >&2
+fi
+# A caller with a time limit on the build itself counts from here
+# (land_gate.py sh_from_turn). Not passed on: what the build starts has no turn.
+if [ -n "${AMUX_CARGO_TURN_FILE:-}" ]; then : > "$AMUX_CARGO_TURN_FILE" 2>/dev/null || true; unset AMUX_CARGO_TURN_FILE; fi
+_waited_s=$(( SECONDS - _wait_from ))
+if [ "$_waited_s" -ge 30 ]; then
+  echo "safe-cargo.sh: waited ${_waited_s}s for a build turn (verdict=cargo_turn_waited waited_s=${_waited_s} gate=${_is_gate} deploy=${_is_deploy} polls=${_polls} load_reads=${_load_reads} quiet_wait=${_nap_fd} measured=true)" >&2
+fi
 _throttle_release() { rm -f "${_SC_SOURCE_SNAPSHOT:-}"; rmdir "$_throttle_slot" 2>/dev/null || true; rm -f "$_throttle_slot.pid" 2>/dev/null || true; _tmux_release; }
 _tmux_release() { :; }
 trap '_throttle_release' EXIT
@@ -284,6 +668,13 @@ fi
 _target_guard="$(cd "$(dirname "$0")" && pwd)/cargo-target-guard.py"
 _budget="$(cd "$(dirname "$0")" && pwd)/cargo-budget.py"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.amux/rust-build-target}"
+# Which checkout is building, for build scripts to depend on
+# (crates/amux-server/build_script.rs): the shared folder holds one compiled
+# copy of each script and otherwise reuses another checkout's.
+# Asked without git's own variables: in a hook they name the repository being
+# pushed, so every checkout built from one would read as that one.
+AMUX_CARGO_CHECKOUT="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
+export AMUX_CARGO_CHECKOUT
 _guard_cmd=(python3 "$_target_guard" run --target "$CARGO_TARGET_DIR")
 if [ "${1:-}" = "clean" ]; then _guard_cmd+=(--exclusive-run); fi
 # Cargo's explicit --target-dir wins over the environment. Lease both roots.
@@ -378,6 +769,20 @@ esac
 # No more `exec` here (see the throttle comment above) -- the EXIT trap that
 # releases this invocation's concurrency slot has to actually run, and `exec`
 # would replace this process before it could.
+if [ -n "$_first_says" ]; then
+  # CMD ends with the caller's own arguments; the first step has its own.
+  _t0=$(date +%s); _src=0; _out="$(mktemp "${TMPDIR:-/tmp}/safe-cargo-first.XXXXXX")"
+  "${CMD[@]:0:$(( ${#CMD[@]} - $# ))}" "${_first[@]}" >"$_out" 2>&1 || _src=$?
+  echo "safe-cargo.sh: ${_first_says%%|*} in $(( $(date +%s) - _t0 ))s (rc $_src), so one heavy compile runs at a time (verdict=${_first_says##*|})" >&2
+  # A library that does not pass fails the full command too, and with no result to
+  # reuse that one compiled the pair side by side again (15.1 GB, 2026-12-24).
+  if [ "$_src" != 0 ] && [ "${_first_says##*|}" = cargo_lib_check_first ]; then
+    cat "$_out" >&2; rm -f "$_out"
+    echo "safe-cargo.sh: the libraries did not pass ${1}, so the rest was not run (rc $_src, verdict=cargo_lib_check_failed)" >&2
+    exit "$_src"
+  fi
+  rm -f "$_out"
+fi
 rc=0
 "${CMD[@]}" || rc=$?
 if [ -n "$_receipt" ]; then

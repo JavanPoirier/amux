@@ -232,11 +232,11 @@ fn the_app_bundle_still_contains_an_app() {
 /// A WORKER BRANCH IS ISOLATION, NOT DELIVERY (AF-495).
 ///
 /// From the 2026-09-04 Doron session. His worker was off main with nothing
-/// pushed, and Ethan read both facts off the screen while Doron could not:
+/// pushed, and the owner read both facts off the screen while Doron could not:
 ///
-///   Ethan: "First off, your amux worker is in a different branch."
+///   The owner: "First off, your amux worker is in a different branch."
 ///   Doron: "No, I don't know. I don't know why that is."
-///   Ethan (later): "It says it's in a different branch. It says nothing is
+///   The owner (later): "It says it's in a different branch. It says nothing is
 ///                   pushed yet."
 ///   Doron: "Still. No, I think I'm on main again."   (he was not)
 ///
@@ -413,10 +413,12 @@ fn worker_card_and_peek_share_actions_and_the_canonical_file_entry() {
     // one ternary, so the source carries both while a worker renders exactly one
     // of them. This counts the inventory in source, not the rendered menu.
     // 30 with copy-worker-link (a /w/<worker> deep link, api/deep_links.rs).
+    // 32 with start (a stopped worker) and wake (an archived one).
+    // 33 with priority (the same dialog Metrics > Resources opens).
     assert_eq!(
         inventory.matches("{ key: '").count(),
-        30,
-        "the shared worker-action inventory has 30 source entries (28 actions plus the pause/resume pair)"
+        33,
+        "the shared worker-action inventory has 33 source entries"
     );
 
     let browse_start = app
@@ -427,9 +429,11 @@ fn worker_card_and_peek_share_actions_and_the_canonical_file_entry() {
         .find("function _reportWorkerActionParity")
         .expect("file entry must precede the parity diagnostic");
     let browse = &browse_tail[..browse_end];
+    // Owner, 2026-12-24: the worker's files open in its own Files tab, under
+    // its tab row, never by leaving the worker for the global Files page.
     assert!(
-        browse.contains("openExplore(root, name)"),
-        "worker file entry must use full Files route"
+        browse.contains("_peekFilesShow(root)") && !browse.contains("openExplore("),
+        "worker file entry must open the worker's Files tab"
     );
     assert!(
         !browse.contains("togglePeekSplit"),
@@ -544,7 +548,7 @@ fn message_card_links_survive_the_capped_board_working_set() {
         );
     }
     assert!(
-        app.contains("function _msgOpenCard(cardId)")
+        app.contains("function _msgOpenCard(cardId")
             && app.contains("_bdAudit('message-card-nav'")
             && body.contains("_msgOpenCard("),
         "message-card controls must use the shared navigation helper and emit a durable client-debug verdict"
@@ -743,7 +747,7 @@ fn only_the_explicitly_claimed_card_is_live_without_a_synthetic_unclaimed_state(
         .unwrap();
     let badge_tail = &app[badge_start..];
     let badge = &badge_tail[..badge_tail.find("function updatePeekStatus()").unwrap()];
-    assert!(badge.contains("runtimeBoard.syncing") && badge.contains("_runtimeBoardSyncBadge()"));
+    assert!(badge.contains("runtimeBoard.syncing") && badge.contains("_runtimeBoardSyncBadge(s)"));
     assert!(
         !render.contains("_cardDoingItem(s.name)"),
         "the worker card must not rebuild runtime truth from an independently refreshed boardItems snapshot"
@@ -819,7 +823,7 @@ fn only_the_explicitly_claimed_card_is_live_without_a_synthetic_unclaimed_state(
         "snapshotEpoch !== _boardSnapshotEpoch",
         "function _runtimeBoardPresentation(s)",
         "if (status !== 'linked' || !cardId)",
-        "_runtimeBoardSyncBadge()",
+        "_runtimeBoardSyncBadge(s)",
     ] {
         assert!(
             app.contains(needle),
@@ -988,42 +992,36 @@ fn a_shell_the_server_withheld_the_token_from_stops_reloading_and_says_so() {
     );
 
     let body = fn_body(&src, "_staleShellRecover");
-    let guard = body
-        .find("_authWithheld")
-        .expect("_staleShellRecover must special-case the withheld shell");
-
-    // THE ANCHOR MOVED (AF-639, 2026-09-10). This assertion originally pinned
-    // `location.reload`, because a blind reload into an identical shell was the
-    // futile act the guard existed to skip. A separate fix landed on main the
-    // same day and rewrote the recovery path to FETCH the real bootstrap and
-    // act only on a genuinely DIFFERENT token (`location.replace('/?_fresh=auth'
-    // ...)`), which already stops the reload storm and does it better. The
-    // string "location.reload" no longer appears in this function's body at
-    // all, so the old `.expect(...)` PANICS rather than failing an assertion --
-    // confirmed live on origin/main's current app.js, where the merge that
-    // combined both fixes kept the code correct (the withheld guard still
-    // precedes the recovery, and still returns) but left this test anchored to
-    // code that had already moved. A clean merge with no conflict markers is
-    // not proof the result stayed testable (CLAUDE.md's own warning, applied to
-    // a test rather than a feature). What survives is the same property this
-    // cell always checked: the guard must precede whatever the OTHER arm does,
-    // and must return before it. The other arm is now the recovery fetch.
+    // THE ANCHOR MOVED AGAIN (2026-12-15, Cloudflare Access sign-in). A
+    // withheld shell used to return before the recovery fetch, because nothing
+    // a fresh request could bring would differ. Behind a sign-in proxy the
+    // server can verify (cf_access.rs) it does differ: the fresh request is
+    // signed in and gets the owner bootstrap, while an installed phone app is
+    // still running its cached anonymous shell. So a withheld shell now probes
+    // ONCE. What this cell protects is unchanged: no repeated 12s probes, no
+    // reload storm, and a banner whenever the probe brings no credential.
+    let once = body
+        .find("if (_authRecoveryAttempted)")
+        .expect("_staleShellRecover must probe at most once per page");
     let recovery = body
         .find("fetch('/?_fresh=auth'")
         .expect("the recovery fetch is the other arm; if it moved, re-anchor this deliberately");
+    assert!(once < recovery, "the once-guard must precede the recovery fetch");
+    let repeat_arm = &body[once..body[once..].find('\n').map_or(body.len(), |i| once + i)];
     assert!(
-        guard < recovery,
-        "the withheld check must come BEFORE the recovery fetch, or a browser that already \
-         knows it was refused spends a 12s timeout re-learning it"
+        repeat_arm.contains("_authWithheld") && repeat_arm.contains("_amuxAuthWithheldBanner")
+            && repeat_arm.contains("return"),
+        "a repeat call on a withheld shell must show the banner and return, not probe again: {repeat_arm}"
     );
     assert!(
-        body[..guard].find("sessionStorage").is_none(),
-        "the withheld arm must return before the reload rate-limiter, otherwise it burns the \
-         once-per-10-minutes budget that the real stale-shell case needs"
+        body[..recovery].find("sessionStorage").is_none(),
+        "the reload rate-limiter must only be spent after the probe found a new credential"
     );
+    let finally = body.find("finally").expect("the probe's failure arms converge in finally");
     assert!(
-        body[guard..recovery].contains("return"),
-        "the withheld arm must RETURN; falling through reaches the recovery it exists to skip"
+        body[finally..].contains("_authWithheld && !recovering") && body[finally..].contains("_amuxAuthWithheldBanner"),
+        "every way the probe can fail on a withheld shell (no credential, same credential, \
+         network error, rate limit) must leave the banner up"
     );
 
     // And it must leave something a human can act on, not just skip the
@@ -1367,7 +1365,7 @@ fn worker_configurations_are_editable_from_backlog_through_terminal_states() {
     );
     // The way back to inherited configuration is the Scope tab: removing a
     // worker-level row deletes that key (asserted just above). The Board tab's
-    // own Inherit button was removed on 2026-10-24 (Ethan: "we should have had
+    // own Inherit button was removed on 2026-10-24 (owner: "we should have had
     // one toggle for enable/disable board"), so it must not come back beside
     // the switch.
     assert!(
@@ -1587,7 +1585,7 @@ fn workspace_invites_and_members_are_assigned_through_scoped_teams() {
     );
 }
 
-/// Ethan, 2026-09-11 22:42, phone screenshot with the composer circled: the
+/// The owner, 2026-09-11 22:42, phone screenshot with the composer circled: the
 /// input on its own row and ⋮ + Send on a second row. The one-line rule
 /// shipped in acbad74e and was deleted nine minutes later by 241b92ac, so the
 /// phone went straight back. Two lanes disagreeing in CSS is settled here,
@@ -1598,18 +1596,18 @@ fn the_phone_composer_keeps_input_and_actions_on_one_line() {
     assert!(
         css.contains(".peek-cmd-row .ac-wrap { flex: 1 1 0; min-width: 0; }"),
         "the phone composer input must flex beside ⋮ and Send (one line); \
-         this rule was removed once already (241b92ac) and Ethan asked for it back"
+         this rule was removed once already (241b92ac) and the owner asked for it back"
     );
     assert!(
         !css.contains(".peek-composer-input { flex: 1 0 100%; }"),
         "the full-row input rule is back: it puts ⋮ and Send on their own row, \
-         the layout Ethan circled on 2026-09-11"
+         the layout the owner circled on 2026-09-11"
     );
 }
 
 /// The worker tab customizer is the grid glyph, like the one on the workers
 /// list. It shipped as ⊞ in 020df94b and came back as the word "Tabs ▾" in
-/// fe8cd4d4; Ethan asked for the glyph four separate times that day.
+/// fe8cd4d4; the owner asked for the glyph four separate times that day.
 #[test]
 fn the_worker_tab_customizer_is_the_grid_glyph() {
     let html = asset("index.html");
@@ -1620,8 +1618,8 @@ fn the_worker_tab_customizer_is_the_grid_glyph() {
     let end = btn.find("</button>").expect("the button closes");
     let inner = &btn[..end];
     assert!(
-        inner.ends_with("&#x229E;"),
-        "the peek tab customizer must show the ⊞ glyph, not a word: got {:?}",
+        inner.contains("data-ic=\"grid-2x2-plus\"") || inner.ends_with("&#x229E;"),
+        "the peek tab customizer must show the grid icon, not a word: got {:?}",
         &inner[inner.len().saturating_sub(24)..]
     );
     assert!(
@@ -1661,7 +1659,7 @@ fn a_slow_send_has_a_bounded_outer_deadline() {
 /// in-memory array. A plain filter left the durable row behind and
 /// _attachmentRestore re-hydrated every sent file on the next reload, so card
 /// attachment chips piled up with green ticks despite having been delivered
-/// (Ethan, 2026-09-12). sendPeekCmd already did this; the card path had drifted.
+/// (owner, 2026-09-12). sendPeekCmd already did this; the card path had drifted.
 #[test]
 fn a_card_send_clears_its_attachments_durably() {
     let js = asset("app.js");
@@ -1680,7 +1678,7 @@ fn a_card_send_clears_its_attachments_durably() {
 /// A session change must refresh the OPEN worker-details view, not just the
 /// list. The server pushes invalidate:['sessions'] and the client answers with
 /// fetchSessions (AMUX-3503); fetchSessions only re-rendered the list, so the
-/// open peek stayed stale until its own poll or a manual reload (Ethan,
+/// open peek stayed stale until its own poll or a manual reload (owner,
 /// 2026-09-12: "there's a delay and i have to refresh page to see it"). Both the
 /// fetch path and the direct-payload SSE branch must route through the one
 /// helper so they cannot drift.
@@ -1705,7 +1703,7 @@ fn a_session_update_refreshes_the_open_details_view() {
 }
 
 /// Reconnecting must show the sync checklist draining item by item — the
-/// checkmark list (Ethan, 2026-09-12: "when reconnecting it should show that
+/// checkmark list (owner, 2026-09-12: "when reconnecting it should show that
 /// list of checkboxes and check marks of different synced things"). The
 /// mechanism (renderBanner's per-item ✔/✘/➤ states) already existed but was
 /// gated behind !quiet, and the reconnect drain ran quiet, so it never showed.
@@ -1741,7 +1739,7 @@ fn reconnect_shows_the_sync_checklist() {
     );
 }
 
-/// The worker-LIST card composer has no "Attach file" button (Ethan,
+/// The worker-LIST card composer has no "Attach file" button (owner,
 /// 2026-09-12: "remove the attach file button we don't need that from worker
 /// list page"). Attaching on a card still works by drag-and-drop and paste; the
 /// standalone 📎 button was the redundant surface. The peek composer keeps its
@@ -1751,39 +1749,39 @@ fn the_worker_list_card_has_no_attach_file_button() {
     let js = asset("app.js");
     assert!(
         !js.contains("card-file-picker"),
-        "the card composer's standalone Attach-file button is back; Ethan removed it \
+        "the card composer's standalone Attach-file button is back; the owner removed it \
          (drag-and-drop + paste still attach)"
     );
 }
 
-/// The settings menu must ESCAPE the sticky .header-row (position:sticky;
-/// z-index:40) on mobile, or its absolutely-positioned dropdown paints behind
-/// #session-view and is invisible (Ethan, 2026-09-12: "when I press the
-/// settings button on mobile I don't see anything"). Only leaving that stacking
-/// context (position:fixed) works; raising z-index does not. Pin the mobile
-/// fixed override so a later refactor cannot silently re-trap it.
+/// Settings is a full page (owner, 2026-12-22: "the settings popup should be full
+/// screen") and a child of the sticky .header-row, whose stacking level once hid it
+/// behind the session view (owner, 2026-09-12: "when I press the settings button on
+/// mobile I don't see anything"). So it is fixed at every size and the header is
+/// lifted while it is open. e2e/settings-in-view.spec.ts looks at the result.
 #[test]
-fn the_mobile_settings_menu_escapes_the_sticky_header() {
+fn settings_is_a_fixed_page_lifted_out_of_the_sticky_header() {
     let css = asset("app.css");
-    // Locate the actual selector and declarations. A character budget after
-    // a prose marker failed as soon as the rationale exceeded that budget.
-    let rule = regex::Regex::new(
-        r"(?s)@media\s*\(max-width:\s*600px\)\s*\{\s*\.settings-menu\s*\{([^}]+)",
-    )
-    .unwrap();
-    let captures = rule
+    let menu = regex::Regex::new(r"(?s)\n\s*\.settings-menu\s*\{([^}]+)\}")
+        .unwrap()
         .captures(&css)
-        .expect("the mobile settings-menu rule must be present");
-    let block = &captures[1];
+        .expect("the settings-menu rule must be present")[1]
+        .to_string();
     assert!(
-        block.contains("position: fixed"),
-        "the mobile settings-menu override must use position:fixed to leave the header stacking context"
+        menu.contains("position: fixed") && menu.contains("inset:"),
+        "Settings must fill the window: {menu}"
+    );
+    assert!(
+        regex::Regex::new(r"\.header-row:has\(\.settings-menu\.open\)\s*\{\s*z-index:")
+            .unwrap()
+            .is_match(&css),
+        "the sticky header must be lifted while Settings is open, or it traps the page behind the view"
     );
 }
 
 /// AMUX-4475: the interaction-feedback "Actions/Confirmed" hub (state/feedback.mjs
 /// appends it to .header-row) orphaned itself at the header's right edge and left
-/// the toolbar crammed in the corner. Ethan, 2026-09-12: "get rid of this and make
+/// the toolbar crammed in the corner. The owner, 2026-09-12: "get rid of this and make
 /// the toolbar use the real estate we have." It is hidden in CSS (feedback still
 /// surfaces via toasts); pin that so a refactor cannot silently restore the clutter.
 #[test]
@@ -1845,7 +1843,7 @@ fn the_message_tabs_load_a_small_first_page() {
 }
 
 /// AMUX-4475: the toolbar controls must read as one consistent bordered set
-/// (Ethan, 2026-09-12: "borders around buttons too", "make the components all
+/// (owner, 2026-09-12: "borders around buttons too", "make the components all
 /// consistent", flat emoji throughout). The AF-750 header refinement had made
 /// the icon/count buttons borderless (border-color:transparent). Pin the boxed
 /// styling back so a later refactor cannot silently flatten them again.
@@ -1855,7 +1853,7 @@ fn the_toolbar_buttons_are_boxed_not_borderless() {
     // The header override must NOT strip the border to transparent.
     assert!(
         !css.contains("border-color:transparent; background:transparent"),
-        "the header buttons are borderless again (border-color:transparent) — Ethan asked \
+        "the header buttons are borderless again (border-color:transparent) — the owner asked \
          for borders around the toolbar buttons (AMUX-4475)"
     );
     // notif bell must carry a real border in the header.
@@ -1881,23 +1879,23 @@ fn the_toolbar_buttons_are_boxed_not_borderless() {
     );
 }
 
-/// AMUX-4475: flat emoji throughout the toolbar (Ethan's choice). The settings
+/// AMUX-4475: flat emoji throughout the toolbar (The owner's choice). The settings
 /// gear was a monochrome text glyph (U+2699) while the bell was a colour emoji;
 /// the gear now carries VARIATION SELECTOR-16 (U+FE0F) so it renders as an emoji
 /// to match. Also: the bell button must not re-add an inline border:none that
 /// would beat the stylesheet box.
 #[test]
-fn the_toolbar_icons_render_as_consistent_emoji() {
+fn the_toolbar_icons_are_one_line_icon_set() {
     let html = asset("index.html");
-    let gear = regex::Regex::new(r#"id="settings-btn"[^>]*>([^<]*)</button>"#)
-        .unwrap()
-        .captures(&html)
-        .map(|c| c[1].to_string())
-        .expect("settings-btn must exist");
-    assert!(
-        gear.contains("&#x2699;&#xFE0F;") || gear.contains('\u{2699}'),
-        "the settings gear must render as an emoji (U+2699 + VS16) to match the bell (AMUX-4475); got: {gear:?}"
-    );
+    // Owner, 2026-12-22: "way too colorful and playful", so no emoji on the toolbar.
+    for id in ["settings-btn", "notif-btn", "cmdk-btn"] {
+        let btn = regex::Regex::new(&format!(r#"(?s)id="{id}"[^>]*>(.*?)</button>"#))
+            .unwrap()
+            .captures(&html)
+            .map(|c| c[1].to_string())
+            .unwrap_or_else(|| panic!("{id} must exist"));
+        assert!(btn.trim_start().starts_with("<svg class=\"ic\""), "{id} draws a line icon, not an emoji: {btn:?}");
+    }
     let notif = regex::Regex::new(r#"id="notif-btn"[^>]*style="([^"]*)""#)
         .unwrap()
         .captures(&html)
@@ -1998,7 +1996,7 @@ fn the_ui_closed_statuses_match_the_servers_derivation() {
 /// rendered as `direct?` over a tooltip saying the delivery path was not
 /// recorded. It was recorded, and it was the one path that delivers no text.
 ///
-/// Ethan hit exactly that on MSG-68459: the row read `direct?`, he read it as
+/// The owner hit exactly that on MSG-68459: the row read `direct?`, he read it as
 /// sent, and reported the message as vanished. It had become AMUX-5008.
 ///
 /// A source guard rather than a render test because this file is where the
@@ -2007,7 +2005,7 @@ fn the_ui_closed_statuses_match_the_servers_derivation() {
 /// AMUX-5020. A saved profile whose DIRECTORY is gone must not render as a
 /// normal signed-in one.
 ///
-/// The registry keeps `domains` forever, so `⭐ PostHog (ethan-posthog) —
+/// The registry keeps `domains` forever, so `⭐ PostHog (owner-posthog) —
 /// us.posthog.com` is exactly what the picker drew for a profile with nothing
 /// behind it. Choosing it creates an empty directory and the session is logged
 /// out, with every visible field having said otherwise. Measured live: 11
@@ -2018,7 +2016,7 @@ fn the_ui_closed_statuses_match_the_servers_derivation() {
 /// AMUX-5033. A message from another Claude session read "Unclassified" in
 /// peek, directly above a block naming its sender in an attribute.
 ///
-/// Ethan's constraint is that classification is the ONE thing peek may change,
+/// The owner's constraint is that classification is the ONE thing peek may change,
 /// so a classifier that gives up on a message whose sender is written in the
 /// text is the defect. Claude Code delivers a peer message as the literal
 /// sentence "Another Claude session sent a message:" followed by a
@@ -2031,7 +2029,7 @@ fn the_ui_closed_statuses_match_the_servers_derivation() {
 /// The server now writes a `cmd_history` row for `origin == name` (a lane
 /// sending to itself), which previously produced no row at all. That row's type
 /// is `session` deliberately: a new type would fall through `_msgKind`'s
-/// allowlist to `unknown`, which is the badge Ethan reported, so the fix would
+/// allowlist to `unknown`, which is the badge the owner reported, so the fix would
 /// have traded an absent message for an unclassified one.
 #[test]
 fn the_type_a_self_send_is_recorded_under_is_one_the_classifier_knows() {
@@ -2157,7 +2155,7 @@ fn the_delivery_chip_still_handles_a_message_routed_to_the_board() {
     );
 }
 
-/// AMUX-5017. Ethan's own message rendered as "Unclassified" in peek, and his
+/// AMUX-5017. The owner's own message rendered as "Unclassified" in peek, and his
 /// constraint is that classification is the ONLY thing peek may change about
 /// the terminal's content — so it has to be right.
 ///
@@ -2185,7 +2183,7 @@ fn a_stamped_prompt_is_human_and_the_marker_table_still_wins() {
         "the marker table is no longer consulted — every harness notice would read as human",
     );
     let stamp_at = body.find("return 'human';").expect(
-        "a timestamp-stamped prompt no longer classifies as human; Ethan's own messages \
+        "a timestamp-stamped prompt no longer classifies as human; the owner's own messages \
                  would read as Unclassified again",
     );
     assert!(
@@ -2308,7 +2306,7 @@ fn every_inline_handler_in_index_html_calls_a_defined_function() {
 /// The schedule dialog's action row must be INSIDE its box. One stray `</div>`
 /// closed the box early and left Cancel/Save as a sibling of it in the
 /// overlay's row-flex, which on a phone split the screen in half: a 187px
-/// dialog and a detached button block (Ethan, 2026-09-30 screenshot). The
+/// dialog and a detached button block (owner, 2026-09-30 screenshot). The
 /// markup still parses, so nothing else notices.
 #[test]
 fn the_schedule_dialog_keeps_its_action_row_inside_the_box() {
@@ -2567,4 +2565,41 @@ fn the_goal_met_notification_tag_matches_the_servers_push() {
     assert!(keeper.contains(r#"&format!("goal-met:{name}")"#), "goal_keeper.rs no longer pushes with tag goal-met:<name>");
     assert!(app.contains("kind === 'goal' && session ? 'goal-met:' + session"), "app.js no longer tags a goal notification goal-met:<name>");
     assert!(sw.contains("tag.startsWith('goal-met:')") && sw.contains("renotify: !shown.some(repeat)"), "sw.js no longer replaces an already-shown notification quietly");
+}
+
+/// `esc()` leaves `'` alone, so inside `onclick="f('...')"` a value holding one
+/// ends the string and the rest runs as script in the page that holds the owner's
+/// token. A git branch may be named `x');alert(1);('`, and a program in a terminal
+/// picks its own title; both were listed this way until 2026-12-19. `escJs()` is
+/// the one for that place.
+#[test]
+fn values_inside_an_inline_handler_string_are_escaped_for_javascript() {
+    let template = regex::Regex::new(r"'\$\{esc\((?:[^()]|\([^()]*\))*\)\}'").unwrap();
+    let joined = regex::Regex::new(r"\\'' *\+ *esc\(").unwrap();
+    let handler = regex::Regex::new(r#"\bon[a-z]+=""#).unwrap();
+    let hole = regex::Regex::new(r"\$\{[^}]*\}").unwrap();
+    // A single-quoted attribute has the same hole, and needs no click.
+    let attribute = regex::Regex::new(r"\b[a-z-]+=(?:\\'' *\+ *esc\(|'\$\{ *esc\()").unwrap();
+    let find = |src: &str| -> Vec<String> {
+        let mut bad = vec![];
+        for (n, line) in src.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
+            bad.extend(attribute.find_iter(line).map(|m| format!("{}: {}", n + 1, m.as_str())));
+            for m in template.find_iter(line).chain(joined.find_iter(line)) {
+                let before = &line[..m.start()];
+                let open = handler.find_iter(before).last()
+                    .is_some_and(|h| !hole.replace_all(&before[h.end()..], "").contains('"'));
+                if open {
+                    bad.push(format!("{}: {}", n + 1, m.as_str()));
+                }
+            }
+        }
+        bad
+    };
+    // The check itself: both spellings are seen, and neither safe use is.
+    assert_eq!(find(r#"`<b onclick="f('${esc(b)}')">`"#).len(), 1);
+    assert_eq!(find(r#"'<b onclick="f(\'' + esc(b) + '\')">'"#).len(), 1);
+    assert_eq!(find(r#"'<b data-x=\'' + esc(b) + '\'>'"#).len(), 1);
+    assert!(find(r#"`<b onclick="f('${escJs(b)}')" title="'${esc(b)}'">`"#).is_empty());
+    let bad = find(&asset("app.js"));
+    assert!(bad.is_empty(), "use escJs() inside a handler's quoted string, and double quotes around an attribute:\n{}", bad.join("\n"));
 }

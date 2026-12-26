@@ -598,7 +598,7 @@ fn scan_skill_uses(projects: &Path) -> (usize, Vec<SkillUse>) {
     (files.len(), out)
 }
 
-fn claude_projects_dir() -> PathBuf {
+pub(crate) fn claude_projects_dir() -> PathBuf {
     std::env::var("CLAUDE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -1723,7 +1723,7 @@ mod tests {
     async fn subagent_turns_are_charged_to_the_parent_conversation_owner() {
         let home = tempfile::tempdir().unwrap();
         let projects = tempfile::tempdir().unwrap();
-        let proj = projects.path().join("-Users-ethan-Dev-amux");
+        let proj = projects.path().join("-Users-owner-Dev-amux");
         // SYNTHETIC, and it must stay synthetic (AF-209). This was a REAL
         // conversation id, so with the claims map unreachable the assertion
         // below asserted who currently owns that conversation on the developer's

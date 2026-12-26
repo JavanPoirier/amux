@@ -65,6 +65,14 @@ pub fn routes() -> Router<AppState> {
         .route("/history/{id}", axum::routing::delete(delete_history))
         .route("/history/{id}/edit", axum::routing::post(edit_history))
         .route("/dict", get(list_dict).post(add_dict))
+        // The dictionary, snippets and never-learn list as one JSON file, out and in.
+        .route("/dict/export", get(super::dictation_clean::export_dict))
+        .route("/dict/import", axum::routing::post(super::dictation_clean::import_dict))
+        // Cleanup before the text lands, with where it lands as context
+        // (api/dictation_clean.rs documents the request and answer).
+        .route("/clean", axum::routing::post(super::dictation_clean::clean_handler))
+        // Command mode: a spoken instruction applied to selected text ("make this shorter").
+        .route("/command", axum::routing::post(super::dictation_clean::command_handler))
         // What dictation listens with and knows about, kept on the server so every device
         // (browser, Mac app, phone) dictates the same way (DictSettings).
         .route("/settings", get(get_settings).put(put_settings))
@@ -81,6 +89,9 @@ pub fn routes() -> Router<AppState> {
         // /api/dictate itself uses). `any`: Python answers its dictation
         // 404 for non-GET/POST methods, so the handler dispatches methods.
         .route("/config", axum::routing::any(config))
+        .route("/stats", get(stats))
+        .route("/snippets", get(list_snippets).post(add_snippet))
+        .route("/snippets/{id}", axum::routing::patch(patch_snippet).delete(delete_snippet))
         // Python's trailing `return self._json({"error": "dictation route
         // not found"}, 404)` for anything else under /api/dictation.
         // EXPLICIT wildcard routes, not `.fallback()`: in the full
@@ -156,6 +167,29 @@ pub struct DictateQuery {
     /// already saved returns the saved row instead of a second one.
     #[serde(default)]
     clip: Option<String>,
+    /// Which caller this take came from, and the app its words went into
+    /// (migration 0203). The JSON shape may carry them in the body instead.
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    app: Option<String>,
+    /// `true` asks for the final pass on a device-heard take, `false` skips
+    /// it, absent follows `DictSettings.final_pass`.
+    #[serde(default)]
+    final_pass: Option<String>,
+}
+
+/// A take's source as stored: a short lowercase name. A caller that names none
+/// is read from its user agent: the iPhone app's page, else a browser.
+fn source_name(raw: &str, user_agent: &str) -> String {
+    let s: String = raw.trim().to_lowercase().chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(24).collect();
+    if !s.is_empty() {
+        return s;
+    }
+    if user_agent.contains("AmuxApp") { "ios_app".into() }
+    else if user_agent.contains("Mozilla") { "web".into() }
+    else { String::new() }
 }
 
 /// A clip id as stored: letters, digits, `-` and `_`, at most 64. Anything
@@ -174,11 +208,27 @@ fn clip_id(raw: Option<&str>) -> String {
 /// makes whisper output usable; Gemini is the fallback. Same request
 /// shapes: raw binary body (preferred — base64 costs 33% more bytes on a
 /// phone) or JSON `{audio: base64}`.
+///
+/// The take runs on its own task. A handler is dropped when its caller hangs
+/// up, and the Mac bar's calls gave up after 8 s while the formatting model may
+/// take 8 s by itself: the take was transcribed, never stored, and sent again
+/// into the same wait. Once the take has arrived, it is stored.
 pub async fn dictate(
     State(state): State<AppState>,
     Query(q): Query<DictateQuery>,
     req: Request,
 ) -> Response {
+    match tokio::spawn(dictate_take(state, q, req)).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, measured = false, n_considered = 1, verdict = "dictation_take_crashed",
+                "[dictation] a take's task ended without an answer");
+            internal(e)
+        }
+    }
+}
+
+async fn dictate_take(state: AppState, q: DictateQuery, req: Request) -> Response {
     let ctype = req
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -190,6 +240,17 @@ pub async fn dictate(
         .trim()
         .to_lowercase();
     let q_session = truncate_chars(q.session.as_deref().unwrap_or("").trim(), 64);
+    let user_agent = req.headers().get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut source = q.source.clone().unwrap_or_default();
+    let mut into_app = q.app.clone().unwrap_or_default();
+    // Where the words go, for cleanup (api/dictation_clean.rs): a raw upload
+    // carries it in a header, the JSON shape in its body.
+    let mut sent_ctx = super::dictation_clean::context_from_header(req.headers().get("x-amux-dictation-context"));
+    let mut final_ask: Option<bool> = q.final_pass.as_deref().and_then(parse_flag);
+    // A take the client already cleaned through /api/dictation/clean: stored
+    // as sent, with `raw` as what was heard.
+    let mut pre_cleaned: Option<String> = None;
     let q_dur = q
         .dur_ms
         .as_deref()
@@ -249,6 +310,20 @@ pub async fn dictate(
         };
         // Python's `_read_body` tolerance: unparseable reads as `{}`.
         let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+        for (field, held) in [("source", &mut source), ("app", &mut into_app)] {
+            if let Some(v) = body.get(field).and_then(Value::as_str).filter(|v| !v.trim().is_empty()) {
+                *held = v.to_string();
+            }
+        }
+        if let Some(c) = body.get("context").cloned().and_then(|v| serde_json::from_value(v).ok()) {
+            sent_ctx = Some(c);
+        }
+        if let Some(f) = body.get("final_pass") {
+            final_ask = f.as_bool().or_else(|| f.as_str().and_then(parse_flag));
+        }
+        if body.get("cleaned").and_then(Value::as_bool) == Some(true) && body.get("text").and_then(Value::as_str).is_some() {
+            pre_cleaned = Some(body.get("raw").and_then(Value::as_str).unwrap_or("").trim().to_string());
+        }
         let audio = body
             .get("audio")
             .and_then(Value::as_str)
@@ -305,7 +380,10 @@ pub async fn dictate(
             .unwrap_or(0);
     }
 
-    // THE AUDIO IS KEPT (Ethan, 2026-10-29: a worker made from dictation
+    let source = source_name(&source, &user_agent);
+    let into_app = truncate_chars(into_app.trim(), 80);
+
+    // THE AUDIO IS KEPT (owner, 2026-10-29: a worker made from dictation
     // could not be retested against what was said, because the clip was gone
     // once transcribed). Saved under dictation-audio/<history id>.<ext> below.
     let keep_audio: Option<Vec<u8>> = raw_audio
@@ -345,34 +423,225 @@ pub async fn dictate(
     let mut werr = String::new();
     let mut engine = "";
     let mut raw_text: Option<String> = None;
-    let device_engine: String;
-    if let Some((t, e)) = device_text {
+    let settings = {
         let store = state.store.clone();
-        let raw = t.clone();
-        let fixed = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-            let conn = store.read()?;
-            Ok(fix_names_with_targets(&raw, &dn_targets(&conn), 0.86))
-        })
-        .await;
-        text = match fixed {
-            Ok(Ok(t)) => t,
-            Ok(Err(e)) => return internal(e),
-            Err(e) => return internal(e),
-        };
-        raw_text = Some(t);
-        device_engine = e;
-        engine = device_engine.as_str();
-    }
-    // The shared transcription setting (Settings > Connect > Transcription)
-    // decides which engines may run; Recordings follow the same one.
+        tokio::task::spawn_blocking(move || store.read().map(|c| read_settings(&c)))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    };
+    let language = super::dictation_clean::engine_language(&settings.language);
+    // The Dictate setting (Settings > Connect > Transcription: its own
+    // provider and model, else the shared engine) decides which engines may
+    // run (api/stt.rs).
     let pref = {
         let store = state.store.clone();
-        tokio::task::spawn_blocking(move || store.read().map(|c| super::transcription::pref(&c)))
+        tokio::task::spawn_blocking(move || store.read().map(|c| super::transcription::pref_for(&c, super::stt::Use::Dictate)))
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or(super::transcription::Pref::Auto)
     };
+    // The model chosen for Dictate, when the chosen provider has one picked.
+    let chosen_model: String = {
+        let store = state.store.clone();
+        tokio::task::spawn_blocking(move || store.read().map(|c| super::stt::choice(&c, super::stt::Use::Dictate).0.model))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    };
+    // Which chosen engine failed this take, and why: the answer's `fallback`
+    // and `note` (owner, 2026-12-23: fall back "and say so in the take's result").
+    let mut stt_fallback: Vec<Value> = Vec::new();
+    // OPENAI FIRST when it is the chosen engine (owner, 2026-12-22: "set up
+    // GPT latest speech to text model for dictation"). Every take with audio
+    // goes to it, a take the Mac or phone already heard on device included,
+    // because its words are the better ones. When it fails, or hears nothing
+    // where the device heard words, the take goes on exactly as before: the
+    // device's words, then the local engine, then Gemini. A take the client
+    // already cleaned and showed (`cleaned`) is kept as shown. An empty
+    // account or a refused key seen in the last half hour is not asked again
+    // on every take (api/stt.rs recent_block).
+    if pref == super::transcription::Pref::OpenAI && pre_cleaned.is_none() {
+        let key = super::transcription::openai_key();
+        let model = if chosen_model.is_empty() { super::transcription::openai_model() } else { chosen_model.clone() };
+        let blocked = super::stt::recent_block(super::stt::Provider::OpenAI);
+        match (key, keep_audio.as_ref(), blocked) {
+            (Some(_), Some(_), Some(b)) => {
+                stt_fallback.push(json!({"engine": "openai", "model": model, "why": b.why}));
+            }
+            (Some(key), Some(audio), None) => {
+                let store = state.store.clone();
+                let sess = session.clone();
+                let (prompt, keywords) = tokio::task::spawn_blocking(move || store.read().map(|c| openai_vocab(&c, &sess)))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                let started = std::time::Instant::now();
+                let heard = super::transcription::openai_transcribe(
+                    &key, &model, &mime, audio, &prompt, &keywords, language.as_deref(), openai_timeout_s(dur_ms),
+                )
+                .await;
+                let ms = started.elapsed().as_millis() as u64;
+                let device_words = device_text.as_ref().map(|(t, _)| t.split_whitespace().count()).unwrap_or(0);
+                match heard {
+                    Ok(t) if t.is_empty() && device_words > 0 => {
+                        tracing::warn!(ms, dur_ms, device_words, model = %model,
+                            measured = true, n_considered = 1, verdict = "dictation_openai_empty_kept_device",
+                            "[dictation] OpenAI heard nothing where the device heard words; the device's words are kept");
+                    }
+                    Ok(t) => {
+                        tracing::info!(ms, dur_ms, words = t.split_whitespace().count(), device_words,
+                            keywords = keywords.len(), model = %model,
+                            measured = true, n_considered = 1, verdict = "dictation_openai_heard",
+                            "[dictation] OpenAI transcribed the take");
+                        let store = state.store.clone();
+                        let raw = t.clone();
+                        let fixed = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+                            let conn = store.read()?;
+                            let t = correct_words(&raw, &dict_rows(&conn), &dn_targets(&conn));
+                            Ok(expand_snippets(&t, &snippet_rows(&conn)))
+                        })
+                        .await;
+                        text = match fixed {
+                            Ok(Ok(t)) => t,
+                            Ok(Err(e)) => return internal(e),
+                            Err(e) => return internal(e),
+                        };
+                        raw_text = Some(t);
+                        engine = "openai";
+                        device_text = None;
+                    }
+                    Err(e) => {
+                        tracing::warn!(ms, dur_ms, error = %e, device_words, measured = true, n_considered = 1,
+                            verdict = "dictation_openai_failed",
+                            "[dictation] OpenAI could not transcribe the take; falling back");
+                        stt_fallback.push(json!({"engine": "openai", "model": model, "why": e}));
+                    }
+                }
+            }
+            (None, _, _) => {
+                tracing::warn!(measured = true, n_considered = 1, verdict = "dictation_openai_no_key",
+                    "[dictation] the engine is OpenAI but OPENAI_API_KEY is not set; falling back");
+                stt_fallback.push(json!({"engine": "openai", "model": model, "why": "OPENAI_API_KEY is not set"}));
+            }
+            (Some(_), None, _) => {}
+        }
+    }
+    // ELEVENLABS FIRST when it is the chosen engine (owner, 2026-12-23: "We
+    // could also use models like 11 Labs, Gemini, GPT, etc., for dictation"),
+    // the same way: its words replace the device's, and a failure keeps the
+    // take going and says why.
+    if let (super::transcription::Pref::ElevenLabs, Some(audio), None) = (pref, keep_audio.as_ref(), pre_cleaned.as_ref()) {
+        let p = super::stt::Provider::ElevenLabs;
+        let store = state.store.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            store.read().map(|c| (super::stt::cloud_chain(&c, super::stt::Use::Dictate), local_vocab_prompt(&c)))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        let (chain, vocab) = read;
+        let cloud = chain.iter().find(|c| c.provider == p);
+        match (cloud, super::stt::recent_block(p)) {
+            (None, _) => stt_fallback.push(json!({"engine": p.id(), "model": "", "why": format!("{} is not set", p.key_env())})),
+            (Some(c), Some(b)) => stt_fallback.push(json!({"engine": p.id(), "model": c.model, "why": b.why})),
+            (Some(c), None) => {
+                let timeout = openai_timeout_s(dur_ms);
+                match super::stt::transcribe_chain(super::stt::Use::Dictate, std::slice::from_ref(c), &mime, audio, &vocab, timeout).await {
+                    Ok(h) if h.text.is_empty() && device_text.as_ref().is_some_and(|(t, _)| !t.trim().is_empty()) => {
+                        tracing::warn!(engine = p.id(), measured = true, n_considered = 1, verdict = "dictation_chosen_engine_empty_kept_device",
+                            "[dictation] the chosen engine heard nothing where the device heard words; the device's words are kept");
+                    }
+                    Ok(h) => {
+                        let store = state.store.clone();
+                        let heard = h.text.clone();
+                        let fixed = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+                            let conn = store.read()?;
+                            let t = correct_words(&heard, &dict_rows(&conn), &dn_targets(&conn));
+                            Ok(expand_snippets(&t, &snippet_rows(&conn)))
+                        })
+                        .await;
+                        text = match fixed {
+                            Ok(Ok(t)) => t,
+                            Ok(Err(e)) => return internal(e),
+                            Err(e) => return internal(e),
+                        };
+                        raw_text = Some(h.text);
+                        engine = p.id();
+                        device_text = None;
+                    }
+                    Err(why) => stt_fallback.push(json!({"engine": p.id(), "model": c.model,
+                        "why": why.trim_start_matches("every engine failed: ")})),
+                }
+            }
+        }
+    }
+    // Where the words go, for Gemini's one pass and for the layout model below.
+    let ctx = sent_ctx.unwrap_or_default().allowed(&settings.context_kinds);
+    let device_engine: String;
+    let mut final_pass_used = false;
+    // Gemini wrote the take, so the layout is done: its prompt asks for it.
+    let mut laid_out = false;
+    if let Some((t, e)) = device_text {
+        // THE FINAL PASS (research §3.2): the server's engine hears the whole
+        // take again and its words replace the device's. The device's words
+        // stay when it is off, fails, hears nothing or runs out of time.
+        let audio_len = keep_audio.as_ref().map(|a| a.len()).unwrap_or(0);
+        let want = final_pass_wanted(&settings.final_pass, final_ask, dur_ms, audio_len, pre_cleaned.is_some());
+        // Gemini chosen by name hears every take, as OpenAI does above (owner,
+        // 2026-12-22: "we should be able to select dictation between local
+        // model GPT and Gemini"). Automatic keeps the device's words unless
+        // the final-pass setting asks; Local keeps on-device words, which are
+        // local already.
+        let want = match want {
+            None if pref == super::transcription::Pref::Gemini && audio_len > 0 && pre_cleaned.is_none() && final_ask != Some(false) => {
+                tracing::info!(dur_ms, measured = true, n_considered = 1, verdict = "dictation_gemini_chosen_hears_take",
+                    "[dictation] Gemini is the chosen engine; it hears this device take");
+                Some(true)
+            }
+            w => w,
+        };
+        let mut better: Option<(String, &'static str)> = None;
+        if let (Some(allow_gemini), Some(audio)) = (want, keep_audio.clone()) {
+            better = final_pass(&state, audio, &mime, allow_gemini, language.clone(), &t, dur_ms, &ctx).await;
+        }
+        if let Some(cleaned_raw) = pre_cleaned.clone().filter(|_| better.is_none()) {
+            text = t.clone();
+            raw_text = Some(if cleaned_raw.is_empty() { t } else { cleaned_raw });
+            device_engine = e;
+        } else {
+            let heard = better.as_ref().map(|b| b.0.clone()).unwrap_or_else(|| t.clone());
+            let store = state.store.clone();
+            let raw = heard.clone();
+            let fixed = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+                let conn = store.read()?;
+                let t = correct_words(&raw, &dict_rows(&conn), &dn_targets(&conn));
+                Ok(expand_snippets(&t, &snippet_rows(&conn)))
+            })
+            .await;
+            text = match fixed {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => return internal(e),
+                Err(e) => return internal(e),
+            };
+            raw_text = Some(heard);
+            device_engine = match better {
+                Some((_, by)) => {
+                    final_pass_used = true;
+                    laid_out = by == "gemini";
+                    pre_cleaned = None;
+                    by.to_string()
+                }
+                None => e,
+            };
+        }
+        engine = device_engine.as_str();
+    }
     let use_local = pref != super::transcription::Pref::Gemini;
     let use_gemini = pref != super::transcription::Pref::Local;
     // LOCAL FIRST (py:72108-72119). Whisper's raw output mangles every
@@ -398,15 +667,17 @@ pub async fn dictate(
             let prompt = tokio::task::spawn_blocking(move || store.read().map(|c| local_vocab_prompt(&c)).unwrap_or_default())
                 .await
                 .unwrap_or_default();
-            let (t, e, local_engine) = whisper_transcribe(&raw, &mime, &prompt).await;
+            let (t, e, local_engine) = whisper_transcribe(&raw, &mime, &prompt, language.as_deref()).await;
             werr = e;
             let outcome = read_local_result(&t, &werr);
             let outcome_was_no_speech = outcome == LocalResult::NoSpeech;
             if let LocalResult::Text(t) = outcome {
+                raw_text = Some(t.clone());
                 let store = state.store.clone();
                 let fixed = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
                     let conn = store.read()?;
-                    Ok(fix_names_with_targets(&t, &dn_targets(&conn), 0.86))
+                    let t = correct_words(&t, &dict_rows(&conn), &dn_targets(&conn));
+                    Ok(expand_snippets(&t, &snippet_rows(&conn)))
                 })
                 .await;
                 match fixed {
@@ -470,16 +741,17 @@ pub async fn dictate(
             super::transcription::Engine::Unavailable(m) => m,
             _ => why,
         };
-        return err(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": msg }));
+        return no_engine(&msg);
     }
     if text.is_empty() && engine.is_empty() {
         let store = state.store.clone();
         let sess = session.clone();
+        let ctx_p = ctx.clone();
         let keyed = tokio::task::spawn_blocking(
             move || -> anyhow::Result<(String, &'static str, String)> {
                 let conn = store.read()?;
                 let (key, src) = dictation_key(&conn);
-                let prompt = dictation_prompt(&conn, &sess);
+                let prompt = dictation_prompt(&conn, &sess, &ctx_p);
                 Ok((key, src, prompt))
             },
         )
@@ -495,7 +767,7 @@ pub async fn dictate(
                 super::transcription::Engine::Unavailable(m) => m,
                 _ => local_why,
             };
-            return err(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": msg }));
+            return no_engine(&msg);
         }
         let parts = json!([
             { "text": format!("{prompt}\n\nTranscribe and clean this dictation:") },
@@ -524,45 +796,71 @@ pub async fn dictate(
                     json!({ "error": e, "code": "audio_unreadable" }),
                 );
             }
-            return err(StatusCode::BAD_GATEWAY, json!({ "error": e }));
+            return gemini_failed(&e, src);
         }
-        text = t;
+        let store = state.store.clone();
+        let heard = t.clone();
+        raw_text = Some(t.clone());
+        text = tokio::task::spawn_blocking(move || store.read().map(|c| {
+            let t = correct_words(&heard, &dict_rows(&c), &[]);
+            expand_snippets(&t, &snippet_rows(&c))
+        }))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(t);
         engine = "gemini";
+        laid_out = true;
     }
 
     // Spoken lists come out as lists (owner, 2026-11-17: "the formatting stuff
     // like Wispr Flow does, where I'm doing a list ... format the output
-    // accordingly"). Every engine's text passes here, the Mac app's included.
-    let listed = format_spoken_list(&text);
-    if listed != text {
-        tracing::info!(engine, items = listed.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).count(),
-            measured = true, n_considered = 1, verdict = "dictation_list_formatted",
-            "[dictation] a spoken list was formatted as a numbered list");
+    // accordingly"). Every engine's text passes here, the Mac app's included,
+    // then the formatting switches, then the meta-task model (owner,
+    // 2026-11-25: "it should be run through the lightweight meta model that
+    // we've configured") within a short limit, with where the words go as
+    // context when the client sent it and its switches allow, then snippets.
+    // A take the client cleaned already (/api/dictation/clean) is stored as sent.
+    // Gemini lays the take out in the request that hears it, so its takes skip
+    // the second model: on 2026-12-23 that pass ran out its 8 s on a take that
+    // was already written, and the person waited 13.8 s for the plain text.
+    let mut snippets = 0usize;
+    if pre_cleaned.is_none() {
+        let listed = format_spoken_list(&text);
+        if listed != text {
+            tracing::info!(engine, items = listed.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).count(),
+                measured = true, n_considered = 1, verdict = "dictation_list_formatted",
+                "[dictation] a spoken list was formatted as a numbered list");
+        }
+        // Context earns the model's pass on a short take too: it is what fits
+        // "and ship it" into the sentence already in the field.
+        // So does a self-correction, a stutter or a spoken command ("no wait", "the the", "new line").
+        let min_words = if ctx.is_empty() && !super::dictation_clean::spoken_cues(&text) { FORMAT_MIN_WORDS } else { 3 };
+        let when = if laid_out { super::dictation_clean::ModelWhen::Never } else { super::dictation_clean::ModelWhen::Always };
+        let aids = super::dictation_clean::load_aids(&state, &settings).await;
+        let out = super::dictation_clean::clean(&text, &settings, &ctx, &aids, Duration::from_secs(format_timeout_s()), min_words, when).await;
+        snippets = out.snippets;
+        text = out.text;
     }
-    // Then the meta-task model formats it (owner, 2026-11-25: "it should be run
-    // through the lightweight meta model that we've configured"), within a
-    // short limit: a slow or wrong answer keeps the rule-based formatting.
-    text = match format_with_helper(&text).await {
-        Some(formatted) => formatted,
-        None => listed,
-    };
     let words = text.split_whitespace().count() as i64;
     let ts = chrono::Utc::now().timestamp_millis();
     let slot: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
     let (slot_w, text_w, session_w, clip_w) = (slot.clone(), text.clone(), session.clone(), clip.clone());
+    let (source_w, app_w) = (source.clone(), into_app.clone());
     let raw_w = raw_text.unwrap_or_else(|| text.clone());
+    let spoken_by = super::attribution::current().and_then(|w| super::attribution::journal_actor(&w.principal)).unwrap_or_else(|| "unknown".into());
     let write = state
         .store
         .write_async(move |conn| {
             conn.execute(
-                "INSERT INTO dictation_history (session, ts, text, raw_text, words, dur_ms, clip) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                rusqlite::params![session_w, ts, text_w, raw_w, words, dur_ms, clip_w],
+                "INSERT INTO dictation_history (session, ts, text, raw_text, words, dur_ms, clip, source, app) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![session_w, ts, text_w, raw_w, words, dur_ms, clip_w, source_w, app_w],
             )?;
             let id = conn.last_insert_rowid();
             *slot_w.lock().expect("slot") = Some(id);
             // Also record the transcript in cmd_history so a dictation shows up
-            // in the Messages list like a typed message (Ethan, 2026-08-17).
+            // in the Messages list like a typed message (owner, 2026-08-17).
             // ts is milliseconds (the cmd_history convention); origin='dictation'
             // marks how it arrived.
             conn.execute(
@@ -571,6 +869,7 @@ pub async fn dictate(
                 rusqlite::params![text_w, session_w, ts],
             )?;
             let mid = conn.last_insert_rowid();
+            super::attribution::message_source(conn, mid, "dictation", &spoken_by);
             Ok(WriteOutcome {
                 applied: true,
                 events: vec![
@@ -586,9 +885,137 @@ pub async fn dictate(
     };
     let audio = keep_audio.and_then(|bytes| save_audio(id, &mime, &bytes));
     let secs = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
-    tracing::info!("[dictation] {words}w in {secs:.1}s via {engine}");
-    Json(json!({ "id": id, "text": text, "words": words, "engine": engine, "secs": secs, "audio": audio }))
+    tracing::info!(id, source = %source, engine = %engine, words, secs, audio_kept = audio.is_some(),
+        final_pass = final_pass_used, snippets, context = %ctx.summary(), language = %settings.language,
+        measured = true, n_considered = 1, verdict = "dictation_take_stored",
+        "[dictation] {words}w in {secs:.1}s via {engine}");
+    // The take says which chosen engine failed, and why.
+    let note = (!stt_fallback.is_empty()).then(|| {
+        let whys: Vec<&str> = stt_fallback.iter().filter_map(|f| f["why"].as_str()).collect();
+        let who = match engine {
+            "apple" => "The device's own speech recognition".to_string(),
+            "whisper" | "mlx-whisper" => "The local model".to_string(),
+            e => super::stt::Provider::parse(e).map(|p| p.label().to_string()).unwrap_or_else(|| e.to_string()),
+        };
+        format!("{who} transcribed this because {}.", whys.join(", and "))
+    });
+    Json(json!({ "id": id, "text": text, "words": words, "engine": engine, "secs": secs, "audio": audio,
+        "final_pass": final_pass_used, "snippets": snippets, "context_used": ctx.kinds(),
+        "fallback": stt_fallback, "note": note }))
         .into_response()
+}
+
+/// `1/true/yes/on` or `0/false/no/off`; anything else is no answer.
+fn parse_flag(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Takes at least this long get the final pass under `auto`.
+const FINAL_PASS_AUTO_MS: i64 = 20_000;
+
+/// Whether a device-heard take gets the final pass, and if so whether Gemini
+/// may run it (Some(false): the local engine only). An ask in the request
+/// beats the setting; a take with no audio, or one the client cleaned and
+/// pasted already without asking, gets none.
+pub(crate) fn final_pass_wanted(setting: &str, ask: Option<bool>, dur_ms: i64, audio_len: usize, pre_cleaned: bool) -> Option<bool> {
+    if audio_len == 0 {
+        return None;
+    }
+    match ask {
+        Some(false) => None,
+        Some(true) => Some(true),
+        None if pre_cleaned => None,
+        None => match setting {
+            "always" => Some(true),
+            "auto" if dur_ms >= FINAL_PASS_AUTO_MS => Some(false),
+            _ => None,
+        },
+    }
+}
+
+/// Seconds the final pass may take before the device's words are kept
+/// (`AMUX_DICTATION_FINAL_PASS_TIMEOUT_S`, default 20).
+fn final_pass_timeout_s() -> u64 {
+    std::env::var("AMUX_DICTATION_FINAL_PASS_TIMEOUT_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20)
+}
+
+/// The take heard again by the server's engine: (words, engine), or None to
+/// keep what the device heard. Runs on its own task so a deadline that passes
+/// mid-transcription leaves the warm worker to finish its answer rather than
+/// leaving that answer for the next take to read.
+#[allow(clippy::too_many_arguments)]
+async fn final_pass(state: &AppState, audio: Vec<u8>, mime: &str, allow_gemini: bool, language: Option<String>, device: &str, dur_ms: i64, ctx: &super::dictation_clean::TargetContext) -> Option<(String, &'static str)> {
+    let t0 = std::time::Instant::now();
+    let pref = {
+        let store = state.store.clone();
+        tokio::task::spawn_blocking(move || store.read().map(|c| super::transcription::pref_for(&c, super::stt::Use::Dictate)))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(super::transcription::Pref::Auto)
+    };
+    let use_local = pref != super::transcription::Pref::Gemini;
+    let use_gemini = allow_gemini && pref != super::transcription::Pref::Local;
+    let store = state.store.clone();
+    let mime = mime.to_string();
+    let ctx = ctx.clone();
+    let job = tokio::spawn(async move {
+        if use_local && whisper_available().await {
+            let prompt = tokio::task::spawn_blocking({
+                let store = store.clone();
+                move || store.read().map(|c| local_vocab_prompt(&c)).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let (t, e, by) = whisper_transcribe(&audio, &mime, &prompt, language.as_deref()).await;
+            return match read_local_result(&t, &e) {
+                LocalResult::Text(t) => Ok((t, by)),
+                LocalResult::NoSpeech => Err("heard nothing"),
+                LocalResult::Failed(_) => Err("local engine failed"),
+            };
+        }
+        if !use_gemini {
+            return Err("no local engine");
+        }
+        let (key, prompt) = tokio::task::spawn_blocking(move || {
+            store.read().map(|c| (dictation_key(&c).0, dictation_prompt(&c, "", &ctx))).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        if key.is_empty() {
+            return Err("no Gemini key");
+        }
+        let parts = json!([
+            { "text": format!("{prompt}\n\nTranscribe and clean this dictation:") },
+            { "inline_data": { "mime_type": mime, "data": base64::engine::general_purpose::STANDARD.encode(&audio) } },
+        ]);
+        match gemini_generate(&key, parts, 90).await {
+            (t, e) if e.is_empty() && !t.trim().is_empty() => Ok((t.trim().to_string(), "gemini")),
+            (_, e) if e.is_empty() => Err("heard nothing"),
+            _ => Err("gemini failed"),
+        }
+    });
+    let limit = final_pass_timeout_s();
+    let got = tokio::time::timeout(Duration::from_secs(limit), job).await;
+    let ms = t0.elapsed().as_millis() as u64;
+    let why = match got {
+        Ok(Ok(Ok((t, by)))) => {
+            tracing::info!(ms, dur_ms, engine = by, device_words = device.split_whitespace().count(), words = t.split_whitespace().count(),
+                measured = true, n_considered = 1, verdict = "dictation_final_pass_used",
+                "[dictation] the final pass heard the take again; its words replace the device's");
+            return Some((t, by));
+        }
+        Ok(Ok(Err(why))) => why,
+        Ok(Err(_)) => "task failed",
+        Err(_) => "too slow",
+    };
+    tracing::warn!(ms, dur_ms, limit_s = limit, why, measured = true, n_considered = 1, verdict = "dictation_final_pass_kept_device",
+        "[dictation] the final pass gave nothing better; the device's words are kept");
+    None
 }
 
 fn audio_dir() -> PathBuf {
@@ -649,22 +1076,125 @@ fn audio_rejected(e: &str) -> bool {
     e.starts_with("gemini 400:") && e.contains("input audio")
 }
 
+/// Something a person has to set up before any take can work. A retry sends the
+/// same take into the same wall, so the page keeps it and shows the way to fix it.
+fn needs_setup(code: &str) -> bool {
+    matches!(code, "bad_key" | "out_of_credits" | "no_model_access" | "no_engine")
+}
+
+const SETUP_FIX: &str = "Add a working Gemini key, or pick another engine, in Dictation settings.";
+
+/// Why Gemini could not transcribe, in words a person can act on.
+///
+/// 424, never 502: a proxy in front of amux (Cloudflare, on a hosted one)
+/// replaces a 502's body with its own HTML page. On 2026-12-22 the sandbox's key
+/// was refused and the page could only say "Unexpected token '<'", 173 times.
+fn gemini_failed(e: &str, src: &str) -> Response {
+    use super::stt::{note, readable, Failure, Provider};
+    let answered = e.strip_prefix("gemini ").and_then(|r| r.split_once(": ")).and_then(|(s, m)| Some((s.parse::<u16>().ok()?, m)));
+    let f = match answered {
+        Some((status, msg)) => readable(Provider::Gemini, &dictation_model(), status, "", msg),
+        None => Failure { code: "unreachable", why: "Gemini could not be reached".into() },
+    };
+    note(Provider::Gemini, Some(&f));
+    let whose = if src == "byo" { "your" } else { "this server's" };
+    let say = match f.code {
+        "bad_key" => format!("Gemini refused {whose} API key, so recordings cannot be turned into text."),
+        "out_of_credits" => "The Gemini account is out of credits, so recordings cannot be turned into text.".to_string(),
+        _ => format!("{}.", f.why.trim_end_matches('.')),
+    };
+    let setup = needs_setup(f.code);
+    tracing::warn!(code = f.code, src, setup, measured = true, n_considered = 1, verdict = "dictation_engine_refused", "[dictation] {say}");
+    let mut body = json!({ "error": say, "code": f.code, "setup": setup });
+    if setup {
+        body["fix"] = json!(SETUP_FIX);
+    }
+    err(StatusCode::FAILED_DEPENDENCY, body)
+}
+
+fn no_engine(why: &str) -> Response {
+    tracing::warn!(why, measured = true, n_considered = 1, verdict = "dictation_no_engine", "[dictation] nothing on this server can transcribe");
+    err(StatusCode::FAILED_DEPENDENCY, json!({ "error": why, "code": "no_engine", "setup": true, "fix": SETUP_FIX }))
+}
+
+/// What is wrong with a Gemini key, asked with a call that costs nothing. None
+/// when it works, or when Google could not be asked in time.
+async fn key_problem(key: &str) -> Option<super::stt::Failure> {
+    use super::stt::{probe, probe_cached, Provider};
+    #[cfg(test)]
+    tests::GEMINI_BASE_OVERRIDE.lock().expect("gemini base override").as_ref()?;
+    if key.is_empty() {
+        return None;
+    }
+    let ask = async {
+        if cfg!(test) { probe(Provider::Gemini, key, &gemini_base()).await } else { probe_cached(Provider::Gemini, key).await.0 }
+    };
+    tokio::time::timeout(Duration::from_secs(6), ask).await.ok()?.err().filter(|f| needs_setup(f.code))
+}
+
+/// The local engine alone on one clip (Converse's speech to text when the
+/// local model is chosen, api/stt.rs): `(text, engine)`, or why it could not.
+pub(crate) async fn local_clip(state: &AppState, raw: &[u8], mime: &str) -> Result<(String, &'static str), String> {
+    if !whisper_available().await {
+        return Err(local_status().await.err().unwrap_or_else(|| "the local engine is not available".into()));
+    }
+    let store = state.store.clone();
+    let prompt = tokio::task::spawn_blocking(move || store.read().map(|c| local_vocab_prompt(&c)).unwrap_or_default())
+        .await
+        .unwrap_or_default();
+    let (t, e, engine) = whisper_transcribe(raw, mime, &prompt, Some("en")).await;
+    match read_local_result(&t, &e) {
+        LocalResult::Text(t) => Ok((t, engine)),
+        LocalResult::NoSpeech => Ok((String::new(), engine)),
+        LocalResult::Failed(e) => Err(e),
+    }
+}
+
 pub(crate) async fn transcribe_clip(state: &AppState, raw: &[u8], mime: &str) -> Result<(String, &'static str), String> {
     let pref = {
         let store = state.store.clone();
-        tokio::task::spawn_blocking(move || store.read().map(|c| super::transcription::pref(&c)))
+        tokio::task::spawn_blocking(move || store.read().map(|c| super::transcription::pref_for(&c, super::stt::Use::Dictate)))
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or(super::transcription::Pref::Auto)
     };
+    if pref == super::transcription::Pref::OpenAI && raw.len() <= DICTATION_MAX_BYTES {
+        if let Some(key) = super::transcription::openai_key() {
+            let store = state.store.clone();
+            let (prompt, keywords) = tokio::task::spawn_blocking(move || store.read().map(|c| openai_vocab(&c, "")))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let model = super::transcription::openai_model();
+            match super::transcription::openai_transcribe(&key, &model, mime, raw, &prompt, &keywords, Some("en"), 180).await {
+                Ok(t) => return Ok((t, "openai")),
+                Err(e) => tracing::warn!(error = %e, measured = true, n_considered = 1, verdict = "transcribe_clip_openai_failed",
+                    "[dictation] OpenAI could not transcribe the clip; falling back"),
+            }
+        }
+    }
+    if pref == super::transcription::Pref::ElevenLabs {
+        let store = state.store.clone();
+        let chain = tokio::task::spawn_blocking(move || store.read().map(|c| super::stt::cloud_chain(&c, super::stt::Use::Dictate)))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        if let Some(c) = chain.iter().find(|c| c.provider == super::stt::Provider::ElevenLabs) {
+            if let Ok(h) = super::stt::transcribe_chain(super::stt::Use::Dictate, std::slice::from_ref(c), mime, raw, "", 180).await {
+                return Ok((h.text, "elevenlabs"));
+            }
+        }
+    }
     let mut why = String::new();
     if pref != super::transcription::Pref::Gemini && whisper_available().await {
         let store = state.store.clone();
         let prompt = tokio::task::spawn_blocking(move || store.read().map(|c| local_vocab_prompt(&c)).unwrap_or_default())
             .await
             .unwrap_or_default();
-        let (t, e, local_engine) = whisper_transcribe(raw, mime, &prompt).await;
+        let (t, e, local_engine) = whisper_transcribe(raw, mime, &prompt, Some("en")).await;
         match read_local_result(&t, &e) {
             LocalResult::Text(t) => return Ok((t, local_engine)),
             LocalResult::NoSpeech => return Ok((String::new(), local_engine)),
@@ -703,9 +1233,39 @@ pub struct HistoryParams {
     limit: Option<String>,
     #[serde(default)]
     count: Option<String>,
+    /// `paged=1`: `offset`, `q` and `scope` apply, and the answer carries
+    /// `matched` and the number of takes per `scopes` entry ("" is global).
+    #[serde(default)]
+    paged: Option<String>,
+    #[serde(default)]
+    offset: Option<i64>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
-const HISTORY_COLS: &str = "id, session, ts, text, raw_text, prev_text, ai_edited, words, dur_ms";
+/// One page of history, newest first, over every take rather than the newest 500.
+fn history_page(conn: &rusqlite::Connection, limit: i64, offset: i64, q: &str, scope: Option<&str>) -> anyhow::Result<Value> {
+    let like = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let filter = "(?1 IS NULL OR COALESCE(session,'')=?1) AND (?2='%%' OR text LIKE ?2 ESCAPE '\\')";
+    let matched: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM dictation_history WHERE {filter}"), rusqlite::params![scope, like], |r| r.get(0))?;
+    let items = query_rows_json(
+        conn,
+        &format!("SELECT {HISTORY_COLS} FROM dictation_history WHERE {filter} ORDER BY ts DESC, id DESC LIMIT ?3 OFFSET ?4"),
+        &[&scope, &like, &limit, &offset],
+    )?;
+    let mut scopes = serde_json::Map::new();
+    let mut st = conn.prepare("SELECT COALESCE(session,''), COUNT(*) FROM dictation_history GROUP BY 1")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (name, n) = row?;
+        scopes.insert(name, json!(n));
+    }
+    Ok(json!({ "items": items, "matched": matched, "offset": offset, "scopes": scopes }))
+}
+
+const HISTORY_COLS: &str = "id, session, ts, text, raw_text, prev_text, ai_edited, words, dur_ms, source, app";
 
 pub async fn history(State(state): State<AppState>, Query(p): Query<HistoryParams>) -> Response {
     let sess = p.session.unwrap_or_default();
@@ -716,10 +1276,15 @@ pub async fn history(State(state): State<AppState>, Query(p): Query<HistoryParam
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(200)
         .min(500);
+    let paged = p.paged.as_deref() == Some("1");
+    let (offset, q, scope) = (p.offset.unwrap_or(0).max(0), p.q.unwrap_or_default(), p.scope);
     let count_mode = p.count.as_deref().is_some_and(|c| !c.is_empty());
     let store = state.store.clone();
     let joined = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
         let conn = store.read()?;
+        if paged {
+            return history_page(&conn, limit.clamp(1, 200), offset, q.trim(), scope.as_deref());
+        }
         if count_mode {
             let n: i64 = if sess.is_empty() {
                 conn.query_row("SELECT COUNT(*) FROM dictation_history", [], |r| r.get(0))?
@@ -901,16 +1466,13 @@ pub async fn edit_history(
         Ok(dictation_key(&conn))
     })
     .await;
-    let key = match keyed {
-        Ok(Ok((key, _src))) => key,
+    let (key, src) = match keyed {
+        Ok(Ok(v)) => v,
         Ok(Err(e)) => return internal(e),
         Err(e) => return internal(e),
     };
     if key.is_empty() {
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "error": "no Gemini key configured" }),
-        );
+        return no_engine("no Gemini key configured");
     }
     let parts = json!([{ "text": format!(
         "Edit this dictated text per the instruction. Output ONLY the edited text, \
@@ -918,7 +1480,7 @@ pub async fn edit_history(
     ) }]);
     let (new_text, gerr) = gemini_generate(&key, parts, 90).await;
     if !gerr.is_empty() {
-        return err(StatusCode::BAD_GATEWAY, json!({ "error": gerr }));
+        return gemini_failed(&gerr, src);
     }
     let (new_w, old_w) = (new_text.clone(), old_text.clone());
     let write = state
@@ -945,6 +1507,186 @@ pub async fn edit_history(
         .await;
     match write {
         Ok(_) => Json(json!({ "ok": true, "text": new_text, "ai_edited": 1 })).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+// ---- GET /api/dictation/stats ----------------------------------------------
+
+async fn stats(State(state): State<AppState>) -> Response {
+    let store = state.store.clone();
+    let joined = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let conn = store.read()?;
+        let total_words: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(words), 0) FROM dictation_history", [], |r| r.get(0))?;
+        let total_dur_ms: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(dur_ms), 0) FROM dictation_history WHERE dur_ms > 0", [], |r| r.get(0))?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM dictation_history", [], |r| r.get(0))?;
+        let speaking_min = (total_dur_ms as f64 / 60_000.0 * 10.0).round() / 10.0;
+        let wpm = if total_dur_ms > 0 {
+            ((total_words as f64 / (total_dur_ms as f64 / 60_000.0)) * 10.0).round() / 10.0
+        } else { 0.0 };
+
+        let mut days: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT date(ts / 1000, 'unixepoch', 'localtime') AS d \
+                 FROM dictation_history ORDER BY d DESC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for d in rows.flatten() { days.push(d); }
+        }
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let mut streak = 0i64;
+        let mut longest = 0i64;
+        let mut run = 0i64;
+        let mut prev: Option<chrono::NaiveDate> = None;
+        for d in &days {
+            if let Ok(nd) = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d") {
+                match prev {
+                    None => { run = 1; }
+                    Some(p) => {
+                        if p - nd == chrono::Duration::days(1) { run += 1; }
+                        else { if run > longest { longest = run; } run = 1; }
+                    }
+                }
+                prev = Some(nd);
+            }
+        }
+        if run > longest { longest = run; }
+        if let Some(first) = days.first() {
+            if *first == today || days.first().and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                .map(|nd| (chrono::Local::now().date_naive() - nd).num_days() <= 1).unwrap_or(false) {
+                let mut cur = 0i64;
+                let mut p2: Option<chrono::NaiveDate> = None;
+                for d in &days {
+                    if let Ok(nd) = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d") {
+                        match p2 {
+                            None => { cur = 1; }
+                            Some(p) => {
+                                if p - nd == chrono::Duration::days(1) { cur += 1; }
+                                else { break; }
+                            }
+                        }
+                        p2 = Some(nd);
+                    }
+                }
+                streak = cur;
+            }
+        }
+
+        Ok(json!({
+            "words": total_words,
+            "words_per_minute": wpm,
+            "speaking_min": speaking_min,
+            "day_streak": streak,
+            "longest_streak": longest,
+            "dictations": count,
+            "measured": true,
+        }))
+    }).await;
+    match joined {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => internal(e),
+        Err(e) => internal(e),
+    }
+}
+
+// ---- GET/POST /api/dictation/snippets --------------------------------------
+
+const SNIPPET_MAX: usize = 200;
+
+async fn list_snippets(State(state): State<AppState>) -> Response {
+    let store = state.store.clone();
+    let joined = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+        let conn = store.read()?;
+        Ok(query_rows_json(
+            &conn,
+            "SELECT id, trigger, text, created FROM dictation_snippets ORDER BY trigger ASC",
+            &[],
+        )?)
+    }).await;
+    match joined {
+        Ok(Ok(rows)) => Json(Value::Array(rows)).into_response(),
+        Ok(Err(e)) => internal(e),
+        Err(e) => internal(e),
+    }
+}
+
+async fn add_snippet(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let trigger = truncate_chars(
+        body.get("trigger").and_then(Value::as_str).unwrap_or("").trim(), 120);
+    let text = truncate_chars(
+        body.get("text").and_then(Value::as_str).unwrap_or("").trim(), 2000);
+    if trigger.is_empty() || text.is_empty() {
+        return err(StatusCode::BAD_REQUEST, json!({"error": "trigger and text required"}));
+    }
+    let slot: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
+    let slot_w = slot.clone();
+    let write = state.store.write_async(move |conn| {
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM dictation_snippets", [], |r| r.get(0))?;
+        if n as usize >= SNIPPET_MAX {
+            return Ok(WriteOutcome { applied: false, events: vec![] });
+        }
+        let created = chrono::Utc::now().timestamp();
+        match conn.execute(
+            "INSERT INTO dictation_snippets (trigger, text, created) VALUES (?1, ?2, ?3)",
+            rusqlite::params![trigger, text, created]) {
+            Ok(_) => {
+                let id = conn.last_insert_rowid();
+                *slot_w.lock().expect("slot") = Some(id);
+                Ok(WriteOutcome {
+                    applied: true,
+                    events: vec![ev("dictation_snippets", &id.to_string(), MutationKind::Created)],
+                })
+            }
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
+                Ok(WriteOutcome { applied: false, events: vec![] })
+            }
+            Err(other) => Err(other),
+        }
+    }).await;
+    match write {
+        Ok(_) => match slot.lock().expect("slot").take() {
+            Some(id) => (StatusCode::CREATED, Json(json!({"ok": true, "id": id}))).into_response(),
+            None => Json(json!({"ok": true, "already": true})).into_response(),
+        },
+        Err(e) => internal(e),
+    }
+}
+
+async fn patch_snippet(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let Some(sid) = parse_id(&id) else { return route_not_found(); };
+    let trigger = truncate_chars(
+        body.get("trigger").and_then(Value::as_str).unwrap_or("").trim(), 120);
+    let text = truncate_chars(
+        body.get("text").and_then(Value::as_str).unwrap_or("").trim(), 2000);
+    let write = state.store.write_async(move |conn| {
+        let n = conn.execute(
+            "UPDATE dictation_snippets SET trigger=?1, text=?2 WHERE id=?3",
+            rusqlite::params![trigger, text, sid])?;
+        Ok(WriteOutcome {
+            applied: n > 0,
+            events: if n > 0 { vec![ev("dictation_snippets", &sid.to_string(), MutationKind::Updated)] } else { vec![] },
+        })
+    }).await;
+    match write {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+async fn delete_snippet(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(sid) = parse_id(&id) else { return route_not_found(); };
+    let write = state.store.write_async(move |conn| {
+        let n = conn.execute("DELETE FROM dictation_snippets WHERE id=?1", rusqlite::params![sid])?;
+        Ok(WriteOutcome {
+            applied: n > 0,
+            events: if n > 0 { vec![ev("dictation_snippets", &sid.to_string(), MutationKind::Deleted)] } else { vec![] },
+        })
+    }).await;
+    match write {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
         Err(e) => internal(e),
     }
 }
@@ -1084,6 +1826,22 @@ pub async fn add_dict(State(state): State<AppState>, Json(body): Json<Value>) ->
     // its server: only the typed word goes, never the sentence or the audio.
     if body.get("learned").and_then(Value::as_bool) == Some(true) {
         let term = if correct.is_empty() { word.clone() } else { correct.clone() };
+        // A word the owner removed and asked never to learn again stays out,
+        // and an everyday word is never worth a dictionary row (research §3.9).
+        let store = state.store.clone();
+        let never = tokio::task::spawn_blocking(move || store.read().map(|c| read_settings(&c).never_learn).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        if super::dictation_clean::on_never_learn(&never, &[&word, &correct]) {
+            tracing::info!(measured = true, n_considered = never.len(), verdict = "dictation_learn_never_listed",
+                "[dictation] a learned word is on the never-learn list; not added");
+            return Json(json!({ "ok": true, "added": false, "why": "it is on your never-learn list" })).into_response();
+        }
+        if super::dictation_clean::is_everyday(&term) {
+            tracing::info!(measured = true, n_considered = 1, verdict = "dictation_learn_everyday_skipped",
+                "[dictation] a learned word is an everyday word; not added");
+            return Json(json!({ "ok": true, "added": false, "why": "it is an everyday word" })).into_response();
+        }
         if let LearnJudgement::Refused(why) = judge_learned_word(&term).await {
             return Json(json!({ "ok": true, "added": false, "why": why })).into_response();
         }
@@ -1185,15 +1943,27 @@ pub async fn patch_dict(
     }
 }
 
-pub async fn delete_dict(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+#[derive(serde::Deserialize, Default)]
+pub struct DeleteDictQuery {
+    /// `1`: also put the word on the never-learn list, so no later edit
+    /// teaches it again.
+    #[serde(default)]
+    never_learn: Option<String>,
+}
+
+pub async fn delete_dict(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<DeleteDictQuery>) -> Response {
     let Some(did) = parse_id(&id) else {
         return route_not_found();
     };
+    let never = q.never_learn.as_deref().and_then(parse_flag).unwrap_or(false);
     let write = state
         .store
         .write_async(move |conn| {
+            let row: Option<(String, String)> = conn
+                .query_row("SELECT word, correct FROM dictation_dict WHERE id=?1", [did], |r| Ok((r.get(0)?, r.get(1)?)))
+                .ok();
             let n = conn.execute("DELETE FROM dictation_dict WHERE id=?1", [did])?;
-            let events = if n > 0 {
+            let mut events = if n > 0 {
                 vec![ev(
                     "dictation_dict",
                     &did.to_string(),
@@ -1202,6 +1972,21 @@ pub async fn delete_dict(State(state): State<AppState>, Path(id): Path<String>) 
             } else {
                 vec![]
             };
+            if let (true, Some((word, correct))) = (never, row) {
+                let mut s = read_settings(conn);
+                let term = if correct.trim().is_empty() { word } else { correct };
+                s.never_learn.push(term);
+                if super::dictation_clean::normalize_settings(&mut s).is_ok() {
+                    let stored = serde_json::to_string(&s).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    conn.execute(
+                        "INSERT INTO prefs (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+                        rusqlite::params![SETTINGS_KEY, stored],
+                    )?;
+                    events.push(ev("pref", SETTINGS_KEY, MutationKind::Updated));
+                    tracing::info!(never_learn = s.never_learn.len(), measured = true, n_considered = 1,
+                        verdict = "dictation_never_learn_added", "[dictation] a removed word was put on the never-learn list");
+                }
+            }
             Ok(WriteOutcome {
                 applied: n > 0,
                 events,
@@ -1287,11 +2072,44 @@ pub(crate) struct DictSettings {
     pub workers: bool,
     /// CRM contact names as a source, for the people you dictate about.
     pub contacts: bool,
+    /// What the speaker speaks: `auto` to detect, else a code (`en`, `pt-BR`).
+    /// `en` is the default because every engine was pinned to English before.
+    pub language: String,
+    /// The formatting switches (filler words, spoken punctuation, numerals, profanity).
+    pub formatting: super::dictation_clean::Formatting,
+    /// Which kinds of target context cleanup may use (api/dictation_clean.rs).
+    pub context_kinds: super::dictation_clean::ContextKinds,
+    /// Re-transcribe a take the device heard with the server's engine: `off`
+    /// (default), `auto` (takes of 20 s or more, local engine only, so nothing
+    /// leaves this machine), `always` (every take, Gemini when there is no
+    /// local engine).
+    pub final_pass: String,
+    /// Spoken trigger phrase -> stored text, expanded on the server.
+    pub snippets: Vec<super::dictation_clean::Snippet>,
+    /// Words never to learn again, whatever the edit that suggests them.
+    pub never_learn: Vec<String>,
+    /// The style cleanup writes in, per kind of app (api/dictation_clean.rs `Styles`).
+    pub styles: super::dictation_clean::Styles,
+    /// Repository names (git checkouts under ~/Dev) as a source for cleanup's spelling.
+    pub repos: bool,
 }
 
 impl Default for DictSettings {
     fn default() -> Self {
-        Self { mic: String::new(), context: String::new(), workers: true, contacts: false }
+        Self {
+            mic: String::new(),
+            context: String::new(),
+            workers: true,
+            contacts: false,
+            language: "en".into(),
+            formatting: Default::default(),
+            context_kinds: Default::default(),
+            final_pass: "off".into(),
+            snippets: Vec::new(),
+            never_learn: Vec::new(),
+            styles: Default::default(),
+            repos: true,
+        }
     }
 }
 
@@ -1308,7 +2126,7 @@ pub(crate) fn read_settings(conn: &rusqlite::Connection) -> DictSettings {
         .unwrap_or_default()
 }
 
-fn contact_names(conn: &rusqlite::Connection) -> Vec<String> {
+pub(crate) fn contact_names(conn: &rusqlite::Connection) -> Vec<String> {
     conn.prepare("SELECT name FROM crm_contacts WHERE trim(name) != '' ORDER BY name LIMIT ?1")
         .and_then(|mut st| {
             st.query_map([CONTACTS_MAX as i64], |r| r.get::<_, String>(0))
@@ -1334,6 +2152,7 @@ async fn get_settings(State(state): State<AppState>) -> Response {
                 "workers": session_env_stems().len(),
                 "dictionary": dict_count(&conn),
                 "contacts": contact_names(&conn).len(),
+                "repos": super::dictation_clean::repo_names().len(),
             },
             "measured": true,
         }))
@@ -1346,32 +2165,45 @@ async fn get_settings(State(state): State<AppState>) -> Response {
     }
 }
 
-/// PUT /api/dictation/settings — the whole settings object.
+/// PUT /api/dictation/settings — the settings, or any part of them: fields
+/// the body leaves out keep their stored value, so a client that knows only
+/// some of them (an older Mac app or phone) does not reset the rest.
 async fn put_settings(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
-    let mut s: DictSettings = match serde_json::from_slice(&body) {
-        Ok(s) => s,
+    let patch: Value = match serde_json::from_slice(&body) {
+        Ok(v @ Value::Object(_)) => v,
+        Ok(_) => return err(StatusCode::BAD_REQUEST, json!({ "error": "invalid settings: expected a JSON object" })),
         Err(e) => return err(StatusCode::BAD_REQUEST, json!({ "error": format!("invalid settings: {e}") })),
     };
-    s.mic = s.mic.trim().to_string();
-    s.context = s.context.trim().to_string();
-    if s.mic.chars().count() > MIC_MAX {
-        return err(StatusCode::BAD_REQUEST, json!({ "error": format!("microphone name is over {MIC_MAX} characters") }));
-    }
-    if s.context.chars().count() > CONTEXT_MAX {
-        return err(StatusCode::BAD_REQUEST, json!({ "error": format!("context is over {CONTEXT_MAX} characters") }));
-    }
-    let value = match serde_json::to_string(&s) {
-        Ok(v) => v,
-        Err(e) => return internal(e),
-    };
-    let stored = value.clone();
+    let slot: Arc<Mutex<Option<Result<DictSettings, String>>>> = Arc::new(Mutex::new(None));
+    let slot_w = slot.clone();
     let res = state
         .store
         .write_async(move |conn| {
+            let checked = super::dictation_clean::merge_settings(&read_settings(conn), &patch).and_then(|mut s| {
+                s.mic = s.mic.trim().to_string();
+                s.context = s.context.trim().to_string();
+                if s.mic.chars().count() > MIC_MAX {
+                    return Err(format!("microphone name is over {MIC_MAX} characters"));
+                }
+                if s.context.chars().count() > CONTEXT_MAX {
+                    return Err(format!("context is over {CONTEXT_MAX} characters"));
+                }
+                super::dictation_clean::normalize_settings(&mut s)?;
+                Ok(s)
+            });
+            let s = match checked {
+                Ok(s) => s,
+                Err(e) => {
+                    *slot_w.lock().expect("slot") = Some(Err(e));
+                    return Ok(WriteOutcome { applied: false, events: vec![] });
+                }
+            };
+            let stored = serde_json::to_string(&s).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             conn.execute(
                 "INSERT INTO prefs (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
                 rusqlite::params![SETTINGS_KEY, stored],
             )?;
+            *slot_w.lock().expect("slot") = Some(Ok(s));
             Ok(WriteOutcome {
                 applied: true,
                 events: vec![PendingEvent {
@@ -1383,15 +2215,26 @@ async fn put_settings(State(state): State<AppState>, body: axum::body::Bytes) ->
             })
         })
         .await;
-    match res {
-        Ok(_) => {
+    if let Err(e) = res {
+        return internal(e);
+    }
+    let saved = slot.lock().expect("slot").take();
+    match saved {
+        Some(Ok(s)) => {
+            let f = &s.formatting;
+            let k = &s.context_kinds;
             tracing::info!(
-                "dictation_settings verdict=saved mic_set={} context_chars={} workers={} contacts={}",
-                !s.mic.is_empty(), s.context.chars().count(), s.workers, s.contacts
+                "dictation_settings verdict=saved mic_set={} context_chars={} workers={} contacts={} language={} final_pass={} \
+                 fillers={} spoken_punct={} numerals={} profanity={} ctx_app={} ctx_title={} ctx_doc={} ctx_url={} ctx_surrounding={} \
+                 ctx_selection={} snippets={} never_learn={}",
+                !s.mic.is_empty(), s.context.chars().count(), s.workers, s.contacts, s.language, s.final_pass,
+                f.filler_words, f.spoken_punctuation, f.numerals, f.profanity, k.app, k.window_title, k.document, k.url, k.surrounding,
+                k.selection, s.snippets.len(), s.never_learn.len()
             );
             Json(json!({ "ok": true, "settings": s })).into_response()
         }
-        Err(e) => internal(e),
+        Some(Err(e)) => err(StatusCode::BAD_REQUEST, json!({ "error": e })),
+        None => internal("settings were not written"),
     }
 }
 
@@ -1437,6 +2280,12 @@ pub(crate) fn dictation_vocab(conn: &rusqlite::Connection) -> String {
             ));
         }
     }
+    if settings.repos {
+        let repos = super::dictation_clean::repo_names();
+        if !repos.is_empty() {
+            out.push(format!("The speaker's code repositories; spell their names EXACTLY as written: {}", repos.join(", ")));
+        }
+    }
     if !settings.context.is_empty() {
         out.push(format!(
             "About the speaker and what they talk about (use it to resolve unclear words, never copy it into the output):\n{}",
@@ -1449,7 +2298,7 @@ pub(crate) fn dictation_vocab(conn: &rusqlite::Connection) -> String {
 /// Session names from `~/.amux/sessions/*.env` stems. Python globs in
 /// filesystem order; sorted here so prompt content and tie-breaks are
 /// deterministic (the Python order was arbitrary, not meaningful).
-fn session_env_stems() -> Vec<String> {
+pub(crate) fn session_env_stems() -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(amux_home().join("sessions")) {
         for e in entries.flatten() {
@@ -1468,16 +2317,22 @@ fn session_env_stems() -> Vec<String> {
 /// py:27259 `_dictation_prompt` — transcribe + clean, with amux-specific
 /// context (session names are the #1 thing speech-to-text mangles) and the
 /// user's vocabulary.
-fn dictation_prompt(conn: &rusqlite::Connection, session: &str) -> String {
+fn dictation_prompt(conn: &rusqlite::Connection, session: &str, ctx: &super::dictation_clean::TargetContext) -> String {
+    let settings = read_settings(conn);
     let mut parts: Vec<String> = vec![
         "You transcribe voice dictation for amux, a terminal session manager.".into(),
-        "Transcribe the audio, then clean it up: remove filler words (um, uh, like),".into(),
-        "fix punctuation and capitalization, and correct obvious speech-to-text errors.".into(),
-        "Do NOT answer, summarize, or add commentary — output ONLY the cleaned transcription."
+        "Transcribe the audio, then clean it up: fix punctuation and capitalization, and correct obvious speech-to-text errors."
             .into(),
-        "Preserve the speaker's wording and intent; do not paraphrase.".into(),
     ];
-    let names: Vec<String> = if read_settings(conn).workers {
+    // The formatting switches in DictSettings, not fixed text (research §3.8).
+    parts.extend(super::dictation_clean::formatting_instructions(&settings.formatting, &settings.language));
+    parts.push(format!("Lay it out as written text: {LAYOUT_RULES}. Text with nothing to lay out stays one plain paragraph."));
+    parts.push("Do NOT answer, summarize, or add commentary — output ONLY the cleaned transcription.".into());
+    // Self-corrections, stutters and spoken commands, as the cleanup model does them (dictation_clean.rs).
+    parts.push(super::dictation_clean::SPOKEN_RULES.into());
+    parts.push("Otherwise preserve the speaker's wording and intent; do not paraphrase.".into());
+    parts.push(super::dictation_clean::style_line(ctx, &settings.styles));
+    let names: Vec<String> = if settings.workers {
         session_env_stems().into_iter().take(80).collect()
     } else {
         Vec::new()
@@ -1497,7 +2352,53 @@ fn dictation_prompt(conn: &rusqlite::Connection, session: &str) -> String {
     if !vocab.is_empty() {
         parts.push(vocab);
     }
+    if !ctx.is_empty() {
+        parts.push(ctx.prompt_block());
+    }
     parts.join("\n")
+}
+
+/// What OpenAI's `gpt-transcribe` is told: `prompt` is unstructured context
+/// about the speaker (Dictation settings > About you) and the box the words
+/// go to; `keywords` are the exact spellings it should prefer: the
+/// dictionary's written forms, worker names and, when switched on, contacts.
+/// Same sources the Gemini prompt reads, in the shape OpenAI documents.
+pub(crate) fn openai_vocab(conn: &rusqlite::Connection, session: &str) -> (String, Vec<String>) {
+    let settings = read_settings(conn);
+    let mut prompt: Vec<String> = vec!["Voice dictation for amux, a terminal session manager for AI coding agents.".into()];
+    if !session.is_empty() {
+        prompt.push(format!("Dictating to the worker \"{session}\"."));
+    }
+    if !settings.context.trim().is_empty() {
+        prompt.push(settings.context.trim().to_string());
+    }
+    // The newest words first: the ones you are teaching it now.
+    let mut words: Vec<String> = conn
+        .prepare("SELECT word, correct FROM dictation_dict ORDER BY created DESC, id DESC LIMIT 60")
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                let (w, c): (String, String) = (r.get(0)?, r.get(1)?);
+                Ok(if c.trim().is_empty() { w } else { c })
+            })
+            .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+    if settings.workers {
+        words.extend(session_env_stems().into_iter().take(30));
+    }
+    if settings.contacts {
+        words.extend(contact_names(conn).into_iter().take(10));
+    }
+    if settings.repos {
+        words.extend(super::dictation_clean::repo_names().into_iter().take(15));
+    }
+    (truncate_chars(&prompt.join(" "), 1500), words)
+}
+
+fn openai_timeout_s(dur_ms: i64) -> u64 {
+    // Long takes take longer; a 15-minute take must not be cut at a short-take limit.
+    let base = std::env::var("AMUX_DICTATION_OPENAI_TIMEOUT_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20u64);
+    base + (dur_ms.max(0) as u64) / 10_000
 }
 
 /// Python `base64.b64decode` default mode discards non-alphabet characters
@@ -1512,7 +2413,7 @@ fn b64_decode_lenient(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
 
 // ---- Gemini (fallback engine + AI-edit engine) ----------------------------
 
-fn gemini_base() -> String {
+pub(crate) fn gemini_base() -> String {
     #[cfg(test)]
     if let Some(v) = tests::GEMINI_BASE_OVERRIDE
         .lock()
@@ -1654,7 +2555,7 @@ for line in sys.stdin:
         audio = load_audio(req["path"])
         if float(np.abs(audio).max(initial=0.0)) < 0.001:
             print(json.dumps({"text": "", "silent": True}), flush=True); continue
-        kw = {"path_or_hf_repo": model, "language": "en", "condition_on_previous_text": False}
+        kw = {"path_or_hf_repo": model, "language": req.get("language", "en") or None, "condition_on_previous_text": False}
         if req.get("prompt"): kw["initial_prompt"] = req["prompt"]
         r = mlx_whisper.transcribe(audio, **kw)
         print(json.dumps({"text": (r.get("text") or "").strip()}), flush=True)
@@ -1795,10 +2696,12 @@ except Exception as e:
     print(json.dumps({"fatal": str(e)[:200]}), flush=True); sys.exit(1)
 print(json.dumps({"ready": True}), flush=True)
 for line in sys.stdin:
-    path = line.strip()
-    if not path: continue
+    line = line.strip()
+    if not line: continue
     try:
-        r = m.transcribe(path, fp16=False, language="en")
+        req = json.loads(line) if line.startswith("{") else {"path": line, "language": "en"}
+        path = req["path"]
+        r = m.transcribe(path, fp16=False, language=req.get("language") or None)
         print(json.dumps({"text": (r.get("text") or "").strip()}), flush=True)
     except Exception as e:
         print(json.dumps({"error": str(e)[:200]}), flush=True)
@@ -2216,10 +3119,13 @@ pub(crate) fn read_local_result(text: &str, err: &str) -> LocalResult {
     LocalResult::Failed(err.trim().to_string())
 }
 
-async fn whisper_transcribe(raw: &[u8], mime: &str, prompt: &str) -> (String, String, &'static str) {
+async fn whisper_transcribe(raw: &[u8], mime: &str, prompt: &str, language: Option<&str>) -> (String, String, &'static str) {
     let ext = match mime.to_lowercase().as_str() {
         "audio/ogg" => ".ogg",
-        "audio/mp4" => ".mp4",
+        "audio/mp4" | "video/mp4" => ".mp4",
+        "audio/x-m4a" | "audio/m4a" => ".m4a",
+        "video/quicktime" => ".mov",
+        "audio/flac" | "audio/x-flac" => ".flac",
         "audio/aac" => ".aac",
         "audio/wav" | "audio/x-wav" => ".wav",
         "audio/mpeg" => ".mp3",
@@ -2256,10 +3162,11 @@ async fn whisper_transcribe(raw: &[u8], mime: &str, prompt: &str) -> (String, St
         return (String::new(), "local transcription unavailable".into(), "whisper");
     }
     let kind = st.kind;
+    // `language` null asks the engine to detect it (DictSettings.language `auto`).
     let req = if kind == "mlx-whisper" {
-        json!({ "path": path, "prompt": prompt }).to_string()
+        json!({ "path": path, "prompt": prompt, "language": language }).to_string()
     } else {
-        path.clone()
+        json!({ "path": path, "language": language }).to_string()
     };
     let t0 = std::time::Instant::now();
     let wrote = {
@@ -2453,7 +3360,9 @@ fn sm_ratio(a: &str, b: &str) -> f64 {
 fn dn_score(cn: &str, cp: &str, nn: &str, np: &str) -> f64 {
     let r = sm_ratio(cn, nn);
     let rp = sm_ratio(cp, np);
-    if rp >= 0.9 {
+    // Two consonants say nothing: "game" and "Egaam" are both "km", and "play
+    // the game" came out "play the Egaam" (2026-12-22).
+    if rp >= 0.9 && cp.len() >= 3 && np.len() >= 3 {
         r.max(rp * 0.97)
     } else {
         r
@@ -2502,7 +3411,7 @@ fn dict_target_names(conn: &rusqlite::Connection) -> Vec<String> {
 }
 
 /// py `_dn_targets` — session env stems + dictation_dict words.
-fn dn_targets(conn: &rusqlite::Connection) -> Vec<(String, String, String)> {
+pub(crate) fn dn_targets(conn: &rusqlite::Connection) -> Vec<(String, String, String)> {
     let settings = read_settings(conn);
     let mut names = if settings.workers { session_env_stems() } else { Vec::new() };
     names.extend(dict_target_names(conn));
@@ -2539,7 +3448,7 @@ fn strip_core(chunk: &str) -> (String, String) {
 /// tests can drive it hermetically; `dn_targets` supplies the live list.
 /// Seconds the meta-task model may take to format a dictation before the
 /// rule-based formatting is used (`AMUX_DICTATION_FORMAT_TIMEOUT_S`, 0 = off).
-fn format_timeout_s() -> u64 {
+pub(crate) fn format_timeout_s() -> u64 {
     std::env::var("AMUX_DICTATION_FORMAT_TIMEOUT_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8)
 }
 
@@ -2547,86 +3456,31 @@ fn format_timeout_s() -> u64 {
 /// model's latency would be all cost.
 const FORMAT_MIN_WORDS: usize = 15;
 
-fn format_prompt(text: &str) -> String {
-    format!(
-        "You format dictated text. Return the SAME words, laid out: a spoken enumeration (\"number one is X, number two is Y\", \
-         \"first ... second ...\", \"one is ... two is ...\") becomes a numbered list with one item per line and the spoken markers \
-         dropped; a remark after the list is its own paragraph; separate paragraphs with a blank line. Fix only punctuation and \
-         capitalisation. Do not add, answer, summarise or rephrase anything, and do not wrap it in quotes or code fences. If it \
-         needs no layout, return it unchanged. Return only the text.\n\nText:\n{text}"
-    )
+/// How spoken structure becomes written structure, for whichever model does it:
+/// Gemini as it hears the take, the meta-task model after any other engine.
+pub(crate) const LAYOUT_RULES: &str = "a spoken enumeration (\"number one is X, number two is Y\", \"first ... second ...\", \
+    \"one is ... two is ...\") becomes a numbered list with one item per line and the spoken markers dropped; a remark after the \
+    list is its own paragraph; separate paragraphs with a blank line";
+
+/// A test's stand-in for the model: answers with the prompt's text after the delay.
+#[cfg(test)]
+pub(crate) static TEST_HELPER_DELAY: Mutex<Option<Duration>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) async fn helper_answer_for(prompt: String, text: String) -> Result<(String, String), (StatusCode, String)> {
+    let delay = *TEST_HELPER_DELAY.lock().unwrap_or_else(|p| p.into_inner());
+    match delay {
+        Some(d) => {
+            tokio::time::sleep(d).await;
+            Ok(("test".into(), text))
+        }
+        None => super::lookup::helper_answer(&prompt).await,
+    }
 }
 
-/// Words of `s`, lowercased, without punctuation or list numbers.
-fn bare_words(s: &str) -> Vec<String> {
-    s.split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
-        .filter(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()))
-        .collect()
-}
-
-/// Did the model lay the words out, or write something else? Kept only when
-/// nearly every word it returned was spoken and it dropped at most the
-/// markers it was asked to drop.
-pub(crate) fn formatting_kept_words(said: &str, got: &str) -> bool {
-    // The spoken scaffolding a list drops: "so number one is", "and second,".
-    const MARKERS: [&str; 33] = ["so", "and", "then", "okay", "ok", "alright", "now", "number", "is", "that", "one", "two", "three",
-        "four", "five", "six", "seven", "eight", "nine", "ten", "first", "second", "third", "fourth", "fifth", "firstly", "secondly",
-        "thirdly", "lastly", "finally", "next", "also", "the"];
-    let (a, b) = (bare_words(said), bare_words(got));
-    if b.is_empty() || b.len() > a.len() + 3 {
-        return false;
-    }
-    let mut left: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
-    for w in &a {
-        *left.entry(w.as_str()).or_default() += 1;
-    }
-    let mut foreign = 0usize;
-    for w in &b {
-        match left.get_mut(w.as_str()) {
-            Some(n) if *n > 0 => *n -= 1,
-            _ => foreign += 1,
-        }
-    }
-    // Words spoken and not returned: only markers may go, plus a slip or two.
-    let dropped: usize = left.iter().filter(|(w, _)| !MARKERS.contains(w)).map(|(_, n)| (*n).max(0) as usize).sum();
-    foreign * 20 <= b.len() && dropped * 20 <= a.len()
-}
-
-/// The dictation formatted by the meta-task model (`lookup::helper_answer`,
-/// the `helper_model` setting or AMUX_HELPER_MODEL), or None to keep the
-/// rule-based formatting: too short, turned off, too slow, failed, or an answer
-/// that changed the words.
-async fn format_with_helper(text: &str) -> Option<String> {
-    let secs = format_timeout_s();
-    if secs == 0 || text.split_whitespace().count() < FORMAT_MIN_WORDS {
-        return None;
-    }
-    let started = std::time::Instant::now();
-    let got = tokio::time::timeout(std::time::Duration::from_secs(secs), super::lookup::helper_answer(&format_prompt(text))).await;
-    let ms = started.elapsed().as_millis() as u64;
-    let (model, answer) = match got {
-        Ok(Ok(v)) => v,
-        Ok(Err((_, why))) => {
-            tracing::warn!(ms, error = %truncate_chars(&why, 200), measured = true, n_considered = 1, verdict = "dictation_format_helper_failed",
-                "[dictation] the meta-task model did not format this dictation; the rule-based formatting is used");
-            return None;
-        }
-        Err(_) => {
-            tracing::warn!(ms, limit_s = secs, measured = true, n_considered = 1, verdict = "dictation_format_helper_slow",
-                "[dictation] the meta-task model took longer than AMUX_DICTATION_FORMAT_TIMEOUT_S; the rule-based formatting is used");
-            return None;
-        }
-    };
-    let answer = answer.trim().trim_matches('`').trim().to_string();
-    if !formatting_kept_words(text, &answer) {
-        tracing::warn!(ms, model = %model, measured = true, n_considered = 1, verdict = "dictation_format_rejected",
-            "[dictation] the meta-task model's answer changed the words; the rule-based formatting is used");
-        return None;
-    }
-    tracing::info!(ms, model = %model, changed = answer != text, measured = true, n_considered = 1, verdict = "dictation_formatted_by_helper",
-        "[dictation] the meta-task model formatted this dictation");
-    Some(answer)
+#[cfg(not(test))]
+pub(crate) async fn helper_answer_for(prompt: String, _text: String) -> Result<(String, String), (StatusCode, String)> {
+    super::lookup::helper_answer(&prompt).await
 }
 
 /// A spoken enumeration as a numbered list: "Two things. One is X. Two is
@@ -2751,6 +3605,201 @@ fn split_closing(item: &str) -> (&str, &str) {
     (item, "")
 }
 
+/// The dictionary as (heard, written) pairs, longest phrase first. A row with
+/// no correction is a term to spell exactly as entered.
+pub(crate) fn dict_rows(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT word, correct FROM dictation_dict ORDER BY created DESC, id DESC LIMIT 500") {
+        if let Ok(found) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (word, correct) in found.flatten() {
+                let word = word.split_whitespace().collect::<Vec<_>>().join(" ");
+                let correct = if correct.trim().is_empty() { word.clone() } else { correct.trim().to_string() };
+                if !word.is_empty() {
+                    rows.push((word, correct));
+                }
+            }
+        }
+    }
+    // Stable, so of two rows for one phrase the newest is tried first.
+    rows.sort_by_key(|(w, _)| std::cmp::Reverse(w.chars().count()));
+    rows
+}
+
+pub(crate) fn snippet_rows(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT trigger, text FROM dictation_snippets ORDER BY id ASC LIMIT 200") {
+        if let Ok(found) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (trigger, text) in found.flatten() {
+                let trigger = trigger.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !trigger.is_empty() && !text.is_empty() {
+                    rows.push((trigger, text));
+                }
+            }
+        }
+    }
+    rows.sort_by_key(|(t, _)| std::cmp::Reverse(t.chars().count()));
+    rows
+}
+
+fn expand_snippets(text: &str, snippets: &[(String, String)]) -> String {
+    if snippets.is_empty() { return text.to_string(); }
+    let chars: Vec<char> = text.chars().collect();
+    let rows: Vec<(Vec<char>, &str)> = snippets.iter().map(|(t, s)| (t.chars().collect(), s.as_str())).collect();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let (mut out, mut i) = (String::new(), 0usize);
+    while i < chars.len() {
+        let starts = i == 0 || !word(chars[i - 1]) || !word(chars[i]);
+        let hit = if starts {
+            rows.iter().find_map(|(w, s)| {
+                let end = phrase_at(&chars, i, w)?;
+                let whole = end >= chars.len() || !word(chars[end]) || !word(chars[end - 1]);
+                whole.then_some((end, *s))
+            })
+        } else { None };
+        match hit {
+            Some((end, expanded)) => { out.push_str(expanded); i = end; }
+            None => { out.push(chars[i]); i += 1; }
+        }
+    }
+    out
+}
+
+/// Where `phrase` (its words joined by single spaces) matches `text` from
+/// `at`, in any case and over any run of spaces: the index just past it.
+fn phrase_at(text: &[char], at: usize, phrase: &[char]) -> Option<usize> {
+    let mut i = at;
+    for &p in phrase {
+        if p == ' ' {
+            let from = i;
+            while i < text.len() && text[i].is_whitespace() {
+                i += 1;
+            }
+            if i == from {
+                return None;
+            }
+        } else {
+            if i >= text.len() || !text[i].to_lowercase().eq(p.to_lowercase()) {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
+/// What was heard, corrected. THE DICTIONARY OVERRIDES: a phrase it lists is
+/// written the way it says, whatever the engine heard, and nothing after may
+/// change it. Until 2026-12-17 a row only offered its spelling to the
+/// sound-alike pass below, so "a b testing" -> "A/B testing" or "pie torch" ->
+/// "PyTorch" in the dictionary changed nothing unless the two happened to score
+/// alike. The rest of the text gets that pass (worker names, near misses).
+/// The Mac app applies the same override before it pastes
+/// (desktop/amux-dictbar-core.swift dictApply); the two share their cases.
+pub(crate) fn correct_words(text: &str, dict: &[(String, String)], targets: &[(String, String, String)]) -> String {
+    let near = |part: &str| -> String {
+        // The sound-alike pass joins words by one space; keep the edges.
+        let inner = part.trim();
+        if inner.is_empty() {
+            return part.to_string();
+        }
+        let lead = &part[..part.len() - part.trim_start().len()];
+        let tail = &part[part.trim_end().len()..];
+        format!("{lead}{}{tail}", fix_names_with_targets(inner, targets, 0.86))
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let rows: Vec<(Vec<char>, &str)> = dict.iter().map(|(w, c)| (w.chars().collect(), c.as_str())).collect();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let (mut out, mut rest, mut i) = (String::new(), String::new(), 0usize);
+    while i < chars.len() {
+        let starts = i == 0 || !word(chars[i - 1]) || !word(chars[i]);
+        let hit = if starts {
+            rows.iter().find_map(|(w, c)| {
+                let end = phrase_at(&chars, i, w)?;
+                let whole = end >= chars.len() || !word(chars[end]) || !word(chars[end - 1]);
+                whole.then_some((end, *c))
+            })
+        } else {
+            None
+        };
+        match hit {
+            Some((end, written)) => {
+                out.push_str(&near(&std::mem::take(&mut rest)));
+                out.push_str(written);
+                i = end;
+            }
+            None => {
+                rest.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    out.push_str(&near(&rest));
+    out
+}
+
+/// What the person said in a Converse call, kept in Dictation history like any
+/// other take (MSG-155286). Converse hears through its own realtime session, so
+/// its words never reached this table. One row per utterance, keyed by the
+/// conversation and the moment it was said, so each save of a growing
+/// conversation updates its rows and adds only the new ones. Returns
+/// (added, rewritten).
+pub(crate) fn store_converse_turns(conn: &rusqlite::Connection, worker: &str, id: &str, started_at: i64, turns: &[Value]) -> rusqlite::Result<(usize, usize)> {
+    let mut seen: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    let (mut added, mut rewritten) = (0, 0);
+    for t in turns.iter().filter(|t| t["role"] == "user") {
+        let Some(text) = t["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        let at = t["t_ms"].as_i64().unwrap_or(0);
+        let nth = seen.entry(at).and_modify(|n| *n += 1).or_insert(0);
+        let clip = converse_clip(id, &format!("{at}-{nth}"));
+        let words = text.split_whitespace().count() as i64;
+        let n = conn.execute(
+            "INSERT OR IGNORE INTO dictation_history (session, ts, text, raw_text, words, dur_ms, clip, source, app) \
+             VALUES (?1,?2,?3,?3,?4,0,?5,'converse','')",
+            rusqlite::params![worker, started_at + at, text, words, clip],
+        )?;
+        added += n;
+        if n == 0 {
+            rewritten += conn.execute(
+                "UPDATE dictation_history SET text=?1, raw_text=?1, words=?2 WHERE clip=?3 AND raw_text<>?1 AND ai_edited=0",
+                rusqlite::params![text, words, clip],
+            )?;
+        }
+    }
+    Ok((added, rewritten))
+}
+
+fn converse_clip(id: &str, rest: &str) -> String {
+    format!("cv:{id}:{rest}")
+}
+
+/// The utterances of a conversation its owner deleted go with it.
+pub(crate) fn delete_converse_turns(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<usize> {
+    let prefix = converse_clip(id, "");
+    conn.execute("DELETE FROM dictation_history WHERE substr(clip, 1, length(?1)) = ?1", [prefix])
+}
+
+/// Is this one plain English word? macOS and most Linux installs carry a word
+/// list; without one the short everyday list is used. A plain ending is taken
+/// off, since the list holds few plurals.
+fn is_english_word(w: &str) -> bool {
+    static WORDS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let words = WORDS.get_or_init(|| {
+        let text = std::fs::read_to_string("/usr/share/dict/words").unwrap_or_default();
+        // A capitalized entry is a name in that list, which is no reason to
+        // keep a word that sounds like one of the owner's names.
+        let set: std::collections::HashSet<String> =
+            text.lines().filter(|l| l.len() >= 4 && l.bytes().all(|b| b.is_ascii_lowercase())).map(str::to_string).collect();
+        tracing::info!(measured = !set.is_empty(), n_considered = set.len(), verdict = "dictation_word_list_loaded",
+            "[dictation] English words that are never replaced by a name that sounds like them");
+        set
+    });
+    let w = w.trim_matches(|c: char| !c.is_ascii_alphabetic());
+    if super::dictation_clean::is_everyday(w) || words.contains(w) {
+        return true;
+    }
+    ["s", "es", "ed", "d", "ing"].iter().any(|end| w.strip_suffix(end).is_some_and(|stem| stem.len() >= 4 && words.contains(stem)))
+}
+
 pub(crate) fn fix_names_with_targets(
     text: &str,
     targets: &[(String, String, String)],
@@ -2787,7 +3836,15 @@ pub(crate) fn fix_names_with_targets(
             if stop_hit {
                 continue;
             }
+            // One English word is what was said, however close it sounds to a
+            // name: "core premise" came out "core Premys" (2026-12-22). Several
+            // run together ("mix peak") may still be a name, and a word the
+            // recognizer always gets wrong is the dictionary's own exact row.
+            let ordinary = span == 1 && is_english_word(&lower);
             for (name, nn, np) in targets {
+                if ordinary && *nn != cn {
+                    continue;
+                }
                 if ((cn.len() as i64 - nn.len() as i64).abs() as f64)
                     > 4.0f64.max(nn.len() as f64 * 0.35)
                 {
@@ -2875,9 +3932,8 @@ pub async fn config(State(state): State<AppState>, req: Request) -> Response {
             };
             let local = whisper_available().await;
             let mlx = local && mlx_available().await;
-            py_json_response(
-                StatusCode::OK,
-                &[
+            let problem = key_problem(&key).await;
+            let mut fields = vec![
                     ("configured", json!(!key.is_empty())),
                     ("source", json!(if key.is_empty() { "none" } else { src })),
                     ("model", json!(dictation_model())),
@@ -2893,8 +3949,12 @@ pub async fn config(State(state): State<AppState>, req: Request) -> Response {
                         }),
                     ),
                     ("engine", json!(if mlx { "mlx-whisper" } else if local { "whisper" } else { "gemini" })),
-                ],
-            )
+            ];
+            if let Some(f) = problem {
+                fields.push(("key_error", json!(f.why)));
+                fields.push(("key_code", json!(f.code)));
+            }
+            py_json_response(StatusCode::OK, &fields)
         }
         axum::http::Method::POST => {
             let bytes = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
@@ -2908,6 +3968,12 @@ pub async fn config(State(state): State<AppState>, req: Request) -> Response {
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            // A key Google refuses is not saved: it would replace one that may work.
+            if let Some(f) = key_problem(&k).await {
+                tracing::info!(code = f.code, measured = true, n_considered = 1, verdict = "dictation_key_not_saved", "[dictation] a new key was refused");
+                let say = if f.code == "bad_key" { "Google refused this key. Copy it again from aistudio.google.com/apikey.".to_string() } else { f.why };
+                return err(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": say, "code": f.code }));
+            }
             let k_w = k.clone();
             let write = state
                 .store
@@ -2935,6 +4001,7 @@ pub async fn config(State(state): State<AppState>, req: Request) -> Response {
             if let Err(e) = write {
                 return internal(e);
             }
+            super::stt::forget(super::stt::Provider::Gemini);
             let store = state.store.clone();
             let keyed =
                 tokio::task::spawn_blocking(move || -> anyhow::Result<(String, &'static str)> {
@@ -3050,6 +4117,187 @@ pub(crate) mod tests {
 
     /// AMUX-4627: the lookup prefers ~/.amux/models/whisper, still finds the
     /// old cache copy, and never counts another model's file.
+    fn dict_of(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE dictation_dict (id INTEGER PRIMARY KEY, word TEXT, correct TEXT, created INTEGER)").unwrap();
+        for (w, c) in rows {
+            conn.execute("INSERT INTO dictation_dict (word, correct, created) VALUES (?1, ?2, 1)", [w, c]).unwrap();
+        }
+        super::dict_rows(&conn)
+    }
+
+    /// The dictionary overrides the transcript, in the cases the Mac app's own
+    /// copy of the rule runs too (desktop/test/dictbar-core-test.swift).
+    #[test]
+    fn the_dictionary_overrides_what_was_heard() {
+        let f: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/test/fixtures/dictionary-override.json")).unwrap()).unwrap();
+        // Read when the test runs, never include_str!: the cloud image does not
+        // ship desktop/, and a compile-time include there failed its Docker
+        // build-inputs check on main (AMUX-9157).
+        let text = |v: &Value, i: usize| v[i].as_str().unwrap().to_string();
+        let rows: Vec<(String, String)> = f["dictionary"].as_array().unwrap().iter().map(|r| (text(r, 0), text(r, 1))).collect();
+        let dict = dict_of(&rows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect::<Vec<_>>());
+        let cases = f["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for c in cases {
+            assert_eq!(super::correct_words(&text(c, 0), &dict, &[]), text(c, 1), "heard {:?}", text(c, 0));
+        }
+        // The sound-alike pass keeps working around it, and cannot undo it.
+        let targets = super::targets_from_names(["mixpeek-research".to_string(), "claude-codex".to_string()]);
+        assert_eq!(super::correct_words("tell mix peak research that clod code is up", &dict, &targets),
+            "tell mixpeek-research that Claude Code is up");
+    }
+
+    #[test]
+    fn a_take_says_where_it_came_from() {
+        assert_eq!(super::source_name("mac_global", "x"), "mac_global");
+        assert_eq!(super::source_name(" Voice_Note'; --", ""), "voice_note");
+        assert_eq!(super::source_name("", "Mozilla/5.0 (iPhone) AmuxApp/1.1"), "ios_app");
+        assert_eq!(super::source_name("", "Mozilla/5.0 (Macintosh)"), "web");
+        assert_eq!(super::source_name("", "curl/8"), "");
+    }
+
+    /// Every utterance of a Converse call is one history row, however often the
+    /// growing conversation is saved; what the worker said is not.
+    #[test]
+    fn converse_speech_is_kept_once_in_dictation_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cv.db")).unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("cv.db")).unwrap();
+        let mut turns = vec![json!({"role": "user", "text": "ship the", "t_ms": 1000}), json!({"role": "worker", "text": "Done.", "t_ms": 2000})];
+        assert_eq!(super::store_converse_turns(&conn, "ops", "cv-1", 5_000_000, &turns).unwrap(), (1, 0));
+        assert_eq!(super::store_converse_turns(&conn, "ops", "cv-1", 5_000_000, &turns).unwrap(), (0, 0));
+        turns[0]["text"] = json!("ship the pricing page");
+        turns.push(json!({"role": "user", "text": "and tell me", "t_ms": 3000}));
+        assert_eq!(super::store_converse_turns(&conn, "ops", "cv-1", 5_000_000, &turns).unwrap(), (1, 1));
+        super::store_converse_turns(&conn, "ops", "cv-10", 5_000_000, &turns).unwrap();
+        let rows: Vec<(String, String, i64, i64)> = conn
+            .prepare("SELECT text, source, ts, words FROM dictation_history WHERE clip LIKE 'cv:cv-1:%' ORDER BY ts").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, vec![("ship the pricing page".into(), "converse".into(), 5_001_000, 4), ("and tell me".into(), "converse".into(), 5_003_000, 3)]);
+        assert_eq!(super::delete_converse_turns(&conn, "cv-1").unwrap(), 2, "and only that conversation's go with it");
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM dictation_history", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        drop(store);
+    }
+
+    /// A caller that hangs up mid-take (the Mac bar's 8 s limit, a phone going
+    /// out of range) still gets its take stored.
+    #[tokio::test]
+    async fn a_take_is_stored_when_its_caller_hangs_up() {
+        let (app, dir) = app();
+        let body = json!({"text": "keep this one", "engine": "apple", "source": "mac_global", "app": "Notes"});
+        let req = Request::builder().method("POST").uri("/api/dictate?clip=hangup1").header("content-type", "application/json")
+            .body(Body::from(body.to_string())).unwrap();
+        // Polled once, then dropped, as hyper drops a handler.
+        assert!(tokio::time::timeout(std::time::Duration::ZERO, app.clone().oneshot(req)).await.is_err(), "the caller left before the answer");
+        let conn = rusqlite::Connection::open(dir.path().join("dictation-api-test.db")).unwrap();
+        let mut row = None;
+        for _ in 0..200 {
+            row = conn.query_row("SELECT text, source, app FROM dictation_history WHERE clip='hangup1'", [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ok();
+            if row.is_some() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(row, Some(("keep this one".into(), "mac_global".into(), "Notes".into())));
+        let (_, v) = send(&app, "GET", "/api/dictation/history", None).await;
+        assert_eq!((v["items"][0]["source"].as_str(), v["items"][0]["app"].as_str()), (Some("mac_global"), Some("Notes")), "{v}");
+    }
+
+    /// Transcription = OpenAI: a take with audio goes to gpt-transcribe first,
+    /// the Mac's on-device words included, in the documented request shape;
+    /// a failure keeps the device's words; silence is not escalated.
+    #[tokio::test]
+    async fn openai_hears_the_take_first_and_never_costs_the_take() {
+        let _guard = ENGINE_LOCK.lock().await;
+        let _last = crate::api::stt::tests::LAST_LOCK.lock().await;
+        set_overrides(Some(false), Some(""), None); // no local engine, no Gemini
+        let set_openai = |base: String| *crate::api::transcription::OPENAI_OVERRIDE.lock().unwrap() = Some(("sk-test".into(), base));
+        let (app, dir) = app();
+        let conn = rusqlite::Connection::open(dir.path().join("dictation-api-test.db")).unwrap();
+        conn.execute("INSERT INTO prefs (key, value) VALUES ('transcription_engine', 'openai')", []).unwrap();
+        conn.execute("INSERT INTO dictation_dict (word, correct, created) VALUES ('mixed peak', 'Mixpeek', 1)", []).unwrap();
+        let audio = { use base64::Engine as _; base64::engine::general_purpose::STANDARD.encode(b"FAKE-M4A-BYTES") };
+        let take = |clip: &str, text: Option<&str>| {
+            let mut b = json!({"audio": audio, "mime": "audio/mp4", "source": "mac_global", "dur_ms": 1800});
+            if let Some(t) = text { b["text"] = json!(t); b["engine"] = json!("apple"); }
+            (format!("/api/dictate?clip={clip}"), b)
+        };
+
+        // 1. OpenAI's words replace the device's.
+        let (base, log) = fake_upstream(StatusCode::OK, r#"{"text": "ship mixed peak", "languages": [{"code": "en"}]}"#).await;
+        set_openai(base);
+        let (path, body) = take("oa1", Some("ship mix peek"));
+        let (st, v) = send(&app, "POST", &path, Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!((v["engine"].as_str(), v["text"].as_str()), (Some("openai"), Some("ship Mixpeek")), "the dictionary still applies: {v}");
+        let seen = log.lock().unwrap().first().cloned().expect("the take reached OpenAI");
+        assert_eq!((seen.method.as_str(), seen.path_and_query.as_str()), ("POST", "/audio/transcriptions"));
+        assert!(seen.headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer sk-test"));
+        let sent = String::from_utf8_lossy(&seen.body).to_string();
+        for want in ["name=\"model\"\r\n\r\ngpt-transcribe\r\n", "name=\"keywords[]\"\r\n\r\nMixpeek\r\n",
+                     "name=\"languages[]\"\r\n\r\nen\r\n", "filename=\"take.m4a\"", "FAKE-M4A-BYTES"] {
+            assert!(sent.contains(want), "missing {want:?} in {sent}");
+        }
+
+        // 2. OpenAI fails: the device's words are kept, nothing is lost.
+        let (base, _) = fake_upstream(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error": {"message": "boom sk-abc123"}}"#).await;
+        set_openai(base);
+        let (path, body) = take("oa2", Some("keep these words"));
+        let (st, v) = send(&app, "POST", &path, Some(body)).await;
+        assert_eq!((st, v["engine"].as_str(), v["text"].as_str()), (StatusCode::OK, Some("apple"), Some("keep these words")), "{v}");
+
+        // 3. OpenAI hears nothing where the device heard words: device kept.
+        let (base, _) = fake_upstream(StatusCode::OK, r#"{"text": ""}"#).await;
+        set_openai(base);
+        let (path, body) = take("oa3", Some("still mine"));
+        let (_, v) = send(&app, "POST", &path, Some(body)).await;
+        assert_eq!((v["engine"].as_str(), v["text"].as_str()), (Some("apple"), Some("still mine")), "{v}");
+
+        // 4. A browser take with no speech is an empty answer, not a 503 from
+        //    escalating silence to an engine this server does not have.
+        let (path, body) = take("oa4", None);
+        let (st, v) = send(&app, "POST", &path, Some(body)).await;
+        assert_eq!((st, v["engine"].as_str(), v["text"].as_str()), (StatusCode::OK, Some("openai"), Some("")), "{v}");
+
+        *crate::api::transcription::OPENAI_OVERRIDE.lock().unwrap() = None;
+        set_overrides(None, None, None);
+    }
+
+    /// Gemini chosen in the Dictation tab hears the Mac's and phone's takes
+    /// too (owner, 2026-12-22: "select dictation between local model GPT and
+    /// Gemini"); Automatic with the final pass off keeps the device's words.
+    #[tokio::test]
+    async fn gemini_chosen_hears_a_device_take_and_automatic_does_not() {
+        let _guard = ENGINE_LOCK.lock().await;
+        let (base, log) = fake_upstream(StatusCode::OK, r#"{"candidates": [{"content": {"parts": [{"text": "ship the pricing page"}]}}]}"#).await;
+        set_overrides(Some(false), Some("test-key"), Some(base));
+        let (app, dir) = app();
+        let conn = rusqlite::Connection::open(dir.path().join("dictation-api-test.db")).unwrap();
+        let audio = { use base64::Engine as _; base64::engine::general_purpose::STANDARD.encode(b"FAKE-M4A-BYTES") };
+        let take = |clip: &str| (format!("/api/dictate?clip={clip}"),
+            json!({"audio": audio, "mime": "audio/mp4", "source": "mac_global", "dur_ms": 1800, "text": "ship the prizing page", "engine": "apple"}));
+
+        let (path, body) = take("gm-auto");
+        let (st, v) = send(&app, "POST", &path, Some(body)).await;
+        assert_eq!((st, v["engine"].as_str(), v["text"].as_str()), (StatusCode::OK, Some("apple"), Some("ship the prizing page")), "{v}");
+        assert_eq!(log.lock().unwrap().len(), 0, "Automatic kept the device's words without asking Gemini");
+
+        conn.execute("INSERT INTO prefs (key, value) VALUES ('transcription_engine', 'gemini')", []).unwrap();
+        let (path, body) = take("gm-chosen");
+        let (st, v) = send(&app, "POST", &path, Some(body)).await;
+        assert_eq!((st, v["engine"].as_str(), v["text"].as_str()), (StatusCode::OK, Some("gemini"), Some("ship the pricing page")), "{v}");
+        assert_eq!(log.lock().unwrap().len(), 1, "the take reached Gemini");
+
+        // A take the client already cleaned and showed is kept as shown.
+        let (path, mut body) = take("gm-cleaned");
+        body["cleaned"] = json!(true);
+        body["raw"] = json!("ship the prizing page");
+        let (_, v) = send(&app, "POST", &path, Some(body)).await;
+        assert_eq!(v["engine"].as_str(), Some("apple"), "{v}");
+        assert_eq!(log.lock().unwrap().len(), 1, "no second Gemini call");
+        set_overrides(None, None, None);
+    }
+
     #[test]
     fn a_dictated_clip_is_kept_by_history_id_and_goes_with_its_row() {
         let path = save_audio(990_001, "audio/mp4", b"clip").expect("the clip is saved");
@@ -3093,17 +4341,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The meta-task model's layout is kept only when it kept the words.
-    #[test]
-    fn a_model_answer_is_kept_only_when_it_lays_out_the_same_words() {
-        let said = "Here's the list. So number one is example one, number two is example two, and number three is example three. Having said this, that is all.";
-        let laid = "Here's the list.\n1. Example one\n2. Example two\n3. Example three\n\nHaving said this, that is all.";
-        assert!(super::formatting_kept_words(said, laid));
-        assert!(!super::formatting_kept_words(said, "Sure! Here is your formatted list of three examples, ready to paste anywhere you like today."));
-        assert!(!super::formatting_kept_words(said, "1. Example one"), "most of it dropped");
-        assert!(!super::formatting_kept_words(said, ""));
-    }
-
     #[tokio::test]
     async fn the_mlx_install_check_takes_no_lock() {
         // whisper_start runs with the WHISPER lock held and asks this; a check
@@ -3132,11 +4369,11 @@ pub(crate) mod tests {
         let (app, dir) = app();
         let conn = rusqlite::Connection::open(dir.path().join("dictation-api-test.db")).unwrap();
         assert_eq!(super::local_vocab_prompt(&conn), "", "an empty dictionary prompts nothing");
-        conn.execute("INSERT INTO dictation_dict (word, correct, created) VALUES ('TubeScience', '', 1), ('mixed peak', 'Mixpeek', 2)", []).unwrap();
+        conn.execute("INSERT INTO dictation_dict (word, correct, created) VALUES ('Tailspin', '', 1), ('mixed peak', 'Mixpeek', 2)", []).unwrap();
         let body = json!({"mic": "", "context": "I run amux.", "workers": true, "contacts": false});
         send(&app, "PUT", "/api/dictation/settings", Some(body)).await;
         let p = super::local_vocab_prompt(&conn);
-        assert!(p.contains("Mixpeek") && p.contains("TubeScience"), "{p}");
+        assert!(p.contains("Mixpeek") && p.contains("Tailspin"), "{p}");
         assert!(!p.contains("mixed peak"), "a correction prompts its right spelling only: {p}");
         assert!(p.ends_with("I run amux."), "{p}");
         assert!(!p.to_lowercase().contains("vocabulary") && !p.contains("EXACTLY"),
@@ -3164,7 +4401,7 @@ pub(crate) mod tests {
         assert_eq!(super::whisper_weights_in(home.path(), "small"), None);
     }
 
-    fn app() -> (axum::Router, tempfile::TempDir) {
+    pub(crate) fn app() -> (axum::Router, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("dictation-api-test.db")).unwrap();
         let state = AppState {
@@ -3181,7 +4418,7 @@ pub(crate) mod tests {
         (router, dir)
     }
 
-    async fn send(
+    pub(crate) async fn send(
         app: &axum::Router,
         method: &str,
         path: &str,
@@ -3426,7 +4663,7 @@ pub(crate) mod tests {
             Some(json!({ "instruction": "tighten" })),
         )
         .await;
-        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(st, StatusCode::FAILED_DEPENDENCY);
         assert_eq!(e["error"], json!("no Gemini key configured"));
         set_overrides(None, None, None);
     }
@@ -3655,7 +4892,7 @@ pub(crate) mod tests {
         // to install (ethos rule 3 — never fake a transcription).
         let b64 = base64::engine::general_purpose::STANDARD.encode(b"not really audio");
         let (st, e) = send(&app, "POST", "/api/dictate", Some(json!({ "audio": b64 }))).await;
-        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{e}");
+        assert_eq!(st, StatusCode::FAILED_DEPENDENCY, "{e}");
         let msg = e["error"].as_str().unwrap();
         // The shared transcription setting's words: where to fix it, and how.
         assert!(msg.contains(crate::api::transcription::SETTING), "{msg}");
@@ -3691,6 +4928,55 @@ pub(crate) mod tests {
         let (st, e) = send(&app, "DELETE", "/api/dictation/history/abc", None).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
         assert_eq!(e["error"], json!("dictation route not found"));
+        set_overrides(None, None, None);
+    }
+
+    /// Dictate set to ElevenLabs (api/stt.rs): its words replace the device's;
+    /// an empty account keeps the device's words and the answer says why; for
+    /// the next half hour that account is not asked again.
+    #[tokio::test]
+    async fn the_chosen_engine_hears_the_take_and_a_failure_says_why() {
+        use crate::api::stt::{self, tests as st, Provider};
+        let _guard = ENGINE_LOCK.lock().await;
+        let _last = st::LAST_LOCK.lock().await;
+        set_overrides(Some(false), Some(""), None); // no local engine, no Gemini
+        let (app, dir) = app();
+        let conn = rusqlite::Connection::open(dir.path().join("dictation-api-test.db")).unwrap();
+        conn.execute("INSERT INTO prefs (key, value) VALUES ('transcription_dictate', 'elevenlabs:scribe_v2')", []).unwrap();
+        conn.execute("INSERT INTO dictation_dict (word, correct, created) VALUES ('mixed peak', 'Mixpeek', 1)", []).unwrap();
+        let set = |base: &str| {
+            *st::KEY_OVERRIDE.lock().unwrap() = Some([(Provider::ElevenLabs, "el-test-key".to_string())].into_iter().collect());
+            *st::BASE_OVERRIDE.lock().unwrap() = Some([(Provider::ElevenLabs, base.to_string())].into_iter().collect());
+        };
+        let audio = base64::engine::general_purpose::STANDARD.encode(b"FAKE-M4A");
+        let take = |clip: &str| (format!("/api/dictate?clip={clip}"),
+            json!({"audio": audio, "mime": "audio/mp4", "text": "ship mix peek", "engine": "apple", "dur_ms": 1500}));
+
+        let (base, log) = st::stub(StatusCode::OK, r#"{"text": "ship mixed peak"}"#).await;
+        set(&base);
+        let (path, body) = take("el1");
+        let (code, v) = send(&app, "POST", &path, Some(body)).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!((v["engine"].as_str(), v["text"].as_str()), (Some("elevenlabs"), Some("ship Mixpeek")), "the dictionary still applies: {v}");
+        assert_eq!(v["fallback"], json!([]));
+        let sent = String::from_utf8_lossy(&log.lock().unwrap()[0].body).to_string();
+        assert!(sent.contains("name=\"model_id\"\r\n\r\nscribe_v2\r\n"), "the chosen model: {sent}");
+
+        let (base, log) = st::stub(StatusCode::UNAUTHORIZED, r#"{"detail": {"status": "quota_exceeded", "message": "over quota"}}"#).await;
+        set(&base);
+        let (path, body) = take("el2");
+        let (_, v) = send(&app, "POST", &path, Some(body)).await;
+        assert_eq!((v["engine"].as_str(), v["text"].as_str()), (Some("apple"), Some("ship Mixpeek")), "the device's words, corrected: {v}");
+        assert_eq!(v["fallback"][0]["why"], "the ElevenLabs account is out of credits", "{v}");
+        assert_eq!(v["note"], "The device's own speech recognition transcribed this because the ElevenLabs account is out of credits.", "{v}");
+        let (path, body) = take("el3");
+        let (_, v) = send(&app, "POST", &path, Some(body)).await;
+        assert_eq!(log.lock().unwrap().len(), 1, "an empty account is not asked on every take");
+        assert_eq!(v["fallback"][0]["why"], "the ElevenLabs account is out of credits", "{v}");
+
+        stt::note(Provider::ElevenLabs, None);
+        *st::KEY_OVERRIDE.lock().unwrap() = None;
+        *st::BASE_OVERRIDE.lock().unwrap() = None;
         set_overrides(None, None, None);
     }
 
@@ -3771,6 +5057,34 @@ pub(crate) mod tests {
         let (_, h) = send(&app, "GET", "/api/dictation/history?session=orch&limit=50", None).await;
         assert_eq!(h["items"].as_array().map(|a| a.len()), Some(4), "two clips and two takes with no id: {h}");
         set_overrides(None, None, None);
+    }
+
+    /// Gemini lays the take out while it hears it: the layout rules and where
+    /// the words go are in that one request, and no second model runs after it.
+    #[tokio::test]
+    async fn a_gemini_take_is_laid_out_in_one_request() {
+        let _guard = ENGINE_LOCK.lock().await;
+        let said = "Three things for today:\n\n1. Ship the pricing page.\n2. Call the bank about the wire.\n3. Book the flight to Denver.\n\nThat is all for now.";
+        let reply: &'static str = Box::leak(json!({"candidates": [{"content": {"parts": [{"text": said}]}}]}).to_string().into_boxed_str());
+        let (base, log) = fake_upstream(StatusCode::OK, reply).await;
+        set_overrides(Some(false), Some("srv-key"), Some(base));
+        super::super::dictation_clean::set_gate_for_test(true, "");
+        *TEST_HELPER_DELAY.lock().unwrap() = Some(Duration::from_secs(6));
+        let (app, _dir) = app();
+        let audio = base64::engine::general_purpose::STANDARD.encode(b"RIFFfakewav");
+        let t0 = std::time::Instant::now();
+        let (st, r) = send(&app, "POST", "/api/dictate",
+            Some(json!({ "audio": audio, "mime": "audio/wav", "dur_ms": 9000, "context": { "app": "Notes" } }))).await;
+        let took = t0.elapsed();
+        *TEST_HELPER_DELAY.lock().unwrap() = None;
+        set_overrides(None, None, None);
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert_eq!(r["text"], json!(said), "the layout Gemini wrote is kept");
+        assert!(took < Duration::from_secs(5), "a second model held the take for {took:?}");
+        let sent: Value = serde_json::from_slice(&log.lock().unwrap().first().cloned().expect("reached Gemini").body).unwrap();
+        let prompt = sent["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(prompt.contains("becomes a numbered list"), "{prompt}");
+        assert!(prompt.contains("- App: Notes"), "{prompt}");
     }
 
     #[tokio::test]
@@ -3862,7 +5176,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dictate_gemini_error_is_a_502_with_pythons_message() {
+    async fn a_passing_gemini_error_is_said_plainly_and_can_be_retried() {
         let _guard = ENGINE_LOCK.lock().await;
         let (base, _log) = fake_upstream(
             StatusCode::TOO_MANY_REQUESTS,
@@ -3873,9 +5187,34 @@ pub(crate) mod tests {
         let (app, _dir) = app();
         let b64 = base64::engine::general_purpose::STANDARD.encode(b"x");
         let (st, e) = send(&app, "POST", "/api/dictate", Some(json!({ "audio": b64 }))).await;
-        assert_eq!(st, StatusCode::BAD_GATEWAY);
-        assert_eq!(e["error"], json!("gemini 429: quota exceeded"));
-        assert!(e.get("code").is_none(), "a quota error can pass on retry: {e}");
+        assert_eq!(st, StatusCode::FAILED_DEPENDENCY, "a proxy replaces a 502's body");
+        assert_eq!(e, json!({"error": "Gemini is rate limiting this key.", "code": "rate_limited", "setup": false}));
+        crate::api::stt::forget(crate::api::stt::Provider::Gemini);
+        set_overrides(None, None, None);
+    }
+
+    /// 2026-12-22, the sandbox: a refused key reached the page as a proxy's HTML
+    /// and was retried 173 times. It names the problem and the fix, Settings shows
+    /// it before anyone records, and a refused key is not saved over the old one.
+    #[tokio::test]
+    async fn a_refused_key_says_whose_it_is_and_how_to_fix_it() {
+        let _guard = ENGINE_LOCK.lock().await;
+        let (base, _log) = fake_upstream(StatusCode::BAD_REQUEST, r#"{"error": {"message": "API key not valid. Please pass a valid API key."}}"#).await;
+        set_overrides(Some(false), Some("srv-key"), Some(base));
+        let (app, _dir) = app();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"x");
+        let (st, e) = send(&app, "POST", "/api/dictate", Some(json!({ "audio": b64 }))).await;
+        assert_eq!(st, StatusCode::FAILED_DEPENDENCY);
+        assert_eq!((e["code"].as_str(), e["setup"].as_bool()), (Some("bad_key"), Some(true)), "{e}");
+        assert_eq!(e["error"], json!("Gemini refused this server's API key, so recordings cannot be turned into text."));
+        assert_eq!(e["fix"], json!(SETUP_FIX));
+        let (_, c) = send(&app, "GET", "/api/dictation/config", None).await;
+        assert_eq!((c["configured"].as_bool(), c["key_code"].as_str()), (Some(true), Some("bad_key")), "{c}");
+        let (st, r) = send(&app, "POST", "/api/dictation/config", Some(json!({ "key": "also-bad" }))).await;
+        assert_eq!((st, r["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bad_key")), "{r}");
+        let (_, c) = send(&app, "GET", "/api/dictation/config", None).await;
+        assert_eq!(c["source"], json!("server"), "the refused key was not kept: {c}");
+        crate::api::stt::forget(crate::api::stt::Provider::Gemini);
         set_overrides(None, None, None);
     }
 
@@ -3970,14 +5309,28 @@ pub(crate) mod tests {
                 "input: {input}"
             );
         }
-        // Live-wire specimen (2026-08-09 e2e): whisper's raw "Testing 123."
-        // for a `say` clip; BOTH origins rewrote it to the fleet's
-        // `load-testing` session, byte-identically, once the target existed.
+        // This used to pin "Testing 123." becoming "load-testing 123.", as the
+        // Python origin did (2026-08-09). An English word is now kept as said;
+        // the name spoken in full is still joined.
         let t = targets_from_names(["load-testing".to_string()]);
-        assert_eq!(
-            fix_names_with_targets("Testing 123.", &t, 0.86),
-            "load-testing 123."
-        );
+        if std::path::Path::new("/usr/share/dict/words").exists() {
+            assert_eq!(fix_names_with_targets("Testing 123.", &t, 0.86), "Testing 123.");
+        }
+        assert_eq!(fix_names_with_targets("ask load testing about it", &t, 0.86), "ask load-testing about it");
+    }
+
+    /// Two of the owner's own takes, 2026-12-22, and what must still be fixed.
+    #[test]
+    fn an_english_word_is_not_replaced_by_a_name_that_sounds_like_it() {
+        let t = targets_from_names(["Egaam", "Premys", "mixpeek", "Qwen"].map(String::from));
+        let fix = |s: &str| fix_names_with_targets(s, &t, 0.86);
+        assert_eq!(fix("a way to quickly play the game without inviting someone"), "a way to quickly play the game without inviting someone");
+        assert_eq!(fix("the EGAAM team"), "the Egaam team", "its casing is still fixed");
+        assert_eq!(fix("tell Mixbeak and mix peak"), "tell mixpeek and mixpeek", "a mangled name is still fixed");
+        if std::path::Path::new("/usr/share/dict/words").exists() {
+            assert_eq!(fix("around the core premise of a universe"), "around the core premise of a universe");
+            assert_eq!(fix("on these premises"), "on these premises");
+        }
     }
 
     #[tokio::test]
@@ -4062,7 +5415,7 @@ pub(crate) mod tests {
         let vocab = dictation_vocab(&conn);
         assert!(vocab.contains("Doron Ashkenazi"), "{vocab}");
         assert!(vocab.contains("I build amux and Mixpeek."), "{vocab}");
-        let prompt = dictation_prompt(&conn, "");
+        let prompt = dictation_prompt(&conn, "", &Default::default());
         assert!(!prompt.contains("session names"), "worker names off leaves them out: {prompt}");
         assert!(dn_targets(&conn).iter().any(|t| format!("{t:?}").to_lowercase().contains("doron")), "contacts feed the name pass");
 
@@ -4070,6 +5423,177 @@ pub(crate) mod tests {
         send(&app, "PUT", "/api/dictation/settings", Some(off)).await;
         let vocab = dictation_vocab(&conn);
         assert!(!vocab.contains("Doron") && !vocab.contains("About the speaker"), "{vocab}");
+    }
+
+    /// The settings added with the cleanup work (research §3: language,
+    /// formatting, context kinds, final pass, snippets, never-learn) round-trip,
+    /// and a client that sends only some fields leaves the rest as they were.
+    #[tokio::test]
+    async fn new_settings_round_trip_and_a_partial_put_keeps_the_rest() {
+        let (app, dir) = app();
+        let (_, v) = send(&app, "GET", "/api/dictation/settings", None).await;
+        let s = &v["settings"];
+        assert_eq!(s["language"], json!("en"), "English, as every engine was pinned before");
+        assert_eq!(s["final_pass"], json!("off"));
+        assert_eq!(s["formatting"]["filler_words"], json!(true));
+        assert_eq!(s["context_kinds"]["app"], json!(true));
+        assert_eq!(s["context_kinds"]["surrounding"], json!(false), "another app's text is off until the owner turns it on");
+
+        let body = json!({ "language": "es", "snippets": [{ "trigger": "my sig", "text": "Ethan S" }],
+                           "formatting": { "profanity": true } });
+        let (st, v) = send(&app, "PUT", "/api/dictation/settings", Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        // An older client knows only the original four fields.
+        let (st, v) = send(&app, "PUT", "/api/dictation/settings", Some(json!({ "mic": "", "context": "", "workers": false, "contacts": false }))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let s = &v["settings"];
+        assert_eq!(s["language"], json!("es"));
+        assert_eq!(s["snippets"][0]["trigger"], json!("my sig"));
+        assert_eq!(s["formatting"]["profanity"], json!(true));
+        assert_eq!(s["formatting"]["filler_words"], json!(true), "a nested partial keeps its siblings");
+        let conn = rusqlite::Connection::open(dir.path().join("dictation-api-test.db")).unwrap();
+        let prompt = dictation_prompt(&conn, "", &Default::default());
+        assert!(prompt.contains("code \"es\""), "the language reaches the engine's prompt: {prompt}");
+        assert!(prompt.contains("Remove filler words"), "{prompt}");
+
+        for bad in [json!({ "language": "Spanish" }), json!({ "final_pass": "sometimes" }),
+                    json!({ "snippets": [{ "trigger": "", "text": "x" }] })] {
+            let (st, v) = send(&app, "PUT", "/api/dictation/settings", Some(bad.clone())).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad} -> {v}");
+        }
+        let (_, v) = send(&app, "GET", "/api/dictation/settings", None).await;
+        assert_eq!(v["settings"]["language"], json!("es"), "a refused write changes nothing");
+    }
+
+    /// A device-heard take passes the formatting switches and snippets on the
+    /// server, so every surface gets them.
+    #[tokio::test]
+    async fn dictate_applies_the_switches_and_snippets() {
+        let _guard = ENGINE_LOCK.lock().await;
+        set_overrides(Some(false), Some(""), None);
+        let (app, _dir) = app();
+        let body = json!({ "snippets": [{ "trigger": "my sig", "text": "Ethan S" }],
+                           "formatting": { "spoken_punctuation": true, "profanity": true } });
+        let (st, v) = send(&app, "PUT", "/api/dictation/settings", Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (st, r) = send(&app, "POST", "/api/dictate", Some(json!({ "text": "um send it comma damn my sig.", "engine": "apple" }))).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert_eq!(r["text"], json!("Send it, d*** Ethan S"), "{r}");
+        assert_eq!(r["snippets"], json!(1));
+        // A take the client cleaned already is stored as sent, with what was heard beside it.
+        let (st, r) = send(&app, "POST", "/api/dictate",
+            Some(json!({ "text": "Pasted, as is.", "raw": "pasted as is", "cleaned": true, "engine": "apple", "session": "cl" }))).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert_eq!(r["text"], json!("Pasted, as is."));
+        let (_, h) = send(&app, "GET", "/api/dictation/history?session=cl", None).await;
+        assert_eq!(h["items"][0]["raw_text"], json!("pasted as is"));
+        set_overrides(None, None, None);
+    }
+
+    /// POST /api/dictation/clean: the dictionary and switches apply, context
+    /// kinds that are off are dropped, and a model with no budget leaves the
+    /// rule-based text.
+    #[tokio::test]
+    async fn clean_keeps_only_allowed_context_and_falls_back_to_the_rules() {
+        let (app, _dir) = app();
+        send(&app, "POST", "/api/dictation/dict", Some(json!({ "word": "pie torch", "correct": "PyTorch" }))).await;
+        let (st, r) = send(&app, "POST", "/api/dictation/clean", Some(json!({
+            "text": "uh we use pie torch here", "budget_ms": 0,
+            "context": { "app": "Slack", "window_title": "#ml", "url": "https://x.test/a?t=SECRET", "before": "private words" } }))).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert_eq!(r["text"], json!("We use PyTorch here"));
+        assert_eq!(r["raw"], json!("uh we use pie torch here"));
+        assert_eq!(r["model"], json!(false));
+        assert_eq!(r["verdict"], json!("dictation_format_no_budget"));
+        assert_eq!(r["context_used"], json!(["app", "window_title"]));
+        assert_eq!(r["context_dropped"], json!(["url", "surrounding"]));
+        let (st, _) = send(&app, "POST", "/api/dictation/clean", Some(json!({ "text": "  " }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    /// Undo with never_learn puts the word on the list, and neither it nor an
+    /// everyday word is learned again; a word added by hand is never filtered.
+    #[tokio::test]
+    async fn never_learn_and_everyday_words_are_not_learned() {
+        let (app, _dir) = app();
+        let (_, r) = send(&app, "POST", "/api/dictation/dict", Some(json!({ "word": "pie torch", "correct": "PyTorch" }))).await;
+        let id = r["id"].as_i64().unwrap();
+        let (st, _) = send(&app, "DELETE", &format!("/api/dictation/dict/{id}?never_learn=1"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, v) = send(&app, "GET", "/api/dictation/settings", None).await;
+        assert_eq!(v["settings"]["never_learn"], json!(["PyTorch"]));
+        let (_, r) = send(&app, "POST", "/api/dictation/dict", Some(json!({ "word": "pie torch", "correct": "PyTorch", "learned": true }))).await;
+        assert_eq!(r["added"], json!(false), "{r}");
+        let (_, r) = send(&app, "POST", "/api/dictation/dict", Some(json!({ "word": "teh", "correct": "the", "learned": true }))).await;
+        assert_eq!(r["added"], json!(false), "{r}");
+        assert_eq!(r["why"], json!("it is an everyday word"));
+        let (st, _) = send(&app, "POST", "/api/dictation/dict", Some(json!({ "word": "PyTorch", "correct": "" }))).await;
+        assert_eq!(st, StatusCode::CREATED, "a word added by hand is the owner's call");
+    }
+
+    #[tokio::test]
+    async fn the_dictionary_exports_and_imports() {
+        let (a, _d1) = app();
+        send(&a, "POST", "/api/dictation/dict", Some(json!({ "word": "mix peek", "correct": "Mixpeek" }))).await;
+        send(&a, "PUT", "/api/dictation/settings", Some(json!({ "snippets": [{ "trigger": "sig", "text": "E" }], "never_learn": ["gonna"] }))).await;
+        let (st, file) = send(&a, "GET", "/api/dictation/dict/export", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(file["kind"], json!("amux-dictation"));
+        let (b, _d2) = app();
+        let (st, r) = send(&b, "POST", "/api/dictation/dict/import", Some(file.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert_eq!((r["added"].clone(), r["already"].clone()), (json!(1), json!(0)));
+        let (_, r) = send(&b, "POST", "/api/dictation/dict/import", Some(file)).await;
+        assert_eq!((r["added"].clone(), r["already"].clone()), (json!(0), json!(1)), "an import twice adds nothing");
+        let (_, v) = send(&b, "GET", "/api/dictation/settings", None).await;
+        assert_eq!(v["settings"]["snippets"][0]["text"], json!("E"));
+        assert_eq!(v["settings"]["never_learn"], json!(["gonna"]));
+        let (st, _) = send(&b, "POST", "/api/dictation/dict/import", Some(json!({ "snippets": [{ "trigger": "", "text": "x" }], "dictionary": [{ "word": "zzz" }] }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (_, d) = send(&b, "GET", "/api/dictation/dict", None).await;
+        assert!(!d.to_string().contains("zzz"), "a refused import adds no words: {d}");
+    }
+
+    #[test]
+    fn the_final_pass_runs_when_asked_or_when_a_take_is_long() {
+        assert_eq!(final_pass_wanted("off", None, 60_000, 10, false), None);
+        assert_eq!(final_pass_wanted("auto", None, 5_000, 10, false), None, "short takes keep the device's words");
+        assert_eq!(final_pass_wanted("auto", None, 25_000, 10, false), Some(false), "auto: local engine only");
+        assert_eq!(final_pass_wanted("always", None, 1_000, 10, false), Some(true));
+        assert_eq!(final_pass_wanted("off", Some(true), 1_000, 10, false), Some(true), "asked for");
+        assert_eq!(final_pass_wanted("always", Some(false), 1_000, 10, false), None, "asked not to");
+        assert_eq!(final_pass_wanted("always", None, 1_000, 0, false), None, "no audio, nothing to hear again");
+        assert_eq!(final_pass_wanted("always", None, 1_000, 10, true), None, "already pasted from /clean");
+    }
+
+    /// The final pass replaces the device's words with the engine's, and keeps
+    /// them when the engine fails.
+    #[tokio::test]
+    async fn the_final_pass_replaces_the_device_words_or_keeps_them() {
+        let _guard = ENGINE_LOCK.lock().await;
+        let (base, log) = fake_upstream(StatusCode::OK, r#"{"candidates": [{"content": {"parts": [{"text": "ship the pricing page"}]}}]}"#).await;
+        set_overrides(Some(false), Some("srv-key"), Some(base));
+        let (app, _dir) = app();
+        let audio = base64::engine::general_purpose::STANDARD.encode(b"m4a-bytes");
+        let (st, r) = send(&app, "POST", "/api/dictate", Some(json!({ "text": "ship the prizing page", "engine": "apple",
+            "audio": audio, "mime": "audio/mp4", "final_pass": true }))).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert_eq!(r["text"], json!("ship the pricing page"));
+        assert_eq!(r["engine"], json!("gemini"));
+        assert_eq!(r["final_pass"], json!(true));
+        assert_eq!(log.lock().unwrap().len(), 1);
+        // Off by default: no engine call.
+        let (_, r) = send(&app, "POST", "/api/dictate", Some(json!({ "text": "ship the prizing page", "engine": "apple",
+            "audio": audio, "mime": "audio/mp4" }))).await;
+        assert_eq!(r["engine"], json!("apple"));
+        assert_eq!(log.lock().unwrap().len(), 1, "the setting is off: the engine is not asked");
+        let (bad, _) = fake_upstream(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error": {"message": "down"}}"#).await;
+        set_overrides(Some(false), Some("srv-key"), Some(bad));
+        let (_, r) = send(&app, "POST", "/api/dictate", Some(json!({ "text": "ship the prizing page", "engine": "apple",
+            "audio": audio, "mime": "audio/mp4", "final_pass": true }))).await;
+        assert_eq!(r["text"], json!("ship the prizing page"), "a failed final pass keeps the device's words: {r}");
+        assert_eq!(r["final_pass"], json!(false));
+        set_overrides(None, None, None);
     }
 
     #[tokio::test]
@@ -4082,5 +5606,27 @@ pub(crate) mod tests {
         assert_eq!(st, StatusCode::BAD_REQUEST);
         let (_, v) = send(&app, "GET", "/api/dictation/settings", None).await;
         assert_eq!(v["settings"]["context"], json!(""), "a refused write changes nothing");
+    }
+}
+
+#[cfg(test)]
+mod history_page_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_reaches_every_take_and_counts_what_matches() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE dictation_history (id INTEGER PRIMARY KEY, session TEXT, ts INTEGER, text TEXT, raw_text TEXT, prev_text TEXT,
+            ai_edited INTEGER, words INTEGER, dur_ms INTEGER, source TEXT, app TEXT)").unwrap();
+        for i in 0..620 {
+            c.execute("INSERT INTO dictation_history (session, ts, text) VALUES (?1, ?2, ?3)",
+                rusqlite::params![if i % 10 == 0 { "desk" } else { "" }, i, if i == 3 { "100% done".to_string() } else { format!("take {i}") }]).unwrap();
+        }
+        let p = history_page(&c, 25, 600, "", None).unwrap();
+        assert_eq!((p["matched"].as_i64(), p["items"].as_array().unwrap().len()), (Some(620), 20), "past the newest 500");
+        assert_eq!(p["scopes"], json!({"": 558, "desk": 62}));
+        assert_eq!(history_page(&c, 25, 0, "", Some("desk")).unwrap()["matched"], 62);
+        assert_eq!(history_page(&c, 25, 0, "", Some("")).unwrap()["matched"], 558);
+        assert_eq!(history_page(&c, 25, 0, "0%", None).unwrap()["matched"], 1, "% is a character to find, not a wildcard");
     }
 }

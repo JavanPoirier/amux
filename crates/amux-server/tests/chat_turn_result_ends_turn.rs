@@ -1,7 +1,7 @@
 //! A chat turn ends when the provider reports its final result, even if the
 //! provider process stays alive.
 //!
-//! Ethan, 2026-10-12: "looks like this chat is stuck". mxp-gs12@chat had
+//! The owner, 2026-10-12: "looks like this chat is stuck". mxp-gs12@chat had
 //! written its whole reply, but its `claude -p` was waiting on a background
 //! retry loop it had started (up to 30 minutes), so the Chat tab sat on
 //! "responding…" with a message queued behind it. The turn only ended on
@@ -23,6 +23,8 @@ use tower::ServiceExt;
 // Writes its reply and its final result, then stays alive the way a provider
 // waiting on a background command does.
 const LINGERING_CLAUDE: &str = r#"#!/bin/sh
+# The server asks `--help` once whether the CLI takes --prompt-suggestions; that is no turn.
+[ "$1" = "--help" ] && exit 0
 echo "$*" >> "$FAKE_ARGS_LOG"
 input=$(cat)
 python3 -c 'import json,sys; print(json.dumps({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"all done: "+sys.argv[1]}}}))' "$input"

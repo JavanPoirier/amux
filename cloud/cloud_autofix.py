@@ -248,7 +248,7 @@ def escalate_board(summary, detail):
         else:
             # status "todo", not "needsyou": the board refuses an untyped needsyou
             # (needsyou_requires_ask_type) and this caller has no typed human ask —
-            # the condition is work for whoever owns it, not a question for Ethan.
+            # the condition is work for whoever owns it, not a question for the owner.
             # The 09-01 FROZEN escalation was silently refused on exactly this.
             out = subprocess.run(["curl", "-sk", "-X", "POST", "-H", "Content-Type: application/json",
                                   "-H", "X-Amux-Session:%s" % os.environ.get("AMUX_SESSION", "cloud-autofix"),
@@ -323,7 +323,7 @@ def restart_stopped_workers(env_result):
     a declared persona a recreate knocked down is continuity, not a new decision),
     over the container's internal API via SSH. Returns [(worker, http_code)].
 
-    Verified by hand 2026-09-01 on capital-express (org_37aa…, recreated 17:14 by a
+    Verified by hand 2026-09-01 on woodgrove (org_37aa…, recreated 17:14 by a
     non-deploy op): POST /api/sessions/<name>/start -> 202, workers returned to idle."""
     org = env_result.get("org_id")
     stopped = [p["name"] for p in env_result.get("personas", [])

@@ -31,6 +31,11 @@
 //! to stop and list what needs the owner when only that remains, so a goal
 //! blocked on the owner costs two short turns, not a loop.
 //!
+//! A worker waiting on its own background shell or subagents gets no continue
+//! (`waiting on its own background work`): Claude Code wakes it when the job
+//! ends. After `AMUX_GOAL_BACKGROUND_WAIT_S` (3600 s) since the last continue
+//! one is sent anyway, so a job that never ends cannot hold the goal.
+//!
 //! WORK, NOT ANY TOOL CALL (owner, 2026-12-03: "make sure amux capabilities
 //! dont introduce excess tokens needlessly"). Progress is [`did_work`]: an edit,
 //! a write, or a shell command that commits, lands, pushes, sends or writes to
@@ -349,7 +354,7 @@ pub struct Resolved {
 /// a clear is a clear, and an ERROR clear is unknown and still continued.
 ///
 /// The footer is read only when the transcript says an uncleared goal is
-/// unmet (Ethan, 2026-10-10: a cleared `/goal` only removes the footer).
+/// unmet (owner, 2026-10-10: a cleared `/goal` only removes the footer).
 pub fn resolve(goal: Option<&Goal>, footer: impl FnOnce() -> Option<bool>, checker: &Value) -> Resolved {
     #[derive(PartialEq)]
     enum Ck {
@@ -430,7 +435,7 @@ pub fn resolved_for(name: &str) -> Resolved {
     }
 }
 
-/// THE BADGE AND THE KEEPER SHARE ONE PREDICATE (Ethan, 2026-10-10: "goal
+/// THE BADGE AND THE KEEPER SHARE ONE PREDICATE (owner, 2026-10-10: "goal
 /// indicator seems wrong"): both go through [`resolve`].
 pub(crate) fn goal_view(goal: Option<Goal>, footer: impl FnOnce() -> Option<bool>, checker: &Value) -> Value {
     let res = resolve(goal.as_ref(), footer, checker);
@@ -445,7 +450,7 @@ pub(crate) fn goal_view(goal: Option<Goal>, footer: impl FnOnce() -> Option<bool
         // `active` is "Claude Code's /goal is set". After a clear by error it
         // is not, though the keeper still pursues it (`keeper_pursuing`): a
         // re-arm loop that read `active` true beside cleared_by_error never
-        // re-sent /goal (mxp-gs12, mxp-gs12-soak, tubescience-parity,
+        // re-sent /goal (mxp-gs12, mxp-gs12-soak, tailspin-parity,
         // 2026-11-13, after an account move).
         "active": res.active && !cleared,
         "keeper_pursuing": res.active,
@@ -552,7 +557,7 @@ pub fn work_since(records: &[Value], since: f64) -> usize {
 /// completions (`<task-notification>`), system reminders, slash-command
 /// echoes, and `isMeta` records. Counting those as someone writing to the
 /// worker reset the keeper on every finished background task, and the reset
-/// also cleared the interval: tubescience-parity was continued at 04:39,
+/// also cleared the interval: tailspin-parity was continued at 04:39,
 /// 04:44 and 04:54 on 2026-09-27 against a 10-minute minimum.
 pub fn foreign_input_since(records: &[Value], since: f64) -> bool {
     records.iter().any(|r| {
@@ -820,7 +825,7 @@ async fn loop_tick(app: &crate::api::AppState, name: &str, running: bool, now: f
                     told.push(t.clone());
                 }
             }
-            let r = crate::api::workers::pause_worker(axum::extract::State(app.clone()), axum::extract::Path(name.to_string())).await;
+            let r = crate::api::workers::pause_worker_internal(app.clone(), name.to_string()).await;
             tracing::warn!(target: "amux::goal_keeper", session = %name, verdict = "goal_loop_backed_off", evals = seen,
                 strikes, wait_s = wait as i64, told = %told.join(","), checker_summary = %checker["summary"].as_str().unwrap_or(""), paused = r.status().is_success(),
                 measured = true, n_considered = 1,
@@ -916,6 +921,12 @@ pub static TAILS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 pub fn interval_s() -> f64 {
     env_f64("AMUX_GOAL_CONTINUE_INTERVAL_S", 600.0)
+}
+
+/// How long a worker waiting on its own background shell or subagents goes
+/// without a continue (see decide_with).
+pub fn background_wait_s() -> f64 {
+    env_f64("AMUX_GOAL_BACKGROUND_WAIT_S", 3600.0)
 }
 
 /// The last continuation of each worker by ANY mechanism (the keeper, or a
@@ -1021,6 +1032,16 @@ fn decide_with(k: &mut Keep, goal: &Goal, res: &Resolved, records: &[Value], now
     if k.last_sent > 0.0 && now - k.last_sent < interval_s() {
         return Decision::Skip("interval");
     }
+    // WAITING ON ITS OWN BACKGROUND WORK: no continue. Claude Code wakes the
+    // worker when the job ends, so a continue while it runs only buys a turn
+    // that says "still waiting" (token audit, 12-15: amux-app answered 14
+    // continues 10 minutes apart with one line each while its land gate waited
+    // hours for a slot; amux-cloud 15 of 27). Bounded: after
+    // AMUX_GOAL_BACKGROUND_WAIT_S (3600 s) since the last continue one is sent
+    // anyway, so a job that never ends (a dev server) cannot hold a goal.
+    if k.background_live && k.last_sent > 0.0 && now - k.last_sent < background_wait_s() {
+        return Decision::Skip("waiting on its own background work");
+    }
     // Someone else writing to the worker resets the no-progress count only.
     if k.last_sent > 0.0 && foreign_input_since(records, k.last_sent) {
         k.no_progress = 0;
@@ -1085,7 +1106,7 @@ pub fn met_notice_key(condition: &str) -> String {
 
 /// Tell the owner a worker's goal is met, once per goal. "Describe what you
 /// want" starts a worker on a /goal and promises to say when it finishes
-/// (Ethan, 2026-10-18); the dashboard says so live, this reaches a closed one
+/// (owner, 2026-10-18); the dashboard says so live, this reaches a closed one
 /// by web push. Recorded in lane meta (`goal_met_notified`) so a restart does
 /// not repeat it. Log: verdict=goal_met_notified with the delivery count, so
 /// "no subscriptions" reads as 0 delivered, not as silence.
@@ -1201,7 +1222,7 @@ async fn tick(app: crate::api::AppState) {
         }
         // Auto-continue lanes used to be skipped here as "board-drive continues
         // these". Board-drive continues only a lane it has a card for, and it
-        // read tubescience-parity as `mid-turn` while a background shell ran:
+        // read tailspin-parity as `mid-turn` while a background shell ran:
         // on 2026-10-31 neither continued it for 18 min with its checker at
         // 4/10. Board-drive now records each delivery as a wake, so the
         // recent-wake check below is the deferral, and only when it acted.
@@ -1511,7 +1532,7 @@ mod tests {
         assert!(!wants_tail(&r("unmet", false)));
     }
 
-    /// mixpeek-dev 2026-10-31 21:43-22:01Z: tubescience-parity's turn had
+    /// mixpeek-dev 2026-10-31 21:43-22:01Z: tailspin-parity's turn had
     /// ended with one background shell open, its checker at 4/10, and the
     /// keeper skipped it for 18 min as not idle.
     #[test]
@@ -1567,6 +1588,24 @@ mod tests {
         };
         assert_eq!(run(true), 0);
         assert_eq!(run(false), 1, "with nothing running it still counts");
+    }
+
+    /// amux-app, 12-15: 14 continues, 10 minutes apart, each answered "the
+    /// land gate is still waiting" while that gate ran in the background.
+    /// While its own background work runs, a worker gets no continue, until
+    /// the bound passes.
+    #[test]
+    fn a_worker_waiting_on_its_background_work_is_not_continued_until_the_bound() {
+        let goal = super::Goal { met: false, condition: "ship".into(), ts: 1.0, cleared: None };
+        let res = super::Resolved { state: "unmet", why: String::new(), active: true, footer: Some(true) };
+        let at = |live, after| {
+            let mut k = super::Keep { condition: "ship".into(), last_sent: 1000.0, background_live: live, ..Default::default() };
+            super::decide(&mut k, &goal, &res, &[], 1000.0 + after)
+        };
+        let waiting = super::Decision::Skip("waiting on its own background work");
+        assert_eq!(at(true, super::interval_s() + 1.0), waiting);
+        assert_ne!(at(false, super::interval_s() + 1.0), waiting, "nothing running: the usual continue");
+        assert_ne!(at(true, super::background_wait_s() + 1.0), waiting, "a job that never ends cannot hold the goal");
     }
 
     /// mongo-migrate, 12-13: eight continues in a row, each answered by a

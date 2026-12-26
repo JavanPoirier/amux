@@ -57,11 +57,27 @@ test('scheduling a repeat asks Send anyway and schedules only with the owner ove
       await page.locator('#ob-sched-row .btn.primary').click();
     };
 
+    // A refresh while the owner picks a time keeps the form, the time and the focus.
+    await detail.locator('.ob-schedule').click();
+    const form = detail.locator('#ob-sched-row');
+    await expect(form).toHaveAttribute('data-ref', 'outbound:' + id);
+    const at = page.locator('#ob-sched-at');
+    await at.fill('2031-03-04T10:30');
+    await at.focus();
+    await page.evaluate("_obLoad(false)");
+    await page.evaluate("_obRenderDetail()");
+    await expect(at).toHaveValue('2031-03-04T10:30');
+    await expect(at).toBeFocused();
+    await detail.locator('.ob-schedule').click();
+    await expect(at).toHaveCount(0);
+
     // Declined: nothing is scheduled and the toast says why.
     await schedule();
     await expect(page.locator('#modal-btns .btn').filter({ hasText: 'Send anyway' })).toBeVisible();
     await page.locator('#modal-btns .btn').filter({ hasNotText: 'Send anyway' }).first().click();
     await expect(page.locator('#toast, .toast').filter({ hasText: /Not scheduled: it repeats/i }).first()).toBeVisible({ timeout: 10_000 });
+    await expect(form).toBeHidden();
+    await expect(at).toHaveCount(0);
     expect((await (await request.get(`/api/outbound/${id}`, { headers: auth })).json()).state).toBe('held');
 
     // Send anyway: the release carries the override and the real server schedules it.

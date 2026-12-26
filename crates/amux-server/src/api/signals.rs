@@ -725,6 +725,42 @@ fn refusal_for(creator: &str, action: &str, target: &str) -> Option<String> {
     None
 }
 
+/// The steering guard of a subscription's send when the subscription is the
+/// owner's, or the target worker's own (it subscribed itself). That is standing
+/// configuration of the worker, like a schedule on it, so it reaches an
+/// isolated worker as owner input ([`super::session_verbs::is_owner_configured_guard`]).
+/// PR #584 (2026-12-24): the owner asked an isolated customer worker to draft
+/// held replies to one customer's email; the worker subscribed itself, and all
+/// 9 fires were refused as automation, so the customer's mail sat unanswered.
+/// Outbound mail stays held for the owner's approval either way.
+pub(crate) const OWN_SEND_GUARD: &str = "sub:own";
+
+/// Whether a subscription is the owner's or its target's own. Same test as
+/// [`send_sender`], which makes these sends speak as the harness.
+pub(crate) fn own_subscription(owner: &str, target: &str) -> bool {
+    owner.is_empty() || owner == "owner" || owner == target
+}
+
+/// Why a subscription could never deliver, or `None`. A peer's send into an
+/// isolated worker is refused at every fire ([`super::session_verbs::isolation_refusal`]),
+/// so it was accepted with "Subscribed" and then dropped every event it matched
+/// (a worker's subscription #2, 2026-12-23: its events never reached it). The
+/// owner's subscription, or the worker's own, is delivered ([`OWN_SEND_GUARD`]).
+pub(crate) fn undeliverable_reason(action: &str, target: &str, target_isolated: bool, creator: &str) -> Option<String> {
+    (action == "send" && target_isolated && !own_subscription(creator, target)).then(|| format!(
+        "{target} is an isolated worker: amux delivers only the owner's subscriptions, or {target}'s own, into it, \
+         so this one would match and send nothing. Use action notify (the owner gets it in Messages with a push), \
+         have {target} subscribe itself, or turn off {target}'s isolation."
+    ))
+}
+
+fn undeliverable(action: &str, target: &str, creator: &str) -> Option<String> {
+    let why = undeliverable_reason(action, target, super::session_verbs::session_is_isolated(target), creator)?;
+    tracing::warn!(target: "amux::signals", action, session = target, measured = true, n_considered = 1,
+        verdict = "subscription_target_isolated_refused", "{why}");
+    Some(why)
+}
+
 async fn create_subscription(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -783,6 +819,9 @@ async fn create_subscription(
     }
     if let Some(why) = refusal_for(&creator, &body.action, body.action_target.trim()) {
         return reply(StatusCode::FORBIDDEN, json!({"error": why}));
+    }
+    if let Some(why) = undeliverable(&body.action, body.action_target.trim(), &creator) {
+        return reply(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": why, "code": "target_isolated"}));
     }
     let filter = if body.filter.is_null() { json!({}) } else { body.filter.clone() };
     let (pattern, f2) = (body.pattern.trim().to_string(), filter.clone());
@@ -922,8 +961,23 @@ async fn update_subscription(
 ) -> Response {
     let caller = actor_of(&headers);
     let new_target = body.get("action_target").and_then(|v| v.as_str()).map(str::to_string);
-    if let Some(r) = worker_edit_refusal(&state, id, &caller, new_target).await {
+    if let Some(r) = worker_edit_refusal(&state, id, &caller, new_target.clone()).await {
         return r;
+    }
+    let new_action = body.get("action").and_then(|v| v.as_str()).map(str::to_string);
+    if new_action.is_some() || new_target.is_some() {
+        let current = state.store.read_async(move |conn| {
+            ensure_subscription_tables(conn)?;
+            Ok(conn.query_row("SELECT action, action_target, COALESCE(NULLIF(owner, ''), created_by) FROM signal_subscriptions WHERE id = ?1", [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).optional()?)
+        }).await;
+        if let Ok(Some((action, target, owner))) = current {
+            let action = new_action.unwrap_or(action);
+            let target = new_target.map(|t| t.trim().to_string()).unwrap_or(target);
+            if let Some(why) = undeliverable(&action, &target, &owner) {
+                return reply(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": why, "code": "target_isolated"}));
+            }
+        }
     }
     let res = state
         .store
@@ -1490,6 +1544,14 @@ pub(crate) async fn dispatch_one(
     fired
 }
 
+/// A deploy of a worker's own commit reaches that worker as its deploy-wake.
+/// A subscription sending the same `deploy.wake` to the same worker was a
+/// second turn about one deploy (token audit, 12-14: subscription #10 woke
+/// amux twice for each of its own deploys).
+pub(crate) fn author_already_woken(event_type: &str, ev: &Value, target: &str) -> bool {
+    event_type == "deploy.wake" && !target.is_empty() && ev.get("session").and_then(Value::as_str) == Some(target)
+}
+
 /// Run a subscription's action for one event and record the fire.
 #[allow(clippy::too_many_arguments)]
 async fn act(state: &AppState, sub: &mut LiveSub, event_id: Option<i64>, event_type: &str, data: &Value, ev: &Value,
@@ -1500,26 +1562,35 @@ async fn act(state: &AppState, sub: &mut LiveSub, event_id: Option<i64>, event_t
         super::event_subs::fill(&render_template(&sub.action_template, event_type, data), ev)
     };
     let outcome = match sub.action.as_str() {
-        "send" => execute_send_action(state, sub.id, &sub.action_target, &send_sender(&sub.owner, &sub.action_target), &text).await,
+        "send" if author_already_woken(event_type, ev, &sub.action_target) => {
+            tracing::info!(target: "amux::signals", subscription = %sub.name, session = %sub.action_target, measured = true,
+                n_considered = 1, verdict = "signal_send_skipped_author_woken",
+                "a deploy of this worker's own commit already woke it with its deploy-wake; the subscription did not send it again");
+            "skipped_author_already_woken".to_string()
+        }
+        "send" => {
+            let guard = if own_subscription(&sub.owner, &sub.action_target) { OWN_SEND_GUARD } else { "signal-subscription" };
+            execute_send_action(state, sub.id, &sub.action_target, &send_sender(&sub.owner, &sub.action_target), &text, guard).await
+        }
         "board" => execute_board_action(state, &sub.action_target, event_type, &text).await,
         "schedule" => execute_schedule_action(state, &sub.action_target, ev).await,
-        "shell" => execute_shell_action(&sub.action_target, &text).await,
-        "notify" => {
-            let (outcome, root) = super::event_subs::notify(state, &sub.name, sub.notify_post, &text, ev).await;
-            if root != sub.notify_post {
-                sub.notify_post = root;
-                let (sid, r) = (sub.id, root);
-                if let Err(e) = state.store.write_async(move |conn| {
-                    conn.execute("UPDATE signal_subscriptions SET notify_post = ?1 WHERE id = ?2", rusqlite::params![r, sid])?;
-                    Ok(WriteOutcome { applied: true, events: vec![] })
-                }).await {
-                    tracing::warn!(target: "amux::signals", subscription = %sub.name, error = %e, verdict = "subscription_thread_unsaved",
-                        "the notice thread was not saved; the next fire starts a new one");
-                }
-            }
-            outcome
-        }
+        "shell" => execute_shell_action(&sub.owner, &sub.action_target, &text).await,
+        "notify" => notify_owner(state, sub, &text, ev).await,
         _ => "unsupported_action".to_string(),
+    };
+    // A send the target refused reached nobody: the owner gets the event
+    // instead, and it is not counted as a fire (record_fire). It used to be
+    // logged and counted, so nobody knew (2026-12-23).
+    let outcome = if sub.action == "send" && outcome.starts_with("refused:") {
+        let why = outcome.trim_start_matches("refused:");
+        let notice = format!("**{}** could not reach {}: {why}\n\nThe event it was sending:\n\n{text}", sub.name, sub.action_target);
+        let told = notify_owner(state, sub, &notice, ev).await;
+        tracing::warn!(target: "amux::signals", subscription = %sub.name, session = %sub.action_target, reason = %why,
+            told = %told, measured = true, n_considered = 1, verdict = "subscription_send_refused_owner_told",
+            "a subscription's send was refused; the owner was sent the event instead");
+        format!("{outcome};owner_told:{told}")
+    } else {
+        outcome
     };
     sub.last_fired_at = Some(now);
     let (action, target) = (sub.action.clone(), sub.action_target.clone());
@@ -1529,6 +1600,30 @@ async fn act(state: &AppState, sub: &mut LiveSub, event_id: Option<i64>, event_t
         target = %target, outcome = %outcome, event_id = ?event_id,
         measured = true, n_considered = 1, verdict = "subscription_fired", "subscription fired");
     json!({"subscription": sub.name, "action": action, "target": target, "outcome": outcome})
+}
+
+/// Post `text` to the owner (Messages, with a push) in the subscription's own
+/// thread, saving the thread for the next one.
+async fn notify_owner(state: &AppState, sub: &mut LiveSub, text: &str, ev: &Value) -> String {
+    let (outcome, root) = super::event_subs::notify(state, &sub.name, sub.notify_post, text, ev).await;
+    if root != sub.notify_post {
+        sub.notify_post = root;
+        let (sid, r) = (sub.id, root);
+        if let Err(e) = state.store.write_async(move |conn| {
+            conn.execute("UPDATE signal_subscriptions SET notify_post = ?1 WHERE id = ?2", rusqlite::params![r, sid])?;
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).await {
+            tracing::warn!(target: "amux::signals", subscription = %sub.name, error = %e, verdict = "subscription_thread_unsaved",
+                "the notice thread was not saved; the next fire starts a new one");
+        }
+    }
+    outcome
+}
+
+/// Whether a fire counts in `fire_count`: a judge's no and a refused send
+/// delivered nothing.
+pub(crate) fn fire_counts(outcome: &str) -> bool {
+    !outcome.starts_with("judge_no") && !outcome.starts_with("refused:")
 }
 
 async fn judge(sub: &LiveSub, ev: &Value, now: i64) -> String {
@@ -1555,7 +1650,7 @@ async fn record_fire(state: &AppState, sub: &LiveSub, event_id: Option<i64>, eve
     now: i64, action: &str, outcome: &str, key: &str) {
     let (sub_id, et, data_s, action, target, outcome, key) = (sub.id, event_type.to_string(), data.to_string(),
         action.to_string(), sub.action_target.clone(), outcome.to_string(), key.to_string());
-    let counts = !outcome.starts_with("judge_no");
+    let counts = fire_counts(&outcome);
     let _ = state
         .store
         .write_async(move |conn| {
@@ -1589,23 +1684,34 @@ pub(crate) fn send_sender(owner: &str, target: &str) -> String {
     }
 }
 
-/// Fold a subscription's event into its message already waiting for `target`,
-/// so a worker that is busy (or between turns) gets ONE message listing every
-/// event, not one turn per event. Only a row this subscription queued and no
-/// delivery has claimed is extended; the claim re-checks the text, so a
-/// delivery holding the older snapshot retries with the merged one. Returns
-/// the row id it extended, or None when there is nothing to fold into.
-pub(crate) fn coalesce_signal_send(conn: &Connection, sub_id: i64, target: &str, text: &str) -> rusqlite::Result<Option<String>> {
+/// Fold a subscription's event into a subscription message already waiting
+/// for `target`, so a worker gets ONE message listing every event, not one
+/// turn per event. Any subscription's waiting row is extended, not only this
+/// one's: two subscriptions matching the same email used to wake gtm-engine
+/// twice (#15 and #56, 2026-12-14). An event whose text is already in the row
+/// is not appended again. Only a row no delivery has claimed is extended; the
+/// claim re-checks the text, so a delivery holding the older snapshot retries
+/// with the merged one. Returns the row id it extended (or already held the
+/// text), or None when there is nothing to fold into.
+pub(crate) fn coalesce_signal_send(conn: &Connection, _sub_id: i64, target: &str, sender: &str, text: &str) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension;
-    let id: Option<String> = conn
+    // Same sender only: the sender is who the steering gate checks, so a
+    // worker's subscription never rides in the owner's message or the reverse.
+    let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT id FROM steering_queue WHERE session=?1 AND id GLOB ?2 AND delivering_since IS NULL \
-             ORDER BY queued_at DESC LIMIT 1",
-            rusqlite::params![target, format!("signal-sub:{sub_id}:{target}:*")],
-            |r| r.get(0),
+            "SELECT id, text FROM steering_queue WHERE session=?1 AND id GLOB ?2 AND COALESCE(sender,'')=?3 \
+             AND delivering_since IS NULL ORDER BY queued_at DESC, id DESC LIMIT 1",
+            rusqlite::params![target, format!("signal-sub:*:{target}:*"), sender],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(id) = id else { return Ok(None) };
+    let Some((id, queued)) = row else { return Ok(None) };
+    // A WHOLE event already waiting (another subscription matched it) is not
+    // repeated. Compare blocks, never substrings: a shorter event whose text sits
+    // inside an earlier one is a different event (land review, 12-14).
+    if queued.split("\n\n---\n\n").any(|b| b.trim() == text.trim()) {
+        return Ok(Some(id));
+    }
     let n = conn.execute(
         "UPDATE steering_queue SET text = text || ?1 WHERE id=?2 AND delivering_since IS NULL",
         rusqlite::params![format!("\n\n---\n\n{text}"), id],
@@ -1613,17 +1719,25 @@ pub(crate) fn coalesce_signal_send(conn: &Connection, sub_id: i64, target: &str,
     Ok((n > 0).then_some(id))
 }
 
-async fn execute_send_action(state: &AppState, sub_id: i64, target: &str, sender: &str, text: &str) -> String {
+/// How long a new subscription message waits before it is delivered, so the
+/// events of a burst (a batch of email, a deploy and its follow-ups) fold into
+/// it and reach the worker as one turn. `AMUX_SIGNAL_SETTLE_S`, default 45; 0
+/// delivers at once.
+pub(crate) fn signal_settle_s() -> f64 {
+    crate::environment::process("AMUX_SIGNAL_SETTLE_S").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(45.0).max(0.0)
+}
+
+async fn execute_send_action(state: &AppState, sub_id: i64, target: &str, sender: &str, text: &str, guard: &str) -> String {
     let home = crate::config::amux_home();
     let sessions_dir = home.join("sessions");
     if !sessions_dir.join(format!("{target}.env")).exists() {
         return format!("target_not_found:{target}");
     }
-    let (t, body) = (target.to_string(), text.to_string());
+    let (t, body, from) = (target.to_string(), text.to_string(), sender.to_string());
     let folded = state
         .store
         .write_async(move |conn| {
-            let id = coalesce_signal_send(conn, sub_id, &t, &body)?;
+            let id = coalesce_signal_send(conn, sub_id, &t, &from, &body)?;
             Ok(crate::db::WriteOutcome { applied: id.is_some(), events: vec![] })
         })
         .await
@@ -1634,20 +1748,36 @@ async fn execute_send_action(state: &AppState, sub_id: i64, target: &str, sender
             verdict = "signal_send_coalesced", "folded the event into the message already waiting for this worker");
         return "coalesced".to_string();
     }
+    let row_id = format!("signal-sub:{}:{}:{}", sub_id, target, chrono::Utc::now().timestamp_millis());
     match crate::api::session_verbs::steer_enqueue_idempotent(
         state,
         target,
         text,
-        "signal-subscription",
+        guard,
         sender,
-        &format!("signal-sub:{}:{}:{}", sub_id, target, chrono::Utc::now().timestamp_millis()),
+        &row_id,
     )
     .await
     {
         // Steering hands it to the worker at its next turn boundary; until
         // then it is queued, and saying "delivered" claimed more than happened
         // (live, 2026-11-11: a busy lane's wake sat in steering_queue).
-        Ok(_) => "queued".to_string(),
+        Ok(_) => {
+            let settle = signal_settle_s();
+            if settle > 0.0 {
+                let at = chrono::Utc::now().timestamp() as f64 + settle;
+                let rid = row_id.clone();
+                let held = state.store.write_async(move |conn| {
+                    let n = conn.execute("UPDATE steering_queue SET deliver_at=?1 WHERE id=?2 AND delivering_since IS NULL", rusqlite::params![at, rid])?;
+                    Ok(crate::db::WriteOutcome { applied: n > 0, events: vec![] })
+                }).await;
+                if let Err(e) = held {
+                    tracing::warn!(target: "amux::signals", subscription_id = sub_id, session = target, error = %e,
+                        verdict = "signal_settle_unset", "the subscription message goes at once: its settle time was not stored");
+                }
+            }
+            "queued".to_string()
+        }
         Err(reason) => format!("refused:{reason}"),
     }
 }
@@ -1776,7 +1906,11 @@ async fn execute_schedule_action(state: &AppState, schedule_id: &str, ev: &Value
     }
 }
 
-async fn execute_shell_action(command: &str, _text: &str) -> String {
+async fn execute_shell_action(owner: &str, command: &str, _text: &str) -> String {
+    let command = match super::customer_isolation::server_command(owner, command, None) {
+        Ok(c) => c,
+        Err(why) => return format!("refused:{why}"),
+    };
     match tokio::process::Command::new("bash")
         .arg("-c")
         .arg(command)
@@ -1805,6 +1939,38 @@ async fn execute_shell_action(command: &str, _text: &str) -> String {
 pub(crate) mod tests {
     use super::*;
 
+    // A subscription sending into an isolated worker said
+    // "Subscribed", then every fire was refused, logged and counted as a fire.
+    #[test]
+    fn a_send_into_an_isolated_worker_is_refused_at_creation_and_never_counted() {
+        let why = undeliverable_reason("send", "isolated-lane", true, "peer").expect("refused");
+        assert!(why.contains("isolated-lane is an isolated worker") && why.contains("action notify"), "{why}");
+        assert!(undeliverable_reason("send", "gtm", false, "peer").is_none(), "a worker that is not isolated still gets sends");
+        for action in ["notify", "board", "schedule", "shell"] {
+            assert!(undeliverable_reason(action, "isolated-lane", true, "peer").is_none(), "{action} does not type into the worker");
+        }
+        // PR #584: the owner's subscription, or the worker's own, is standing
+        // configuration of that worker and reaches it, like a schedule does.
+        for own in ["", "owner", "isolated-lane"] {
+            assert!(undeliverable_reason("send", "isolated-lane", true, own).is_none(), "{own:?} subscription is delivered");
+            assert!(own_subscription(own, "isolated-lane"));
+        }
+        assert!(!own_subscription("peer", "isolated-lane"));
+        assert!(crate::api::session_verbs::is_owner_configured_guard(OWN_SEND_GUARD), "the own-send guard passes the isolation gate");
+        assert!(!crate::api::session_verbs::is_owner_configured_guard("signal-subscription"), "a peer's send stays automation");
+        assert!(!fire_counts("refused:target is an isolated (raw-agent) worker"));
+        assert!(!fire_counts("judge_no"));
+        assert!(fire_counts("queued") && fire_counts("coalesced") && fire_counts("posted:12:push=1"));
+    }
+
+    #[test]
+    fn a_deploy_wake_is_not_sent_again_to_its_own_author() {
+        let ev = json!({"type": "deploy.wake", "session": "amux"});
+        assert!(author_already_woken("deploy.wake", &ev, "amux"));
+        assert!(!author_already_woken("deploy.wake", &ev, "amux-app"), "another worker's deploy still sends");
+        assert!(!author_already_woken("email.received", &ev, "amux"));
+    }
+
     // gtm-engine's #15 (email.received -> send to gtm-engine) was refused 20 of 20
     // times as worker_group_boundary: the send went out as "signal-dispatcher", a
     // name in no group. Run the real steering gate on what each kind of
@@ -1816,18 +1982,24 @@ pub(crate) mod tests {
     fn a_waiting_subscription_message_absorbs_the_next_event() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE steering_queue (id TEXT PRIMARY KEY, session TEXT NOT NULL, text TEXT NOT NULL, \
-            queued_at REAL NOT NULL, delivering_since REAL);
-            INSERT INTO steering_queue VALUES ('signal-sub:10:amux:1','amux','build A',1,NULL);
-            INSERT INTO steering_queue VALUES ('signal-sub:11:amux:1','amux','other sub',1,NULL);
-            INSERT INTO steering_queue VALUES ('signal-sub:10:w2:1','w2','build A',1,1.0);").unwrap();
+            queued_at REAL NOT NULL, delivering_since REAL, sender TEXT);
+            INSERT INTO steering_queue VALUES ('signal-sub:10:amux:1','amux','build A',2,NULL,'h');
+            INSERT INTO steering_queue VALUES ('signal-sub:12:amux:1','amux','a peer sub',3,NULL,'gtm-engine');
+            INSERT INTO steering_queue VALUES ('signal-sub:10:w2:1','w2','build A',1,1.0,'h');").unwrap();
         let text = |id: &str| c.query_row("SELECT text FROM steering_queue WHERE id=?1", [id], |r| r.get::<_, String>(0)).unwrap();
-        assert_eq!(coalesce_signal_send(&c, 10, "amux", "build B").unwrap().as_deref(), Some("signal-sub:10:amux:1"));
-        assert_eq!(coalesce_signal_send(&c, 10, "amux", "build C").unwrap().as_deref(), Some("signal-sub:10:amux:1"));
-        assert_eq!(text("signal-sub:10:amux:1"), "build A\n\n---\n\nbuild B\n\n---\n\nbuild C");
-        assert_eq!(text("signal-sub:11:amux:1"), "other sub", "another subscription's message is left alone");
-        assert_eq!(coalesce_signal_send(&c, 10, "w2", "build B").unwrap(), None,
+        assert_eq!(coalesce_signal_send(&c, 10, "amux", "h", "build B").unwrap().as_deref(), Some("signal-sub:10:amux:1"));
+        // 2026-12-14: two subscriptions on one email woke gtm-engine twice. Another
+        // subscription with the same sender folds into the same message.
+        assert_eq!(coalesce_signal_send(&c, 11, "amux", "h", "email X").unwrap().as_deref(), Some("signal-sub:10:amux:1"));
+        // The same event from a second subscription is not repeated.
+        assert_eq!(coalesce_signal_send(&c, 15, "amux", "h", "email X").unwrap().as_deref(), Some("signal-sub:10:amux:1"));
+        // A shorter event whose text is inside a waiting one is still its own event.
+        assert_eq!(coalesce_signal_send(&c, 15, "amux", "h", "email").unwrap().as_deref(), Some("signal-sub:10:amux:1"));
+        assert_eq!(text("signal-sub:10:amux:1"), "build A\n\n---\n\nbuild B\n\n---\n\nemail X\n\n---\n\nemail");
+        assert_eq!(text("signal-sub:12:amux:1"), "a peer sub", "a message from another sender is left alone");
+        assert_eq!(coalesce_signal_send(&c, 10, "w2", "h", "build B").unwrap(), None,
             "a message a delivery already claimed is never extended");
-        assert_eq!(coalesce_signal_send(&c, 10, "w3", "build B").unwrap(), None, "nothing waiting: enqueue fresh");
+        assert_eq!(coalesce_signal_send(&c, 10, "w3", "h", "build B").unwrap(), None, "nothing waiting: enqueue fresh");
     }
 
     #[test]

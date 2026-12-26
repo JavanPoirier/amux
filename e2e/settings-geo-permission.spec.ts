@@ -1,4 +1,4 @@
-// Ethan, 2026-10-03: "it's stuck here" at "Asking this device for permission…".
+// The owner, 2026-10-03: "it's stuck here" at "Asking this device for permission…".
 // getCurrentPosition's own timeout does not run while the permission request is
 // unanswered; the dashboard bounds the whole request. Here the request never
 // answers (stubbed), and the clock is fast-forwarded past the bound.
@@ -13,7 +13,7 @@ test('an unanswered location permission ends with advice instead of hanging', as
   await page.goto('/');
   await page.waitForFunction(() => typeof (window as any)._settingsToggleGeo === 'function');
   await page.locator('#settings-btn').click();
-  await page.locator('#settings-menu .settings-tab-btn[data-stab="device"]').click();
+  await page.evaluate(() => (window as any)._settingsTab('device'));
   await page.locator('#settings-geo-btn').click();
   await expect(page.locator('#settings-geo-status')).toHaveText('Asking this device for permission…');
   await page.clock.fastForward(21_000);

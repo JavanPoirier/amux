@@ -55,8 +55,11 @@ final class NativeDictation {
         switch d["op"] as? String {
         case "start":
             // Dictation into other apps uses the same words and microphone (amux-dictbar.swift).
-            GlobalDictation.shared.hints = (d["hints"] as? [String]) ?? []
-            GlobalDictation.shared.input = (d["input"] as? String) ?? ""
+            // The first server's only: another server's names do not belong in them.
+            if let u = c.webView.url, c.app?.isServerURL(u) ?? false {
+                GlobalDictation.shared.hints = (d["hints"] as? [String]) ?? []
+                GlobalDictation.shared.input = (d["input"] as? String) ?? ""
+            }
             start(hints: (d["hints"] as? [String]) ?? [], input: (d["input"] as? String) ?? "", tag: tag, page: c)
         case "stop": if let s = session(tag, c) { stop(s) }
         case "cancel": if let s = session(tag, c) { cancel(s) }
@@ -76,6 +79,7 @@ final class NativeDictation {
     private func end(_ s: Session) {
         if sessions[s.tag] === s { sessions[s.tag] = nil }
         if newest == s.tag { newest = sessions.keys.first ?? "" }
+        if sessions.isEmpty { GlobalDictation.shared.pageTake(false) }
     }
 
     private func send(_ ev: [String: Any], to c: DashboardWindowController?, tag: String) {
@@ -104,6 +108,8 @@ final class NativeDictation {
             send(["type": "error", "why": "The microphone is off for amux. Turn it on in System Settings → Privacy & Security → Microphone."], to: c, tag: tag)
             return
         case .notDetermined:
+            // Heard, and waiting for the person: silence would read as an app that cannot dictate.
+            send(["type": "level", "v": 0], to: c, tag: tag)
             activateApp()
             AVCaptureDevice.requestAccess(for: .audio) { ok in
                 DispatchQueue.main.async {
@@ -119,6 +125,7 @@ final class NativeDictation {
         let s = Session(page: c, tag: key)
         sessions[key] = s
         newest = key
+        GlobalDictation.shared.pageTake(true)
         let t0 = Date()
         Task { @MainActor in
             do {
@@ -210,7 +217,9 @@ final class NativeDictation {
                 let words = r.text.split(whereSeparator: { $0.isWhitespace }).count
                 dlog("verdict=dictation_native_done words=\(words) ms=\(r.ms) finish_ms=\(r.finishMs) audio_bytes=\(r.audio?.count ?? 0) take=\(tag) running=\(self.sessions.count)")
                 self.send(["type": "done", "text": r.text, "audio": r.audio?.base64EncodedString() ?? "", "mime": "audio/mp4",
-                           "ms": r.ms, "finish_ms": r.finishMs], to: c, tag: tag)
+                           "ms": r.ms, "finish_ms": r.finishMs,
+                           // For a page whose save is slow: the words with your dictionary applied.
+                           "corrected": dictApply(r.text, GlobalDictation.shared.dictionary)], to: c, tag: tag)
             } catch {
                 dlog("verdict=dictation_native_failed stage=finish error=\(error.localizedDescription)")
                 self.send(["type": "error", "why": "Dictation failed: \(error.localizedDescription)"], to: c, tag: tag)

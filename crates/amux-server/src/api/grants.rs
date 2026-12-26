@@ -2,11 +2,11 @@
 //!
 //! # Why this exists
 //!
-//! Ethan, 2026-09-01: "some workers that are isolated, even if I explicitly say
+//! The owner, 2026-09-01: "some workers that are isolated, even if I explicitly say
 //! to override the group boundary, are not able to do so. We should leverage the
 //! existing approval process that we have."
 //!
-//! The trigger was a real one. A peer session relayed "Ethan authorizes crossing
+//! The trigger was a real one. A peer session relayed "The owner authorizes crossing
 //! group boundaries" as BODY TEXT. That is not authorization and must never be
 //! treated as such — provenance comes from the server stamp, never the message —
 //! so the correct answer was to refuse. But refusing was ALSO the wrong end
@@ -300,6 +300,24 @@ pub fn write_allowance(home: &Path, origin: &str, target: &str, grant_id: &str) 
 /// Take the allowance for this pair, if one is live. SINGLE USE — the file is
 /// removed as it is read, so one yes opens one send and not a channel.
 pub fn take_allowance(home: &Path, origin: &str, target: &str) -> Option<String> {
+    take_allowance_record(home, origin, target).map(|doc| {
+        doc.get("grant").and_then(Value::as_str).unwrap_or_default().to_string()
+    })
+}
+
+/// Put back an allowance [`take_allowance_record`] took, exactly as it was
+/// (its original `created`, so its expiry does not move). Only for a use that
+/// provably did nothing: the vault calls it when a card never reached any
+/// field (12-23: an owner approved one charge twice because a fill that
+/// typed nothing had spent the approval).
+pub fn restore_allowance(home: &Path, origin: &str, target: &str, doc: &Value) {
+    let _ = std::fs::create_dir_all(grants_dir(home));
+    let _ = std::fs::write(allowance_path(home, origin, target), serde_json::to_vec_pretty(doc).unwrap_or_default());
+}
+
+/// [`take_allowance`], returning the whole record so a use that provably did
+/// nothing can [`restore_allowance`] it.
+pub fn take_allowance_record(home: &Path, origin: &str, target: &str) -> Option<Value> {
     let p = allowance_path(home, origin, target);
     let raw = std::fs::read_to_string(&p).ok()?;
     let doc: Value = serde_json::from_str(&raw).ok()?;
@@ -321,7 +339,7 @@ pub fn take_allowance(home: &Path, origin: &str, target: &str) -> Option<String>
         origin = %origin, target = %target, grant = %gid,
         "[grant] cross-group send proceeding on a single-use owner approval"
     );
-    Some(gid)
+    Some(doc)
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +354,7 @@ const UNPROVEN_DECIDER: &str = "unproven (no worker header)";
 /// its own ask. The converse no longer holds: NO worker origin is not proof of
 /// a human, which `human_proof::check` decides from verified credentials.
 fn is_worker_origin(headers: &HeaderMap) -> bool {
-    // An admin-group worker decides grants as the owner (Ethan, 2026-10-17).
+    // An admin-group worker decides grants as the owner (owner, 2026-10-17).
     if super::session_verbs::admin_origin(headers, "grant_decision").is_some() { return false; }
     ["x-amux-session", "x-amux-worker"].iter().any(|h| {
         headers
@@ -538,8 +556,8 @@ mod tests {
             h,
             "cross_group_send",
             "ts-gke",
-            "ts-gke -> autodesk",
-            json!({"origin": "ts-gke", "target": "autodesk", "preview": "hello"}),
+            "ts-gke -> proseware",
+            json!({"origin": "ts-gke", "target": "proseware", "preview": "hello"}),
         )
         .expect("minted")
     }
@@ -551,7 +569,7 @@ mod tests {
         let id=mint(h.path());
         let response=approve(HeaderMap::new(),AxPath(id.clone())).await;
         assert_eq!(response.status(),StatusCode::FORBIDDEN);
-        assert!(take_allowance(h.path(),"ts-gke","autodesk").is_none());
+        assert!(take_allowance(h.path(),"ts-gke","proseware").is_none());
         assert!(grants_dir(h.path()).join(format!("{id}.json")).exists(),"preserve pending refusal evidence");
         assert!(!grants_dir(h.path()).join(format!("{id}.approved.json")).exists(),"no false approval audit");
     }
@@ -642,35 +660,35 @@ mod tests {
     fn an_allowance_is_single_use() {
         let h = home();
         let id = mint(h.path());
-        write_allowance(h.path(), "ts-gke", "autodesk", &id);
+        write_allowance(h.path(), "ts-gke", "proseware", &id);
         assert_eq!(
-            take_allowance(h.path(), "ts-gke", "autodesk").as_deref(),
+            take_allowance(h.path(), "ts-gke", "proseware").as_deref(),
             Some(id.as_str())
         );
         assert!(
-            take_allowance(h.path(), "ts-gke", "autodesk").is_none(),
+            take_allowance(h.path(), "ts-gke", "proseware").is_none(),
             "a second send must be refused again — one approval is one send"
         );
     }
 
-    /// An allowance is scoped to the PAIR. Approving ts-gke -> autodesk must not
+    /// An allowance is scoped to the PAIR. Approving ts-gke -> proseware must not
     /// let ts-gke reach anyone else, or the grant would be a general permission
     /// wearing a specific label.
     #[test]
     fn an_allowance_does_not_leak_to_another_target_or_origin() {
         let h = home();
         let id = mint(h.path());
-        write_allowance(h.path(), "ts-gke", "autodesk", &id);
+        write_allowance(h.path(), "ts-gke", "proseware", &id);
         assert!(
             take_allowance(h.path(), "ts-gke", "backend").is_none(),
             "other target"
         );
         assert!(
-            take_allowance(h.path(), "backend", "autodesk").is_none(),
+            take_allowance(h.path(), "backend", "proseware").is_none(),
             "other origin"
         );
         assert!(
-            take_allowance(h.path(), "ts-gke", "autodesk").is_some(),
+            take_allowance(h.path(), "ts-gke", "proseware").is_some(),
             "the granted pair still works"
         );
     }
@@ -800,7 +818,7 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p[0]["requested_by"], json!("ts-gke"));
         assert_eq!(p[0]["kind"], json!("cross_group_send"));
-        assert_eq!(p[0]["payload"]["target"], json!("autodesk"));
+        assert_eq!(p[0]["payload"]["target"], json!("proseware"));
         assert!(
             p[0]["expires_in_s"].as_i64().unwrap_or(0) > 0,
             "a human needs the clock"
@@ -839,8 +857,11 @@ mod tests {
         owner.insert(OWNER_PROOF_HEADER, axum::http::HeaderValue::from_static("1"));
         let (st, v) = code(approve(owner, AxPath("grn_nonexistent".into())).await).await;
         assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
-        // REPORT MODE allows the unproven, as before.
+        // The default mode refuses a decision too; only `off` allows it.
         let _g = test_override::set(Mode::Report, true);
+        let (st, v) = code(approve(HeaderMap::new(), AxPath("grn_nonexistent".into())).await).await;
+        assert_eq!((st, v["code"].clone()), (StatusCode::FORBIDDEN, json!("anonymous_refused")), "{v}");
+        let _g = test_override::set(Mode::Off, true);
         let (st, v) = code(approve(HeaderMap::new(), AxPath("grn_nonexistent".into())).await).await;
         assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
         test_override::clear();

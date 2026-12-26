@@ -1,5 +1,5 @@
 //! amux cloud runs on Hetzner. The GCP VM `amux-dev` is deleted for good
-//! (Ethan, 2026-10-12), and nothing in the repo may create it again.
+//! (owner, 2026-10-12), and nothing in the repo may create it again.
 //!
 //! The paths that did were a Terraform config (`cloud/main.tf`), its wrapper
 //! (`cloud/deploy.sh`) and a gateway deploy that reached the VM by name through
@@ -68,7 +68,12 @@ fn nothing_in_the_deploy_surface_creates_a_gcp_instance() {
         for (line, what) in hits(&text) {
             bad.push(format!("{rel}:{line}: `{what}`"));
         }
-        assert!(!rel.ends_with(".tf"), "{rel}: Terraform config is back under the deploy surface");
+        // Terraform for another cloud is allowed (cloud/aws, 2cba196ff); Terraform
+        // that names the Google provider is the deleted VM's path coming back.
+        assert!(
+            !(rel.ends_with(".tf") && (text.contains("provider \"google") || text.contains("registry.terraform.io/hashicorp/google"))),
+            "{rel}: Google Terraform is back under the deploy surface"
+        );
     }
     assert!(scanned > 20, "the guard scanned only {scanned} files; it is not looking where it should");
     assert!(

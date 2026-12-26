@@ -37,5 +37,33 @@ run; rc=$?
 [ "$(order)" = "pre gate " ] && echo "ok   a passing precheck runs once, before the gate" || { echo "FAIL order: $(order)"; fail=1; }
 [ "$rc" = 0 ] && [ "$(git --git-dir="$H/origin.git" show main:f 2>/dev/null)" = b ] && echo "ok   and the range lands" || { echo "FAIL rc $rc, not landed"; fail=1; }
 
+# AN ADOPTED TICKET IS NOT PRECHECKED AGAIN (mixpeek-cicd, 2026-12-22): a
+# requeued ticket sits at the head and every waiter defers to it, so its rerun
+# takes its place at once. The precheck here would refuse, so a run shows.
+git fetch -q origin main; git checkout -q --detach origin/main
+echo c > f; git commit -qm two -- f
+key="$(printf '%s %s' "$(git remote get-url origin)" main | shasum | cut -c1-16)"; q="$H/.amux/locks/land-$key.q"; mkdir -p "$q"
+printf 'lpf\n%s\n%s\n1\nv\n\n\n' "$(git rev-parse HEAD)" "$(cd "$(git rev-parse --git-common-dir)" && pwd -P)" > "$q/001797954155-$$"
+touch "$H/refuse"; : > "$H/order"
+AMUX_LAND_ADOPT="001797954155-$$" AMUX_LAND_GUARDED=1 run; rc=$?
+[ "$(order)" = "" ] && echo "ok   an adopted ticket takes its place with no second precheck" || { echo "FAIL order: $(order)"; fail=1; }
+[ "$rc" = 0 ] && [ "$(git --git-dir="$H/origin.git" show main:f 2>/dev/null)" = c ] && echo "ok   and it lands" || { echo "FAIL rc $rc, not landed"; fail=1; }
+grep -q 'verdict=land_precheck_adopted' "$H/.amux/logs/land.log" && echo "ok   and land.log says so" || { echo "FAIL no land_precheck_adopted line"; fail=1; }
+
+# --detach, WHICH IS HOW WORKERS LAND: a light precheck runs before the gate there too.
+detached() {
+  HOME="$H" AMUX_LAND_PRECHECK="$H/chk.sh" LPF_GATE_MARK="$H/order" AMUX_LAND_NOTIFY=0 \
+    AMUX_LAND_CLIENT=1 AMUX_WORKER=lpf AMUX_LAND_GUARD_LEVEL_CMD="echo ok" bash "$AM" land --tries 1 --no-batch --detach >/dev/null 2>&1
+}
+git fetch -q origin main; git checkout -q --detach origin/main
+mkdir -p .amux; printf '[amux]\n\tlandPrecheckLight = true\n' > .amux/land.conf; git add .amux/land.conf; git commit -qm conf; git push -q origin HEAD:main 2>/dev/null; git fetch -q origin main
+echo d > f; git commit -qm three -- f
+touch "$H/refuse"; : > "$H/order"; detached; rc=$?
+[ "$rc" = 3 ] && [ "$(order)" = "pre " ] && echo "ok   a light precheck refuses a --detach land before its gate" || { echo "FAIL detach rc $rc order: $(order)"; fail=1; }
+rm -f "$H/refuse"; : > "$H/order"; detached
+for _ in $(seq 1 60); do [ "$(git --git-dir="$H/origin.git" show main:f 2>/dev/null)" = d ] && break; sleep 0.5; done
+[ "$(order)" = "pre gate pre " ] && echo "ok   a passing one is gated, then prechecked again on the main of that time" || { echo "FAIL detach order: $(order)"; fail=1; }
+[ "$(git --git-dir="$H/origin.git" show main:f 2>/dev/null)" = d ] && echo "ok   and it lands" || { echo "FAIL the detached land did not land"; fail=1; }
+
 cd / && rm -rf -- "${H:?}"
 exit $fail

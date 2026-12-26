@@ -956,6 +956,62 @@ pub fn deploy_red_hold_threshold_s() -> i64 {
         .unwrap_or(3_600)
 }
 
+/// GitHub #548: is the process that starts every worker (the tmux server) on
+/// macOS's Developer Tools list? Without it Gatekeeper scans each fresh test
+/// binary on its first run and shows a "Verifying" panel over the owner's work.
+/// `rows` is TCC's own (client, auth_value) list for that permission; `Err` is
+/// why it or the launcher could not be read, which is unknown, never a pass.
+pub fn worker_launcher_is_developer_tool(read: Result<(String, Vec<(String, i64)>), String>) -> Vec<InvariantResult> {
+    const ID: &str = "host.worker_launcher_is_developer_tool";
+    let (launcher, rows) = match read {
+        Ok(r) => r,
+        Err(why) => return vec![InvariantResult::unknown(ID, why)],
+    };
+    let allowed = rows.iter().any(|(c, auth)| *c == launcher && *auth == 2);
+    let evidence = json!({"launcher": launcher, "measured": true, "n_considered": rows.len()});
+    if allowed {
+        return vec![InvariantResult::pass(ID).evidence(evidence)];
+    }
+    vec![InvariantResult::fail(
+        ID,
+        format!("{launcher} is allowed under Developer Tools, so macOS does not scan each new test binary"),
+        format!("{launcher} is not allowed there, so builds show \"Verifying\" panels. To stop them: System Settings > \
+            Privacy & Security > Developer Tools, press +, press Cmd-Shift-G, paste {launcher}, add it and turn it on. \
+            An upgrade of tmux changes this path and needs it added again."),
+    )
+    .evidence(evidence)]
+}
+
+/// Does every version row that says its content is kept still have its blob?
+/// (docs/design/universal-versioning.md, recovery.) A row whose blob is gone
+/// lists in History and then fails to restore: the loss is silent until the
+/// day someone needs that version. `read` is `(blobs checked, stored blobs,
+/// missing (id, asset, sha))`; `Err` is why the store could not be read,
+/// which is unknown, never a pass. Saving the same bytes again heals a row
+/// (`version_blob_healed`).
+pub fn versions_rows_have_blobs(read: Result<crate::api::versions::MissingBlobs, String>) -> Vec<InvariantResult> {
+    const ID: &str = "versions.rows_have_blobs";
+    let (checked, total, missing) = match read {
+        Ok(r) => r,
+        Err(why) => return vec![InvariantResult::unknown(ID, why)],
+    };
+    let evidence = json!({
+        "measured": true, "n_considered": checked, "stored_blobs": total,
+        "capped": checked < total, "missing": missing.len(),
+        "examples": missing.iter().take(10).map(|(id, asset, sha)| json!({"id": id, "asset": asset, "sha256": sha})).collect::<Vec<_>>(),
+    });
+    if missing.is_empty() {
+        return vec![InvariantResult::pass(ID).evidence(evidence)];
+    }
+    vec![InvariantResult::fail(
+        ID,
+        "every stored version's blob is on disk under ~/.amux/objects",
+        format!("{} of {checked} stored blobs are missing; those versions list in History and cannot be restored", missing.len()),
+    )
+    .evidence(evidence)
+    .magnitude(missing.len() as i64)]
+}
+
 /// DOES THE SERVED COMMIT ADVANCE WHEN origin/main MOVES? (AMUX-4957)
 ///
 /// The check that would have caught AMUX-4947 on day one and did not exist.
@@ -1233,6 +1289,36 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // off the migrations. 44 numeric timestamp columns; 5 are milliseconds and
     // they are the whole trap.
     ("_amux_invariant_incident", "resolved_at", false),
+    // 20261224193000: Scheduling (api/bookings/), epoch seconds.
+    ("bk_types", "updated_at", false),
+    ("bk_schedules", "updated_at", false),
+    ("bk_bookings", "starts", false),
+    ("bk_bookings", "ends", false),
+    ("bk_bookings", "updated_at", false),
+    ("bk_links", "created_at", false),
+    ("bk_polls", "updated_at", false),
+    // 20261225170000: App repositories and releases (api/app_release.rs now()), epoch seconds.
+    ("app_repos", "linked_at", false),
+    ("app_release_workers", "allowed_at", false),
+    ("app_releases", "created_at", false),
+    ("app_lands", "created_at", false),
+    ("app_lands", "finished_at", false),
+    ("app_releases", "finished_at", false),
+    // 20261224180000: signatures (api/signatures/store.rs now()), epoch seconds.
+    ("sig_docs", "updated_at", false),
+    ("sig_codes", "at", false),
+    ("sig_sessions", "expires", false),
+    ("sig_mail", "next_at", false),
+    ("sig_mail", "at", false),
+    ("sig_templates", "updated_at", false),
+    // 20261224110021: document edits (api/doc_edits.rs), epoch seconds.
+    ("doc_edits", "started_at", false),
+    ("doc_edits", "ts", false),
+    ("doc_authorship", "ts", false),
+    // 0204: one row per signed-in device (api/owner_sessions.rs), epoch seconds.
+    ("owner_sessions", "created_at", false),
+    ("owner_sessions", "expires_at", false),
+    ("owner_sessions", "revoked_at", false),
     // 0169: the CRM (api/crm.rs, api/crm_accounts.rs) writes epoch seconds.
     ("crm_contacts", "icp_scored_at", false),
     // 0190: the owner approved a person's own copy (api/crm_outbound.rs approve_copy), epoch seconds.
@@ -1259,6 +1345,13 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("crm_sequences", "paused_at", false),
     ("crm_touches", "window_opened_at", false),
     // 0175: api/outbound.rs writes now_f64() as i64, epoch seconds.
+    // 20261223205731: the decision record (api/decision_record.rs), epoch seconds.
+    ("turn_captures", "started_at", false),
+    ("turn_captures", "ended_at", false),
+    ("turn_captures", "world_at", false),
+    ("turn_captures", "end_world_at", false),
+    ("decision_records", "proposed_at", false),
+    ("decision_records", "decided_at", false),
     ("outbound_requests", "created_at", false),
     ("outbound_requests", "decided_at", false),
     ("outbound_requests", "window_until", false),
@@ -1296,6 +1389,7 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("org_invites", "mfa_at", false),
     ("mfa_factors", "created_at", false),
     ("mfa_factors", "confirmed_at", false),
+    ("mfa_factors", "locked_until", false),
     ("mfa_recovery_codes", "created_at", false),
     ("mfa_recovery_codes", "used_at", false),
     ("scim_tokens", "created_at", false),
@@ -1325,6 +1419,22 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // Channel settings (0139): conversations.rs writes the channel columns
     // with Utc::now().timestamp() and membership rows with now_ms().
     ("conversation_members", "ts", true),
+    // 0210 and 0211: api/conversations/reminders.rs and collab.rs write now_ms().
+    ("conversation_reminders", "due_at", true),
+    ("conversation_reminders", "created_at", true),
+    ("conversation_reminders", "fired_at", true),
+    ("conversation_prefs", "updated_at", true),
+    ("conversation_saved", "remind_at", true),
+    ("conversation_saved", "reminded_at", true),
+    ("conversation_saved", "created_at", true),
+    ("conversation_drafts", "updated_at", true),
+    ("conversation_scheduled", "send_at", true),
+    ("conversation_scheduled", "created_at", true),
+    ("conversation_status", "updated_at", true),
+    ("conversation_status", "until", true),
+    ("conversation_status", "dnd_until", true),
+    ("conversation_usergroups", "updated_at", true),
+    ("conversation_reaction_log", "ts", true),
     ("group_config", "channel_created_at", false),
     ("group_config", "channel_archived_at", false),
     ("link_previews", "fetched_at", true),
@@ -1446,6 +1556,13 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("board_change_log", "changed_at", false),
     ("chatgpt_oauth_requests", "decided_at", false), // chatgpt_app.rs, REAL epoch seconds
     ("chatgpt_oauth_tokens", "revoked_at", false), // chatgpt_app.rs, REAL epoch seconds
+    ("bluetooth_samples", "received", false), // bluetooth.rs, epoch seconds
+    ("bluetooth_samples", "ts", false),       // reading time, epoch seconds
+    // 0202: Apple Health samples from the iPhone app (api/healthkit.rs), epoch seconds.
+    ("health_samples", "start", false),
+    ("health_samples", "end", false),
+    ("health_samples", "received", false),
+    ("health_deleted", "deleted", false),
     ("location_points", "received", false), // location.rs, epoch seconds
     ("location_points", "ts", false),       // phone fix time, epoch seconds
     ("location_visits", "arrival", false),
@@ -1950,7 +2067,7 @@ mod git_index_lock_tests {
     /// destructive direction.
     #[test]
     fn a_held_lock_passes_no_matter_how_old() {
-        let r = one(true, 99_999, 4096, LockHolder::Held("git 123 ethan".into()));
+        let r = one(true, 99_999, 4096, LockHolder::Held("git 123 owner".into()));
         assert_eq!(r.status, Status::Pass);
         assert!(r.observed.contains("held by a live writer"), "{r:?}");
     }
@@ -2517,7 +2634,7 @@ pub fn status_agrees_with_pane(lanes: &[LaneTruth]) -> Vec<InvariantResult> {
 /// "mid-turn with nothing painting": it is amux OVERRIDING the authoritative
 /// self-report, the exact inversion of the D1 rule that a fresh report wins.
 ///
-/// INCIDENT (AMUX-3047, 2026-08-13, Ethan "says working but it appears done"):
+/// INCIDENT (AMUX-3047, 2026-08-13, the owner "says working but it appears done"):
 /// the subagent contradiction in `derive_status` flipped idle->active off a 240s
 /// subagent-mtime window with NO report-age gate, so a lane whose stop-hook had
 /// posted `idle` ~30s earlier read WORKING for up to four minutes. The root fix
@@ -3893,7 +4010,7 @@ pub struct RepeatOfferPair {
 ///
 /// It REPORTS and does not throttle. Whether a repeat should trigger backoff, a
 /// defer marker, or a re-park refresh is an open decision (AF-514) that belongs
-/// to Ethan; publishing the number does not presuppose any of them, and it is
+/// to the owner; publishing the number does not presuppose any of them, and it is
 /// the number all three would need.
 ///
 /// SPLITS RESOLVED FROM LIVE, because the raw count is dominated by history and
@@ -4565,12 +4682,12 @@ mod guard_reach_tests {
     #[test]
     fn the_af410_specimen_names_mixpeek_two_versions_behind() {
         let out = guard_reaches_every_checkout(&[
-            co("/Users/ethan/Dev/mixpeek", 9, 689, 31),
-            co("/Users/ethan/Dev/amux", 11, 165, 8),
+            co("/Users/owner/Dev/mixpeek", 9, 689, 31),
+            co("/Users/owner/Dev/amux", 11, 165, 8),
         ]);
         assert_eq!(out.len(), 1, "one incident, for the one lagging checkout");
         assert_eq!(out[0].status, Status::Fail);
-        assert_eq!(out[0].entity_key, "/Users/ethan/Dev/mixpeek");
+        assert_eq!(out[0].entity_key, "/Users/owner/Dev/mixpeek");
         assert_eq!(ev(&out[0])["versions_behind"], json!(2));
         assert_eq!(ev(&out[0])["runs"], json!(689));
         assert_eq!(ev(&out[0])["lanes"], json!(31));
@@ -4585,17 +4702,17 @@ mod guard_reach_tests {
     #[test]
     fn each_lagging_checkout_is_its_own_incident() {
         let out = guard_reaches_every_checkout(&[
-            co("/Users/ethan/Dev/mixpeek", 9, 689, 31),
-            co("/Users/ethan/Dev/amux-GTM", 10, 1, 1),
-            co("/Users/ethan/Dev/amux", 11, 165, 8),
+            co("/Users/owner/Dev/mixpeek", 9, 689, 31),
+            co("/Users/owner/Dev/amux-GTM", 10, 1, 1),
+            co("/Users/owner/Dev/amux", 11, 165, 8),
         ]);
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|r| r.status == Status::Fail));
         let keys: Vec<&str> = out.iter().map(|r| r.entity_key.as_str()).collect();
-        assert!(keys.contains(&"/Users/ethan/Dev/mixpeek"));
-        assert!(keys.contains(&"/Users/ethan/Dev/amux-GTM"));
+        assert!(keys.contains(&"/Users/owner/Dev/mixpeek"));
+        assert!(keys.contains(&"/Users/owner/Dev/amux-GTM"));
         // Busiest first: the checkout serving 689 firings outranks the one serving 1.
-        assert_eq!(out[0].entity_key, "/Users/ethan/Dev/mixpeek");
+        assert_eq!(out[0].entity_key, "/Users/owner/Dev/mixpeek");
     }
 
     /// The floor must MOVE. This is the property that stops this check rotting
@@ -5269,7 +5386,7 @@ pub fn decomposed_tasks_have_comprehensive_details(
             // CLAUDE.md INSTRUCTS every lane to use the second: "Register every
             // file, URL, commit, PR, screenshot or test asset". Reading only the
             // field reported cards as evidence-free that had done exactly what
-            // they were told. Measured: TUBES-2484 and TUBES-2493, each with an
+            // they were told. Measured: TSPIN-2484 and TSPIN-2493, each with an
             // implementation artifact naming a path and a commit.
             let no_field = row.evidence.as_deref().is_none_or(|v| v.trim().is_empty());
             if no_field && row.artifact_count == 0 {
@@ -5422,8 +5539,8 @@ mod decomposition_detail_tests {
     /// instructs lanes to use the second: "Register every file, URL, commit,
     /// PR, screenshot or test asset with `amux board artifact <ID> <ref>`".
     /// Reading only the `evidence` field reported cards as evidence-free that
-    /// had done exactly what they were told. Measured: TUBES-2484 and
-    /// TUBES-2493, each carrying an implementation artifact naming a path and a
+    /// had done exactly what they were told. Measured: TSPIN-2484 and
+    /// TSPIN-2493, each carrying an implementation artifact naming a path and a
     /// commit, both reported as missing terminal evidence.
     #[test]
     fn a_registered_artifact_satisfies_terminal_evidence() {
@@ -6838,10 +6955,44 @@ mod negative_controls {
             "parsed only {} entries from the real file",
             es.len()
         );
+        // A lane whose board is off (or an isolated one) has no card to link and
+        // says so: `CARD: none (<why>)`. That is an accounted-for entry, so the
+        // 90% bound counts it; 52 such entries took ids alone to 441 of 495 and
+        // reddened rust on main (2026-12-20). The id floor below still fails a
+        // format change that stops ids being extracted.
+        let with_ids = es.iter().filter(|e| !e.4.is_empty()).count();
+        let declared_none = {
+            let mut n = 0usize;
+            let (mut started, mut in_entry, mut seen_card) = (false, false, false);
+            for line in MD.lines() {
+                if !started {
+                    started = line.trim() == "---";
+                    continue;
+                }
+                if line.starts_with("## ") {
+                    (in_entry, seen_card) = (true, false);
+                } else if in_entry && !seen_card {
+                    if let Some(v) = line.strip_prefix("CARD:") {
+                        seen_card = true;
+                        if extract_card_ids(v).is_empty()
+                            && v.trim_start().to_ascii_lowercase().starts_with("none")
+                        {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            n
+        };
         assert!(
-            es.iter().filter(|e| !e.4.is_empty()).count() * 10 >= es.len() * 9,
-            "at least 90% of entries must yield a card id; got {} of {}",
-            es.iter().filter(|e| !e.4.is_empty()).count(),
+            (with_ids + declared_none) * 10 >= es.len() * 9,
+            "at least 90% of entries must name a card id or declare `CARD: none (<why>)`; \
+             got {with_ids} with ids and {declared_none} declared none of {}",
+            es.len()
+        );
+        assert!(
+            with_ids * 2 >= es.len(),
+            "card-id extraction must still find ids in most entries; got {with_ids} of {}",
             es.len()
         );
         assert!(
@@ -7239,7 +7390,7 @@ mod negative_controls {
             },
             // one card is enough to prove the pipeline works for the lane.
             SessionPromptStats {
-                session: "tubescience".into(),
+                session: "tailspin".into(),
                 cardable: 6,
                 carded: 2,
                 distinct_cardable: 6,
@@ -7807,7 +7958,7 @@ mod negative_controls {
     fn the_check_shares_the_reaper_and_outage_predicates() {
         let mk = |reason: &str, queued_at: f64| QueuedItem {
             queue: "steering".into(),
-            target: "ETHAN".into(),
+            target: "OWNER".into(),
             queued_at,
             target_idle: false,
             block_reason: Some(reason.into()),
@@ -8288,7 +8439,7 @@ mod negative_controls {
     // -- session.self_reports_landing (the 2026-08-13 reporting outage) --------
 
     /// THE INCIDENT'S OWN ARTIFACT: the 2026-08-13 fleet, freshest report from
-    /// `primis` at 7379s and everything else 40h+. The check must FAIL and name
+    /// `wingtip` at 7379s and everything else 40h+. The check must FAIL and name
     /// the freshest lane and its age — the fleet MINIMUM is what discriminates a
     /// dead control plane from a legitimately quiet lane.
     #[test]
@@ -8303,7 +8454,7 @@ mod negative_controls {
             })
             .collect();
         lanes.push(LaneReport {
-            name: "primis".into(),
+            name: "wingtip".into(),
             report_age_s: Some(7_379.0),
             last_state: "active".into(),
         });
@@ -8316,7 +8467,7 @@ mod negative_controls {
         );
         // Names the freshest lane and age, so the reader does not re-derive it.
         assert!(
-            rs[0].observed.contains("primis"),
+            rs[0].observed.contains("wingtip"),
             "must name freshest lane: {}",
             rs[0].observed
         );
@@ -11396,7 +11547,7 @@ mod disposition_tests {
         let mut dep = row("B-1", "blocked", None);
         dep.has_dependency = true;
         let mut wait = row("B-2", "blocked", None);
-        wait.waiting_on = Some("Ethan's answer to MG-1369".into());
+        wait.waiting_on = Some("The owner's answer to MG-1369".into());
         let mut fires = row("W-1", "armed", None);
         fires.callback_session = Some("ts-gke".into());
         let queued = row("T-1", "todo", None);
@@ -11417,7 +11568,7 @@ mod disposition_tests {
         let mut doing = row("D-1", "doing", None);
         doing.reviewer = Some("amux-testing".into());
         let mut asks_nothing = row("N-2", "needsyou", None);
-        asks_nothing.waiting_on = Some("Ethan".into());
+        asks_nothing.waiting_on = Some("Owner".into());
         let bare_review = row("R-2", "review", None);
         let bare_armed = row("W-2", "armed", None);
         let out = nonterminal_has_disposition(&[doing, asks_nothing, bare_review, bare_armed]);
@@ -11804,12 +11955,38 @@ mod served_commit_tests {
     /// served commit, so the newer commits are still in CI. Not a builder stall;
     /// with no target named at all, the age rule still fails.
     #[test]
+    fn the_worker_launcher_must_be_an_allowed_developer_tool() {
+        let tmux = "/usr/local/Cellar/tmux/3.6a/bin/tmux".to_string();
+        let run = |rows: &[(&str, i64)]| worker_launcher_is_developer_tool(Ok((tmux.clone(),
+            rows.iter().map(|(c, a)| (c.to_string(), *a)).collect())))[0].clone();
+        assert_eq!(run(&[(&tmux, 2)]).status, Status::Pass);
+        assert_eq!(run(&[(&tmux, 0)]).status, Status::Fail, "listed but turned off");
+        let old = run(&[("/usr/local/Cellar/tmux/3.5/bin/tmux", 2)]);
+        assert_eq!(old.status, Status::Fail, "the previous tmux version's entry does not cover this one");
+        assert!(old.observed.contains("Developer Tools") && old.observed.contains(&tmux), "{}", old.observed);
+        assert_eq!(worker_launcher_is_developer_tool(Err("TCC.db is not readable".into()))[0].status, Status::Unknown);
+    }
+
+    #[test]
     fn lag_while_the_served_commit_is_the_green_target_is_ci_not_a_stall() {
         let mut ci = lag(1, 1811);
         ci.target_is_served = true;
         assert_eq!(served_commit_is_current(Some(&ci), "", 1800)[0].status, Status::Pass);
         assert_eq!(served_commit_is_current(Some(&lag(1, 1811)), "", 1800)[0].status, Status::Fail,
             "no target named: the age rule still applies");
+    }
+
+    #[test]
+    fn a_version_row_without_its_blob_fails_and_an_unread_store_is_unknown() {
+        let ok = versions_rows_have_blobs(Ok((3, 3, vec![])));
+        assert_eq!(ok[0].status, Status::Pass);
+        assert_eq!(ok[0].evidence["n_considered"], 3);
+        let gone = versions_rows_have_blobs(Ok((3, 5, vec![(9, "file:/x.md".into(), "ab".into())])));
+        assert_eq!(gone[0].status, Status::Fail);
+        assert_eq!(gone[0].evidence["missing"], 1);
+        assert_eq!(gone[0].evidence["capped"], true);
+        assert_eq!(gone[0].evidence["examples"][0]["asset"], "file:/x.md");
+        assert_eq!(versions_rows_have_blobs(Err("locked".into()))[0].status, Status::Unknown);
     }
 
     /// AF-1582: a red main holding deploys passes as CI in progress for an

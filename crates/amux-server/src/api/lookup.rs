@@ -1,6 +1,6 @@
 //! `POST /api/lookup` — "explain this selection" from the peek view.
 //!
-//! Ethan selected text in a pane, hit Look up, and got:
+//! The owner selected text in a pane, hit Look up, and got:
 //!
 //! ```text
 //! Lookup failed: Failed to execute 'json' on 'Response': Unexpected end of JSON input
@@ -181,7 +181,7 @@ fn ollama_keep_alive() -> String {
 /// The cheapest, fastest Claude model, used as the DEFAULT for every quick meta
 /// task (Look Up, the Orchestrate router, the plain-English worker summary). A
 /// bare alias, not a dated id, so it tracks the latest haiku as the CLI improves
-/// (D3: never pin a weak model). Ethan (2026-08-17): these tasks used to fall to
+/// (D3: never pin a weak model). The owner (2026-08-17): these tasks used to fall to
 /// the smallest resident ollama model, which was often qwen and "isn't always
 /// available"; the default is now Claude.
 const DEFAULT_HELPER_MODEL: &str = "haiku";
@@ -339,10 +339,16 @@ fn helper_exhausted_message(total_s: u64, attempts: &[String]) -> String {
     )
 }
 
+/// Claude named by a path (`/opt/homebrew/bin/claude`) is still Claude, and has to
+/// get the flags that turn its tools off.
+fn is_claude_cli(cli: &str) -> bool {
+    std::path::Path::new(cli).file_name().is_some_and(|n| n == "claude")
+}
+
 fn helper_cli_command(cli: &str, prompt: &str, model: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new(cli);
     cmd.arg("--print");
-    if cli == "claude" {
+    if is_claude_cli(cli) {
         // Bulk-read prompts can exceed the platform's argv limit after line
         // numbering. Claude print mode accepts its prompt on stdin, so the
         // default helper never turns the documented 512 KiB request limit into
@@ -356,7 +362,7 @@ fn helper_cli_command(cli: &str, prompt: &str, model: &str) -> std::process::Com
     if !model.is_empty() {
         cmd.arg("--model").arg(model);
     }
-    if cli == "claude" {
+    if is_claude_cli(cli) {
         cmd.arg("--strict-mcp-config").arg("--tools").arg("");
         // The fallback after a failed API call must not reuse the same key: a
         // workspace key over its spend limit failed both attempts while the
@@ -373,6 +379,28 @@ fn helper_cli_command(cli: &str, prompt: &str, model: &str) -> std::process::Com
     cmd.stderr(std::process::Stdio::piped());
     cmd.current_dir(super::mdai::helper_cwd());
     cmd
+}
+
+/// Where `helper_answer` would send a prompt now, without sending one: a
+/// local ollama model (at `url`), the Anthropic Messages API (a key is set),
+/// or only the helper CLI. Callers on a latency budget (dictation cleanup)
+/// use it to skip a model that cannot answer in time instead of waiting for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HelperRoute {
+    Ollama { model: String, url: String },
+    Api { model: String },
+    Cli { model: String },
+}
+
+pub(crate) fn helper_route() -> HelperRoute {
+    let model = resolve_helper_model();
+    if is_ollama_model(&model) {
+        return HelperRoute::Ollama { model, url: ollama_url() };
+    }
+    if std::env::var("ANTHROPIC_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false) {
+        return HelperRoute::Api { model };
+    }
+    HelperRoute::Cli { model }
 }
 
 pub(crate) async fn helper_answer(prompt: &str) -> Result<(String, String), (StatusCode, String)> {
@@ -400,7 +428,7 @@ pub(crate) async fn helper_answer(prompt: &str) -> Result<(String, String), (Sta
     // Prefer the Anthropic Messages API when a key is present (AMUX-3301). The
     // `claude` CLI boots a full process and auths per call, so its latency is
     // unbounded — measured 17-45s under fleet contention, hitting the 45s
-    // timeout, which is the Orchestrate "Routing..." hang Ethan reported. A
+    // timeout, which is the Orchestrate "Routing..." hang the owner reported. A
     // direct /v1/messages call to haiku answers in ~1-2s. Falls through to the
     // CLI if the key is absent or the call errors, so nothing regresses without
     // a key.
@@ -448,7 +476,7 @@ pub(crate) async fn helper_answer(prompt: &str) -> Result<(String, String), (Sta
     // A fired timeout drops the future; without kill_on_drop the child is left
     // unreaped (DESKT-30). A helper CLI that hangs is exactly when this fires.
     cmd.kill_on_drop(true);
-    let prompt_stdin = (cli == "claude").then_some(prompt.as_bytes());
+    let prompt_stdin = is_claude_cli(&cli).then_some(prompt.as_bytes());
     let output = async {
         let mut child = cmd.spawn()?;
         if let Some(bytes) = prompt_stdin {

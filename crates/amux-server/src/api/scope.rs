@@ -235,12 +235,18 @@ fn memory_file(home: &Path, level: &str, name: &str, key: &str) -> PathBuf {
 }
 
 /// env file for (level, name) — py:16138-16140 / py:16259-16261.
-fn env_file(home: &Path, level: &str, name: &str) -> PathBuf {
-    match level {
+/// A name that is not a plain worker or group name is refused before any path
+/// is built: "../amux" as a worker named ~/.amux/amux.env, the layer every
+/// worker reads (security review, 2026-12-19).
+fn env_file(home: &Path, level: &str, name: &str) -> Result<PathBuf, String> {
+    if level != "global" && !super::session_verbs::valid_session_name(name) {
+        return Err(format!("'{name}' is not a valid {level} name"));
+    }
+    Ok(match level {
         "global" => home.join("amux.env"),
         "group" => home.join("env").join(format!("{name}.env")),
         _ => home.join("sessions").join(format!("{name}.env")),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -426,8 +432,8 @@ fn read_cap_value(
             ))
         }
         "env" => {
-            let f = env_file(home, level, name);
-            let keys: Vec<String> = if f.exists() {
+            let f = env_file(home, level, name).unwrap_or_default();
+            let keys: Vec<String> = if f.is_file() {
                 crate::config::parse_env_file(&f).keys().cloned().collect()
             } else {
                 vec![]
@@ -671,6 +677,14 @@ async fn write_connectors(
     Ok(())
 }
 
+/// The one connector change a worker may make: turning connectors off in its
+/// own layer, by merge. Adding one, naming an account, replacing the layer or
+/// clearing it all widen what it can reach, an admin-group worker included.
+fn turns_own_connectors_off(level: &str, name: &str, actor: &str, value: &Value) -> bool {
+    level == "worker" && name == actor && value["merge"] == json!(true)
+        && value["connectors"].as_object().is_some_and(|m| !m.is_empty() && m.values().all(|v| *v == json!({"enabled": false})))
+}
+
 fn session_gate_key(level: &str, name: &str) -> String {
     if level == "group" {
         format!("group:{name}")
@@ -768,12 +782,31 @@ fn load_session_gates(
 // ---------------------------------------------------------------------------
 
 /// Who may write which scope layer -> (allowed, why). RESTRICTIVE BY POLICY
-/// (Ethan's, flagged under ethos #8 in the Python source): a session that
+/// (The owner's, flagged under ethos #8 in the Python source): a session that
 /// could write the group or global layer could grant ITSELF whatever that
 /// layer confers, and every peer wearing the tag inherits it. A session
 /// writing its OWN worker layer grants itself nothing it did not have.
 /// "Human" = no X-Amux-Worker/X-Amux-Session header = the dashboard (the
 /// same convention `_caller_scope` uses for tag isolation).
+/// The note a memory write asks to append (`{"append": "<text>"}`), when it is one.
+pub(crate) fn memory_append_of(value: Option<&Value>) -> Option<String> {
+    value.and_then(|v| v.get("append")).and_then(Value::as_str).map(str::to_string).filter(|t| !t.trim().is_empty())
+}
+
+/// Who may APPEND to a memory layer (`amux remember`, owner 2026-12-14: "Should remember be a command
+/// that creates a memory for the worker, group, global"). A worker adds to its own memory and to the
+/// memory of a group it is in: an append adds a line every member reads and cannot rewrite what is
+/// there. Replacing a group layer, and anything on the global layer, stays the owner's
+/// (scope_write_allowed).
+pub(crate) fn memory_append_allowed(level: &str, name: &str, actor: &str) -> (bool, String) {
+    if level == "group" && !actor.is_empty() && super::session_verbs::lane_groups(actor).contains(&name.to_lowercase()) {
+        tracing::info!(actor, group = name, measured = true, n_considered = 1, verdict = "memory_append_group_member",
+            "a worker appended to the memory of a group it is in");
+        return (true, format!("{actor} appends to the memory of its group {name}"));
+    }
+    scope_write_allowed(level, name, actor)
+}
+
 pub(crate) fn scope_write_allowed(level: &str, name: &str, actor: &str) -> (bool, String) {
     let open = std::env::var("AMUX_SCOPE_WRITE_AGENTS")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
@@ -941,8 +974,8 @@ async fn put_scope(state: AppState, req: Request) -> Response {
     let headers = req.headers().clone();
     // A verified invited member is a HUMAN, though the member middleware stamps
     // x-amux-session = "member:<email>" for attribution, which made this guard
-    // read Ethan on sandbox.amux.io as a worker reconfiguring a peer
-    // ("'member:ethan@mixpeek.com' may not configure another worker",
+    // read the owner on sandbox.amux.io as a worker reconfiguring a peer
+    // ("'member:owner@mixpeek.com' may not configure another worker",
     // 2026-10-07). Their grant decides, not the session rule.
     let member = super::org::local_member_scope(req.headers())
         .filter(|_| super::org::local_member_actor(req.headers()).is_some());
@@ -1002,6 +1035,20 @@ async fn put_scope(state: AppState, req: Request) -> Response {
             400,
             json!({"error": format!("name required for level={level}")}),
         );
+    }
+    // Names become file paths, so each is checked before anything is read or
+    // written: the one written to, and the caller's own.
+    let bad = if matches!(level.as_str(), "group" | "worker") && !super::session_verbs::valid_session_name(&name) {
+        Some(name.as_str())
+    } else if member.is_none() && !actor.is_empty() && !super::session_verbs::valid_session_name(&actor) {
+        Some(actor.as_str())
+    } else {
+        None
+    };
+    if let Some(bad) = bad {
+        tracing::warn!(target: "amux::scope", name = %bad, measured = true, n_considered = 1,
+            verdict = "scope_write_bad_name_refused", "a scope write naming a path, not a worker or group, was refused");
+        return j(400, json!({"error": format!("'{bad}' is not a valid worker or group name"), "code": "invalid_name"}));
     }
     if capability.is_empty() {
         return j(
@@ -1087,6 +1134,7 @@ async fn scope_write(
                 measured = true, n_considered = 1, "an admin-group worker passed an owner-only gate");
             (true, format!("admin-group worker {actor} (owner reach)"))
         }
+        None if key == "memory" && memory_append_of(value).is_some() => memory_append_allowed(level, name, actor),
         None => scope_write_allowed(level, name, actor),
     };
     if !ok {
@@ -1105,10 +1153,17 @@ async fn scope_write(
             tracing::warn!(actor = %actor, level, name, key = %k, verdict = "scope_owner_only_key_refused",
                 "a session tried to change an owner-only scope key");
             return j(403, json!({"error": format!(
-                "'{k}' is owner-only: it widens what this worker may do without the owner \
-                 (auto-approval, auto-proceed, browser profiles, approval types, outside email). \
-                 Change it from the dashboard."), "code": "owner_only_key", "key": k}));
+                "'{k}' is the owner's to set, from the dashboard. A worker may change only: {}. \
+                 A variable for your own project goes in your shell or your repo.", WORKER_ENV_KEYS.join(", ")),
+                "code": "owner_only_key", "key": k, "worker_may_set": WORKER_ENV_KEYS}));
         }
+    }
+    if key == "connectors" && member.is_none() && !actor.is_empty() && !turns_own_connectors_off(level, name, actor, &value) {
+        tracing::warn!(actor = %actor, level, name, verdict = "scope_connectors_owner_only", measured = true, n_considered = 1,
+            "a worker tried to change which connectors or accounts a scope may use; refused");
+        return j(403, json!({"error": "which connectors a worker may use, and as which account, is the owner's to set, from the dashboard. \
+            A worker may only turn one of its own off: {\"connectors\": {\"<id>\": {\"enabled\": false}}, \"merge\": true}.",
+            "code": "owner_only_connectors"}));
     }
     // A board switch written at any scope can turn a worker's board on or off;
     // note each affected worker's answer first so a flip can refresh its rules
@@ -1220,6 +1275,19 @@ fn write_memory(
     if let Some(parent) = f.parent() {
         std::fs::create_dir_all(parent).map_err(|e| (500, e.to_string()))?;
     }
+    // `{"append": "..."}` adds a note (`amux remember`): the file is extended, never replaced, so
+    // workers remembering things at once do not overwrite each other the way whole-text writes do.
+    if let Some(add) = memory_append_of(Some(value)) {
+        use std::io::Write;
+        // One append at a time in this server, so two notes cannot both read the same tail and
+        // pick the same separator (land review F1).
+        static APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _held = APPEND.lock().unwrap_or_else(|e| e.into_inner());
+        let prior = std::fs::read_to_string(&f).unwrap_or_default();
+        let sep = if prior.trim().is_empty() || prior.ends_with("\n\n") { "" } else if prior.ends_with('\n') { "\n" } else { "\n\n" };
+        let mut h = std::fs::OpenOptions::new().create(true).append(true).open(&f).map_err(|e| (500, e.to_string()))?;
+        return h.write_all(format!("{sep}{}\n", add.trim_end()).as_bytes()).map_err(|e| (500, e.to_string()));
+    }
     // Python: value if str else (value or {}).get("text", "")
     let text = match value {
         Value::String(s) => s.clone(),
@@ -1235,32 +1303,34 @@ fn write_memory(
 
 /// env: whole-file replace for a string value; merge-by-key for an object
 /// (null deletes a key). 0600 — env files carry credentials.
-/// Env keys a session may never set for itself, even in its own worker layer:
-/// each widens what the worker may do WITHOUT the owner. Measured 2026-09-27:
-/// the auto-approve policy (AMUX-5301) resolved worker > group > global, and
-/// scope_write_allowed lets a session write its own worker layer, so a lane
-/// could have raised its own spend cap or switched on outbound auto-approval.
-const OWNER_ONLY_ENV_PREFIXES: &[&str] = &[
-    "AMUX_NEEDS_INPUT_AUTO",
-    "AMUX_DECISION_DIGEST",
-    "AMUX_DIRECTIVE_SENDERS",
-    "AMUX_BROWSER_PROFILES_",
-    "AMUX_APPROVAL_TYPES",
-    "AMUX_EMAIL_EXTERNAL_ALLOW",
-    // Governance PR 11: a capability is a grant, so only the owner sets one.
-    "AMUX_CAP_",
-    // Computer use on the owner's Mac: which apps, foreground input, and the
-    // outside-content window are grants, so a worker cannot set its own.
-    "AMUX_MAC_",
-    // Governance PR 20: who signs in, how, and with what second factor.
-    "AMUX_OIDC_",
-    "AMUX_SSO_",
-    "AMUX_MFA_",
-    "AMUX_SCIM_",
+/// The settings a worker may change in its own layer: how it paces its own
+/// work. Everything else is the owner's, named here or not, so a setting added
+/// tomorrow starts closed. This was a list of refused prefixes, and a key
+/// nobody had listed was open: CC_TAGS put a worker in the admin group
+/// (security review, 2026-12-18). A variable for the worker's own project
+/// belongs in its shell or its repo.
+const WORKER_ENV_KEYS: &[&str] = &[
+    "AMUX_BOARD_GROOM",
+    "AMUX_DEPLOY_WAKE",
+    "AMUX_DISPATCH_BACKLOG_WHEN_IDLE",
+    "AMUX_GOAL_CHECK",
+    "AMUX_GOAL_CHECK_INTERVAL_S",
+    "AMUX_GOAL_CHECK_TIMEOUT_S",
+    "AMUX_GOAL_CONTINUE",
+    "AMUX_GOAL_STALL_H",
+    "AMUX_MEMORY_DREAM",
+    "AMUX_NEW_CONVERSATION_PER_TASK",
+    "AMUX_PICKUP_DELEGATED_ONLY",
+    "AMUX_SIGNAL_WAKE",
+    "CC_AUTO_CONTINUE",
+    "CC_AUTO_PICKUP",
+    "CC_BOARD_CONTINUE",
+    "CC_DESC",
+    "CC_MODEL",
 ];
 
 pub(crate) fn is_owner_only_env_key(k: &str) -> bool {
-    OWNER_ONLY_ENV_PREFIXES.iter().any(|p| k.starts_with(p))
+    !WORKER_ENV_KEYS.contains(&k)
 }
 
 #[cfg(test)]
@@ -1274,46 +1344,48 @@ pub(crate) fn owner_only_key_changed(home: &Path, level: &str, name: &str, value
     key_changed_where(home, level, name, value, is_owner_only_env_key)
 }
 
-/// The first key matching `pick` whose value this write would change.
+/// The first key matching `pick` whose value this write would change. Compares
+/// the file as it is with the file as the write would leave it, line by line as
+/// its readers do, and keeps every line of a repeated key: a value carrying a
+/// line break, or a second line for one key, is seen as the settings it makes.
 pub(crate) fn key_changed_where(home: &Path, level: &str, name: &str, value: &Value, pick: fn(&str) -> bool) -> Option<String> {
-    let parse = |text: &str| -> std::collections::BTreeMap<String, String> {
-        text.lines()
-            .filter_map(|l| {
-                let l = l.trim().trim_start_matches("export ").trim();
-                if l.starts_with('#') { return None; }
-                let (k, v) = l.split_once('=')?;
-                Some((k.trim().to_string(), v.trim().trim_matches('"').trim_matches('\'').to_string()))
-            })
-            .collect()
-    };
-    let current = parse(&std::fs::read_to_string(env_file(home, level, name)).unwrap_or_default());
-    match value {
-        Value::String(text) => {
-            let next = parse(text);
-            let keys: BTreeSet<String> = current.keys().chain(next.keys()).cloned().collect();
-            keys.into_iter()
-                .find(|k| pick(k) && current.get(k) != next.get(k))
+    let parse = |text: &str| -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut m: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for l in text.split(['\n', '\r']) {
+            let l = l.trim().trim_start_matches("export ").trim();
+            if l.starts_with('#') { continue; }
+            if let Some((k, v)) = l.split_once('=') {
+                m.entry(k.trim().to_string()).or_default().push(v.trim().trim_matches('"').trim_matches('\'').to_string());
+            }
         }
-        Value::Object(obj) => obj
-            .iter()
-            .find(|(k, v)| {
-                pick(k) && {
-                    let nv = match v {
-                        Value::Null => None,
-                        Value::String(s) => Some(s.clone()),
-                        Value::Bool(b) => Some(if *b { "True".into() } else { "False".into() }),
-                        other => Some(other.to_string()),
-                    };
-                    current.get(k.as_str()).cloned() != nv
-                }
-            })
-            .map(|(k, _)| k.clone()),
-        _ => None,
-    }
+        m
+    };
+    let now = env_file(home, level, name).ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    let after = match value {
+        Value::String(text) => text.clone(),
+        _ => crate::api::session_verbs::EnvFile::merge_plain_text(&now, &env_updates(value)),
+    };
+    let (current, next) = (parse(&now), parse(&after));
+    let keys: BTreeSet<&String> = current.keys().chain(next.keys()).collect();
+    let changed = keys.into_iter().find(|k| pick(k) && current.get(*k) != next.get(*k)).cloned();
+    changed
+}
+
+/// A key/value write as the line edits it makes; null removes a key.
+fn env_updates(value: &Value) -> Vec<(String, Option<String>)> {
+    value.as_object().map(|obj| obj.iter().map(|(k, v)| {
+        let v = match v {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            Value::Bool(b) => Some(if *b { "True".into() } else { "False".into() }),
+            other => Some(other.to_string()),
+        };
+        (k.clone(), v)
+    }).collect()).unwrap_or_default()
 }
 
 fn write_env(home: &Path, level: &str, name: &str, value: &Value) -> Result<(), (u16, String)> {
-    let f = env_file(home, level, name);
+    let f = env_file(home, level, name).map_err(|e| (400, e))?;
     match value {
         Value::String(s) => {
             let text = if s.ends_with('\n') {
@@ -1325,19 +1397,7 @@ fn write_env(home: &Path, level: &str, name: &str, value: &Value) -> Result<(), 
                 .map_err(|e| (500, e.to_string()))?;
         }
         _ => {
-            let mut updates = Vec::new();
-            if let Some(obj) = value.as_object() {
-                for (k, v) in obj {
-                    let value = match v {
-                        Value::Null => None,
-                        Value::String(s) => Some(s.clone()),
-                        Value::Bool(b) => Some(if *b { "True".into() } else { "False".into() }),
-                        other => Some(other.to_string()),
-                    };
-                    updates.push((k.clone(), value));
-                }
-            }
-            crate::api::session_verbs::EnvFile::merge_plain(&f, &updates)
+            crate::api::session_verbs::EnvFile::merge_plain(&f, &env_updates(value))
                 .map_err(|e| (500, e.to_string()))?;
         }
     }
@@ -1631,6 +1691,41 @@ mod tests {
         )
     }
 
+    /// mixpeek-security, 2026-12-18: connectors are the owner's at every level.
+    #[tokio::test]
+    async fn a_worker_may_only_turn_its_own_connectors_off() {
+        let home = tempfile::tempdir().unwrap();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        for (w, tags) in [("w1", "alpha"), ("boss", "admin")] {
+            std::fs::write(home.path().join(format!("sessions/{w}.env")), format!("CC_TAGS={tags}\n")).unwrap();
+        }
+        let app = app(&state());
+        let put = |level: &str, name: &str, value: Value| json!({"level": level, "name": name, "capability": "connectors", "value": value});
+        let pinned = json!({"gmail": {"enabled": true, "account": "a@x.io"}});
+        for w in ["w1", "boss"] {
+            assert_eq!(call(&app, "PUT", "/api/scope", Some(put("worker", w, pinned.clone())), None).await.0, StatusCode::OK, "the owner");
+            for v in [json!({"slack": {"enabled": true}}), json!({}), Value::Null,
+                json!({"connectors": {"slack": {"enabled": true}}, "merge": true}),
+                json!({"connectors": {"gmail": {"account": "b@x.io"}}, "merge": true}),
+                json!({"connectors": {"gmail": {"enabled": false, "account": "b@x.io"}}, "merge": true}),
+                json!({"connectors": {"gmail": null}, "merge": true}),
+                json!({"connectors": {"gmail": {"enabled": false}}}),
+                json!({"gmail": {"enabled": false}})] {
+                let (s, b) = call(&app, "PUT", "/api/scope", Some(put("worker", w, v.clone())), Some(w)).await;
+                assert_eq!((s, b["code"].as_str()), (StatusCode::FORBIDDEN, Some("owner_only_connectors")), "{w} {v}");
+            }
+            for (level, name) in [("global", ""), ("group", "alpha"), ("worker", if w == "w1" { "boss" } else { "w1" })] {
+                let off = json!({"connectors": {"gmail": {"enabled": false}}, "merge": true});
+                assert_eq!(call(&app, "PUT", "/api/scope", Some(put(level, name, off)), Some(w)).await.0, StatusCode::FORBIDDEN, "{w} {level}");
+            }
+            let off = json!({"connectors": {"gmail": {"enabled": false}}, "merge": true});
+            let (s, b) = call(&app, "PUT", "/api/scope", Some(put("worker", w, off)), Some(w)).await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+            assert_eq!(b["value"]["connectors"]["gmail"], json!({"enabled": false, "account": "a@x.io"}), "off, and the account kept");
+        }
+    }
+
     // amux-security, 2026-11-23: leaving the session header off is not the
     // owner. Without the owner bearer the write is refused before it is read.
     #[tokio::test]
@@ -1715,7 +1810,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         std::fs::create_dir_all(home.join("sessions")).unwrap();
-        std::fs::write(env_file(home, "worker", "lane-a"), "CC_MODEL=haiku\nAMUX_NEEDS_INPUT_AUTO_MONEY_CAP=50\n").unwrap();
+        std::fs::write(env_file(home, "worker", "lane-a").unwrap(), "CC_MODEL=haiku\nAMUX_NEEDS_INPUT_AUTO_MONEY_CAP=50\n").unwrap();
         // Raising its own spend cap, by merge or by full-text replace: refused.
         assert_eq!(owner_only_key_changed(home, "worker", "lane-a", &json!({"AMUX_NEEDS_INPUT_AUTO_MONEY_CAP": "5000"})).as_deref(), Some("AMUX_NEEDS_INPUT_AUTO_MONEY_CAP"));
         assert_eq!(owner_only_key_changed(home, "worker", "lane-a", &json!("CC_MODEL=haiku\nAMUX_NEEDS_INPUT_AUTO_MONEY_CAP=5000\n")).as_deref(), Some("AMUX_NEEDS_INPUT_AUTO_MONEY_CAP"));
@@ -1724,6 +1819,34 @@ mod tests {
         // Its ordinary keys, and a rewrite that leaves the owner key as it was: allowed.
         assert_eq!(owner_only_key_changed(home, "worker", "lane-a", &json!({"CC_MODEL": "sonnet"})), None);
         assert_eq!(owner_only_key_changed(home, "worker", "lane-a", &json!("CC_MODEL=sonnet\nAMUX_NEEDS_INPUT_AUTO_MONEY_CAP=50\n")), None);
+    }
+
+    /// Security review, 2026-12-18: a worker's own layer also holds its groups
+    /// and reach. Every way of writing one is the owner's, a new key included.
+    #[test]
+    fn a_worker_cannot_give_itself_a_group_or_any_setting_not_on_its_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        std::fs::write(env_file(home, "worker", "w").unwrap(), "CC_TAGS=\"ops\"\nCC_DESC=old\n").unwrap();
+        let changed = |v: Value| owner_only_key_changed(home, "worker", "w", &v);
+        for (what, v) in [
+            ("a merge", json!({"CC_TAGS": "admin"})),
+            ("a removal", json!({"CC_TAGS": null})),
+            ("a whole-file write", json!("CC_TAGS=admin\nCC_DESC=old\n")),
+            ("a second line before the old one", json!("CC_TAGS=admin\nCC_TAGS=ops\nCC_DESC=old\n")),
+            ("an exported line", json!("CC_TAGS=ops\nexport\tCC_TAGS=admin\n")),
+            ("a line inside an allowed value", json!({"CC_DESC": "x\nCC_TAGS=admin"})),
+            ("a line inside a key", json!({"CC_DESC=x\nCC_TAGS": "admin"})),
+            ("peers", json!({"CC_PEERS": "other"})),
+            ("a key nobody has thought of", json!({"AMUX_NOT_YET_INVENTED": "1"})),
+        ] {
+            assert!(changed(v.clone()).is_some(), "{what}: {v}");
+        }
+        for v in [json!({"CC_DESC": "new words, with 'quotes'"}), json!({"AMUX_GOAL_CHECK": "scripts/goals/x.sh"}),
+                  json!("CC_TAGS=ops\nCC_DESC=new\n")] {
+            assert_eq!(changed(v.clone()), None, "{v}");
+        }
     }
 
     fn fleet(home: &Path, sessions: &[(&str, &str, bool)]) {
@@ -1848,6 +1971,32 @@ mod tests {
         let (s, v) = call(&app, "GET", "/api/scope?level=group", None, None).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "name required for level=group");
+    }
+
+    /// Security review, 2026-12-19: a worker calling itself "../amux" wrote
+    /// ~/.amux/amux.env, the layer every worker reads.
+    #[tokio::test]
+    async fn a_name_that_is_a_path_writes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        fleet(home.path(), &[("w1", "alpha", false)]);
+        std::fs::create_dir_all(home.path().join("env")).unwrap();
+        let _home = crate::api::settings::test_env::set_home(home.path());
+        let st = state();
+        let app = app(&st);
+        let env = json!({"CC_MODEL": "haiku"});
+        for (level, name, session) in [("worker", "../amux", "../amux"), ("worker", "../amux", "w1"),
+                                       ("group", "../amux", "w1"), ("group", "../sessions/w1", "w1"),
+                                       ("worker", "w1", "../w1"), ("worker", "a/b", "a/b")] {
+            let (s, v) = call(&app, "PUT", "/api/scope",
+                Some(json!({"level": level, "name": name, "capability": "env", "value": env})), Some(session)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{level} {name} as {session}: {v}");
+            assert_eq!(v["code"], "invalid_name", "{v}");
+        }
+        assert!(!home.path().join("amux.env").exists(), "the global layer was written");
+        assert!(!std::fs::read_to_string(home.path().join("sessions/w1.env")).unwrap().contains("CC_MODEL"));
+        assert!(env_file(home.path(), "worker", "../amux").is_err());
+        assert!(env_file(home.path(), "group", "x/../y").is_err());
+        assert!(env_file(home.path(), "global", "").is_ok());
     }
 
     #[tokio::test]
@@ -2263,7 +2412,7 @@ mod tests {
             "PUT",
             "/api/scope",
             Some(json!({"level": "worker", "name": "w1", "capability": "connectors",
-                        "value": {"gmail": {"enabled": true, "account": "ethan@mixpeek.com", "mcp": "gmail"}}})),
+                        "value": {"gmail": {"enabled": true, "account": "owner@mixpeek.com", "mcp": "gmail"}}})),
             None,
         )
         .await;
@@ -2272,7 +2421,7 @@ mod tests {
         assert_eq!(v["set_here"], true);
         assert_eq!(
             v["value"]["connectors"]["gmail"]["account"],
-            "ethan@mixpeek.com"
+            "owner@mixpeek.com"
         );
         assert_eq!(v["value"]["connectors"]["gmail"]["enabled"], true);
 
@@ -2340,14 +2489,14 @@ mod tests {
         call(
             &app, "PUT", "/api/scope",
             Some(json!({"level": "worker", "name": "w1", "capability": "connectors",
-                        "value": {"gmail": {"enabled": true, "account": "ethan@mixpeek.com"}}})),
+                        "value": {"gmail": {"enabled": true, "account": "owner@mixpeek.com"}}})),
             None,
         ).await;
 
         let conn = st.store.read().unwrap();
         let merged = effective_connectors(Some(&conn), home.path(), "w1").unwrap();
         assert_eq!(
-            merged["gmail"]["account"], "ethan@mixpeek.com",
+            merged["gmail"]["account"], "owner@mixpeek.com",
             "worker layer must win over global for the SAME key: {merged:?}"
         );
         assert_eq!(
@@ -2394,5 +2543,36 @@ mod tests {
         assert_eq!(m["value"]["text"].as_str().unwrap().len(), 100);
         assert_eq!(m["value"]["truncated"], true);
         std::env::remove_var("AMUX_SCOPE_TEXT_CAP");
+    }
+
+    /// `amux remember` (owner, 2026-12-14): a memory APPEND extends the file and never replaces it;
+    /// a worker appends to its own memory and to a group it is in; a group it is not in, a group
+    /// REPLACE and the global layer stay the owner's.
+    #[tokio::test]
+    async fn remember_appends_to_own_and_member_group_memory_only() {
+        let home = tempfile::tempdir().unwrap();
+        fleet(home.path(), &[("w1", "alpha", false)]);
+        let _home = crate::api::settings::test_env::set_home(home.path());
+        let st = state();
+        let app = app(&st);
+        let put = |level: &str, name: &str, value: Value| json!({"level": level, "name": name, "capability": "memory", "value": value});
+        let (s, v) = call(&app, "PUT", "/api/scope", Some(put("group", "alpha", json!({"append": "first note"}))), Some("w1")).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (s, _) = call(&app, "PUT", "/api/scope", Some(put("group", "alpha", json!({"append": "second note"}))), Some("w1")).await;
+        assert_eq!(s, StatusCode::OK);
+        let f = home.path().join("memory").join("tags").join("alpha.md");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "first note\n\nsecond note\n", "appends keep what was there");
+        let (s, _) = call(&app, "PUT", "/api/scope", Some(put("group", "beta", json!({"append": "x"}))), Some("w1")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "not a member of beta");
+        let (s, _) = call(&app, "PUT", "/api/scope", Some(put("group", "alpha", json!({"text": "replaced"}))), Some("w1")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "a member appends; replacing the group layer stays the owner's");
+        assert!(std::fs::read_to_string(&f).unwrap().contains("second note"));
+        let (s, _) = call(&app, "PUT", "/api/scope", Some(put("global", "", json!({"append": "x"}))), Some("w1")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "global stays the owner's");
+        let (s, _) = call(&app, "PUT", "/api/scope", Some(put("worker", "w1", json!({"append": "mine"}))), Some("w1")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(home.path().join("memory").join("w1.md")).unwrap(), "mine\n");
+        let (s, _) = call(&app, "PUT", "/api/scope", Some(put("global", "", json!({"append": "owner note"}))), None).await;
+        assert_eq!(s, StatusCode::OK, "the owner appends anywhere");
     }
 }

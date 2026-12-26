@@ -40,12 +40,19 @@ This file says how to work here. Each folder's `CLAUDE.md` says what is true of 
   board-status edit or file move, build bounded, logged discovery and recovery, then rerun the
   original case. Keep failed evidence; never bypass budget, customer-outbound or artifact-review
   gates. A failure the host can resolve never becomes a permanent wait or a `needs you`.
+- **Before you start on a file, `amux overlap <paths>`.** It lists unlanded work on them in
+  every checkout and in the land queue, computed from git. If a peer has the same work, ask
+  in one line who finishes it.
+- **When you finish a task, complain.** `amux board done` asks for it: name what slowed the
+  task down (a flaky test, a broken script, a stale doc) with `amux complain`, two at most, and
+  do not fix it in the same task. amux-frustrations groups them nightly
+  (`docs/ops/complaints.md`).
 - **You run inside amux.** Fix rough edges at the root. Log friction to `frustrations.md`
   (format in `.claude/rules/frustrations.md`).
 
 ## Landing a change (A6)
 
-- **Everything on main: no branches, no forks** (Ethan, 2026-10-24). Work in a detached worktree
+- **Everything on main: no branches, no forks** (owner, 2026-10-24). Work in a detached worktree
   at `origin/main`, commit, then `git fetch origin main && git rebase origin/main && git push
   origin HEAD:main`, retrying a lost race. The pre-commit hook refuses a commit on a branch that
   forked from `origin/main`.
@@ -57,8 +64,12 @@ This file says how to work here. Each folder's `CLAUDE.md` says what is true of 
   `AMUX_SKIP_LAND_GATE_REASON` skips once, logged). Tiers are in `scripts/review-tiers.txt`:
   `[owner]` paths need the owner's approval of that exact diff, `[deep]` paths a `Revert:`
   trailer. `AMUX_LAND_OWNER_APPROVAL=0` at global or group scope (Scope tab) turns the
-  owner's approval off; `boundaries.toml` and the boundary guard stay gated, and a worker
-  layer or a shell export does not count. Close a finding with `scripts/land_gate.py --resolve <id> "<why>"`.
+  owner's approval off for every `[owner]` path; a worker layer or a shell export does not
+  count. Close a finding with `scripts/land_gate.py --resolve <id> "<why>"`.
+- **Set and forget: commit, `amux land --detach`, end your turn.** Do not wait for load and do
+  not build or test locally just to land: the gate does that, and on a critical host its Rust
+  and e2e server tests run on CI. You are woken once, only if the land is refused. A Home Work
+  item reads Landing until the land ends. Design: `docs/design/set-and-forget-landing.md`.
 - **Before pushing,** `scripts/push-consent.sh` names whose commits you would carry and who
   cannot be asked; ask the others. Run gates on a detached worktree: the shared checkout holds
   other lanes' uncommitted files. Why, with the incidents: `docs/ops/pushing.md`.

@@ -137,26 +137,48 @@ wait_live_identity() {
 # syntax-check it, and rename it over each installed REGULAR-FILE copy whose
 # bytes differ. rename(2) gives a new inode, so a running `amux` finishes on
 # the bytes it started with. Symlinks and absent copies are left alone.
+#
+# ITS HELPERS SHIP WITH IT, the files scripts/install-cli.sh installs beside it.
+# Copied alone, the new `amux` ran the old helper: on 2026-12-24 `amux box up
+# --provider gke` was on main and live, and the installed amux-box.py, a day
+# old, answered "invalid choice: 'gke'". Every file is checked before any is
+# replaced, and `amux` goes last, so it never runs ahead of its helpers.
+CLI_FILES="scripts/amux-grid.sh scripts/amux-box.py scripts/vision_review.py amux-remote amux-cloud amux"
 sync_bash_cli() {
-  local sha="$1" tmp dest
+  local sha="$1" tmp dest dir f
   [ "${AMUX_CLI_SYNC:-1}" = "0" ] && return 0
-  tmp="$(mktemp "${TMPDIR:-/tmp}/amux-cli-sync.XXXXXX")" || return 0
-  if ! git -C "$REPO" show "${sha}:amux" > "$tmp" 2>/dev/null || ! bash -n "$tmp" 2>/dev/null; then
-    echo "== $(date '+%F %T') CLI SYNC SKIPPED sha=$sha verdict=bash_cli_sync_invalid (git show or bash -n failed)" >> "$LOG"
-    rm -f "$tmp"; return 0
-  fi
-  chmod 0755 "$tmp"
-  for dest in "${AMUX_CLI_INSTALL:-$HOME/.local/bin/amux}" /usr/local/bin/amux; do
-    [ -f "$dest" ] && [ ! -L "$dest" ] && [ -w "$(dirname "$dest")" ] || continue
-    cmp -s "$tmp" "$dest" && continue
-    if cp "$tmp" "${dest}.new.$$" && chmod 0755 "${dest}.new.$$" && mv -f "${dest}.new.$$" "$dest"; then
-      echo "== $(date '+%F %T') CLI SYNCED sha=$sha dest=$dest verdict=bash_cli_synced" >> "$LOG"
-    else
-      rm -f "${dest}.new.$$"
-      echo "== $(date '+%F %T') CLI SYNC FAILED sha=$sha dest=$dest verdict=bash_cli_sync_failed" >> "$LOG"
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/amux-cli-sync.XXXXXX")" || return 0
+  mkdir -p "$tmp/scripts"
+  for f in $CLI_FILES; do
+    # A helper the elected commit does not have is left as it is installed.
+    if [ "$f" != amux ] && ! git -C "$REPO" cat-file -e "${sha}:$f" 2>/dev/null; then continue; fi
+    if ! git -C "$REPO" show "${sha}:$f" > "$tmp/$f" 2>/dev/null || ! case "$f" in
+        *.py) python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$tmp/$f" 2>/dev/null ;;
+        *) bash -n "$tmp/$f" 2>/dev/null ;;
+      esac; then
+      echo "== $(date '+%F %T') CLI SYNC SKIPPED sha=$sha file=$f verdict=bash_cli_sync_invalid (git show or the syntax check failed)" >> "$LOG"
+      rm -rf "${tmp:?}"; return 0
     fi
+    chmod 0755 "$tmp/$f"
   done
-  rm -f "$tmp"
+  for dest in "${AMUX_CLI_INSTALL:-$HOME/.local/bin/amux}" "${AMUX_CLI_INSTALL_SYSTEM:-/usr/local/bin/amux}"; do
+    dir="$(dirname "$dest")"
+    [ -f "$dest" ] && [ ! -L "$dest" ] && [ -w "$dir" ] || continue
+    for f in $CLI_FILES; do
+      [ -f "$tmp/$f" ] || continue
+      if [ "$f" = amux ]; then set -- "$dest"; else set -- "$dir/$f"; fi
+      [ -L "$1" ] && continue
+      cmp -s "$tmp/$f" "$1" && continue
+      if mkdir -p "$(dirname "$1")" && cp "$tmp/$f" "$1.new.$$" && chmod 0755 "$1.new.$$" && mv -f "$1.new.$$" "$1"; then
+        echo "== $(date '+%F %T') CLI SYNCED sha=$sha dest=$1 verdict=bash_cli_synced" >> "$LOG"
+      else
+        rm -f "$1.new.$$"
+        echo "== $(date '+%F %T') CLI SYNC FAILED sha=$sha dest=$1 verdict=bash_cli_sync_failed" >> "$LOG"
+        break
+      fi
+    done
+  done
+  rm -rf "${tmp:?}"
 }
 
 # THE LAUNCHER SHIPS THROUGH THE SAME GATE. launchd runs a COPY of
@@ -235,7 +257,7 @@ sync_observed_edits_hooks() {
 # install-hooks.sh: .git/hooks/pre-push sat at its Oct 29 bytes while main moved
 # on, so the pre-push script-tests leg ran only in fixtures. Only hooks already
 # installed are replaced, and a tracked core.hooksPath dir is the repo owner's.
-# ~/.amux/hooks stays with install-hooks.sh.
+# ~/.amux/hooks follows in sync_worker_hooks below.
 sync_repo_git_hooks() {
   local sha="$1" common dir name dest tmp
   [ -z "$(git -C "$REPO" config core.hooksPath 2>/dev/null || true)" ] || return 0
@@ -263,6 +285,66 @@ sync_repo_git_hooks() {
       echo "== REPO HOOK SYNC FAILED sha=$sha hook=$name verdict=repo_hook_sync_failed" >> "$LOG"
       rm -f "$tmp"
     fi
+  done
+}
+
+# Worker hooks outside any checkout follow the activated commit too (#573).
+# They were left to install-hooks.sh, which somebody runs by hand: on
+# 2026-12-21 the status report hook, the tenant gate and the shared checkout
+# guard were all older than main, and 50e6e234f (a status report fix) had been
+# deployed for three days without ever running here. Same rules as the git
+# hooks above: only a file that is already installed, only the deployed
+# commit's bytes, syntax-checked, swapped in by rename. A copy that matches no
+# committed version of its source was edited by hand; it is left alone and
+# named once (verdict=worker_hook_hand_edited). The boundary guard and its
+# registry are the owner's to install and are never in this list.
+sync_worker_hooks() {
+  local sha="$1" entry rel dest mode name tmp blob seen history
+  seen="${STAMP}.worker-hooks-reported"
+  for entry in \
+    "scripts/hooks/hook-report.sh|${AMUX_REPORT_HOOK_DEST:-$HOME/.amux/hook-report.sh}|0711" \
+    "scripts/tenant-gate.sh|${AMUX_TENANT_GATE_DEST:-$HOME/.amux/hooks/tenant-gate.sh}|0755" \
+    "scripts/git-hooks/git-shared-guard.py|${AMUX_SHARED_GUARD_DEST:-$HOME/.amux/hooks/git-shared-guard.py}|0755" \
+    "scripts/git-hooks/post-push-verify.py|${AMUX_POST_PUSH_VERIFY_DEST:-$HOME/.amux/hooks/post-push-verify.py}|0755" \
+    "scripts/hooks/large-read-guard.py|${AMUX_READ_ROUTER_DEST:-$HOME/.amux/hooks/large-read-guard.py}|0755"; do
+    rel="${entry%%|*}"; dest="${entry#*|}"; mode="${dest##*|}"; dest="${dest%|*}"
+    name="$(basename "$dest")"
+    case "$name" in boundary-guard.py|boundaries.toml) continue ;; esac
+    [ -f "$dest" ] && [ ! -L "$dest" ] && [ -w "$(dirname "$dest")" ] || continue
+    tmp="$(mktemp "$(dirname "$dest")/.worker-hook.XXXXXX")" || continue
+    if ! git -C "$REPO" show "${sha}:${rel}" > "$tmp" 2>/dev/null; then
+      rm -f "$tmp"; continue
+    fi
+    if cmp -s "$tmp" "$dest"; then rm -f "$tmp"; continue; fi
+    # A copy that is some earlier committed version is stale and ours to
+    # refresh. Anything else is a hand edit, and that is not ours to undo.
+    # Read the history whole before matching: `| grep -q` stops reading at
+    # the first hit, git dies of SIGPIPE, and under pipefail a match reads as
+    # a miss.
+    blob="$(git -C "$REPO" hash-object "$dest" 2>/dev/null)" || blob=none
+    history="$(git -C "$REPO" log --format= --raw --no-abbrev "$sha" -- "$rel" 2>/dev/null)" || history=""
+    if ! printf '%s\n' "$history" | grep -F " $blob " >/dev/null; then
+      if ! grep -qxF "$dest $blob" "$seen" 2>/dev/null; then
+        echo "== WORKER HOOK LEFT ALONE sha=$sha hook=$name path=$dest verdict=worker_hook_hand_edited (matches no committed version of $rel)" >> "$LOG"
+        echo "$dest $blob" >> "$seen"
+      fi
+      rm -f "$tmp"; continue
+    fi
+    if head -1 "$tmp" | grep -q python; then
+      python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$tmp" 2>/dev/null
+    else
+      bash -n "$tmp" 2>/dev/null
+    fi || {
+      echo "== WORKER HOOK SYNC FAILED sha=$sha hook=$name verdict=worker_hook_source_invalid" >> "$LOG"
+      rm -f "$tmp"; continue
+    }
+    if chmod "$mode" "$tmp" && mv -f "$tmp" "$dest" \
+       && git -C "$REPO" show "${sha}:${rel}" | cmp -s - "$dest"; then
+      echo "== WORKER HOOK SYNCED sha=$sha hook=$name verdict=worker_hook_synced" >> "$LOG"
+    else
+      echo "== WORKER HOOK SYNC FAILED sha=$sha hook=$name verdict=worker_hook_sync_failed" >> "$LOG"
+    fi
+    rm -f "$tmp"
   done
 }
 
@@ -389,6 +471,24 @@ prune_dashboard_snapshots() {
   done
 }
 DASH_SNAPSHOTS="${AMUX_RS_DASHBOARD_SNAPSHOTS:-$HOME/.amux/dashboard-snapshots}"
+# Every file outside crates/ that the compile reads, one per line; fails when it
+# cannot be read. scripts/ci-rust-key.mjs parses all of the Rust source for this,
+# 13.2 s at load 113 (2026-12-25), on every deploy including a docs one. The list
+# depends only on the .rs files and that script, so it is kept until one changes.
+# The launcher reads the same file (rust-auto-build-authority.sh compile_inputs_differ).
+compile_includes() { # <sha>
+  local cache="${STAMP}.includes" key list
+  key=$( { git -C "$REPO" ls-tree -r "$1" -- crates | grep '\.rs$'
+           git -C "$REPO" ls-tree "$1" -- scripts/ci-rust-key.mjs; } 2>/dev/null | git -C "$REPO" hash-object --stdin) || return 1
+  if [ "$(head -1 "$cache" 2>/dev/null)" = "$key" ]; then sed 1d "$cache"; return 0; fi
+  list=$(cd "$REPO" && node scripts/ci-rust-key.mjs --json --rustc none 2>/dev/null | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+if d.get("unresolved"): raise SystemExit(1)
+print("\n".join(sorted({i["path"] for i in d["includes"] if not i["path"].startswith("crates/")})))') || return 1
+  printf '%s\n%s\n' "$key" "$list" > "$cache.new.$$" 2>/dev/null && mv -f "$cache.new.$$" "$cache" || rm -f "$cache.new.$$"
+  printf '%s\n' "$list"
+}
 restamp_without_compile() {
   local sha="$1" stamped body compiled dash_cap extra changed others dash_tree="" dash_dir="" tmp_snap
   local paths=()
@@ -417,11 +517,7 @@ print(c, 'dash' if 'dashboard_source' in h else 'nodash')
 PYRESTAMP
 ) || { echo "== RESTAMP NOT APPLICABLE sha=$sha: $compiled verdict=restamp_not_applicable"; return 1; }
   dash_cap=${compiled#* }; compiled=${compiled%% *}
-  extra=$(cd "$REPO" && node scripts/ci-rust-key.mjs --json --rustc none 2>/dev/null | python3 -c '
-import json,sys
-d=json.load(sys.stdin)
-if d.get("unresolved"): raise SystemExit(1)
-print("\n".join(sorted({i["path"] for i in d["includes"] if not i["path"].startswith("crates/")})))') || {
+  extra=$(compile_includes "$sha") || {
     echo "== RESTAMP NOT APPLICABLE sha=$sha: the include list is unreadable (scripts/ci-rust-key.mjs) verdict=restamp_includes_unmeasured"; return 1; }
   while IFS= read -r p; do [ -n "$p" ] && paths+=("$p"); done <<EOF
 $extra
@@ -574,6 +670,7 @@ if [ "${AMUX_RS_BUILD_PROVENANCE_ONLY:-}" != "1" ] \
   sync_authority_launcher "$built_sha"
   sync_observed_edits_hooks "$built_sha"
   sync_repo_git_hooks "$built_sha"
+  sync_worker_hooks "$built_sha"
   # ADOPTION COOLDOWN: batch rapid commits from multiple lanes into fewer
   # rebuilds. Each self-adoption kills all SSE connections (6-12s of
   # "Worker updates unavailable" on every client). With 28 lanes committing
@@ -718,9 +815,12 @@ fi
 # to be on main, but it is no longer an activation decision. ATE-93 showed why:
 # a valid-looking local stamp and an off-main live image can coexist after a
 # foreign builder runs. The exact `ACTIVATION_REF` gate above is the sole normal
-# activation authority. It deliberately does not fetch on the timer; freshness
-# is a human/CI action, while a stale remote-tracking ref fails closed instead
-# of silently adopting a checkout-local commit.
+# activation authority. This script does not fetch. The launcher in front of it
+# (rust-auto-build-authority.sh) fetches only the activation ref's
+# remote-tracking ref, at a bounded interval and fast-forward only, so a
+# self-hosted install with nobody landing work still sees main move; a fetch
+# that fails leaves the ref where it was and the gate fails closed on it,
+# never adopting a checkout-local commit.
 on_main=no
 if git -C "$REPO" merge-base --is-ancestor HEAD main 2>/dev/null \
    || git -C "$REPO" merge-base --is-ancestor HEAD origin/main 2>/dev/null; then
@@ -969,16 +1069,25 @@ fi
   # cycle, which the disk tick escalated three times as an 18-20G/h burn
   # (RCAs 20261114-032649, -122821). 44 keeps the warm build and stays under
   # the 64G AMUX_CARGO_MAX_TARGET_GB with deploy/ and release/ beside it.
-  DEBUG_DIR="$HOME/.amux/rust-build-target/debug"
-  if [ -d "$DEBUG_DIR" ]; then
-    DEBUG_GB=$(du -sk "$DEBUG_DIR" 2>/dev/null | awk '{print int($1/1048576)}')
-    if [ "${DEBUG_GB:-0}" -gt "${AMUX_BUILD_DEBUG_CLEAR_ABOVE_GB:-44}" ]; then
-      echo "== DEBUG ARTIFACTS: ${DEBUG_GB:-?}GB in $DEBUG_DIR. Clearing eligible artifacts only after the Cargo safety guard permits it."
-      reclaim_debug_with_retries "$HOME/.amux/rust-build-target" "$DEBUG_DIR"
+  # After the activation, not before the build (2026-12-25): sizing debug/ is a
+  # 4 s walk at load 113 and a refused clear retries for 45 s, all of it in front
+  # of a deploy it does nothing for. On low disk it still goes first: clearing it
+  # is what can spare the shared target below.
+  reclaim_oversized_debug() {
+    local dir="$HOME/.amux/rust-build-target/debug" gb
+    [ -d "$dir" ] || return 0
+    gb=$(du -sk "$dir" 2>/dev/null | awk '{print int($1/1048576)}')
+    if [ "${gb:-0}" -gt "${AMUX_BUILD_DEBUG_CLEAR_ABOVE_GB:-44}" ]; then
+      echo "== DEBUG ARTIFACTS: ${gb:-?}GB in $dir. Clearing eligible artifacts only after the Cargo safety guard permits it."
+      reclaim_debug_with_retries "$HOME/.amux/rust-build-target" "$dir"
     fi
-  fi
-
+  }
+  DEBUG_RECLAIM_DONE=0
   FREE_GB=$(df -Pk "$HOME" | awk 'NR==2{print int($4/1048576)}')
+  if [ "${AMUX_RS_DISK_CLEAR_ONLY:-}" = 1 ] || [ "${FREE_GB:-999}" -lt "${AMUX_BUILD_MIN_FREE_GB:-25}" ]; then
+    reclaim_oversized_debug; DEBUG_RECLAIM_DONE=1
+    FREE_GB=$(df -Pk "$HOME" | awk 'NR==2{print int($4/1048576)}')
+  fi
   if [ "${FREE_GB:-999}" -lt "${AMUX_BUILD_MIN_FREE_GB:-25}" ]; then
     for cand in "$HOME/.amux/rust-build-target-e2e-head" "$HOME/.amux/rust-build-target"; do
       [ -d "$cand" ] || continue
@@ -1125,6 +1234,7 @@ fi
   fi
   # END strained-yield
   DEPLOY_T0=$(date +%s)
+  DEPLOY_PREPARE_S=$(( DEPLOY_T0 - retry_now ))
   echo "== deploy build settings incremental=1 jobs=$DEPLOY_JOBS nice=$DEPLOY_NICE load=$(/usr/sbin/sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}' || cut -d' ' -f1 /proc/loadavg 2>/dev/null)"
   # A HEARTBEAT WHILE CARGO RUNS (AMUX-6530). The build writes to $BUILD_OUT,
   # so a long one left this log silent: on 2026-10-28 a 21-minute build under
@@ -1171,12 +1281,12 @@ fi
       # this script's — this unit already gets one via systemd (defense in
       # depth for the case where rust-auto-build.sh is invoked directly
       # from an interactive pane instead of via the timer).
-      if (cd "$WORK" && CARGO_TARGET_DIR="$DEPLOY_TARGET" CARGO_INCREMENTAL=1 CARGO_BUILD_JOBS="$DEPLOY_JOBS" nice -n "$DEPLOY_NICE" "$REPO/scripts/safe-cargo.sh" build --profile deploy -p amux-server) >> "$BUILD_OUT" 2>&1; then
+      if (cd "$WORK" && AMUX_CARGO_DEPLOY_TURN=1 CARGO_TARGET_DIR="$DEPLOY_TARGET" CARGO_INCREMENTAL=1 CARGO_BUILD_JOBS="$DEPLOY_JOBS" nice -n "$DEPLOY_NICE" "$REPO/scripts/safe-cargo.sh" build --profile deploy -p amux-server) >> "$BUILD_OUT" 2>&1; then
         BUILD_OK=1
       fi
     fi
   else
-    if (cd "$WORK" && CARGO_TARGET_DIR="$DEPLOY_TARGET" CARGO_INCREMENTAL=1 CARGO_BUILD_JOBS="$DEPLOY_JOBS" nice -n "$DEPLOY_NICE" "$REPO/scripts/safe-cargo.sh" build --profile deploy -p amux-server) > "$BUILD_OUT" 2>&1; then
+    if (cd "$WORK" && AMUX_CARGO_DEPLOY_TURN=1 CARGO_TARGET_DIR="$DEPLOY_TARGET" CARGO_INCREMENTAL=1 CARGO_BUILD_JOBS="$DEPLOY_JOBS" nice -n "$DEPLOY_NICE" "$REPO/scripts/safe-cargo.sh" build --profile deploy -p amux-server) > "$BUILD_OUT" 2>&1; then
       BUILD_OK=1
     fi
   fi
@@ -1193,7 +1303,7 @@ fi
       [ -d "$_inc" ] || continue
       python3 "$REPO/scripts/cargo-target-guard.py" clear --target "$DEPLOY_TARGET" --path "$_inc" 2>&1 | sed 's/^/== /' || true
     done
-    if (cd "$WORK" && CARGO_TARGET_DIR="$DEPLOY_TARGET" CARGO_INCREMENTAL=1 CARGO_BUILD_JOBS="$DEPLOY_JOBS" nice -n "$DEPLOY_NICE" "$REPO/scripts/safe-cargo.sh" build --profile deploy -p amux-server) >> "$BUILD_OUT" 2>&1; then
+    if (cd "$WORK" && AMUX_CARGO_DEPLOY_TURN=1 CARGO_TARGET_DIR="$DEPLOY_TARGET" CARGO_INCREMENTAL=1 CARGO_BUILD_JOBS="$DEPLOY_JOBS" nice -n "$DEPLOY_NICE" "$REPO/scripts/safe-cargo.sh" build --profile deploy -p amux-server) >> "$BUILD_OUT" 2>&1; then
       BUILD_OK=1
     fi
     echo "== deploy_incremental_link_retry ok=$BUILD_OK"
@@ -1257,7 +1367,7 @@ fi
     # What that looks like from outside: the "amux-server-rs would like to
     # access data from other apps" dialog, forever, several times a day, with
     # clicking Allow having no lasting effect — because the thing that was
-    # allowed no longer exists. Ethan reported it as getting the prompt "a
+    # allowed no longer exists. The owner reported it as getting the prompt "a
     # billion times" and asked to just allow it; the honest answer is that
     # allowing CANNOT stick until the identity is stable, which is this block.
     # (The read that trips it is `~/Library/Application Support/Google/Chrome/
@@ -1347,6 +1457,8 @@ PYIDENTITY
     # file means "what is installed" rather than "what was attempted". On the
     # failure branch below it is left alone, so it keeps naming the last good
     # build — which is exactly what that branch says is still running.
+    # Where the seconds of this deploy went, for the next person asking why it was slow.
+    echo "== deploy stages sha=$built_sha prepare_s=$DEPLOY_PREPARE_S build_s=$DEPLOY_ELAPSED install_s=$(( $(date +%s) - DEPLOY_T0 - DEPLOY_ELAPSED )) kind=${DEPLOY_KIND:-compiled} verdict=deploy_stages"
     echo "== installation action=$install_action; running server will verify identity before adoption"
     if [ "${AMUX_ACTIVATION_ROLLBACK:-1}" = 1 ] && [ "$install_action" = replaced ] && [ -f "${INSTALL}.rollback" ]; then
       limit="${AMUX_ACTIVATION_HEALTH_S:-300}"; waited=0; healthy=0
@@ -1391,4 +1503,5 @@ PYIDENTITY
     # takes the fleet down (the AC-309 class: a bad save must not crash-loop
     # the server).
   fi
+  [ "$DEBUG_RECLAIM_DONE" = 1 ] || reclaim_oversized_debug
 } >> "$LOG" 2>&1

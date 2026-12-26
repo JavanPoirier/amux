@@ -240,6 +240,10 @@ const LONG_BY_DESIGN: &[(&str, f64)] = &[
     // of the slowest answered 200, so the 10s floor sits inside this route's
     // normal tail.
     ("/api/browser/routing/request", 240_000.0),
+    // Up to 25 of the steps above in one call (api/browser_batch.rs).
+    ("/api/browser/routing/batch", 240_000.0),
+    // Waits for the owner to sign in, up to 105 s by design.
+    ("/api/browser/routing/wait-sign-in", 240_000.0),
     // GET /api/email/inbox (AMUX-3519, third filing in one day on the same
     // residual): a count=480 metadata fetch is quota-bound at ~12-15s — the
     // 8-wide concurrency sits deliberately under Gmail's 250 units/s budget
@@ -289,7 +293,7 @@ const LONG_BY_DESIGN: &[(&str, f64)] = &[
     // batch-above-20 path, and its Gmail quota bound. `search` additionally fans
     // out across every connected account concurrently when no `account=` is
     // given, and `join_all` waits for the slowest, so a wide query pays the
-    // worst account's latency. The filed row was `q=primis&days=120` with no
+    // worst account's latency. The filed row was `q=wingtip&days=120` with no
     // account: three mailboxes, 120 days, 10.076s.
     //
     // Measured over 7 days: 3226 requests, min 131ms, mean 657ms, worst 11.35s,
@@ -1184,7 +1188,7 @@ pub enum DetectorKind {
     /// That refusal was the end of the line: `report.chips` was counted, one WARN
     /// fired, a badge appeared, and NOTHING filed. The escalation the sweep's own
     /// comment asks for — "make it loud and let a person or the sender decide" —
-    /// went as far as a log. Ethan's 2026-08-29 screenshot is what that looks
+    /// went as far as a log. The owner's 2026-08-29 screenshot is what that looks
     /// like after a while: eight lanes carrying UNSUBMITTED TEXT at 1d, 1d, 1d,
     /// 2d, 3d, 5d and 6d. Six days is a notice reaching nobody (AMUX-3885).
     StuckComposer,
@@ -3898,7 +3902,7 @@ fn steering_fan_out(
              card closes itself. The work is only real if the queues are STILL full after \
              the reset, which points at the drain loop rather than at the limit. A credit \
              cap has no reset clock at all, and then the question is whether the fleet \
-             should be running this many lanes on one subscription, which is Ethan's call \
+             should be running this many lanes on one subscription, which is the owner's call \
              and not a per-sender fix."
                 .to_string()
         } else if reason == "not-running" {
@@ -4799,7 +4803,7 @@ pub fn detect_silent(
                 let _ = stale_s;
                 // A RATE LIMIT IS TEMPORARY, AND CLAUDE'S BANNER SAYS WHEN
                 // (AMUX-3815). This card used to tell the board "this queue will
-                // not drain on its own" about `tubescience`, whose own pane read
+                // not drain on its own" about `tailspin`, whose own pane read
                 // "continuing automatically at 8:30pm" — 35 minutes away. The
                 // claim was not merely unhelpful, it contradicted
                 // `lane_block_reason_from`'s own comment ("a rate limit is by
@@ -6373,7 +6377,7 @@ fn disk_candidates(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     // CHECKOUT — and a checkout is in none of the roots above.
     //
     // Measured 2026-08-24, on the report that motivated this: 23 GB sat in
-    // /Users/ethan/Dev/amux/target while the ranking listed 47 GB of ~/.amux
+    // /Users/owner/Dev/amux/target while the ranking listed 47 GB of ~/.amux
     // and named nothing bigger. It is gitignored, so `git status` cannot show
     // it either. The largest single reclaimable thing on the volume was
     // unrankable BY CONSTRUCTION — not skipped for budget, not skipped for
@@ -6776,7 +6780,7 @@ fn stuck_composer_card_after_s() -> f64 {
 ///
 /// Before it existed, "loud" ended at one WARN and a dashboard badge, and
 /// nothing filed. That is how eight lanes came to be holding unsubmitted text at
-/// 1d, 1d, 1d, 2d, 3d, 5d, 5d and 6d when Ethan screenshotted the dashboard on
+/// 1d, 1d, 1d, 2d, 3d, 5d, 5d and 6d when the owner screenshotted the dashboard on
 /// 2026-08-29. Six days is not an alert that was insufficiently urgent; it is
 /// one that reached nobody.
 ///
@@ -6886,7 +6890,7 @@ fn stuck_composer_findings(lanes: &[(String, i64)], now: f64) -> (Vec<Finding>, 
             // the stuck lane would make the escalation SUBMIT the very content
             // amux deliberately does not submit, by side effect. Whether amux may
             // press Enter on content it cannot read is the open half of
-            // AMUX-3885 and Ethan's call; arriving there through a nudge is
+            // AMUX-3885 and the owner's call; arriving there through a nudge is
             // taking it without asking. `None` routes to AMUX_AUTOFIX_SESSION,
             // which is a lane that can look at the pane and escalate to a human.
             owner: None,
@@ -7299,7 +7303,7 @@ pub fn connector_findings_from_rollup(rollup: &serde_json::Value, now: f64) -> V
             let http_st = leg.get("http").and_then(|v| v.as_u64()).unwrap_or(0);
             // A 5xx is the PROVIDER failing, not it rejecting the token, so it
             // files nothing, like `unreachable` (AF-1085: Google Calendar
-            // answered 503 "Backend Error" for esteininger21@gmail.com, the card
+            // answered 503 "Backend Error" for personal@example.com, the card
             // said the token was rejected, and the next canary read 200). A 4xx
             // is the API refusing this credential or grant, which is the rot.
             if http_st >= 500 {
@@ -9059,7 +9063,7 @@ async fn autofix_tick_with_inputs(
     // whose cost compounds silently — every commit after the first looks shipped
     // and is not.
     //
-    // Routed through the OWNER ALERT, which is Ethan's own configured channel
+    // Routed through the OWNER ALERT, which is the owner's own configured channel
     // set, so this does not decide how to reach him — he already did, and
     // `urgent_alert_decision` supplies the 60s dedupe and the storm mute.
     //
@@ -9380,18 +9384,17 @@ pub(crate) fn should_refresh_with_counts(
 
 /// Why `worker` cannot read its own board, or `None` when it can.
 ///
-/// An isolated worker has no board (CLAUDE.md "Isolated workers"; the board
-/// API answers it 403 `isolated_no_board`), and a worker with every Board tab
-/// switch off has none either. An admin-group isolated worker keeps its board.
+/// A worker whose Board switch is off has no board, isolated or not
+/// (`board_unused_in`). An admin-group isolated worker keeps its board.
 fn board_absence(worker: &str) -> Option<&'static str> {
     use crate::api::session_verbs::{is_admin_worker, session_is_isolated};
-    if session_is_isolated(worker) && !is_admin_worker(worker) {
-        return Some("is isolated and has no board");
+    if !crate::api::board_lifecycle::board_unused(worker) {
+        return None;
     }
-    if crate::api::board_lifecycle::board_unused(worker) {
+    if !session_is_isolated(worker) {
         return Some("has every board switch off");
     }
-    None
+    (!is_admin_worker(worker)).then_some("is isolated and has no board")
 }
 
 /// NEVER FILE ON A BOARD ITS OWNER CANNOT SEE (gs12 review, 2026-10-18).
@@ -10483,9 +10486,9 @@ mod tests {
         );
 
         // EVERY source shape the writer can emit, against the same predicate.
-        // `manual:<who>` produces '[SCHED-9] [manual:ethan] Nightly sync', a
+        // `manual:<who>` produces '[SCHED-9] [manual:owner] Nightly sync', a
         // form no hand-written fixture in this file had ever contained.
-        for source in ["cron-rs", "manual:ethan", "trigger"] {
+        for source in ["cron-rs", "manual:owner", "trigger"] {
             let conn = schedule_health_conn();
             conn.execute(
                 "INSERT INTO schedule_runs(schedule_id,ran_at,status,note,source) VALUES('SCHED-9',?1,'delivered','confirmed',?2)",
@@ -11107,7 +11110,7 @@ mod tests {
     /// queued card's owner, a nudge is a send, and a send into a collapsed paste
     /// answers with Escape+Enter (AMUX-3880) — so owning it with the stuck lane
     /// makes the escalation submit the unreadable content by side effect, which
-    /// is the half of AMUX-3885 that is Ethan's call, taken without asking.
+    /// is the half of AMUX-3885 that is the owner's call, taken without asking.
     #[test]
     fn the_card_is_not_routed_back_into_the_lane_it_would_press_enter_in() {
         std::env::remove_var("AMUX_STUCK_COMPOSER_CARD_MIN");
@@ -13299,7 +13302,7 @@ mod tests {
 
     /// AMUX-3815: a rate limit lifts by itself, and Claude's banner says when.
     ///
-    /// THE SPECIMEN IS `tubescience`. This detector filed "steering queue
+    /// THE SPECIMEN IS `tailspin`. This detector filed "steering queue
     /// cannot drain (rate-limited), oldest 91 min" with the verdict "This queue
     /// will not drain on its own", while the lane's own pane read "Usage limit
     /// reached · continuing automatically at 8:30pm" — 35 minutes out. amux had
@@ -16234,7 +16237,7 @@ mod tests {
     /// `email::inbox_messages`, so both inherit its 8-wide concurrency, its
     /// batch-above-20 path and its Gmail quota bound. `inbox` had a 30s budget
     /// since AMUX-3519; `search` did not, and filed at 10.076s on
-    /// `q=primis&days=120` with no account, which fans out across three
+    /// `q=wingtip&days=120` with no account, which fans out across three
     /// mailboxes concurrently and waits for the slowest.
     ///
     /// THE SPECIMEN IS THE FIXTURE: 10_076ms is the filed row, and 11_350ms is

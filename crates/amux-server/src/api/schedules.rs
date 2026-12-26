@@ -56,7 +56,7 @@ pub fn routes() -> Router<AppState> {
 
 // ---- the worker's Shell tab (2026-09-25) ------------------------------------
 //
-// Ethan: "i need to be able to see it ... maybe there should be a shell tab
+// The owner: "i need to be able to see it ... maybe there should be a shell tab
 // assigned to each worker". A shell schedule runs on the host, never in the
 // worker, so its only visible trace used to be a 480-char note written at exit.
 // The scheduler now tees each run to ~/.amux/shell-runs/<schedule>/<ms>.log;
@@ -953,7 +953,7 @@ pub struct ScheduleBody {
     pub title: Option<String>,
     /// `worker` is the DASHBOARD's spelling for the same field — the sched
     /// editor posts `worker:` (app.js:19067) and deny_unknown_fields turned
-    /// every UI create into a 422 (Ethan's repro, 2026-08-09). Alias, don't
+    /// every UI create into a 422 (The owner's repro, 2026-08-09). Alias, don't
     /// loosen: unknown-field rejection still catches real typos.
     #[serde(default, alias = "worker")]
     pub session: Option<String>,
@@ -1087,6 +1087,8 @@ fn prepare_script(body: &mut ScheduleBody, home: &std::path::Path) -> Result<(),
     }
     let source = std::path::Path::new(source);
     if !source.is_file() { return Err("script_path must name an existing regular file".into()); }
+    // The copy this keeps is readable where the file itself is not.
+    if !super::fs::is_path_allowed(source) { return Err("script_path names a file amux does not hand out".into()); }
     use std::io::{Read, Write};
     let mut bytes = Vec::new();
     std::fs::File::open(source).map_err(|e| e.to_string())?.take(1_048_577).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -1232,7 +1234,7 @@ fn practice_notes_of(o: &Map<String, Value>) -> Option<Value> {
 /// know before relying on the schedule for an escalation chain.
 ///
 /// STATES, NEVER REFUSES, like `cadence_note`: isolated workers are allowed
-/// schedules (Ethan, 2026-09-26). Pure on `isolated` so the wording is
+/// schedules (owner, 2026-09-26). Pure on `isolated` so the wording is
 /// testable without an AMUX_HOME.
 fn isolated_target_note(session: &str, kind: &str, isolated: bool) -> Option<Value> {
     if !isolated || session.trim().is_empty() {
@@ -2556,7 +2558,7 @@ pub async fn run_now(
     // READ the row first, then DELIVER outside any write lock, then RECORD what
     // delivery did. The old shape did the opposite — one write transaction that
     // recorded `status:"ok"` and returned `{"ok":true,"ran":"<title>"}` while
-    // its own comment admitted nothing had been delivered. Ethan pressed Run
+    // its own comment admitted nothing had been delivered. The owner pressed Run
     // now, got a green "Ran", and no command reached the session (AMUX-2647).
     let store = state.store.clone();
     let id_r = id.clone();
@@ -2624,10 +2626,11 @@ pub async fn run_now(
         let sid_w = sid.clone();
         let source_w = source.clone();
         let by_w = by.clone();
+        let per_event = event.is_some();
         let claim_write = state
             .store
             .write_async(move |conn| {
-                let claim = scheduler::claim_manual_shell_run(conn, &sid_w, &source_w)?;
+                let claim = scheduler::claim_shell_run(conn, &sid_w, &source_w, per_event)?;
                 let events = if claim.started() {
                     vec![
                         ev(&sid_w, MutationKind::Updated),
@@ -3093,7 +3096,7 @@ mod tests {
     #[test]
     fn dashboard_worker_field_aliases_to_session() {
         // The sched editor posts `worker:` (app.js:19067); before the alias
-        // this whole payload 422'd at the extractor (Ethan repro 2026-08-09).
+        // this whole payload 422'd at the extractor (The owner repro 2026-08-09).
         let body: ScheduleBody = serde_json::from_value(serde_json::json!({
             "title": "t", "worker": "amux-rust", "kind": "prompt",
             "command": "noop", "sched_type": "recurring", "recurrence": null,

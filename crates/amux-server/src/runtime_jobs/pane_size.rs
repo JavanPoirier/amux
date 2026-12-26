@@ -116,7 +116,7 @@ pub fn note_resize(session: &str) {
     }
 }
 
-fn lease_is_fresh(session: &str) -> bool {
+pub(crate) fn lease_is_fresh(session: &str) -> bool {
     LEASES
         .lock()
         .ok()
@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn a_correctly_sized_but_pinned_window_is_still_repaired() {
         assert!(needs_restore(
-            &p("amux-ethan-dev", 220, 50, false, true),
+            &p("amux-owner-dev", 220, 50, false, true),
             220,
             50,
             false

@@ -115,7 +115,7 @@ pub fn routes() -> Router<AppState> {
             "/{id}/artifacts/{aid}",
             axum::routing::patch(patch_artifact).delete(delete_artifact),
         )
-        .layer(axum::middleware::from_fn(refuse_isolated_caller))
+        .layer(axum::middleware::from_fn(refuse_board_off_caller))
 }
 
 /// Refusal counts per (worker, path) at which `board_off_write_retried` warns:
@@ -132,41 +132,45 @@ fn note_board_off_refusal(worker: &str, path: &str) -> Option<u64> {
     static COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
         std::sync::OnceLock::new();
     let mut map = COUNTS.get_or_init(Default::default).lock().ok()?;
-    let n = map.entry(format!("{worker}\0{path}")).or_insert(0);
+    // Keyed by caller input, so bounded: a board-off name and random paths
+    // grew it without end (Mythos 12-20 F6). Past the cap a pair is not counted.
+    let key = format!("{worker}\0{path}");
+    if map.len() >= 4096 && !map.contains_key(&key) {
+        return None;
+    }
+    let n = map.entry(key).or_insert(0);
     *n += 1;
     board_off_warn_at(*n).then_some(*n)
 }
 
-/// An ISOLATED worker has no board (Ethan, 2026-10-10: "isolated = no
-/// understanding of board").
+/// A worker whose Board switch is off has no board, isolated or not.
 ///
-/// Isolation already stopped the board from reaching the lane: no prompt
-/// capture, no dispatch, no board-drive resume. The other direction stayed
-/// open. Two isolated lanes, amux-helper and mxp-gs12, created, closed and
-/// appended to cards through this API on 2026-10-10 because their own
-/// instructions told them to, and the owner-policy then answered those cards'
-/// asks back into the isolated lanes. Refusing here closes that loop for every
-/// verb: list, read and write.
+/// Isolation alone no longer refuses (owner, 2026-12-21: "Isolated should still
+/// support board, isolated just means it cant communicate with other workers").
+/// An isolated worker's board is opt-in by its own switch (`board_unused_in`).
+/// Two isolated lanes once wrote cards because their instructions told them to,
+/// and the replies came back into them; that stays closed at the queue, which
+/// types no card note into an isolated lane or out of one
+/// (`session_verbs::isolated_card_note_refusal`).
 ///
 /// The caller is named by `X-Amux-Worker` / `X-Amux-Session`, the attribution
 /// every board write already uses. The owner (a verified local member, i.e. the
-/// dashboard) is never refused, so Ethan can still put a card on an isolated
-/// lane's board by hand.
-async fn refuse_isolated_caller(
+/// dashboard) is never refused.
+async fn refuse_board_off_caller(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let headers = req.headers();
     if super::org::local_member_actor(headers).is_none() {
         let name = crate::api::groups::hdr_worker(headers);
-        // An admin-group worker keeps the board even when isolated (Ethan, 2026-10-17).
+        // An admin-group worker keeps the board even when isolated (owner, 2026-10-17).
         // A worker with every Board tab switch off has no board either (same day:
         // "if all these are off, the board is not used").
-        let unused = !name.is_empty() && !crate::api::session_verbs::session_is_isolated(&name)
-            && crate::api::board_lifecycle::board_unused(&name)
+        let unused = !name.is_empty() && crate::api::board_lifecycle::board_unused(&name)
             && !crate::api::session_verbs::is_admin_worker(&name);
         if unused {
-            tracing::info!(target: "amux::board", session = %name, method = %req.method(), path = %req.uri().path(),
+            let isolated = crate::api::session_verbs::session_is_isolated(&name);
+            tracing::info!(target: "amux::board", session = %name, isolated, method = %req.method(), path = %req.uri().path(),
                 measured = true, n_considered = 1, verdict = "board_unused_refused",
                 "board: refused a request from a worker whose board switches are all off");
             // AF-1791: a refusal that repeats is a script or standing
@@ -186,32 +190,14 @@ async fn refuse_isolated_caller(
                 // ONE SHARED RECORD (owner, 2026-12-13; docs/design/task-handoff.md):
                 // private task files drift from the board and nobody can see a
                 // lost task, so the remedy is the explicit switch, not a ledger.
-                "how": format!("Turn your board on explicitly: PATCH /api/sessions/{name}/config {{\"board_enabled\": true, \"reason\": \"<why>\"}}. \
+                "how": if isolated {
+                    "Only the owner can turn on an isolated worker's board, in the worker's Board tab. Until then keep task state in your own files.".to_string()
+                } else {
+                    format!("Turn your board on explicitly: PATCH /api/sessions/{name}/config {{\"board_enabled\": true, \"reason\": \"<why>\"}}. \
                                 It records only and never types into you. A peer in your reach can do the same for you with a reason, \
-                                and the owner can in the worker's Board tab."),
+                                and the owner can in the worker's Board tab.")
+                },
             }));
-        }
-        if !name.is_empty() && crate::api::session_verbs::session_is_isolated(&name)
-            && !crate::api::session_verbs::is_admin_worker(&name)
-        {
-            tracing::info!(
-                target: "amux::board",
-                session = %name,
-                method = %req.method(),
-                path = %req.uri().path(),
-                measured = true,
-                n_considered = 1,
-                verdict = "isolated_board_refused",
-                "board: refused a request from an isolated worker; isolated lanes have no board"
-            );
-            return err(
-                StatusCode::FORBIDDEN,
-                json!({
-                    "error": format!("'{name}' is an isolated worker, and isolated workers have no board"),
-                    "code": "isolated_no_board",
-                    "how": "Keep task state in your own files (a ledger in the repo you work in). The owner can still edit the board from the dashboard.",
-                }),
-            );
         }
     }
     next.run(req).await
@@ -1109,7 +1095,7 @@ fn unanimous_gate(considered: usize, moved: usize, refused: &[Value]) -> Option<
 
 /// POST /api/board/bulk-migrate — move every live card out of one column.
 ///
-/// Ethan, 2026-09-02: an ellipsis on a board column, "migrate all ... for
+/// The owner, 2026-09-02: an ellipsis on a board column, "migrate all ... for
 /// example in backlog to discarded".
 ///
 /// A GATED TARGET IS REFUSED OUTRIGHT, and that is the design rather than a
@@ -1148,12 +1134,30 @@ async fn bulk_migrate(
         .trim()
         .to_string();
     // Optional: restrict to one lane's board. Absent means the global column.
-    let lane = body
+    let mut lane = body
         .get("session")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    // WHOSE CARDS (Mythos 12-20 F3). The owner sweeps any column. A worker
+    // sweeps its own lane only: it names no other lane, and explicit ids are
+    // kept only when they are its own cards. One call used to discard the
+    // owner's whole needsyou queue, or every lane's todo, by a free-text name.
+    let own_lane_only = !crate::api::standing_approvals::is_owner_request(&headers);
+    if own_lane_only {
+        let caller = crate::api::groups::hdr_worker(&headers);
+        if caller.is_empty() {
+            return owner_configures(&headers, "a bulk move of cards")
+                .unwrap_or_else(|| err(StatusCode::FORBIDDEN, json!({"error": "a bulk move of cards is the owner's", "code": "owner_only"})));
+        }
+        if lane.as_deref().is_some_and(|l| l != caller) {
+            tracing::warn!(target: "amux::auth", measured = true, n_considered = 1, verdict = "bulk_migrate_other_lane_refused",
+                caller = %caller, lane = ?lane, "a worker asked to bulk-move another lane's cards; refused");
+            return err(StatusCode::FORBIDDEN, json!({"error": "a worker bulk-moves only its own cards", "code": "own_lane_only"}));
+        }
+        lane = Some(caller);
+    }
     if from.is_empty() || to.is_empty() {
         return err(
             StatusCode::BAD_REQUEST,
@@ -1207,19 +1211,38 @@ async fn bulk_migrate(
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
-            let ids: Vec<String> = if !explicit.is_empty() { explicit } else {
+            // An explicit selection stays explicit: if none of it is the
+            // worker's own, nothing moves (never the worker's whole column).
+            let had_explicit = !explicit.is_empty();
+            let explicit: Vec<String> = match (&lane3, own_lane_only) {
+                (Some(l), true) => explicit
+                    .into_iter()
+                    .filter(|id| {
+                        conn.query_row("SELECT session FROM issues WHERE id=?1", [id], |r| r.get::<_, Option<String>>(0))
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some(l.as_str())
+                    })
+                    .collect(),
+                _ => explicit,
+            };
+            // The column the page draws holds every spelling of its status
+            // (`needs_you` sits in Needs you). Matching the one word moved "0 of
+            // 0" out of a column showing eight cards (owner, 2026-12-23).
+            let spellings = crate::db::board_store::raw_spellings_for(&f3);
+            let marks = vec!["?"; spellings.len()].join(",");
+            let ids: Vec<String> = if had_explicit { explicit } else {
                 let (sql, params): (String, Vec<String>) = match &lane3 {
                     Some(l) => (
-                        "SELECT id FROM issues WHERE status=?1 AND session=?2 \
-                         AND deleted IS NULL AND COALESCE(archived,0)=0 ORDER BY id"
-                            .into(),
-                        vec![f3.clone(), l.clone()],
+                        format!("SELECT id FROM issues WHERE LOWER(TRIM(status)) IN ({marks}) AND session=? \
+                         AND deleted IS NULL AND COALESCE(archived,0)=0 ORDER BY id"),
+                        spellings.iter().cloned().chain([l.clone()]).collect(),
                     ),
                     None => (
-                        "SELECT id FROM issues WHERE status=?1 \
-                         AND deleted IS NULL AND COALESCE(archived,0)=0 ORDER BY id"
-                            .into(),
-                        vec![f3.clone()],
+                        format!("SELECT id FROM issues WHERE LOWER(TRIM(status)) IN ({marks}) \
+                         AND deleted IS NULL AND COALESCE(archived,0)=0 ORDER BY id"),
+                        spellings.clone(),
                     ),
                 };
                 let mut st = conn.prepare(&sql)?;
@@ -1241,8 +1264,11 @@ async fn bulk_migrate(
             // number its own transition is still contributing to.
             let scope = format!("{} cards considered", ids.len());
             for id in &ids {
+                // The card's own spelling, when it is one of this column's.
+                let raw = conn.query_row("SELECT status FROM issues WHERE id=?1", [id], |r| r.get::<_, String>(0)).ok()
+                    .filter(|s| spellings.contains(&s.trim().to_lowercase()));
                 let opts = crate::db::advance::AdvanceOpts {
-                    expected_from: Some(f3.clone()),
+                    expected_from: Some(raw.unwrap_or_else(|| f3.clone())),
                     log_line: Some(format!(
                         "bulk-migrated {f3} -> {t3} by {actor3} (column sweep, {scope})"
                     )),
@@ -1548,7 +1574,7 @@ async fn get_contract(
                     //
                     // It varies BY TRANSITION, not just by scope — measured
                     // 2026-08-23, `group:amux` pins only `verified`,
-                    // `tubescience` only `done`, `amux-cloud` both `review` and
+                    // `tailspin` only `done`, `amux-cloud` both `review` and
                     // `verified` — so a per-card summary would be wrong for the
                     // transitions it did not describe. One entry per status.
                     //
@@ -1620,7 +1646,7 @@ async fn get_contract(
         },
         "card_effective_gates": card_gates,
         "frozen_contract": frozen_contract,
-        // Global done constraint (Ethan). Applies to EVERY type on top of the
+        // Global done constraint (owner). Applies to EVERY type on top of the
         // per-type gate above, and unlike those criteria it is machine-checked
         // against the card text, so gate_ack / --checked cannot satisfy it.
         "done_requires_asset_link": {
@@ -1660,7 +1686,7 @@ async fn get_contract(
             "not_retroactive": "the 445 existing cards are untouched — the gate is on the transition. They drain by being re-asked, not by a sweep guessing on their behalf",
             "owner_view": "GET /api/board/needsyou — ranked by age x blast radius, capped at 10, ?all=1 for the remainder",
         },
-        // Global `verified` constraint (Ethan, 2026-08-29). Published HERE and
+        // Global `verified` constraint (owner, 2026-08-29). Published HERE and
         // not only in the 409, because a gate you can only learn by tripping it
         // is the AF-112 shape — the reader who most needs it is the one about
         // to be refused.
@@ -1965,7 +1991,10 @@ async fn list_session_gates(State(state): State<AppState>) -> Response {
 /// python endpoint would have answered 400 to its own dashboard. Rather than
 /// re-ship that mismatch, take either — `worker` is the alias `aliases.rs`
 /// already maps to `session` everywhere else in this API.
-async fn patch_session_gates(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn patch_session_gates(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if let Some(r) = owner_configures(&headers, "worker gates") {
+        return r;
+    }
     let key = |k: &str| {
         body.get(k)
             .and_then(Value::as_str)
@@ -2038,12 +2067,15 @@ async fn patch_session_gates(State(state): State<AppState>, Json(body): Json<Val
 // ---- board status (column) mutations -------------------------------------
 //
 // Python parity, amux-server.py:69484-69560 + 69209 (reorder). The PATCH was
-// the live 405 Ethan hit editing a column (request_log target
+// the live 405 the owner hit editing a column (request_log target
 // /api/board/statuses/review, 2026-08-09) — GET was ported for AMUX-2596 and
 // the mutation verbs were not.
 
 /// POST /api/board/statuses {label} -> 201 {id,label} (py:69484).
-async fn create_status(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn create_status(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if let Some(r) = owner_configures(&headers, "a new column") {
+        return r;
+    }
     let label = body
         .get("label")
         .and_then(Value::as_str)
@@ -2131,8 +2163,12 @@ async fn create_status(State(state): State<AppState>, Json(body): Json<Value>) -
 async fn patch_status(
     State(state): State<AppState>,
     Path(sid): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(r) = owner_configures(&headers, "a column gate or label") {
+        return r;
+    }
     let label = body
         .get("label")
         .and_then(Value::as_str)
@@ -2204,6 +2240,9 @@ async fn delete_status(
     Path(sid): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    if let Some(r) = owner_configures(&headers, "deleting a column") {
+        return r;
+    }
     const BUILTINS: [&str; 7] = [
         "backlog",
         "todo",
@@ -2223,12 +2262,9 @@ async fn delete_status(
             json!({ "error": "cannot delete built-in status" }),
         );
     }
-    let (_, actor_name) = actor_from_headers(&headers);
-    let actor = if actor_name == "api-anonymous" {
-        "human".to_string()
-    } else {
-        actor_name
-    };
+    // The actor as proven: an anonymous caller is never logged as "human"
+    // (Mythos 12-20 F4), and only the owner reaches here (owner_configures).
+    let (_, actor) = actor_from_headers(&headers);
     let out: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
     let out_w = out.clone();
     let sid_w = sid.clone();
@@ -2301,7 +2337,10 @@ async fn delete_status(
 }
 
 /// PUT /api/board/statuses/reorder {order:[ids]} -> {ok:true} (py:69210).
-async fn reorder_statuses(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn reorder_statuses(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if let Some(r) = owner_configures(&headers, "the column order") {
+        return r;
+    }
     let Some(order) = body
         .get("order")
         .and_then(Value::as_array)
@@ -2340,6 +2379,23 @@ async fn reorder_statuses(State(state): State<AppState>, Json(body): Json<Value>
 }
 
 // ---- shared helpers ------------------------------------------------------
+
+/// Board configuration (gates, columns) and bulk moves are the owner's
+/// (Mythos 12-20 F2-F4): a worker rewrote the bar its own transitions are
+/// judged by, or discarded every lane's cards in one call, with no actor
+/// recorded. The dashboard proves the owner; no CLI command calls these.
+fn owner_configures(headers: &HeaderMap, what: &str) -> Option<Response> {
+    if crate::api::standing_approvals::is_owner_request(headers) {
+        return None;
+    }
+    let (_, actor) = actor_from_headers(headers);
+    tracing::warn!(target: "amux::auth", measured = true, n_considered = 1, verdict = "board_config_refused",
+        actor = %actor, what, "a caller that is not the owner tried to change board configuration; refused");
+    Some(err(StatusCode::FORBIDDEN, json!({
+        "error": format!("{what} is the owner's to change"),
+        "code": "owner_only",
+    })))
+}
 
 fn err(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
@@ -2589,7 +2645,7 @@ fn actor_from_headers(headers: &HeaderMap) -> (Actor, String) {
 /// [`IssueRow::snapshot`] — the SAME serialization the event journal records
 /// as each mutation's payload (RR-0111a), so API body, journal payload, and
 /// replay verification can never drift apart.
-/// Designate a card whose owning lane is ISOLATED (AMUX-3713, Ethan: "the card
+/// Designate a card whose owning lane is ISOLATED (AMUX-3713, the owner: "the card
 /// should have a designation that it is").
 ///
 /// An isolated worker is a raw agent with the harness stripped: hidden from the
@@ -3000,12 +3056,13 @@ pub(crate) async fn dispatch_pending_callbacks(
         // request without resolving the dependency" puts a false accusation in
         // front of the one party who will act on it.
         let folded = bs::folded_into_detail(row.log.as_deref());
+        let declined = bs::declined_detail(row.log.as_deref());
         // AMUX-4558. The sender of a captured message made no request, so a
         // discard owes them no receipt. Suppressed here rather than at arming
         // time because only this point knows whether the discard was a FOLD:
         // `folded_into` is written on the way out, and a fold DOES owe the
         // sender the id their content moved to.
-        if folded.is_none() && bs::is_capture_shell(&row) && row.status == "discarded" {
+        if folded.is_none() && declined.is_none() && bs::is_capture_shell(&row) && row.status == "discarded" {
             report.suppressed += 1;
             let id_w = row.id.clone();
             let stable_w = stable_id.clone();
@@ -3066,7 +3123,9 @@ pub(crate) async fn dispatch_pending_callbacks(
             }
         }
         let folded_note;
-        let resolution = if let Some((target, inferred)) = folded.as_ref() {
+        let resolution = if declined.is_some() {
+            "declined your request"
+        } else if let Some((target, inferred)) = folded.as_ref() {
             // AF-616: an INFERRED target was chosen by adjacency and nothing
             // compared it to the capture. Saying so costs one clause and is the
             // difference between a fact and a guess for the lane reading this.
@@ -3094,6 +3153,22 @@ pub(crate) async fn dispatch_pending_callbacks(
              source message, and produced assets.",
             row.id, row.title, sender, resolution, row.status, outcome, row.id
         );
+        // A DECLINE HANDS THE DECISION BACK. The sender is the one who knows
+        // what the request was for, so it decides, and the default it is
+        // steered away from is the reflex of forwarding the same ask again.
+        if let Some(why) = declined.as_deref() {
+            prompt.push_str(&format!(
+                "\n{sender} declined it: {why}\n\
+                 Decide now who owns this. If it is yours to do, or you can do it \
+                 yourself, own it: put it on your own board and do it. Route it to \
+                 another lane only if that lane clearly owns it, and say why that lane. \
+                 Do not send it back to {sender} unchanged. If nobody should do it, \
+                 drop it and say so where it came from."
+            ));
+            tracing::info!(verdict = "request_decline_returned", task_id = %row.id,
+                target_session = %target, sender = %sender, measured = true, n_considered = 1,
+                "returned a declined request to its sender to own or route");
+        }
         if let Some((fold_target, _)) = folded.as_ref() {
             prompt.push_str(&format!(
                 "\nFurther captures of yours folded into {fold_target} in the next {} minutes are not announced separately.",
@@ -3333,6 +3408,14 @@ mod callback_dispatch_tests {
     /// A capture shell: the card amux makes out of somebody's inbound message.
     /// `fold_target` writes the server's own fold marker into the log.
     fn capture_shell(state: &AppState, fold_target: Option<&str>) -> String {
+        capture_shell_logged(state, fold_target.map(|t| format!("`09:15` capture folded into {t}")))
+    }
+
+    fn capture_shell_logged(state: &AppState, log: Option<String>) -> String {
+        capture_shell_at(state, log, true)
+    }
+
+    fn capture_shell_at(state: &AppState, log: Option<String>, discard: bool) -> String {
         let new = bs::NewIssue {
             acceptance_criteria: None,
             next_action: None,
@@ -3359,15 +3442,19 @@ mod callback_dispatch_tests {
             callback_session: Some("worker-a".into()),
             callback_prompt: None,
         };
-        let fold = fold_target.map(str::to_owned);
+        let fold = log;
         let id = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let id_w = id.clone();
         state
             .store
             .write(move |conn| {
                 let mut row = bs::create_issue(conn, &new, 1000)?;
-                if let Some(target) = &fold {
-                    row.log = Some(format!("`09:15` capture folded into {target}"));
+                if let Some(line) = &fold {
+                    row.log = Some(line.clone());
+                }
+                if !discard {
+                    *id_w.lock().unwrap() = row.id;
+                    return Ok(crate::db::WriteOutcome { applied: true, events: vec![] });
                 }
                 row.status = "discarded".into();
                 row.updated = 2000;
@@ -3490,6 +3577,62 @@ mod callback_dispatch_tests {
             "a real request still gets its answer"
         );
         assert_eq!(queued_for(&state, &request), 1);
+    }
+
+    /// A DECLINED capture goes back to its sender (owner, 2026-12-16: "if a
+    /// worker rejects a message ... that rejection should tell the worker ...
+    /// and it should be intelligent enough to decide if it needs to own that
+    /// instead of farming it out"). The same capture discarded WITHOUT a
+    /// decline stays suppressed, so this is the decline and not a general
+    /// re-opening of capture receipts.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_declined_capture_returns_to_its_sender_with_the_reason_and_the_decision() {
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard = crate::api::settings::test_env::set_home(home.path());
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        for worker in ["worker-a", "worker-b"] {
+            std::fs::write(home.path().join(format!("sessions/{worker}.env")), "CC_TAGS=\"test\"\n").unwrap();
+        }
+        let state = state(home.path());
+
+        let declined = capture_shell_logged(&state,
+            Some("`09:20` worker-b: request declined: rollouts are infra's, not mine".into()));
+        let report = dispatch_pending_callbacks(&state, Some(&declined)).await;
+        assert_eq!((report.queued, report.suppressed), (1, 0), "a decline is delivered, not suppressed");
+        assert_eq!(queued_for(&state, &declined), 1);
+        let text: String = {
+            let conn = state.store.read().unwrap();
+            conn.query_row("SELECT text FROM cmd_history WHERE session='worker-a' AND type='task-callback'",
+                [], |r| r.get(0)).unwrap()
+        };
+        assert!(text.contains("worker-b declined your request"), "{text}");
+        assert!(text.contains("rollouts are infra's, not mine"), "the reason reaches the sender: {text}");
+        assert!(text.contains("Decide now who owns this") && text.contains("own it")
+            && text.contains("Do not send it back to worker-b unchanged"), "the sender is asked to decide: {text}");
+
+        // THROUGH THE REAL PATCH: the receiving lane declines its open capture;
+        // the server writes the line, the card's outcome says declined, and
+        // the callback carries the reason.
+        let open = capture_shell_at(&state, None, false);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amux-session", "worker-b".parse().unwrap());
+        let resp = patch_item(State(state.clone()), Path(open.clone()), headers,
+            Json(serde_json::json!({"status": "discarded", "declined": "deploys belong to infra"}))).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        {
+            let conn = state.store.read().unwrap();
+            let row = bs::get_issue(&conn, &open).unwrap().unwrap();
+            assert_eq!(bs::declined_detail(row.log.as_deref()).as_deref(), Some("deploys belong to infra"), "{:?}", row.log);
+            assert!(row.last_result.as_deref().unwrap_or("").starts_with("Final outcome: declined"), "{:?}", row.last_result);
+        }
+        // The PATCH may already have dispatched it; either way it is queued once.
+        let _ = dispatch_pending_callbacks(&state, Some(&open)).await;
+        assert_eq!(queued_for(&state, &open), 1, "the declined request reaches its sender");
+
+        // CONTROL: the same shell with no decline stays suppressed.
+        let plain = capture_shell(&state, None);
+        let report = dispatch_pending_callbacks(&state, Some(&plain)).await;
+        assert_eq!((report.queued, report.suppressed), (0, 1));
     }
 
     /// Code completion has two edges: done records implementation, verified
@@ -3943,9 +4086,9 @@ pub fn list_body_known(row: &IssueRow, slim: bool, stale: bool, isolated: Option
                 let low = l.to_lowercase();
                 // EVERY SPELLING THE CLIENT REGEX ACCEPTS, or the two disagree
                 // about the same card. app.js's _focusAsk uses
-                // /NEEDS[- ]?(?:YOU|ETHAN|HUMAN):/i, which admits the space and
-                // no-separator forms for ETHAN and HUMAN too — this list had
-                // only the hyphenated ones, so a card marked "NEEDS ETHAN:"
+                // /NEEDS[- ]?(?:YOU|OWNER|HUMAN):/i, which admits the space and
+                // no-separator forms for OWNER and HUMAN too — this list had
+                // only the hyphenated ones, so a card marked "NEEDS OWNER:"
                 // produced a note in the client and none here. Under slim the
                 // client reads THIS field, so the divergence would have shown
                 // up as the marker silently ceasing to work for those spellings
@@ -5423,6 +5566,22 @@ async fn standing_approval_refusal(
     ))
 }
 
+/// The body of a needs-you refusal by policy, for both doors. With AMUX_NEEDS_YOU=0 in the
+/// worker's scope there is no human in the loop to wait for, and it says that plainly; otherwise
+/// the ask is outside the scope's AMUX_APPROVAL_TYPES. `code` stays the same either way, so
+/// callers that branch on it keep working.
+fn needsyou_policy_refusal(session: Option<&str>, how: &str) -> Value {
+    if bs::needs_you_off(session) {
+        tracing::info!(session = session.unwrap_or(""), measured = true, n_considered = 1, verdict = "needsyou_off_refused",
+            "a needs-you park was refused: AMUX_NEEDS_YOU=0 in this worker's scope");
+        return json!({"error": "needs-you is off for this worker (AMUX_NEEDS_YOU=0): there is no human in the loop to wait for",
+            "code": "needsyou_outside_approval_policy", "needs_you": "off", "allowed": [],
+            "how_to_fix": "Decide and proceed. If something truly cannot be done, record the blocker on the card with what you tried, and move on to the next work."});
+    }
+    json!({"error": "needsyou is reserved for the configured authorization categories", "code": "needsyou_outside_approval_policy",
+        "allowed": bs::approval_types(session), "how_to_fix": how})
+}
+
 /// The typed-ask refusal, for BOTH doors into `needsyou` (AMUX-3929).
 ///
 /// The transition gate shipped first and worked: `amux board status <id>
@@ -5435,7 +5594,7 @@ async fn standing_approval_refusal(
 /// 423 untyped (86%), untyped median age 16 days, oldest 59. Still leaking at
 /// the time of measurement — 13 untyped created in 24h against 15 typed, 40 in
 /// 72h, 106 in 7d — across every lane (backend 53, amux 53, ts-gke 41,
-/// gtm-engine 39, ETHAN 33), which is what makes it the API and not a habit.
+/// gtm-engine 39, OWNER 33), which is what makes it the API and not a habit.
 ///
 /// ONE BUILDER, TWO CALLERS, on purpose. A second copy of this vocabulary would
 /// drift from the first, and the caller must learn the SAME contract at whichever
@@ -5456,7 +5615,7 @@ fn needsyou_ask_refusal(verdict: bs::AskVerdict, id: &str, session: Option<&str>
             "needsyou_requires_specific_actor",
         ),
         bs::AskVerdict::NoQuestion => (
-            "`ask_question` has to be an actual question, in a sentence. \"Blocked on Ethan\" with no question is not an ask — that phrasing is most of what is sitting in this queue today.",
+            "`ask_question` has to be an actual question, in a sentence. \"Blocked on the owner\" with no question is not an ask — that phrasing is most of what is sitting in this queue today.",
             "needsyou_ask_has_no_question",
         ),
         bs::AskVerdict::NotAQuestion => (
@@ -6174,7 +6333,7 @@ pub async fn create_item(
         );
         return err(
             StatusCode::CONFLICT,
-            json!({"error":"needsyou is reserved for the configured authorization categories","code":"needsyou_outside_approval_policy","allowed":bs::approval_types(Some(&session)),"how_to_fix":"Proceed with ordinary decisions. For a capability failure, record the concrete blocker and attempt an authorized remedy; do not invent an approval request."}),
+            needsyou_policy_refusal(Some(&session), "Proceed with ordinary decisions. For a capability failure, record the concrete blocker and attempt an authorized remedy; do not invent an approval request."),
         );
     }
     if bs::parse_status(&status_in) == Some(TaskStatus::NeedsYou) {
@@ -6854,7 +7013,7 @@ pub async fn create_item(
             // card attributed to the wrong lane was unforensicable by anyone,
             // including the lane wearing the attribution.
             //
-            // Found live: AF-363 "Test card from tubescience" and AF-364 "[ts-gke]
+            // Found live: AF-363 "Test card from tailspin" and AF-364 "[ts-gke]
             // tenant-deploy engine skipped" were both stamped
             // creator=amux-frustrations, and auto-pickup then handed a lane another
             // team's deploy card to work. Neither their origin nor their intent can
@@ -6944,7 +7103,7 @@ fn resolve_task_asset(reference: &str, work_dir: &str) -> String {
     // namespace ids and prose such as `origin commit abc123` are legitimate
     // references too. The old resolver joined EVERY non-URL value to the
     // worker directory, so the card rendered those logical ids as clickable
-    // local files that could never open (observed on TUBES-2379). Resolve only
+    // local files that could never open (observed on TSPIN-2379). Resolve only
     // values that actually have a path shape. A spaced relative path is still
     // supported when it exists; otherwise whitespace means the worker put a
     // description in `ref` instead of the artifact's description field and it
@@ -7069,7 +7228,7 @@ mod task_asset_resolution_tests {
     fn file_shaped_assets_resolve_without_doubling_repo_relative_prefixes() {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("mixpeek");
-        let cwd = repo.join("customers/tubescience");
+        let cwd = repo.join("customers/tailspin");
         let file = cwd.join("migration/mxp.py");
         let dotenv = cwd.join(".env");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -7082,13 +7241,13 @@ mod task_asset_resolution_tests {
         );
         assert_eq!(
             resolve_task_asset(
-                "customers/tubescience/migration/mxp.py#contract",
+                "customers/tailspin/migration/mxp.py#contract",
                 cwd.to_str().unwrap()
             ),
             format!("{}#contract", file.to_string_lossy())
         );
         assert_eq!(
-            resolve_task_asset("customers/tubescience/.env", cwd.to_str().unwrap()),
+            resolve_task_asset("customers/tailspin/.env", cwd.to_str().unwrap()),
             dotenv.to_string_lossy(),
             "repo-relative dotfiles resolve from the producing worker's directory"
         );
@@ -9577,18 +9736,19 @@ mod overlap_reconciliation_tests {
         assert_eq!(permit["allowed"], true);
     }
 
-    /// Ethan, 2026-10-10: "isolated = no understanding of board". An isolated
-    /// worker is refused on every board verb, an ordinary worker and the owner
-    /// are not. Both directions, so a guard that refused everyone, or no one,
-    /// fails here.
+    /// Isolated x board on/off (owner, 2026-12-21). Off refuses every verb with
+    /// the ordinary `board_off`; on lists, reads, creates and appends. An
+    /// ordinary worker is the control for a guard that refuses everyone or no one.
     #[tokio::test]
-    async fn an_isolated_worker_is_refused_by_the_board_and_others_are_not() {
+    async fn an_isolated_worker_has_a_board_exactly_when_its_own_switch_is_on() {
         let dir = tempfile::tempdir().expect("tempdir");
         let _home = crate::api::settings::test_env::set_home(dir.path());
         std::fs::create_dir_all(dir.path().join("sessions")).expect("sessions");
         std::fs::write(dir.path().join("sessions/raw.env"), "CC_ISOLATED=\"1\"\n").expect("w");
+        std::fs::write(dir.path().join("sessions/rawon.env"), "CC_ISOLATED=\"1\"\nAMUX_BOARD_FORCE_ADHERENCE=\"1\"\n").expect("w");
         std::fs::write(dir.path().join("sessions/normal.env"), "CC_TAGS=\"amux\"\nCC_AUTO_PICKUP=1\n").expect("w");
         assert!(crate::api::session_verbs::session_is_isolated("raw"), "premise");
+        assert!(crate::api::session_verbs::session_is_isolated("rawon"), "premise");
         assert!(!crate::api::session_verbs::session_is_isolated("normal"), "premise");
 
         let db = store();
@@ -9603,19 +9763,25 @@ mod overlap_reconciliation_tests {
         ] {
             let (status, body) = call(&app, method, uri, "raw", body).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
-            assert_eq!(body["code"], "isolated_no_board", "{method} {uri}: {body}");
+            assert_eq!(body["code"], "board_off", "{method} {uri}: {body}");
+            assert!(body["how"].as_str().unwrap().contains("Only the owner"), "{body}");
         }
-        let (status, body) = call(&app, "GET", "/api/board", "normal", None).await;
-        assert_eq!(status, StatusCode::OK, "ordinary worker list: {body}");
-        let (status, body) = call(
-            &app,
-            "POST",
-            "/api/board",
-            "normal",
-            Some(json!({"title": "ordinary lane card", "status": "todo"})),
-        )
-        .await;
-        assert!(status.is_success(), "ordinary worker create: {status} {body}");
+        for who in ["rawon", "normal"] {
+            let (status, body) = call(&app, "GET", "/api/board", who, None).await;
+            assert_eq!(status, StatusCode::OK, "{who} list: {body}");
+            let (status, body) = call(&app, "POST", "/api/board", who,
+                Some(json!({"title": format!("{who} writes the release checklist"), "status": "backlog"}))).await;
+            assert!(status.is_success(), "{who} create: {status} {body}");
+            let id = body["id"].as_str().expect("id").to_string();
+            let (status, body) = call(&app, "PATCH", &format!("/api/board/{id}"), who, Some(json!({"desc_append": "progress"}))).await;
+            assert!(status.is_success(), "{who} append: {status} {body}");
+            let (status, body) = call(&app, "GET", &format!("/api/board/{id}"), who, None).await;
+            assert_eq!(status, StatusCode::OK, "{who} read: {body}");
+            assert_eq!(body["session"], who, "{body}");
+        }
+        let (status, body) = call(&app, "POST", "/api/board", "rawon",
+            Some(json!({"title": "work for a peer", "status": "backlog", "session": "normal"}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an isolated worker files on no other board: {body}");
     }
 }
 
@@ -9940,7 +10106,7 @@ fn discarded_by_refusal(map: &serde_json::Map<String, Value>) -> Vec<String> {
                 // writes a log line from it) and a caller who is told nothing
                 // changed cannot tell a registered fold from an ignored field,
                 // which is the failure this whole thread is about.
-                || matches!(k.as_str(), "desc_append" | "callback" | "folded_into" | "archive_outcome")
+                || matches!(k.as_str(), "desc_append" | "callback" | "folded_into" | "declined" | "archive_outcome")
         })
         .cloned()
         .collect();
@@ -10073,7 +10239,7 @@ mod af413_discarded_tests {
 
     /// A gate refusal must not send the reader after a lever that cannot move.
     ///
-    /// AF-586, tubescience: four forced closes in one day on a lane whose
+    /// AF-586, tailspin: four forced closes in one day on a lane whose
     /// WORKER-scope done gate is ["Implemented and merged", "Tests / lint pass",
     /// "Peer reviewed"], applied to research and ops cards. One refusal site
     /// branched on retype_would_help(); the other hardcoded "fix the type" for
@@ -10090,7 +10256,7 @@ mod af413_discarded_tests {
         // Every scope that IGNORES the type must say so instead, and must not
         // tell the reader to retype.
         for src in [
-            GateSource::Worker("tubescience".into()),
+            GateSource::Worker("tailspin".into()),
             GateSource::Group("amux".into()),
             GateSource::Column,
             GateSource::Card,
@@ -10108,7 +10274,7 @@ mod af413_discarded_tests {
 
         // The three that are scoped ALSO say retyping will not help, in words.
         for src in [
-            GateSource::Worker("tubescience".into()),
+            GateSource::Worker("tailspin".into()),
             GateSource::Group("amux".into()),
             GateSource::Column,
         ] {
@@ -10210,6 +10376,13 @@ mod af413_discarded_tests {
     }
 
     #[test]
+    fn declined_is_a_control_key_that_carries_content() {
+        assert!(!PATCH_WRITABLE.contains(&"declined"));
+        assert!(PATCH_CONTROL.contains(&"declined"), "or the decline is ignored");
+        assert_eq!(keys(json!({"status": "discarded", "declined": "not mine"})), ["declined"]);
+    }
+
+    #[test]
     fn folded_into_is_a_control_key_and_not_a_writable_column() {
         assert!(
             !PATCH_WRITABLE.contains(&"folded_into"),
@@ -10265,13 +10438,18 @@ fn patch_archived_value(value: &Value) -> i64 {
     ))
 }
 
-const PATCH_CONTROL: [&str; 14] = [
+const PATCH_CONTROL: [&str; 15] = [
     // Persisted in the attributed archive log, not a standalone column.
     "archive_outcome",
     // The lane ASSERTS that this card was folded into another. It is not read
     // from prose: the caller names the target and the SERVER writes the
     // canonical `capture folded into <ID>` line that `folded_into()` parses.
     "folded_into",
+    // The lane DECLINES a request it received, with its reason. Same contract
+    // as `folded_into`: the caller states its own act, the server writes the
+    // canonical `request declined: <why>` line that `declined_detail()` reads,
+    // and the terminal callback returns the request to its sender.
+    "declined",
     "expect_rev",
     "gate_ack",
     "gate_checked",
@@ -10960,7 +11138,7 @@ fn gate_409(
     // which is true only when the TYPE DEFAULT is what refused. For a card in a
     // worker- or group-scoped gate, retyping changes nothing: the operator
     // retypes, re-runs, and gets the identical refusal. AF-168's reporter did
-    // exactly that on TUBES-2053 (code -> research), watched the done gate not
+    // exactly that on TSPIN-2053 (code -> research), watched the done gate not
     // move, and concluded the gate was pinned per-card. The hint is what sent
     // them there. It cost amux-frustrations a retry too, on a card that was not
     // mistyped.
@@ -11178,7 +11356,7 @@ pub(crate) fn desc_replace_destroys_peer_prose(
 ///
 /// It lives here because two refusal sites answered this question differently.
 /// One branched on `GateSource::retype_would_help()`; the other hardcoded "the
-/// TYPE is wrong, fix the type" for every caller. tubescience hit the second on
+/// TYPE is wrong, fix the type" for every caller. tailspin hit the second on
 /// 2026-09-08, four forced closes in one day on a lane whose WORKER-scope done
 /// gate is ["Implemented and merged", "Tests / lint pass", "Peer reviewed"],
 /// applied to research and ops cards (AF-586). Two copies of one rule is how
@@ -11463,7 +11641,7 @@ pub async fn patch_item(
         );
     }
     let force_actor = actor_name.clone();
-    // AF-701: a VERIFIED local member (Ethan, from the dashboard) is always
+    // AF-701: a VERIFIED local member (owner, from the dashboard) is always
     // allowed and stays exempt from the cross-lane archive guard below —
     // captured separately from `caller_lane` so the exemption survives while
     // the next comment's bug does not.
@@ -11724,10 +11902,12 @@ pub async fn patch_item(
                 // registered worker owns stays theirs.
                 let orphan_rescue = requested_owner.as_deref().is_some_and(|to| {
                     let from = row.session.as_deref().unwrap_or("").trim();
-                    // The owner's board (ETHAN) has no worker registration
+                    // The owner's board (OWNER) has no worker registration
                     // either, and holds the asks waiting on the owner: never
                     // orphaned, and neither is a card a human owns.
                     !from.is_empty()
+                        // An isolated worker hands work to nobody.
+                        && !super::session_verbs::session_is_isolated(&caller_lane)
                         && !from.eq_ignore_ascii_case(super::turn_end::owner_name().trim())
                         && row.owner_type != "human"
                         && !super::session_verbs::session_is_registered(from)
@@ -11889,6 +12069,32 @@ pub async fn patch_item(
                     } else {
                         format!("{old_log}\n{line}")
                     });
+                }
+            }
+            // A DECLINE is the receiving lane saying "this asked something of
+            // me and I will not do it", with why (owner, 2026-12-16: a worker's
+            // rejection must reach the worker that sent it, which then decides
+            // whether to own the work instead of farming it out). Only on a
+            // discard: a decline that leaves the card open is not one.
+            if let Some(why) = body_str(&map, "declined")
+                .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|t| !t.is_empty())
+            {
+                // The status this PATCH asks for is applied further down, so
+                // read the request rather than the row's current status.
+                let target = body_str(&map, "status").unwrap_or_else(|| next.status.clone());
+                if matches!(target.as_str(), "discarded" | "discard") {
+                    let old_log = next.log.as_deref().unwrap_or("").trim_end().to_string();
+                    let line = format!("{}{why}", bs::DECLINED_MARKER);
+                    next.log = Some(if old_log.is_empty() { line } else { format!("{old_log}\n{line}") });
+                    tracing::info!(verdict = "request_declined", task_id = %next.id,
+                        requester = %next.callback_session.as_deref().unwrap_or(""),
+                        measured = true, n_considered = 1,
+                        "a lane declined a request it received; the callback returns it to the sender");
+                } else {
+                    tracing::warn!(verdict = "request_decline_ignored_not_discard", task_id = %next.id,
+                        status = %target, measured = true, n_considered = 1,
+                        "declined was sent without discarding the card; nothing recorded");
                 }
             }
             // Nullable epoch seconds. An explicit null CLEARS (re-arming a
@@ -12182,7 +12388,7 @@ pub async fn patch_item(
             // would reasonably send) makes `Value::as_str()` return `None` —
             // INDISTINGUISHABLE from an explicit null-clears-the-field request
             // in that same match arm. The write proceeded as a silent CLEAR,
-            // not a no-op: it destroyed seven tubescience cards' and three
+            // not a no-op: it destroyed seven tailspin cards' and three
             // mixpeek-general cards' acceptance criteria in two separate
             // incidents before this was caught, with the response still
             // reporting `applied:true`.
@@ -12509,7 +12715,7 @@ pub async fn patch_item(
                         .map(str::trim)
                         .unwrap_or("");
                     // AF-701: `is_local_member` outranks the identity check — a
-                    // verified local member (Ethan) is always allowed, same as
+                    // verified local member (owner) is always allowed, same as
                     // before. What changed is that a caller who is NEITHER named
                     // NOR the local member (a truly anonymous request) no longer
                     // gets waved through just because `caller_lane` reads "".
@@ -12678,7 +12884,7 @@ pub async fn patch_item(
                         // gate (ethos rule 3's sanctioned escape) was a DEAD END
                         // while an override stood, including one that matched no
                         // type's default (a code-criteria override on a non-code
-                        // card, TUBES-1622). Retyping is an explicit statement that
+                        // card, TSPIN-1622). Retyping is an explicit statement that
                         // the card's KIND changed and the gate derives from the
                         // kind, so a stale override is dropped here and the gate
                         // re-derives from the new type. A caller that wants a custom
@@ -13127,7 +13333,7 @@ pub async fn patch_item(
                 // human still owes an answer; every other transition stays open
                 // so board-drive, promotion and reassignment keep working
                 // unchanged. The exemptions match the archive guard exactly: the
-                // owning lane, and a verified local member (Ethan, from the
+                // owning lane, and a verified local member (owner, from the
                 // dashboard). `authorized_by` is the truthful path for a lane
                 // that legitimately answers another team's ask (ethos rule 3),
                 // and it is the same key, so there is one thing to learn.
@@ -13387,6 +13593,7 @@ pub async fn patch_item(
                                     "why": "This card is still the auto-captured human command envelope. It was already claimed as active work; putting the unchanged envelope back in a queue loses the command's disposition and makes completed, delegated, and blocked work indistinguishable.",
                                     "how_to_fix": {
                                         "not_work": format!("amux board discard {} --outcome-stdin", next.id),
+                                        "not_yours": format!("amux board decline {} \"<why, and who owns it if you know>\"", next.id),
                                         "one_task": format!("amux board retitle {} \"<standalone task title>\" --desc-stdin", next.id),
                                         "several_tasks": format!("amux board decompose {} --stdin", next.id),
                                         "work_finished": "move the envelope to review/done with its outcome and evidence",
@@ -13511,7 +13718,7 @@ pub async fn patch_item(
                     // Claims must use the same readiness rule as pickup and
                     // auto-parking. Otherwise a gate ACK returns success, then
                     // the next tick silently undoes it while the worker runs
-                    // (TubeScience TUBES-2461, 2026-09-17).
+                    // (Tailspin TSPIN-2461, 2026-09-17).
                     if !force && matches!(target, TaskStatus::Doing | TaskStatus::Review | TaskStatus::Done) {
                         let mut missing: Vec<Value> = Vec::new();
                         if target == TaskStatus::Doing {
@@ -13693,7 +13900,7 @@ pub async fn patch_item(
                         }
                     }
 
-                    // Global done-link constraint (Ethan, 2026-08-17): a card
+                    // Global done-link constraint (owner, 2026-08-17): a card
                     // cannot enter `done` without pointing at the artifact it
                     // produced. It sits ALONGSIDE the ack gate, not inside it, so
                     // it is MACHINE-VALIDATED against the card text here and a
@@ -13951,7 +14158,7 @@ pub async fn patch_item(
 
                     // AF-317 (a): A LANE'S `todo` IS A DISPATCH QUEUE, NOT A PILE.
                     //
-                    // Ethan, 2026-08-29: "some workers have an infinite # of
+                    // The owner, 2026-08-29: "some workers have an infinite # of
                     // growing backlogs and todo then they go idle."
                     //
                     // AF-317's "median age 28.8 days" counted ARCHIVED cards and
@@ -14246,7 +14453,7 @@ pub async fn patch_item(
                                     "needsyou_requires_specific_actor",
                                 ),
                                 bs::AskVerdict::NoQuestion => (
-                                    "`ask_question` has to be an actual question, in a sentence. \"Blocked on Ethan\" with no question is not an ask — that phrasing is most of what is sitting in this queue today.",
+                                    "`ask_question` has to be an actual question, in a sentence. \"Blocked on the owner\" with no question is not an ask — that phrasing is most of what is sitting in this queue today.",
                                     "needsyou_ask_has_no_question",
                                 ),
                                 bs::AskVerdict::NotAQuestion => (
@@ -14386,7 +14593,7 @@ pub async fn patch_item(
                                 // caller retypes, gets the identical refusal, and is left with
                                 // --force.
                                 //
-                                // Reported by tubescience 2026-09-08, four forced closes in one
+                                // Reported by tailspin 2026-09-08, four forced closes in one
                                 // day on a lane whose WORKER-scope done gate is ["Implemented and
                                 // merged", "Tests / lint pass", "Peer reviewed"], applied to
                                 // research and ops cards. GateSource::retype_would_help() exists
@@ -14429,7 +14636,7 @@ pub async fn patch_item(
                             ack_via = Some(format!("gate_checked ({}/{})", gc.len(), eff_gate.len()));
                         } else if map.get("gate_ack").and_then(Value::as_bool).unwrap_or(false) {
                             // ONE BOOLEAN CANNOT STAND FOR FOUR CLAIMS AT
-                            // `verified` (Ethan, 2026-08-29: "i thought our
+                            // `verified` (owner, 2026-08-29: "i thought our
                             // gates per status were clear, maybe make them
                             // stronger enforced").
                             //
@@ -14537,7 +14744,7 @@ pub async fn patch_item(
 
                     if target == TaskStatus::NeedsYou && !bs::approval_type_allowed(next.session.as_deref(), next.ask_type.as_deref().unwrap_or("")) {
                         tracing::warn!(card=%next.id,verdict="approval_category_refused","needsyou is outside the standing authorization policy");
-                        return finish(&slot_w,PatchOut::Refused(StatusCode::CONFLICT,json!({"error":"needsyou is reserved for the configured authorization categories","code":"needsyou_outside_approval_policy","allowed":bs::approval_types(next.session.as_deref()),"how_to_fix":"Continue ordinary decisions; record capability failures as operational blockers with an attempted remedy."})),no_write());
+                        return finish(&slot_w,PatchOut::Refused(StatusCode::CONFLICT,needsyou_policy_refusal(next.session.as_deref(), "Continue ordinary decisions; record capability failures as operational blockers with an attempted remedy.")),no_write());
                     }
 
                     // A GATE THAT SAYS "NAME THEM" MUST COLLECT THE NAME (AF-160).
@@ -14823,7 +15030,7 @@ pub async fn patch_item(
                                 format!("{actor_name}: {from_raw} -> {target_raw}{authz}")
                             };
                             next.log = Some(bs::append_log(next.log.as_deref(), &stamp, &line));
-                            // AMUX-3607, Ethan's 2026-08-05 directive: every
+                            // AMUX-3607, the owner's 2026-08-05 directive: every
                             // action a worker takes is logged WITH the
                             // permission scope that allowed it, each layer
                             // individually. Written on EVERY transition,
@@ -14897,7 +15104,7 @@ pub async fn patch_item(
                             next.version = i64::try_from(updated.version).unwrap_or(next.version + 1);
 
                             // REVISIT DATE ON THE TWO STATUSES NOTHING DRAINS
-                            // (Ethan, 2026-08-29: "some workers have an
+                            // (owner, 2026-08-29: "some workers have an
                             // infinite # of growing backlogs and todo then they
                             // go idle"). `backlog` and `needsyou` are the only
                             // statuses with no gate AND no exit an automated
@@ -15074,7 +15281,7 @@ pub async fn patch_item(
                 );
             }
 
-            // THE CARD IS THE SOURCE OF TRUTH FOR ITS OWN HISTORY (Ethan,
+            // THE CARD IS THE SOURCE OF TRUTH FOR ITS OWN HISTORY (owner,
             // 2026-08-10: "make sure that board tasks maintain as the source of
             // truth (updates, history, changes, etc.) all go into that board
             // task as history — this should be amux wide").
@@ -15183,7 +15390,7 @@ pub async fn patch_item(
                         }
                         "archived" => {
                             // ARCHIVING A TRIGGER-BEARING CARD DE-ARMS IT, SILENTLY
-                            // (AMUX-3715, reported by tubescience). `archived`
+                            // (AMUX-3715, reported by tailspin). `archived`
                             // hides a card from every board view AND every
                             // autonomy loop — advance, pickup, rot — so a
                             // `--trigger` recorded in `source_ref` will never
@@ -15192,7 +15399,7 @@ pub async fn patch_item(
                             //
                             // Measured when they reported it: 202 archived cards
                             // fleet-wide carry a non-empty source_ref, across at
-                            // least six lanes (tubescience 77, mvs-infra 22,
+                            // least six lanes (tailspin 77, mvs-infra 22,
                             // amux 9). Not one of them will fire.
                             //
                             // This is ethos rule 1's exemption lesson again, on
@@ -15203,7 +15410,7 @@ pub async fn patch_item(
                             // armed watches that were findable only by
                             // scrolling past them.
                             //
-                            // RECORDED, NOT REFUSED. tubescience archives
+                            // RECORDED, NOT REFUSED. tailspin archives
                             // trigger-bearing cards deliberately and keeps the
                             // conditions in committed docs, so refusing would
                             // break a working flow to protect them from a
@@ -16312,7 +16519,7 @@ mod af701_archive_guard_tests {
                         ask_type: Some("decision".into()),
                         ask_question: Some("is this ok?".into()),
                         ask_unblocks: Some("the fixture proceeds".into()),
-                        ask_actor: Some("ethan".into()),
+                        ask_actor: Some("owner".into()),
                         source: Some("test".into()),
                         requested_by: None,
                         callback_session: None,
@@ -16424,11 +16631,11 @@ mod af701_archive_guard_tests {
         status
     }
 
-    // Ethan, 2026-09-28: "whenever we approve it needs to be saved across the harness".
+    // The owner, 2026-09-28: "whenever we approve it needs to be saved across the harness".
     #[tokio::test]
     async fn an_owner_approval_through_the_route_is_learned_once_and_a_workers_is_not() {
         let (state, store) = fixture();
-        let q = "Can you mint a new Ethan Personal org API key in Studio and store it as GTM_MIXPEEK_API_KEY in mixpeek repo secrets?";
+        let q = "Can you mint a new the owner Personal org API key in Studio and store it as GTM_MIXPEEK_API_KEY in mixpeek repo secrets?";
         let owner_card = seed(&store, "mxp-marketing", "needsyou");
         set_ask(&store, &owner_card, "credential", q);
         assert_eq!(route(&state, &owner_card, HeaderMap::new(), json!({"status": "todo", "authorized_by": "owner (needs-input triage)", "desc_append": "[Sep 28] Approved by owner in needs-input triage."})).await, StatusCode::OK);
@@ -16774,7 +16981,7 @@ mod af701_archive_guard_tests {
         let _g = crate::api::settings::test_env::set_home(h);
         std::fs::write(h.join("sessions/spoke.env"), "AMUX_CONTRACT_DONE=1\nAMUX_CONTRACT_HUB=hub\n").unwrap();
         let ask = seed(&store, "spoke", "needsyou");
-        let body = json!({"status": "todo", "authorized_by": "ethan"});
+        let body = json!({"status": "todo", "authorized_by": "owner"});
         assert_eq!(route(&state, &ask, owner_headers("peer"), body.clone()).await, StatusCode::FORBIDDEN, "a peer's authorized_by is not a clearance");
         assert_eq!(current(&store, &ask).status, "needsyou");
         let blocked = seed(&store, "spoke", "blocked");
@@ -17314,7 +17521,7 @@ mod af701_archive_guard_tests {
         assert_eq!(row(&new_frozen).0, None, "a fresh frozen check is left to run");
     }
 
-    /// Ethan, 2026-10-07 (acceleration item 1): a proof card entering doing
+    /// The owner, 2026-10-07 (acceleration item 1): a proof card entering doing
     /// gets one pre-run review of its plan, and its gaps reach the lane and
     /// the card before the expensive run. A non-proof card gets none, and the
     /// same plan is never pre-reviewed twice.
@@ -17449,7 +17656,7 @@ mod af701_archive_guard_tests {
             &state,
             &id,
             HeaderMap::new(),
-            json!({"archived": true, "authorized_by": "ethan", "archive_outcome": "no longer needed"}),
+            json!({"archived": true, "authorized_by": "owner", "archive_outcome": "no longer needed"}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -17459,7 +17666,7 @@ mod af701_archive_guard_tests {
     #[tokio::test]
     async fn a_verified_local_member_can_still_archive_any_lanes_card_unauthorized() {
         // Regression control: the human-from-the-dashboard exemption must
-        // survive closing the anonymous hole, or archiving breaks for Ethan.
+        // survive closing the anonymous hole, or archiving breaks for the owner.
         let (state, store) = fixture();
         let id = seed(&store, "some-lane", "todo");
         let (status, _body) = patch_as(
@@ -18129,7 +18336,7 @@ mod af930_waiting_on_tests {
         let (state, store) = fixture();
         let id = seed(&store, None);
         let ask = json!({
-            "actor": "Ethan",
+            "actor": "Owner",
             "type": "decision",
             "question": "is this ok?",
             "unblocks": "either answer moves it",
@@ -18177,7 +18384,7 @@ mod af930_waiting_on_tests {
     async fn a_mixed_field_patch_does_not_lose_waiting_on() {
         let (state, store) = fixture();
         let id = seed(&store, None);
-        let ask = json!({"actor": "Ethan", "type": "decision", "question": "q", "unblocks": "u"});
+        let ask = json!({"actor": "Owner", "type": "decision", "question": "q", "unblocks": "u"});
         let (status, body) = patch_as(
             &state,
             &id,
@@ -18195,7 +18402,7 @@ mod af930_waiting_on_tests {
     async fn an_invalid_shape_is_rejected_and_does_not_clear_an_existing_value() {
         let (state, store) = fixture();
         let existing =
-            json!({"actor": "Ethan", "type": "decision", "question": "q", "unblocks": "u"});
+            json!({"actor": "Owner", "type": "decision", "question": "q", "unblocks": "u"});
         let id = seed(&store, Some(&serde_json::to_string(&existing).unwrap()));
         let (status, body) = patch_as(&state, &id, json!({"waiting_on": 5})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -18211,7 +18418,7 @@ mod af930_waiting_on_tests {
     async fn an_explicit_null_still_clears_it() {
         let (state, store) = fixture();
         let existing =
-            json!({"actor": "Ethan", "type": "decision", "question": "q", "unblocks": "u"});
+            json!({"actor": "Owner", "type": "decision", "question": "q", "unblocks": "u"});
         let id = seed(&store, Some(&serde_json::to_string(&existing).unwrap()));
         let (status, body) = patch_as(&state, &id, json!({"waiting_on": null})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -18244,7 +18451,7 @@ mod af930_waiting_on_tests {
     async fn a_pre_encoded_object_string_is_rejected_not_double_encoded() {
         let (state, store) = fixture();
         let id = seed(&store, None);
-        let ask = json!({"actor": "Ethan", "type": "decision", "question": "q", "unblocks": "u"});
+        let ask = json!({"actor": "Owner", "type": "decision", "question": "q", "unblocks": "u"});
         let pre_encoded = serde_json::to_string(&ask).unwrap();
         let (status, body) = patch_as(&state, &id, json!({"waiting_on": pre_encoded})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -18773,7 +18980,7 @@ async fn status_request(
         headers
             .get("X-Amux-User-Email")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("Ethan")
+            .unwrap_or("Owner")
             .to_string()
     } else {
         requester
@@ -19926,7 +20133,7 @@ mod isolation_designation_tests {
     /// AMUX-3713: a card whose owning lane is ISOLATED says so, and an ordinary
     /// one does not.
     ///
-    /// Ethan asked for this after the verification: isolated mode works — the
+    /// The owner asked for this after the verification: isolated mode works — the
     /// peer fleet list hides those workers and a peer send is refused 403 — but
     /// their CARDS were exempt from all of it. `desktop` owns 25 board cards and
     /// not one carried any indication that the owning lane is undiscoverable and
@@ -20498,9 +20705,9 @@ mod slim_tests {
             .is_none());
     }
 
-    /// Every spelling app.js's /NEEDS[- ]?(?:YOU|ETHAN|HUMAN):/i accepts must
+    /// Every spelling app.js's /NEEDS[- ]?(?:YOU|OWNER|HUMAN):/i accepts must
     /// produce a note here, or the slim client and the full client disagree
-    /// about the same card. The three ETHAN/HUMAN space and no-separator forms
+    /// about the same card. The three OWNER/HUMAN space and no-separator forms
     /// were missing until 2026-08-11.
     #[test]
     fn needsyou_matches_every_spelling_the_client_regex_accepts() {
@@ -21285,7 +21492,7 @@ mod standing_approval_door_tests {
     fn park(extra: Value) -> Value {
         let mut v = json!({
             "status": "needsyou",
-            "ask_actor": "ethan",
+            "ask_actor": "Jordan Reed",
             "ask_type": "decision",
             "ask_question": "Can I go ahead with this?",
             "ask_unblocks": "the owner answers go or no-go",

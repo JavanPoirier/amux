@@ -19,9 +19,6 @@
   <meta property="og:type" content="article">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css?v=20261212">
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"amux","item":"https://amux.io/"},{"@type":"ListItem","position":2,"name":"Guides","item":"https://amux.io/guides/"},{"@type":"ListItem","position":3,"name":"AI Coding FinOps","item":"https://amux.io/guides/ai-coding-finops/"}]}</script>
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"AI Coding FinOps: The Engineering Leader's Guide to Governing Agent Spend at Scale","description":"The engineering leader's guide to governing AI coding agent costs. Budget frameworks, model routing architecture, per-team attribution, and the 12-point FinOps checklist.","url":"https://amux.io/guides/ai-coding-finops/","datePublished":"2026-05-26","dateModified":"2026-07-22","author":{"@type":"Organization","name":"amux","url":"https://amux.io/"},"publisher":{"@type":"Organization","name":"amux","url":"https://amux.io/","logo":{"@type":"ImageObject","url":"https://amux.io/icon.png"}}}</script>
@@ -95,16 +92,18 @@
   [data-theme="light"] .cmp-table th,
   [data-theme="light"] .cmp-table td { border-bottom-color: var(--border); }
   </style>
-  <link rel="stylesheet" href="/nav.css?v=20261212">
+  <link rel="stylesheet" href="/nav.css?v=20261224">
   <meta property="og:site_name" content="amux">
   <meta name="twitter:image" content="https://amux.io/og/guides-ai-coding-finops.jpg">
   <meta name="twitter:title" content="AI Coding FinOps: The Engineering Leader&#x27;s Guide to Governing Agent Spend at Scale">
   <meta name="twitter:description" content="Uber burned its full-year AI coding budget by April. Microsoft canceled Claude Code licenses. Here&#x27;s the governance framework that prevents budget blowouts when AI coding agents scale across your org.">
-  <script src="/site.js?v=20261212"></script>
+  <link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/site.js?v=20261224"></script>
+  <link rel="stylesheet" href="/stage.css?v=20261224">
 </head>
 <body>
   <header class="site-header">
-    <a class="logo" href="/">amux</a>
+    <a class="logo" href="/" aria-label="amux home"><svg class="logo-mark" viewBox="0 0 64 64" aria-hidden="true"><defs><mask id="amux-hdr-m"><rect width="64" height="64" fill="#fff"/><rect x="9.5" y="34" width="45" height="12" rx="6" fill="#000"/></mask></defs><path mask="url(#amux-hdr-m)" d="M32 9 L11 55 M32 9 L53 55" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="12" y="36.5" width="11" height="7" rx="3.5"/><rect x="26.5" y="36.5" width="11" height="7" rx="3.5"/><rect x="41" y="36.5" width="11" height="7" rx="3.5"/></svg>amux</a>
     <nav aria-label="Main">
       <details class="nav-drop" data-cta-loc="nav-solutions">
         <summary><span class="nd-label">solutions</span><span class="nd-sr">Menu</span><svg class="nd-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="nd-burger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
@@ -117,6 +116,7 @@
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
           <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
           <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
+          <a href="/solutions/law-firms/" data-cta-loc="nav-solutions-law-firms">Law firms</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
           <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
@@ -135,7 +135,8 @@
       <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
-  <main>
+  <main class="has-rail">
+    <aside class="rail"><div class="rail-in"><img class="rail-print" src="/art/prints/handoff-3.svg" width="1200" height="900" alt=""></div></aside>
     <div class="breadcrumb"><a href="/">amux</a> <span class="sep">&rsaquo;</span> <a href="/guides/">Guides</a> <span class="sep">&rsaquo;</span> <span>AI Coding FinOps</span></div>
     <span class="updated-badge">May 2026</span>
     <h1>AI Coding FinOps: The Engineering Leader's Guide to Governing Agent Spend at Scale</h1>
@@ -463,7 +464,7 @@
           <tr><th>Tool</th><th>Type</th><th>AI Coding Specific?</th><th>Key Capability</th><th>Pricing</th></tr>
         </thead>
         <tbody>
-          <tr><td><a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener">amux</a></td><td>Agent control plane</td><td class="y">Yes</td><td>Per-session token tracking, fleet dashboards, model routing per session</td><td>Free (open source)</td></tr>
+          <tr><td><a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener">amux</a></td><td>Agent control plane</td><td class="y">Yes</td><td>Per-session token tracking, fleet dashboards, model routing per session</td><td>Free (self-hosted)</td></tr>
           <tr><td><a href="https://platform.claude.com/" target="_blank" rel="noopener">Anthropic Console</a></td><td>API dashboard</td><td class="y">Yes</td><td>Per-API-key spend tracking, usage graphs, rate limit visibility</td><td>Free (included with API)</td></tr>
           <tr><td><a href="https://www.finout.io/" target="_blank" rel="noopener">Finout</a></td><td>FinOps platform</td><td class="p">Partial</td><td>Multi-cloud + AI cost management, virtual tags for attribution</td><td>Enterprise pricing</td></tr>
           <tr><td><a href="https://www.vantage.sh/" target="_blank" rel="noopener">Vantage</a></td><td>Cost management</td><td class="p">Partial</td><td>OpenAI/Anthropic cost integration, 20+ provider connectors</td><td>Free tier + paid</td></tr>
@@ -520,7 +521,7 @@
 
     <div class="cta-box" style="background:color-mix(in srgb, var(--accent) 6%, transparent);border:1px solid color-mix(in srgb, var(--accent) 20%, transparent);border-radius:12px;padding:2rem;margin:2.5rem 0;text-align:center;">
       <h3 style="margin-top:0;">Track and govern your AI agent fleet costs</h3>
-      <p style="color:var(--text-muted,var(--fg-mute));max-width:520px;margin:0.5rem auto 1.25rem;">amux tracks token spend per session, per agent, and per day &mdash; free and open source. See exactly where your budget goes across your entire fleet.</p>
+      <p style="color:var(--text-muted,var(--fg-mute));max-width:520px;margin:0.5rem auto 1.25rem;">amux tracks token spend per session, per agent, and per day &mdash; free to self-host. See exactly where your budget goes across your entire fleet.</p>
       <a href="/guides/getting-started/" class="btn btn-primary" style="margin-right:0.75rem;">Get started</a>
       <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="btn btn-ghost">View on GitHub</a>
     </div>

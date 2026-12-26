@@ -14,9 +14,11 @@
 curl -fsSL https://amux.io/install.sh | bash
 ```
 
-Then open **https://localhost:8824**. It clones amux to `~/Dev/amux`, asks before installing anything (Rust, tmux), and keeps your data in `~/.amux`.
+It downloads the source to `~/Dev/amux` and the server built for your machine, asks before installing anything else, starts the server, and prints your next steps. On a Mac it also offers the Mac app. Your data stays in `~/.amux`. Then open **https://localhost:8824**.
 
-You need tmux 3.2+ and at least one agent CLI (Claude Code, Codex or Gemini CLI). Runs on macOS and Linux. To reach it from your phone or another computer without opening a port, put it on your [Tailscale](https://amux.io/guides/remote-access-tailscale/) tailnet: amux serves the tailnet's HTTPS certificate, and the iPhone, iPad and Mac apps connect to that address. Prefer to read first? `git clone https://github.com/mixpeek/amux && cd amux && ./install.sh` does the same thing.
+You need at least one agent CLI (Claude Code, Codex or Gemini CLI). Runs on macOS and Linux. To reach it from your phone or another computer without opening a port, see [Remote access](docs/remote-access/README.md): [Tailscale](docs/remote-access/tailscale.md) (recommended; the iPhone, iPad and Mac apps connect to your tailnet address) or a public address behind [Cloudflare Tunnel and Access](docs/remote-access/cloudflare.md), where your Cloudflare sign-in signs you in to amux. Prefer to read first? `git clone https://github.com/mixpeek/amux && cd amux && ./install.sh` does the same thing. To compile it yourself, set `AMUX_BUILD_FROM_SOURCE=1` (needs Rust, a C compiler and up to 11 GB of memory).
+
+Updates are automatic: the builder checks GitHub every few minutes and deploys the newest main commit that passed CI (`AMUX_AUTHORITY_FETCH=0` in `~/.amux/server.env` turns that off). It never pulls into your checkout. To update the checkout itself, run `git -C ~/Dev/amux pull --ff-only`; re-running the one-line installer says how far behind it is, and offers to update it when it holds no changes of yours.
 
 ## amux Cloud
 
@@ -48,7 +50,7 @@ Mac, one command:
 curl -fsSL https://github.com/mixpeek/amux/releases/download/desktop-latest/Amux-macOS.zip -o /tmp/Amux-macOS.zip && ditto -x -k /tmp/Amux-macOS.zip /Applications && open /Applications/Amux.app
 ```
 
-The Mac app is a native window on the system WebKit (about 1.5 MB). It opens several windows and tabs, keeps pinned notes floating above other apps, shows a menu bar readout and a Dock badge when agents need you, and toggles with Control-Option-Space. Every window keeps its place: quit, crash or restart and each one reopens on the same display and Desktop, showing the same worker, tab or file. Save the arrangement as a named workspace and switch with Control-Command-1 to 9. Windows snap to a grid as you drag, and Window > Arrange tiles them. It is not notarized yet: if you download the .dmg or .zip in a browser, macOS blocks the first open, so go to System Settings, Privacy & Security, and click **Open Anyway**. To build it yourself: `make desktop`.
+The Mac app is a native window on the system WebKit (28 MB to download). It opens several windows and tabs, keeps pinned notes floating above other apps, shows a menu bar readout and a Dock badge when agents need you, and toggles with Control-Option-Space. Every window keeps its place: quit, crash or restart and each one reopens on the same display and Desktop, showing the same worker, tab or file. Save the arrangement as a named workspace and switch with Control-Command-1 to 9. Windows snap to a grid as you drag, and Window > Arrange tiles them. It is not notarized yet: if you download the .dmg or .zip in a browser, macOS blocks the first open, so go to System Settings, Privacy & Security, and click **Open Anyway**. To build it yourself: `make desktop`.
 
 ## From Claude Code, Codex or Gemini CLI
 
@@ -77,7 +79,7 @@ Local-first: one Rust binary and SQLite on your own machine.
 
 ## Your system of record for agent work
 
-amux keeps one record of every agent's work on your own server: each request gets an `MSG-<id>`, each board card records who made and moved it, each commit carries the `Amux-Request` it closes, and `amux audit <worker>` shows what a worker did. Personal agents plug into that same record. If an agent can reach your amux server, on your [Tailscale](https://amux.io/guides/remote-access-tailscale/) network or through the connector, it can file a card, message a worker and read the answer.
+amux keeps one record of every agent's work on your own server: each request gets an `MSG-<id>`, each board card records who made and moved it, each commit carries the `Amux-Request` it closes, and `amux audit <worker>` shows what a worker did. Personal agents plug into that same record. If an agent can reach your amux server, on your [Tailscale](docs/remote-access/tailscale.md) network or through the connector, it can file a card, message a worker and read the answer.
 
 - **Muse.** The `/muse` skill sends Muse a command and returns its answer to the worker that asked; `muse-reply --to <worker>` lets Muse start work itself.
 - **ChatGPT and Dots.** An MCP connector at `/mcp` on your own amux, with OAuth and a code you approve, gives ChatGPT six tools: list and read workers, message one, list the board, add and move cards. Nothing it can call deletes.
@@ -91,7 +93,7 @@ Guide: [Use amux as the system of record for your AI agents](https://amux.io/gui
 - [Getting started](https://amux.io/guides/getting-started/) · [Docs](https://amux.io/docs/) · [How amux compares](https://amux.io/compare/)
 - [Self-hosting reference](docs/self-hosting.md): commands, Linux services, architecture, CLI, config, macOS permissions, security
 - [Contributing](CONTRIBUTING.md) · [Roadmap (#46)](https://github.com/mixpeek/amux/issues/46) · [Security policy](SECURITY.md)
-- [FAQ](https://amux.io/faq/) · [Remote access with Tailscale](https://amux.io/guides/remote-access-tailscale/) · [License](LICENSE): MIT + Commons Clause (free to use, modify and self-host; selling amux itself is not allowed)
+- [FAQ](https://amux.io/faq/) · [Remote access](docs/remote-access/README.md) (Tailscale, Cloudflare, token) · [License](LICENSE): MIT + Commons Clause (free to use, modify and self-host; selling amux itself is not allowed)
 
 This project (amux.io, github.com/mixpeek/amux) is not affiliated with amux.sh or github.com/andyrewlee/amux.
 

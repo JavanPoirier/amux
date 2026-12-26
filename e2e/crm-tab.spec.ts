@@ -178,6 +178,7 @@ test('a refresh from elsewhere does not rebuild a field being typed in', async (
   const notes = page.locator('#crm-drawer textarea[aria-label="Why this grade"]');
   await notes.click();
   await notes.pressSequentially('half typed');
+  await page.waitForTimeout(1500);   // the refresh for this test's own person is over
   await api(page, 'POST', '/contacts', { name: 'Elsewhere ' + R, email: `elsewhere.${R}@example.com` });   // a write elsewhere
   await expect(page.locator('#crm-list .crm-row', { hasText: 'Elsewhere ' + R })).toBeVisible({ timeout: 10_000 });
   await expect(notes).toHaveValue('half typed');
@@ -308,16 +309,17 @@ test('a sequence mixes online and offline steps: step 1 drafted from a template,
   expect([dup.status, dup.body.code]).toEqual([409, 'crm_touch_duplicate']);
   // The owner sees the filled draft, with its sequence and step, and approves it.
   const t1 = en.body.enrolled[0].touch_id;
-  await crmOutbound(page, 'Seq Target ' + R);
-  const card = obRow(page, t1);
-  await card.click();
-  await expect(page.locator('#ob-detail')).toContainText('step 1 of sequence');
-  await page.locator('#ob-detail .ob-crm-review').click();
-  const review = page.locator('#crm-drawer .crm-touch-detail');
-  await expect(review).toContainText('Outbound ' + R + ' · Step 1 of 2 · drafted by amux-gtm');
-  await expect(review.locator('.crm-msg')).toHaveText('Hi Seq, a note for the CTO of Acme ' + R + ' ' + R);
-  await expect(review.locator('.crm-check', { hasText: 'Channel verified' })).toHaveClass(/\bok\b/);
-  await review.locator('.crm-approve').click();
+  // The sequence's item is named for the sequence, not the person.
+  await crmOutbound(page, 'Outbound ' + R);
+  // A sequence is one Outbound item, approved once for every step (186005a81).
+  await expect(obRow(page, t1), 'its drafts are not listed one by one').toHaveCount(0);
+  await obRow(page, seq.body.id).click();
+  const ap = page.locator('#ob-detail .seq-ap');
+  await expect(ap.locator('.seq-ap-step')).toHaveCount(2);
+  await expect(ap.locator('.seq-ap-step').first()).toContainText('Email email · day +0');
+  await expect(page.locator('#ob-detail')).toContainText(t1);
+  expect((await api(page, 'GET', '/touches?contact_id=' + id)).body.find((x: any) => x.id === t1).body).toBe('Hi Seq, a note for the CTO of Acme ' + R + ' ' + R);
+  await ap.locator('.seq-approve').click();
   await expect.poll(async () => (await api(page, 'GET', '/touches?contact_id=' + id)).body.find((x: any) => x.id === t1)?.status).toBe('approved');
   expect((await asWorker('POST', '/touches/' + en.body.enrolled[0].touch_id + '/done', { result: 'sent' })).body.touch.next_touch).toBeTruthy();
   // Step 2, a letter by post, is planned; drafted, approved, then recorded done from the tab.
@@ -520,7 +522,14 @@ test('on a phone Outbound has one row of controls, and a draft opens full width 
   const detail = page.locator('#ob-detail');
   await expect(detail.locator('.ob-fields')).toContainText('hello ' + R);
   expect(Math.round((await detail.boundingBox())!.width), 'full width').toBeGreaterThanOrEqual(page.viewportSize()!.width * 0.8);
-  for (const b of ['.ob-approve', '.ob-back', '.ob-crm-person']) expect((await page.locator(b).first().boundingBox())!.height, b + ' touch target').toBeGreaterThanOrEqual(44);
+  // Read in one step: a refresh may redraw the draft between two reads.
+  const heights = await page.evaluate(() => ['.ob-approve', '.ob-back', '.ob-crm-person'].map(b => [b, document.querySelector('#ob-detail ' + b)?.getBoundingClientRect().height ?? 0] as const));
+  for (const [b, h] of heights) expect(h, b + ' touch target').toBeGreaterThanOrEqual(44);
+  // A refresh leaves Approve in place, so it cannot swallow a tap on it.
+  await page.evaluate('_obLoad(true)');
+  const approve = await detail.locator('.ob-approve').elementHandle();
+  await page.evaluate('_obLoad(true)');
+  expect(await approve!.evaluate(e => e.isConnected), 'an unchanged Approve is not rebuilt').toBe(true);
   await page.screenshot({ path: test.info().outputPath('crm-phone-review.png') });
   await page.locator('.ob-back').click();
   await expect(page.locator('#ob-list')).toBeVisible();
@@ -547,7 +556,7 @@ test('closing: a reply read as interested, a booking to demo, won only with its 
   }, [m, p, b, W] as const);
   const acct = (await api(page, 'POST', '/accounts', { name: 'Closeco ' + R, domain: `closeco-${R}.io` })).body.id;
   const nina = (await api(page, 'POST', '/contacts', { name: 'Nina Close ' + R, email: `nina.${R}@closeco.io`, linkedin: 'linkedin.com/in/nina-' + R, account_id: acct })).body.id;
-  const seq = (await asWorker('POST', '/sequences', { name: 'Close ' + R, steps: [{ channel: 'linkedin', action: 'dm', template: 'Hi {first_name}' }, { day: 3, channel: 'linkedin', action: 'comment' }] })).body.id;
+  const seq = (await asWorker('POST', '/sequences', { name: 'Close ' + R, steps: [{ channel: 'linkedin', action: 'dm', template: 'Hi {first_name}' }, { day: 3, channel: 'email', action: 'email', template: 'Hi {first_name}, following up' }] })).body.id;
   const en = await asWorker('POST', '/sequences/' + seq + '/enroll', { contact_ids: [nina], cohort: 'cohort-' + R, signal: 'hiring-' + R });
   const t1 = en.body.enrolled[0].touch_id;
   expect((await api(page, 'POST', '/touches/' + t1 + '/approve')).status).toBe(200);
@@ -728,8 +737,10 @@ test('a sequence is built in the CRM across rotating From emails, LinkedIn and X
   await page.locator('#crm-drawer .btn.primary', { hasText: 'Add' }).click();
   const rec = page.locator('#crm-drawer .cx-drawer');
   await expect(rec.locator('.cx-dhead .crm-name')).toHaveText('Full GTM ' + R);
+  await rec.locator('.crm-stabs button', { hasText: 'Settings' }).click();
   await expect(rec.locator('.crm-from-chips .crm-chip')).toHaveCount(3);
   await expect(rec.locator('.crm-mbox')).toHaveCount(3);   // each joins the pool, warming
+  await rec.locator('.crm-stabs button', { hasText: 'Steps' }).click();
   await expect(rec.locator('.crm-sstep')).toHaveCount(1);
   await expect(rec.locator('.crm-sstep').first()).toContainText('rotates across');
 
@@ -758,6 +769,7 @@ test('a sequence is built in the CRM across rotating From emails, LinkedIn and X
   // company cooldown (AMUX_CRM_ACCOUNT_COOLDOWN_DAYS) holds the next run's Ana back.
   const a = (await api(page, 'POST', '/contacts', { name: 'Ana Seq ' + R, email: `ana.${R}@acme-${R}.io`, company: 'Acme ' + R, role: 'CTO', linkedin: 'linkedin.com/in/ana-' + R, icp_grade: 'A' })).body.id;
   await api(page, 'POST', '/contacts', { name: 'Dee Seq ' + R, email: `dee.${R}@acme-${R}.io`, icp_grade: 'D' });
+  await rec.locator('.crm-stabs button', { hasText: 'People' }).click();
   await rec.locator('#crm-seq-limit').fill('500');
   // Enroll names who it will add and asks first (a test click once enrolled 20
   // outside prospects, 12-08); Cancel enrolls nobody.
@@ -779,9 +791,48 @@ test('a sequence is built in the CRM across rotating From emails, LinkedIn and X
   expect(t.body).toBe('Subject: search Acme ' + R + ' footage\n\nHi Ana, as CTO you might like this.');
 
   // The preview fills a step for an enrolled person, From one of the pool.
+  await rec.locator('.crm-stabs button', { hasText: 'Steps' }).click();
   await rec.locator('.crm-sstep-row').first().click();
   await rec.locator('.crm-sstep.open button', { hasText: 'Preview' }).click();
   await expect(rec.locator('#crm-seq-preview')).toContainText('From: one of');
   await expect(rec.locator('#crm-seq-preview')).toContainText('Hi ');
   if (!phone) await page.screenshot({ path: test.info().outputPath('crm-sequence.png') });
+});
+
+// The list loads, somebody adds a person, and only then does the live stream
+// open: nothing announces that change again, so opening catches the tab up.
+test('a change made before the live stream opened shows once it opens', async ({ page }) => {
+  const R = Math.random().toString(36).slice(2, 7);
+  let open!: () => void;
+  const held = new Promise<void>(r => { open = r; });
+  await page.route('**/api/events*', async r => { await held; await r.continue().catch(() => { /* the page closed first */ }); });
+  await openCrm(page);
+  // The search has answered, so nothing else is about to load this list.
+  const searched = page.waitForResponse(r => r.url().includes('/api/crm/contacts?') && r.url().includes('q=' + R));
+  await page.locator('#crm-q').fill(R);
+  await searched;
+  await expect(page.locator('#crm-list .crm-row')).toHaveCount(0);
+  await api(page, 'POST', '/contacts', { name: 'Early ' + R, email: `early.${R}@example.com` });
+  open();
+  await expect(page.locator('#crm-list .crm-row', { hasText: 'Early ' + R })).toBeVisible({ timeout: 10_000 });
+});
+
+// A refresh that arrives mid-press, or between filling a form and pressing Add,
+// takes nothing from the person using the tab.
+test('a refresh keeps a begun form and the buttons under a finger', async ({ page }) => {
+  const R = Math.random().toString(36).slice(2, 7);
+  await openCrm(page);
+  const made = await api(page, 'POST', '/contacts', { name: 'Form ' + R, email: `form.${R}@example.com` });
+  await page.evaluate(id => (window as any)._crmOpen('person', id), made.body.id);
+  const where = page.locator('#crm-ch-where');
+  await where.fill('https://example.com/careers-' + R);
+  await page.locator('#crm-ch-w').check();
+  await page.evaluate(() => (document.activeElement as HTMLElement)?.blur());   // Safari, on a tapped checkbox
+  const chip = page.locator('#crm-nav .crm-nav-item:visible, #crm-chips .crm-vchip:visible').filter({ hasText: 'Funnel' }).first();
+  const before = await chip.elementHandle();
+  await page.evaluate('_crmLoad()');
+  await page.waitForTimeout(500);
+  await expect(where).toHaveValue('https://example.com/careers-' + R);
+  await expect(page.locator('#crm-ch-w')).toBeChecked();
+  expect(await before!.evaluate(e => e.isConnected), 'an unchanged button is not rebuilt').toBe(true);
 });

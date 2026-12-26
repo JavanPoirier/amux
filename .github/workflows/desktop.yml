@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - desktop/**
+      - ios/AmuxApp/Sources/BluetoothBridge.swift
       - scripts/pinned-overlay.swift
       - scripts/amux-menubar.swift
       - assets/icon-512.png
@@ -16,6 +17,7 @@ on:
   pull_request:
     paths:
       - desktop/**
+      - ios/AmuxApp/Sources/BluetoothBridge.swift
       - scripts/pinned-overlay.swift
       - scripts/amux-menubar.swift
       - assets/icon-512.png
@@ -58,13 +60,25 @@ jobs:
 
       - name: Pane grid
         run: xcrun swiftc -parse-as-library -o /tmp/panegrid desktop/amux-panegrid.swift desktop/test/panegrid-test.swift && /tmp/panegrid
+      - name: Dictation bar rules (where it sits, the dictionary, what an edit teaches)
+        run: xcrun swiftc -parse-as-library -o /tmp/dictbarcore desktop/amux-dictbar-core.swift desktop/test/dictbar-core-test.swift && /tmp/dictbarcore
+      - name: Calls (when to ask, when to stop, which window)
+        run: xcrun swiftc -parse-as-library -o /tmp/meetingcore desktop/amux-meeting-core.swift desktop/test/meeting-core-test.swift && /tmp/meetingcore
+      - name: Live words (ids, covered stretches, sound that got no words)
+        run: xcrun swiftc -parse-as-library -o /tmp/livewords desktop/amux-recorder-core.swift desktop/amux-livescribe-core.swift desktop/amux-webcookies.swift desktop/test/livescribe-harness.swift && /tmp/livewords --rules
+      - name: Dictation through the server (a Mac with no on-device speech)
+        run: xcrun swiftc -parse-as-library -o /tmp/relay desktop/amux-dictation-core.swift desktop/amux-dictation-relay.swift desktop/amux-dictbar-core.swift desktop/amux-recorder-core.swift desktop/amux-livescribe-core.swift desktop/amux-webcookies.swift desktop/test/dictation-relay-test.swift && AMUX_DICTATION_TAKES=$(mktemp -d) /tmp/relay
       - name: Tab colors
         run: xcrun swiftc -parse-as-library -o /tmp/tabcolors desktop/amux-tabcolors.swift desktop/test/tabcolors-test.swift && /tmp/tabcolors
+      - name: Workspace and Connection menus
+        run: xcrun swiftc -parse-as-library -o /tmp/switchmenu desktop/amux-switchmenu.swift desktop/test/switchmenu-test.swift && /tmp/switchmenu
       - name: Workspace server addresses
         run: xcrun swiftc -parse-as-library -o /tmp/rehome desktop/amux-rehome.swift desktop/test/rehome-test.swift && /tmp/rehome
 
       - name: 401 backoff
         run: xcrun swiftc -parse-as-library -D AMUX_APP -o /tmp/backoff scripts/amux-menubar.swift desktop/test/unauthorized-backoff-test.swift -framework Cocoa -framework WebKit && /tmp/backoff
+      - name: Native calls verify public TLS certificates
+        run: xcrun swiftc -parse-as-library -D AMUX_APP -o /tmp/servertrust scripts/amux-menubar.swift desktop/test/server-trust-test.swift -framework Cocoa -framework WebKit && /tmp/servertrust
 
       - name: Zip
         run: ditto -c -k --keepParent Amux.app Amux-macOS.zip && ls -l Amux-macOS.zip
@@ -106,3 +120,27 @@ jobs:
             git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA:refs/tags/desktop-latest"
           fi
           gh release upload desktop-latest Amux-macOS.zip Amux-macOS.dmg --clobber
+          # The release page shows when a release was PUBLISHED, and an edit keeps
+          # that date, so every build since 2026-10-19 read as "Oct 19" while its
+          # files were current (owner, 2026-12-14: "The last Mac desktop app is
+          # Oct 19"). Name the build in the title, and publish again (draft, then
+          # published) so the date is this build's. The assets are already
+          # uploaded, so the download link is gone only for the moment between.
+          built="$(date -u +%Y-%m-%d)"
+          # If publishing again fails (a transient API error), the release must not
+          # stay a draft, which would take the download link down: retry, and on
+          # the way out of this step put it back however it ends.
+          undraft() {
+            for i in 1 2 3 4 5; do
+              gh release edit desktop-latest --draft=false --latest=false && return 0
+              sleep $((i * 5))
+            done
+            echo "::error::desktop-latest could not be published again after 5 tries"; return 1
+          }
+          trap 'undraft || true' EXIT
+          gh release edit desktop-latest --title "amux for Mac (${built}, ${GITHUB_SHA::9})" --draft=true
+          undraft
+          trap - EXIT
+          published=$(gh release view desktop-latest --json publishedAt --jq .publishedAt)
+          echo "desktop-latest published_at=${published} built=${built} sha=${GITHUB_SHA::9}"
+          case "$published" in "$built"*) ;; *) echo "::error::desktop-latest still shows ${published}, not ${built}"; exit 1 ;; esac

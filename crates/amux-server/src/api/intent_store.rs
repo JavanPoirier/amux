@@ -18,6 +18,7 @@
 //! - `POST /api/intent/outcomes {text, outcome?}`: start one, or follow up.
 //! - `GET  /api/intent/outcomes`: every outcome, newest first, with status.
 //! - `GET  /api/intent/outcomes/{id}`: one, with its posts.
+//! - `PATCH /api/intent/outcomes/{id} {title}`: rename it.
 //! - `POST /api/intent/outcomes/{id}/change {worker? | new: true}`.
 //! - `GET  /api/intent/stats`: decisions, overrides and the override rate.
 //! - `GET  /api/intent/home`: which first screen this person gets.
@@ -35,7 +36,7 @@ use std::sync::{OnceLock, RwLock};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/intent/outcomes", get(list).post(start))
-        .route("/api/intent/outcomes/{id}", get(one))
+        .route("/api/intent/outcomes/{id}", get(one).delete(remove).patch(rename))
         .route("/api/intent/outcomes/{id}/change", post(change))
         .route("/api/intent/stats", get(stats))
         .route("/api/intent/home", get(home))
@@ -44,14 +45,13 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Which helpers amux created for outcomes have gone idle: every outcome
-/// routed to them is older than `idle_days` and no active goal uses them.
+/// routed to them is older than `idle_days`.
 /// Pure, so the rule is tested without a fleet.
-pub(crate) fn idle_helpers(created_by_amux: &[String], outcomes: &[OutcomeRow], goal_workers: &[String], now_ms: i64, idle_days: i64)
+pub(crate) fn idle_helpers(created_by_amux: &[String], outcomes: &[OutcomeRow], now_ms: i64, idle_days: i64)
     -> Vec<String> {
     let cutoff = now_ms - idle_days * 86_400_000;
     created_by_amux.iter().filter(|w| {
-        !goal_workers.contains(w)
-            && !outcomes.iter().any(|o| &o.worker == *w && o.updated_ms >= cutoff)
+        !outcomes.iter().any(|o| &o.worker == *w && o.updated_ms >= cutoff)
     }).cloned().collect()
 }
 
@@ -74,8 +74,7 @@ async fn tidy_inner(state: AppState, q: HashMap<String, String>) -> Response {
         Ok(r) => r,
         Err(e) => return Json(json!({"stopped": [], "measured": false, "n_considered": 0, "why_unmeasured": e})).into_response(),
     };
-    let goal_workers = super::intent_items::active_goal_workers(&state);
-    let idle = idle_helpers(&mine, &rows, &goal_workers, now_ms(), idle_days);
+    let idle = idle_helpers(&mine, &rows, now_ms(), idle_days);
     let mut stopped = vec![];
     for w in &idle {
         if super::session_verbs::is_running(w).await {
@@ -168,12 +167,18 @@ pub(crate) struct OutcomeRow {
     pub item_id: Option<String>,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// Who started it (`attribution::origin`); null on one started before that
+    /// was recorded.
+    pub created_by: Value,
 }
 
 /// One outcome from its thread's records, oldest first: the first record
 /// (`outcome`) starts it, a `route` moves it, a `change` moves it and counts
 /// as the owner's override. Pure, so the rule is tested without a store.
 pub(crate) fn outcome_of(id: &str, recs: &[&super::intent_record::Rec], updated_ms: i64) -> Option<OutcomeRow> {
+    if recs.iter().any(|r| r.data.get("deleted").is_some()) {
+        return None;
+    }
     let first = recs.iter().find(|r| r.data.get("outcome").is_some())?;
     let d = &first.data["outcome"];
     let mut o = OutcomeRow {
@@ -186,11 +191,15 @@ pub(crate) fn outcome_of(id: &str, recs: &[&super::intent_record::Rec], updated_
         item_id: d["item_id"].as_str().map(str::to_string),
         created_ms: first.ts,
         updated_ms: updated_ms.max(first.ts),
+        created_by: d["created_by"].clone(),
     };
     for r in recs.iter().filter(|r| r.post_id > first.post_id) {
         if let Some(rt) = r.data.get("route") {
             o.worker = rt["worker"].as_str().unwrap_or("").to_string();
             o.decision = rt["decision"].clone();
+        }
+        if let Some(t) = r.data["renamed"]["title"].as_str() {
+            o.title = t.to_string();
         }
         if let Some(ch) = r.data.get("change") {
             o.worker = ch["to"].as_str().unwrap_or("").to_string();
@@ -243,7 +252,7 @@ pub(crate) fn all_outcomes(state: &AppState) -> Result<Vec<OutcomeRow>, String> 
 pub(crate) async fn insert_outcome(state: &AppState, o: &OutcomeRow) -> Result<(), String> {
     remember(&o.id, &o.worker);
     let data = json!({"outcome": {"title": o.title, "worker": o.worker, "decision": o.decision,
-        "sources": o.sources, "item_id": o.item_id}});
+        "sources": o.sources, "item_id": o.item_id, "created_by": o.created_by}});
     super::intent_record::write(state, &format!("o:{}", o.id), &receipt(&o.decision, &o.worker), data).await.map(|_| ())
 }
 
@@ -276,7 +285,8 @@ pub(crate) fn posts_of(state: &AppState, id: &str) -> Vec<Value> {
 /// is the newest post), ready (the helper answered last), or answered (amux
 /// answered it directly). Computed from the thread, so it cannot disagree with it.
 pub(crate) fn status_of(posts: &[Value]) -> &'static str {
-    match posts.last().and_then(|p| p["author_key"].as_str()) {
+    // amux's own goal check waits on nobody's behalf: it is not "working".
+    match posts.iter().rev().filter_map(|p| p["author_key"].as_str()).find(|a| *a != "amux:goal") {
         None => "working",
         Some(a) if a.starts_with("worker:") => "ready",
         Some("amux:intent") => "ready",
@@ -299,6 +309,7 @@ fn summary(o: &OutcomeRow, posts: &[Value]) -> Value {
         "item_id": o.item_id,
         "overridden": o.overrides.as_array().is_some_and(|a| !a.is_empty()),
         "created_ms": o.created_ms,
+        "created_by": super::attribution::made_by(&o.created_by, "", ""),
         "updated_ms": o.updated_ms,
     })
 }
@@ -306,7 +317,7 @@ fn summary(o: &OutcomeRow, posts: &[Value]) -> Value {
 // ---- where a request no worker fits goes -----------------------------------
 
 /// The one standing helper a request goes to when no worker fits. Intent
-/// never creates workers (Ethan, 2026-11-16: "Intent shuld not be creating chat
+/// never creates workers (owner, 2026-11-16: "Intent shuld not be creating chat
 /// workers", "I feel like the workers just get overwhelming"): in four days it
 /// had made 12, one per topic, and each drifted. `AMUX_INTENT_HELPER` names it.
 pub(crate) fn intent_helper() -> String {
@@ -351,7 +362,13 @@ pub(crate) async fn start_outcome(state: &AppState, text: &str, outcome: Option<
         return Ok(json!({"ok": true, "outcome": summary(&o, &posts_of(state, &o.id)), "decision": plan,
             "receipt": receipt(&plan, &worker), "measured": true, "n_considered": 1}));
     }
-    let plan = super::intent::plan_request(text, None, &override_hints(state)).await;
+    let plan = match named_worker(text, &super::orchestrate::roster_entries(&crate::config::amux_home())) {
+        Named::Worker(w) => json!({"action": "send", "worker": w, "title": super::intent::fallback_title(&without_mentions(text)),
+            "why": "You named it.", "via": "mention", "measured": true, "n_considered": 1}),
+        Named::Isolated(w) => return Err((StatusCode::BAD_REQUEST,
+            format!("{w} is isolated, so a chat cannot reach it; write to it from its own page"))),
+        Named::Nobody => super::intent::plan_request(text, None, &override_hints(state)).await,
+    };
     let id = new_id();
     let title = title_hint.filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| plan["title"].as_str().unwrap_or("").to_string());
@@ -368,6 +385,7 @@ pub(crate) async fn start_outcome(state: &AppState, text: &str, outcome: Option<
     let o = OutcomeRow {
         id: id.clone(), title, worker: worker.clone(), decision: plan.clone(), sources,
         overrides: json!([]), item_id, created_ms: now_ms(), updated_ms: now_ms(),
+        created_by: super::attribution::origin(),
     };
     insert_outcome(state, &o).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     super::conversations::owner_post_to_outcome(state, &id, text).await
@@ -424,6 +442,26 @@ async fn resolve_target(_state: &AppState, _text: &str, mut plan: Value) -> Resu
     }
 }
 
+fn without_mentions(text: &str) -> String {
+    let kept: Vec<&str> = text.split_whitespace().filter(|w| !w.starts_with('@')).collect();
+    if kept.is_empty() { text.to_string() } else { kept.join(" ") }
+}
+
+#[derive(Debug, PartialEq)]
+enum Named {
+    Worker(String),
+    Isolated(String),
+    Nobody,
+}
+
+/// The worker an @mention names: the first one, so the owner's choice needs no
+/// routing call.
+fn named_worker(text: &str, roster: &[super::orchestrate::RosterEntry]) -> Named {
+    super::conversations::mention_tokens(text).iter()
+        .find_map(|t| roster.iter().find(|w| w.name.to_lowercase() == *t))
+        .map_or(Named::Nobody, |w| if w.isolated { Named::Isolated(w.name.clone()) } else { Named::Worker(w.name.clone()) })
+}
+
 /// Where a request no worker fits goes: the worker it named, when that name is
 /// already a routable worker, else the standing helper, when it is routable.
 fn no_create_target(roster: &[super::orchestrate::RosterEntry], wanted: &str, helper: &str) -> Option<String> {
@@ -459,14 +497,7 @@ async fn start(State(state): State<AppState>, Json(body): Json<Value>) -> Respon
     let text = body["text"].as_str().unwrap_or("");
     let outcome = body["outcome"].as_str();
     match start_outcome(&state, text, outcome, None, None, json!([])).await {
-        Ok(v) => {
-            // A new request is what Ideas and Goals read: look now, in the
-            // background, so they appear while the person is still here.
-            if outcome.is_none_or(str::is_empty) {
-                super::intent_items::pass_after_outcome(&state);
-            }
-            Json(v).into_response()
-        }
+        Ok(v) => Json(v).into_response(),
         Err((code, msg)) => bad(code, msg),
     }
 }
@@ -474,7 +505,7 @@ async fn start(State(state): State<AppState>, Json(body): Json<Value>) -> Respon
 async fn list(State(state): State<AppState>) -> Response {
     match all_outcomes(&state) {
         Ok(rows) => {
-            // A goal's conversation is listed under Goals: say which ones are.
+            // A conversation an old goal opened is not a chat: say which ones are.
             let goals = super::intent_items::goal_ids(&state);
             let items: Vec<Value> = rows.iter().map(|o| {
                 let mut v = summary(o, &posts_of(&state, &o.id));
@@ -507,6 +538,42 @@ pub(crate) fn first_name(name: Option<&str>, email: Option<&str>) -> String {
     }
     let mut c = word.chars();
     c.next().map(|f| f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect()).unwrap_or_default()
+}
+
+/// Delete a chat: a record in its own thread takes it off every list. Its
+/// posts stay in Messages' store, so nothing said to a worker is rewritten.
+async fn remove(State(state): State<AppState>, headers: axum::http::HeaderMap, Path(id): Path<String>) -> Response {
+    if headers.contains_key("x-amux-session") {
+        return bad(StatusCode::FORBIDDEN, "deleting a chat is its owner's call");
+    }
+    if get_outcome(&state, &id).is_none() {
+        return bad(StatusCode::NOT_FOUND, format!("no chat {id}"));
+    }
+    if let Err(e) = super::intent_record::write(&state, &format!("o:{id}"), "Deleted", json!({"deleted": {"ts": now_ms()}})).await {
+        return bad(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    remember(&id, "");
+    tracing::info!(outcome = %id, measured = true, n_considered = 1, verdict = "chat_deleted", "the owner deleted a chat");
+    Json(json!({"ok": true, "id": id})).into_response()
+}
+
+/// Rename a chat: a record in its own thread, like every other change to it.
+async fn rename(State(state): State<AppState>, headers: axum::http::HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    if headers.contains_key("x-amux-session") {
+        return bad(StatusCode::FORBIDDEN, "renaming a chat is its owner's call");
+    }
+    if get_outcome(&state, &id).is_none() {
+        return bad(StatusCode::NOT_FOUND, format!("no chat {id}"));
+    }
+    let title = super::work::typed_title(body["title"].as_str().unwrap_or(""));
+    if title.is_empty() {
+        return bad(StatusCode::BAD_REQUEST, "a title needs at least one letter");
+    }
+    if let Err(e) = super::intent_record::write(&state, &format!("o:{id}"), "Renamed", json!({"renamed": {"title": title, "ts": now_ms()}})).await {
+        return bad(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    tracing::info!(outcome = %id, measured = true, n_considered = 1, verdict = "chat_renamed", "the owner renamed a chat");
+    Json(json!({"ok": true, "id": id, "title": title})).into_response()
 }
 
 async fn one(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -623,10 +690,8 @@ pub(crate) fn home_choice(pref: Option<&str>, env_default: Option<&str>, n_worke
     }
 }
 
-async fn home(State(state): State<AppState>) -> Response {
-    let pref: Option<String> = state.store.read().ok().and_then(|c| {
-        c.query_row("SELECT value FROM prefs WHERE key='home'", [], |r| r.get::<_, String>(0)).ok()
-    });
+async fn home(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let pref: Option<String> = state.store.read().ok().and_then(|c| super::prefs::for_person(&c, &headers, "home"));
     // Helpers amux made for her requests do not make her "someone already
     // running a fleet": counted, her fifth request flipped her into the full
     // app (uc1, second load).
@@ -683,6 +748,10 @@ mod tests {
         assert_eq!(o.decision["action"], "create", "a re-route carries its decision");
         assert_eq!(o.overrides.as_array().unwrap().len(), 1, "only a Change is the owner's override");
         assert_eq!(override_stats(&[o])["overridden"], 1);
+        let named = rec(11, 450, json!({"renamed": {"title": "Summer camp", "ts": 450}}));
+        assert_eq!(outcome_of("o1", &[&first, &route, &named], 450).unwrap().title, "Summer camp");
+        let gone = rec(12, 500, json!({"deleted": {"ts": 500}}));
+        assert!(outcome_of("o1", &[&first, &route, &gone], 500).is_none(), "a deleted chat is on no list");
         // A thread with no first record is not an outcome (o:ideas, o:goals, a stray post).
         assert!(outcome_of("o1", &[&route], 400).is_none());
     }
@@ -699,11 +768,24 @@ mod tests {
     }
 
     #[test]
+    fn an_at_mention_picks_the_worker_and_a_file_or_address_does_not() {
+        use super::super::orchestrate::RosterEntry;
+        let w = |n: &str, iso: bool| RosterEntry { name: n.into(), isolated: iso, ..Default::default() };
+        let roster = vec![w("gtm-crm", false), w("raw", true)];
+        assert_eq!(named_worker("@GTM-CRM, who is due?", &roster), Named::Worker("gtm-crm".into()));
+        assert_eq!(named_worker("ask @raw", &roster), Named::Isolated("raw".into()));
+        assert_eq!(named_worker("read @/tmp/gtm-crm and mail me@gtm-crm", &roster), Named::Nobody);
+        assert_eq!(named_worker("gtm-crm without the at", &roster), Named::Nobody);
+        assert_eq!(without_mentions("@gtm-crm who is due"), "who is due");
+    }
+
+    #[test]
     fn status_follows_the_newest_post() {
         assert_eq!(status_of(&[]), "working");
         assert_eq!(status_of(&[post("person:owner")]), "working");
         assert_eq!(status_of(&[post("person:owner"), post("worker:family")]), "ready");
         assert_eq!(status_of(&[post("person:owner"), post("amux:intent")]), "ready");
+        assert_eq!(status_of(&[post("person:owner"), post("worker:family"), post("amux:goal")]), "ready", "amux's own check is not work in progress");
         assert_eq!(status_of(&[post("person:owner"), post("worker:family"), post("person:owner")]), "working");
     }
 
@@ -746,15 +828,15 @@ mod tests {
     }
 
     #[test]
-    fn only_idle_amux_helpers_without_a_goal_are_tidied() {
+    fn only_idle_amux_helpers_are_tidied() {
         let day = 86_400_000;
         let now = 100 * day;
         let o = |w: &str, at: i64| OutcomeRow { worker: w.into(), updated_ms: at, ..Default::default() };
         let rows = vec![o("meals", now - 10 * day), o("family", now - day), o("school", now - 30 * day)];
         let made: Vec<String> = ["meals", "family", "school", "never-used"].iter().map(|s| s.to_string()).collect();
-        let idle = idle_helpers(&made, &rows, &["school".to_string()], now, 7);
-        assert_eq!(idle, vec!["meals".to_string(), "never-used".to_string()],
-            "recent work keeps family, an active goal keeps school");
+        let idle = idle_helpers(&made, &rows, now, 7);
+        assert_eq!(idle, vec!["meals".to_string(), "school".to_string(), "never-used".to_string()],
+            "recent work keeps family");
     }
 
     #[test]

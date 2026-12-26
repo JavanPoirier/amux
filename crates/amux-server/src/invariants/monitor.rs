@@ -485,6 +485,13 @@ pub async fn evaluate_all(state: &AppState) -> Vec<InvariantResult> {
 
     tm.mark(&out, "1. route contract");
 
+    // -- 1b. (macOS) does every fresh test binary put a panel on the owner's
+    // screen? (GitHub #548)
+    if cfg!(target_os = "macos") {
+        out.extend(checks::worker_launcher_is_developer_tool(worker_launcher_developer_tool().await));
+        tm.mark(&out, "1b. developer tools exemption");
+    }
+
     // -- 1a. do the routes that EXIST actually answer? (AF-453)
     //
     // Section 1 checks existence and passes `GET /api/workers/{id}` cleanly
@@ -582,7 +589,7 @@ pub async fn evaluate_all(state: &AppState) -> Vec<InvariantResult> {
     // half; AF-503 shipped the half that reaches the blocked lane.
     out.extend(
         git_index_lock_check(std::path::Path::new(
-            &std::env::var("AMUX_REPO_ROOT").unwrap_or_else(|_| "/Users/ethan/Dev/amux".into()),
+            &std::env::var("AMUX_REPO_ROOT").unwrap_or_else(|_| "/Users/owner/Dev/amux".into()),
         ))
         .await,
     );
@@ -977,6 +984,13 @@ pub async fn evaluate_all(state: &AppState) -> Vec<InvariantResult> {
     // -- 12. does an f64 read back from JSON as the f64 that was written? (AF-595)
     out.extend(checks::f64_survives_json_roundtrip(&f64_roundtrip_probes()));
     tm.mark(&out, "12. f64 JSON round trip");
+
+    // -- 13. does every kept version still have its content? (universal versioning)
+    let read = tokio::task::spawn_blocking(|| crate::api::versions::missing_blobs().map_err(|e| e.to_string()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    out.extend(checks::versions_rows_have_blobs(read));
+    tm.mark(&out, "13. version blobs present");
 
     tm.finish();
     out
@@ -1984,7 +1998,6 @@ const INTAKE_STATE_SQL: &str = "CASE WHEN NOT json_valid(intake_result) THEN '' 
 
 fn measures_board_capture(session: &str, text: &str) -> bool {
     !session.is_empty()
-        && !crate::api::session_verbs::session_is_isolated(session)
         // Same gate the send path uses to queue capture at all
         // (session_verbs `capture_pending`): a worker with every board switch
         // off gets no capture and no intake verdict on the row (AMUX-6541).
@@ -2159,6 +2172,7 @@ fn scan_timestamp_shaped(conn: &rusqlite::Connection, found: &mut Vec<(String, S
             let name_matches = c == "ts"
                 || c.ends_with("_ts")
                 || c.ends_with("_at")
+                || c.ends_with("_until")
                 || c == "time"
                 || c == "timestamp";
             let up = ty.to_ascii_uppercase();
@@ -3847,6 +3861,42 @@ async fn served_commit_check() -> Vec<InvariantResult> {
     )
 }
 
+/// The tmux server's real binary (a symlink in /usr/local/bin is not what
+/// macOS records) and TCC's Developer Tools list.
+async fn worker_launcher_developer_tool() -> Result<(String, Vec<(String, i64)>), String> {
+    let pid = crate::backend::tmux_health::observe().await.responding_pid.ok_or("no tmux server to check")?;
+    tokio::task::spawn_blocking(move || Ok((pid_path(pid)?, developer_tool_rows()?)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(target_os = "macos")]
+fn pid_path(pid: u32) -> Result<String, String> {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is owned here and its true length is passed.
+    let n = unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return Err(format!("macOS did not name the binary of the tmux server (pid {pid})"));
+    }
+    buf.truncate(n as usize);
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pid_path(_pid: u32) -> Result<String, String> {
+    Err("only macOS scans new binaries".into())
+}
+
+/// Read only. Needs Full Disk Access; without it this is unknown.
+fn developer_tool_rows() -> Result<Vec<(String, i64)>, String> {
+    let why = |e: rusqlite::Error| format!("macOS's permission list could not be read (the server needs Full Disk Access): {e}");
+    let c = rusqlite::Connection::open_with_flags("/Library/Application Support/com.apple.TCC/TCC.db",
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(why)?;
+    let mut st = c.prepare("SELECT client, auth_value FROM access WHERE service = 'kTCCServiceDeveloperTool'").map_err(why)?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(why)?;
+    rows.collect::<Result<_, _>>().map_err(why)
+}
+
 /// The installed build, when it is not the served one and was installed within
 /// [`checks::RESTART_PENDING_S`]: the server is about to restart onto it.
 /// Read from the builder's provenance file (`ACTIVATION INSTALLED identity=`).
@@ -3970,7 +4020,7 @@ async fn todo_reachable_check(state: &AppState) -> Vec<InvariantResult> {
         .filter(|(lane, _)| {
             !lane.is_empty()
                 && !crate::api::session_verbs::session_is_isolated(lane)
-                // The owner's board (ETHAN) has no worker registration and is
+                // The owner's board (OWNER) has no worker registration and is
                 // not dispatched: its cards wait on the owner, not on a lane.
                 && !lane.eq_ignore_ascii_case(crate::api::turn_end::owner_name().trim())
         })
@@ -5180,6 +5230,9 @@ mod tests {
         // so a panic here cannot leak a temp repo dir into every later test.
         let repo = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        // repo_dir() accepts only an amux checkout, which carries this file.
+        std::fs::create_dir_all(repo.path().join("crates/amux-server")).unwrap();
+        std::fs::write(repo.path().join("crates/amux-server/Cargo.toml"), "[package]\n").unwrap();
         std::fs::write(
             repo.path().join("frustrations.md"),
             // The header's own template is indented on purpose; entries start at
@@ -5841,7 +5894,7 @@ mod cadence_seconds_tests {
     /// the guesswork back one layer down where no test would see it.
     #[test]
     fn an_unparseable_expression_yields_no_deadline() {
-        assert_eq!(cadence_seconds("whenever ethan says so"), None);
+        assert_eq!(cadence_seconds("whenever owner says so"), None);
         assert_eq!(cadence_seconds(""), None);
     }
 }

@@ -172,7 +172,7 @@ async fn an_app_opens_on_its_own_origin_only_from_pages_and_only_itself() {
     }
 }
 
-/// `/proxy/<port>/` was removed (Ethan, 2026-10-25: "remove the proxies"): the
+/// `/proxy/<port>/` was removed (owner, 2026-10-25: "remove the proxies"): the
 /// dashboard answers it like any unknown path, never by relaying an app.
 #[tokio::test]
 async fn the_dashboard_no_longer_serves_proxy_links() {
@@ -188,10 +188,10 @@ async fn the_dashboard_no_longer_serves_proxy_links() {
 
 /// A file inside amux, added to the Apps tab by the owner: one HTML file with no
 /// server started, and only that file. Before this a worker served a whole
-/// folder with `python3 -m http.server` to show one deck (sandbox rothco,
+/// folder with `python3 -m http.server` to show one deck (sandbox fabrikam,
 /// 2026-10-26), which listed its build scripts beside it.
 ///
-/// A worker may not put a file for the owner in the Apps tab (Ethan, 2026-10-28: "it
+/// A worker may not put a file for the owner in the Apps tab (owner, 2026-10-28: "it
 /// is making page apps for just files"): it is refused with the file's link in
 /// amux's file viewer, which is what it should hand over instead.
 #[tokio::test]
@@ -209,7 +209,7 @@ async fn a_file_inside_amux_opens_from_pages_and_serves_only_itself() {
     let make = |cookie: bool| {
         let mut b = Request::builder().method("POST").uri("/api/page-links").header(header::HOST, "sandbox.amux.io")
             .header(header::AUTHORIZATION, format!("Bearer {TOKEN}")).header(header::CONTENT_TYPE, "application/json")
-            .header("x-amux-session", "rothco");
+            .header("x-amux-session", "fabrikam");
         if cookie {
             b = b.header(header::COOKIE, owner_cookie());
         }

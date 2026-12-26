@@ -1,4 +1,4 @@
-// Converse tab, end to end (Ethan 2026-10-11: "chat with your worker ... hands
+// Converse tab, end to end (The owner 2026-10-11: "chat with your worker ... hands
 // free ... a log of the interactions ... replay any ... an expiration", then
 // "more realtime and it shouldnt interrupt the worker", and OpenAI Realtime as
 // the default engine).
@@ -206,7 +206,7 @@ test('Converse (browser fallback): streamed chat replies are spoken as they arri
     await expect(panel.locator('#vx-retention-line')).toContainText('stored for 30 days');
     expect(await panel.locator('#vx-engine option[value="openai"]').evaluate(o => (o as HTMLOptionElement).disabled)).toBe(true);
     await expect(panel.locator('#vx-engine')).toHaveValue('browser');
-    await expect(panel.locator('#vx-engine-note')).toContainText('never interrupts the worker');
+    await expect(panel.locator('#vx-engine-note')).toContainText('works as this worker');
 
     // ── a hands-free conversation through the chat companion ─────────────
     await page.locator('#vx-call').click();
@@ -383,7 +383,7 @@ test('Converse (OpenAI Realtime): ask_worker goes to the chat companion, usage a
     engines: [{ id: 'openai', label: 'OpenAI Realtime', available: true, default: true, model: 'gpt-realtime-2.1', voice: 'marin', reason: 'stub' },
               { id: 'browser', label: 'Browser speech', available: true }] }) }));
   await page.route(`**/api/converse/${worker}/realtime-session`, r => mintFails
-    ? r.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ ok: false, fallback: 'browser', reason: 'OpenAI refused the session (401): stub' }) })
+    ? r.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ ok: false, fallback: 'browser', reason: 'You have no credits remaining. Add credits to continue using the API.' }) })
     : r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
         ok: true, client_secret: 'ek_e2e_stub', expires_at: 0, model: 'gpt-realtime-2.1', voice: 'marin',
         calls_url: 'https://api.openai.com/v1/realtime/calls', tool: 'ask_worker' }) }));
@@ -402,8 +402,12 @@ test('Converse (OpenAI Realtime): ask_worker goes to the chat companion, usage a
     // ── a failed mint falls back to browser speech ───────────────────────
     await page.locator('#vx-call').click();
     // A fallback is something that happened, so it is in the log, not the transcript.
-    await expect(page.locator('#vx-log')).toContainText('Using browser speech instead', { timeout: 10_000 });
-    await expect(page.locator('#vx-live')).not.toContainText('Using browser speech instead');
+    // OpenAI's own sentence becomes what to do (owner, 2026-12-23: "it just
+    // says it doesn't work"), and the next call is warned before it starts.
+    await expect(page.locator('#vx-log')).toContainText('OpenAI is out of credits. Add credits at platform.openai.com', { timeout: 10_000 });
+    await expect(page.locator('#vx-log')).toContainText('Using browser speech for now');
+    await expect(page.locator('#vx-live')).not.toContainText('Using browser speech');
+    await expect(panel.locator('#vx-engine-note .vx-engine-err')).toContainText('Last call: OpenAI is out of credits');
     await expect(panel.locator('#vx-powered')).toContainText('Browser speech');
     await page.waitForFunction(() => (window as any).__rec?.started === true);
     await page.locator('#vx-call').click();
@@ -417,6 +421,8 @@ test('Converse (OpenAI Realtime): ask_worker goes to the chat companion, usage a
       throw e;
     });
     await expect(panel.locator('#vx-powered')).toContainText('OpenAI Realtime');
+    // A call that connects clears the remembered failure.
+    expect(await page.evaluate(() => (0, eval)('_vxLastError')('openai'))).toBeNull();
     expect(sdp[0], 'the SDP offer goes to OpenAI with the minted client secret').toEqual({ auth: 'Bearer ek_e2e_stub', type: 'application/sdp' });
     expect(await page.evaluate(() => (window as any).__answer)).toBe('v=0 e2e-answer');
     expect(await page.evaluate(() => (window as any).__rec?.started === true), 'browser recognition is off under Realtime').toBe(false);
@@ -582,7 +588,7 @@ test('Converse (OpenAI Realtime): amux tools run as the worker end to end, barge
     const panel = await openConverse(page, worker);
     await page.locator('#vx-call').click();
     await page.waitForFunction(() => (window as any).__dc?.readyState === 'open', null, { timeout: 10_000 });
-    expect(mints[0], 'the browser mints for WebRTC').toEqual({ transport: 'webrtc', resume: '' });
+    expect(mints[0], 'the browser mints for WebRTC, naming the call so the server can log it').toEqual({ transport: 'webrtc', resume: '', conversation_id: expect.stringMatching(/^vx-/) });
 
     // ── layout: one row above the transcript, one below, on a phone ──────
     await expect(panel.locator('.vx-wrap')).toHaveClass(/vx-on/);
@@ -730,6 +736,17 @@ test('Converse (OpenAI Realtime): amux tools run as the worker end to end, barge
     await expect(log.locator('.vx-log-row', { hasText: 'running together' })).toHaveCount(1);
     await expect(log.locator('.vx-log-row', { hasText: 'worker_board: board list' })).toHaveCount(1);
     await expect(log.locator('.vx-log-run'), 'every finished step stops running').toHaveCount(0);
+    // ── an answer that beats the reply that asked for it ─────────────────
+    // OpenAI refuses response.create while a reply is being made, so the result
+    // was never spoken (2026-12-18). It is asked for once that reply is done.
+    const creates = () => page.evaluate(() => ((window as any).__dcSent as any[]).filter(e => e.type === 'response.create').length);
+    const before = await creates();
+    await rt({ type: 'response.created', response: { id: 'r_fast' } });
+    await call('call_fast', 'worker_status', {});
+    expect(await creates(), 'not while the reply is still being made').toBe(before);
+    await rt({ type: 'response.done', response: { status: 'completed', output: [{ type: 'function_call', call_id: 'call_fast', name: 'worker_status', arguments: '{}' }] } });
+    await expect.poll(creates, { message: 'asked once it is done' }).toBe(before + 1);
+
     const transcriptText = await page.locator('#vx-live').evaluate(el => el.textContent || '');
     expect(transcriptText, 'no tool call in the transcript').not.toContain('/api/board');
     expect(transcriptText, 'no refusal in the transcript').not.toContain('Refused');
@@ -749,10 +766,10 @@ test('Converse (OpenAI Realtime): amux tools run as the worker end to end, barge
     }, { timeout: 15_000 }).toBe('final');
     const ids = full.tool_calls.map((t: any) => t.call_id);
     expect(ids.slice(0, 6), `record ${full.id} keys ${Object.keys(full).join(',')}`).toEqual(['call_board', 'call_list', 'call_approve', 'call_unknown', 'call_out', 'call_peer']);
-    expect(ids.slice(6).sort(), 'the two parallel calls').toEqual(['call_cards', 'call_term']);
+    expect(ids.slice(6).sort(), 'the two parallel calls and the fast one').toEqual(['call_cards', 'call_fast', 'call_term']);
     expect(full.tool_calls[1].result.status).toBe(200);
     expect(JSON.stringify(full.tool_calls[1].result)).toContain(worker);
-    expect(full.usage.tool_calls).toBe(8);
+    expect(full.usage.tool_calls).toBe(9);
     // The record keeps both: the transcript, and the log as `events`.
     expect(full.turns.every((t: any) => t.role !== 'system')).toBe(true);
     expect(full.turns.some((t: any) => t.text.includes('File a card for the converse test'))).toBe(true);
@@ -910,6 +927,393 @@ test('Converse: per-worker settings stick, an idle call ends itself, typing reac
     const all = await (await request.get('/api/converse/conversations', { headers: auth })).json();
     expect(all.conversations.some((c: any) => c.worker === worker), 'the all-workers list has this worker\'s runs').toBe(true);
     void panel2;
+  } finally {
+    await cleanup();
+  }
+});
+
+// Owner, 2026-12-19: "For the converse service integrate gpt-live-1.2 the new
+// voice model (this one has differences from the realtime model we used)".
+//
+// WHAT IS REAL: the dashboard, the worker, the tool route and the saved log.
+// WHAT IS STUBBED: OpenAI (the session the server opens, and
+// RTCPeerConnection), the microphone, camera and screen. Events have the shapes
+// in OpenAI's Live guide: transcript fragments with start_ms and end_ms, no end
+// of reply, and the tool model's events wrapped in response.event.
+test('Converse (GPT-Live): the server opens the call, its tool model uses the worker tools, and the voice can be shown a camera or screen', async ({ page, request }, testInfo) => {
+  test.setTimeout(120_000);
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.__dcSent = []; w.__pcs = []; w.__video = [];
+    class FakeDC {
+      readyState = 'connecting'; onmessage: any = null; onopen: any = null;
+      constructor() { w.__dc = this; }
+      send(s: string) { w.__dcSent.push(JSON.parse(s)); }
+      close() { this.readyState = 'closed'; }
+    }
+    class FakePC {
+      ontrack: any = null; onconnectionstatechange: any = null; connectionState = 'new'; iceGatheringState = 'gathering';
+      localDescription: any = null; kinds: string[] = []; closed = false; ice: any = null;
+      constructor() { w.__pcs.push(this); }
+      addTrack() {}
+      addTransceiver(k: string) { this.kinds.push(k); return { sender: { replaceTrack: async (t: any) => { w.__video.push(t ? t.kind : null); } } }; }
+      addEventListener(_n: string, f: any) { this.ice = f; }
+      createDataChannel() { return new FakeDC(); }
+      async createOffer() { return { type: 'offer', sdp: 'v=0 early-offer' }; }
+      async setLocalDescription(d: any) {
+        this.localDescription = d;
+        setTimeout(() => { this.iceGatheringState = 'complete'; this.localDescription = { type: 'offer', sdp: 'v=0 offer-with-candidates' }; this.ice && this.ice(); }, 60);
+      }
+      async setRemoteDescription(d: any) {
+        w.__answer = d.sdp;
+        setTimeout(() => {
+          const st = w.__tone();
+          this.connectionState = 'connected';
+          this.ontrack && this.ontrack({ streams: [st], track: st.getAudioTracks()[0] });
+          w.__dc.readyState = 'open';
+          w.__dc.onopen && w.__dc.onopen({});
+        }, 50);
+      }
+      close() { this.closed = true; }
+    }
+    w.RTCPeerConnection = FakePC;
+    w.__rt = (ev: any) => w.__dc.onmessage({ data: JSON.stringify(ev) });
+  });
+  const { auth, worker, cleanup } = await boot(page, request, testInfo, 'live');
+  // After boot: the speech stand-ins replace getUserMedia with a microphone only.
+  await page.evaluate(() => {
+    const w = window as any;
+    const picture = () => { const c = document.createElement('canvas'); c.width = 64; c.height = 48; c.getContext('2d')!.fillRect(0, 0, 64, 48); return (c as any).captureStream(5); };
+    const md = navigator.mediaDevices as any;
+    const mic = md.getUserMedia;
+    // On the prototype as well: WebKit does not keep an assignment on the instance.
+    const stand = (name: string, f: any) => [md, Object.getPrototypeOf(md)].forEach(o => Object.defineProperty(o, name, { value: f, configurable: true, writable: true }));
+    stand('getUserMedia', async (c: any) => { if (!c.video) return mic.call(md, c).catch(() => w.__tone()); if (w.__denyCamera) throw new DOMException('no', 'NotAllowedError'); return (w.__cam = picture()); });
+    stand('getDisplayMedia', async () => (w.__screen = picture()));
+  });
+  const chat = chatStub(page, worker, { reply: () => [CHAT_ANSWER] });
+  await chat.install();
+  const asks: any[] = [];
+  let refuse = false;
+  await page.route('**/api/converse/config*', r => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+    measured: true, n_considered: 2, retention_days: 30, retention_source: 'default',
+    engines: [{ id: 'openai', label: 'OpenAI GPT-Live', api: 'live', available: true, default: true, model: 'gpt-live-1.2', native_model: 'gpt-realtime-2.1', voice: 'marin', reason: 'stub' },
+              { id: 'browser', label: 'Browser speech', available: true }] }) }));
+  await page.route(`**/api/converse/${worker}/realtime-session`, r => {
+    asks.push(JSON.parse(r.request().postData() || '{}'));
+    return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(refuse
+      ? { ok: true, api: 'realtime', client_secret: 'ek_e2e_stub', model: 'gpt-realtime-2.1', calls_url: 'https://api.openai.com/v1/realtime/calls', live_refused: 'gpt-live-1.2 refused (404): no such model' }
+      : { ok: true, api: 'live', sdp: 'v=0 live-answer', session_id: 'live_e2e', model: 'gpt-live-1.2', voice: 'marin' }) });
+  });
+  const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, content-type', 'Access-Control-Allow-Methods': 'POST, OPTIONS' };
+  await page.route('https://api.openai.com/**', r => r.request().method() === 'OPTIONS' ? r.fulfill({ status: 204, headers: cors })
+    : r.fulfill({ status: 201, headers: { ...cors, 'Content-Type': 'application/sdp' }, body: 'v=0 realtime-answer' }));
+  const phone = (page.viewportSize()?.width || 1280) <= 600;
+  const rt = (ev: any) => page.evaluate(e => (window as any).__rt(e), ev);
+  const backend = (event: any) => rt({ type: 'response.event', delegation_id: 'd1', event });
+  const sent = (type?: string) => page.evaluate(t => ((window as any).__dcSent as any[]).filter(e => !t || e.type === t), type);
+  const share = page.locator('#vx-share');
+  try {
+    const panel = await openConverse(page, worker);
+    await expect(panel.locator('#vx-powered')).toContainText('OpenAI GPT-Live (gpt-live-1.2)');
+    await page.locator('#vx-call').click();
+    await page.waitForFunction(() => (window as any).__dc?.readyState === 'open', null, { timeout: 10_000 });
+    expect(asks[0], 'the page sends its finished offer to amux, which opens the call').toEqual({ transport: 'webrtc', resume: '', sdp: 'v=0 offer-with-candidates', conversation_id: expect.stringMatching(/^vx-/) });
+    expect(await page.evaluate(() => (window as any).__answer)).toBe('v=0 live-answer');
+    expect(await page.evaluate(() => (window as any).__pcs[0].kinds), 'the offer carries a video channel for sharing').toContain('video');
+    await expect(share, 'nothing can be shown before the session starts').toBeHidden();
+    await rt({ type: 'session.started', session: { id: 'live_e2e' } });
+    await expect(share).toBeVisible();
+
+    // ── full duplex: both sides grow at once and stay two lines ──────────
+    await rt({ type: 'session.input_transcript.delta', delta: 'What is the worker', start_ms: 100, end_ms: 900 });
+    await rt({ type: 'session.output_transcript.delta', delta: 'Let me', start_ms: 800, end_ms: 1000 });
+    await rt({ type: 'session.input_transcript.delta', delta: ' doing right now?', start_ms: 950, end_ms: 1500 });
+    await rt({ type: 'session.output_transcript.delta', delta: ' check.', start_ms: 1050, end_ms: 1300 });
+    await expect(page.locator('#vx-live .vx-turn-user .vx-said')).toHaveText(['What is the worker doing right now?']);
+    await expect(page.locator('#vx-live .vx-turn-worker .vx-said')).toHaveText(['Let me check.']);
+    await rt({ type: 'session.output_transcript.delta', delta: 'Still here.', start_ms: 9000, end_ms: 9400 });
+    await expect(page.locator('#vx-live .vx-turn-worker .vx-said'), 'a pause starts a new line').toHaveText(['Let me check.', 'Still here.']);
+
+    // ── the tool model: one call runs on the server as the worker, the
+    //    sidecar's answer comes later, and the model goes on once ──────────
+    await rt({ type: 'session.delegation.created', delegation_id: 'd1', target: 'responses', response_id: 'r1' });
+    await backend({ type: 'response.created', response: { id: 'r1' } });
+    const tool = page.waitForResponse(r => r.url().includes(`/api/converse/${worker}/tool`), { timeout: 30_000 });
+    await backend({ type: 'response.output_item.done', item: { id: 'f1', type: 'function_call', call_id: 'c_ask', name: 'ask_worker', arguments: JSON.stringify({ request: 'What are you working on?' }) } });
+    await backend({ type: 'response.output_item.done', item: { id: 'f2', type: 'function_call', call_id: 'c_status', name: 'worker_status', arguments: '{}' } });
+    const ran = await (await tool).json();
+    await expect.poll(async () => (await sent('response.item.create')).filter(e => e.item.type === 'function_call_output').map(e => e.item.call_id).sort()).toEqual(['c_ask', 'c_status']);
+    expect((await sent('response.item.create')).find(e => e.item.call_id === 'c_status').item.output, 'the model hears what the server returned').toBe(ran.output);
+    expect(await sent('response.create'), 'not asked to go on while its reply is open').toHaveLength(0);
+    await backend({ type: 'response.completed', response: { id: 'r1', status: 'completed', output: [], usage: { input_tokens: 900, output_tokens: 30, input_tokens_details: { cached_tokens: 0 } } } });
+    await expect.poll(async () => (await sent('response.create')).length).toBe(1);
+    await expect.poll(async () => (await sent('session.commentary.append')).map(e => e.content).join(), { message: 'the sidecar answer is spoken when it comes', timeout: 15_000 }).toContain(CHAT_ANSWER);
+    expect(await sent('response.create'), 'two calls, one follow-up').toHaveLength(1);
+    await expect(page.locator('#vx-live')).not.toContainText('worker_status');
+
+    // ── show it something ────────────────────────────────────────────────
+    const box = async (s: string) => (await page.locator(s).boundingBox())!;
+    const rowOf = async () => { const a = await box('#vx-share'), b = await box('#vx-call'), c = await box('#vx-mute'); return [a, b, c].map(r => Math.round(r.y + r.height / 2)); };
+    const ys = await rowOf();
+    expect(Math.max(...ys) - Math.min(...ys), 'Show sits in the one row of controls').toBeLessThanOrEqual(10);
+    const b = await box('#vx-share');
+    expect(Math.min(b.width, b.height)).toBeGreaterThanOrEqual(44);
+    if (phone) expect((await box('.vx-controls')).height).toBeLessThanOrEqual(130);
+    await page.evaluate(() => { (window as any).__denyCamera = true; });
+    await share.click();
+    await page.locator('#modal-btns button', { hasText: 'Camera' }).click();
+    await expect(page.locator('#vx-log'), 'a refused camera is said, and the call goes on').toContainText('permission was not given');
+    await expect(share).toHaveAttribute('aria-pressed', 'false');
+    await page.evaluate(() => { (window as any).__denyCamera = false; });
+    await share.click();
+    await page.locator('#modal-btns button', { hasText: 'Camera' }).click();
+    await expect(page.locator('#vx-log'), 'sharing is in the log').toContainText('Sharing your camera with the voice');
+    await expect(page.locator('#vx-share-lbl')).toHaveText('Stop');
+    await expect(page.locator('#vx-share-video')).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath(`converse-live-share-${testInfo.project.name}.png`) });
+    expect((await sent('session.instructions.append')).pop().content).toContain('now sharing their camera');
+    await share.click();
+    await expect(page.locator('#vx-share-video')).toBeHidden();
+    expect((await sent('session.instructions.append')).pop().content).toContain('you have no live view');
+    expect(await page.evaluate(() => [(window as any).__video, (window as any).__cam.getTracks()[0].readyState]), 'the camera is off, not only hidden').toEqual([['video', null], 'ended']);
+    await share.click();
+    await page.locator('#modal-btns button', { hasText: 'A screen or window' }).click();
+    await expect(page.locator('#vx-share-lbl')).toHaveText('Stop');
+
+    // ── typing, then the bill and the close ──────────────────────────────
+    if (phone) await page.locator('#vx-type-btn').click();
+    await page.locator('#vx-type-input').fill('card AMUX-42');
+    await page.locator('#vx-type-input').press('Enter');
+    await expect.poll(async () => (await sent('session.thinking.append')).map(e => e.content).join()).toContain('typed "card AMUX-42"');
+    expect((await sent('response.item.create')).some(e => e.item.content?.[0]?.text === 'card AMUX-42'), 'the tool model gets the exact text').toBe(true);
+    if (phone) await page.locator('.vx-type-close').click();
+    expect((await sent()).filter(e => e.type.startsWith('conversation.')), 'no Realtime event reaches a Live call').toHaveLength(0);
+    await rt({ type: 'session.usage.updated', usage: { seconds: 42.5 } });
+    await page.locator('#vx-call').click();
+    await expect.poll(async () => (await sent('session.close')).length, { message: 'the session is closed, so billing stops' }).toBe(1);
+    expect(await page.evaluate(() => (window as any).__screen.getTracks()[0].readyState), 'ending the call stops the screen').toBe('ended');
+    await rt({ type: 'session.closed', reason: 'close_requested' });
+    expect(await page.evaluate(() => (window as any).__pcs[0].closed)).toBe(true);
+    await expect(page.locator('#vx-call-lbl')).toHaveText('Start');
+    const conv = `/api/converse/${worker}/conversations`;
+    let full: any = null;
+    await expect.poll(async () => {
+      const rec = (await (await request.get(conv, { headers: auth })).json()).conversations[0];
+      full = rec && await (await request.get(`${conv}/${rec.id}`, { headers: auth })).json();
+      return !!(full && full.ended_at);
+    }, { timeout: 15_000 }).toBe(true);
+    expect(full.usage.voice_ms).toBe(42500);
+    expect(full.usage.video_ms).toBeGreaterThan(0);
+    expect(full.usage.input_text_tokens).toBe(900);
+    expect(full.turns.filter((t: any) => t.role === 'user').map((t: any) => t.text)).toEqual(['What is the worker doing right now?', 'card AMUX-42']);
+
+    // ── OpenAI refuses the Live model: the call goes on with Realtime ────
+    refuse = true;
+    await page.locator('#vx-call').click();
+    await page.waitForFunction(() => (window as any).__answer === 'v=0 realtime-answer' && (window as any).__dc.readyState === 'open', null, { timeout: 10_000 });
+    if (phone) await page.locator('#vx-log-btn').click();
+    await expect(page.locator('#vx-log')).toContainText('Using gpt-realtime-2.1 instead');
+    await expect(share, 'Realtime cannot see, so Show is not offered').toBeHidden();
+    await page.locator('#vx-call').click();
+    await expect(page.locator('#vx-call-lbl')).toHaveText('Start');
+    expect(chat.state.terminal).toBe(0);
+  } finally {
+    await cleanup();
+  }
+});
+
+// Land review F1 (2026-12-19): a Realtime call that dropped while the model was
+// answering kept rtActive set through the reconnect, so the next question
+// waited forever for an answer that died with the old connection.
+test('Converse (OpenAI Realtime): closing a call clears an answer in flight', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
+  await page.goto('/');
+  await page.waitForFunction(() => typeof (window as any)._vxRtClose === 'function');
+  const after = await page.evaluate(() => {
+    const c: any = { rtActive: true, usage: {}, dc: { close() {} }, pc: { close() {} } };
+    (window as any)._vxRtClose(c);
+    return { rtActive: c.rtActive, pc: c.pc, dc: c.dc };
+  });
+  expect(after).toEqual({ rtActive: false, pc: null, dc: null });
+});
+
+// Owner, 2026-12-20: "In mobile I noticed in converse I have to press start
+// then mute unmute to hear them". iOS starts a page's sound only inside a tap,
+// and the worker's voice element was made and played after the mic prompt and
+// the mint, outside the Start tap; a refused play() was dropped. Start now
+// plays the element inside its own tap, and a play the phone still refuses
+// asks for a tap, says so in the log, and plays on that tap.
+// STUBBED: OpenAI (mint, SDP, RTCPeerConnection) and the media element's play().
+test('Converse (OpenAI Realtime): the worker is heard from Start, and a voice the phone holds back plays on the next tap', async ({ page, request }, testInfo) => {
+  test.setTimeout(90_000);
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.__plays = []; w.__blockPlay = true;
+    const real = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
+      const live = !!(this as any).srcObject;
+      w.__plays.push({ live, gesture: !!(navigator as any).userActivation?.isActive, inDom: this.isConnected, el: this.tagName });
+      if (live && w.__blockPlay) return Promise.reject(new DOMException('held back', 'NotAllowedError'));
+      return real.call(this).catch(() => {});
+    } as any;
+    class FakeDC {
+      label: string; readyState = 'connecting'; onmessage: any = null; onopen: any = null;
+      constructor(l: string) { this.label = l; w.__dc = this; }
+      send() {}
+      close() { this.readyState = 'closed'; }
+    }
+    class FakePC {
+      ontrack: any = null; onconnectionstatechange: any = null; connectionState = 'new';
+      addTrack() {} addTransceiver() {}
+      createDataChannel(l: string) { return new FakeDC(l); }
+      async createOffer() { return { type: 'offer', sdp: 'v=0 e2e-offer' }; }
+      async setLocalDescription() {}
+      async setRemoteDescription() {
+        setTimeout(() => {
+          const st = w.__tone();
+          this.connectionState = 'connected';
+          this.ontrack && this.ontrack({ streams: [st], track: st.getAudioTracks()[0] });
+          w.__dc.readyState = 'open'; w.__dc.onopen && w.__dc.onopen({});
+        }, 50);
+      }
+      close() {}
+    }
+    w.RTCPeerConnection = FakePC;
+  });
+  const { worker, cleanup } = await boot(page, request, testInfo, 'heard');
+  await page.route('**/api/converse/config*', r => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+    measured: true, n_considered: 2, retention_days: 30, retention_source: 'default',
+    engines: [{ id: 'openai', label: 'OpenAI Realtime', available: true, default: true, model: 'gpt-realtime-2.1', voice: 'marin', reason: 'stub' },
+              { id: 'browser', label: 'Browser speech', available: true }] }) }));
+  await page.route(`**/api/converse/${worker}/realtime-session`, r => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+    ok: true, client_secret: 'ek_e2e_stub', expires_at: 0, model: 'gpt-realtime-2.1', voice: 'marin',
+    calls_url: 'https://api.openai.com/v1/realtime/calls', tools: ['ask_worker'] }) }));
+  const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, content-type', 'Access-Control-Allow-Methods': 'POST, OPTIONS' };
+  await page.route('https://api.openai.com/**', async r => {
+    if (r.request().method() === 'OPTIONS') { await r.fulfill({ status: 204, headers: cors }); return; }
+    await r.fulfill({ status: 201, headers: { ...cors, 'Content-Type': 'application/sdp' }, body: 'v=0 e2e-answer' });
+  });
+  const beacons: string[] = [];
+  page.on('request', r => { if (r.url().includes('/api/client-debug')) beacons.push(r.postData() || ''); });
+  const phone = (page.viewportSize()?.width || 1280) <= 600;
+  try {
+    await openConverse(page, worker);
+    await page.locator('#vx-call').click();
+    await page.waitForFunction(() => (window as any).__dc?.readyState === 'open', null, { timeout: 10_000 });
+    const plays = await page.evaluate(() => (window as any).__plays);
+    expect(plays[0], 'the voice element is played inside the Start tap, on the page').toMatchObject({ live: false, gesture: true, inDom: true, el: 'AUDIO' });
+    expect(plays.some((p: any) => p.live), 'the worker\'s voice is played when it arrives').toBe(true);
+    // The phone held it back: the owner is told to tap, and the tap plays it.
+    if (phone) await page.locator('#vx-log-btn').click();
+    await expect(page.locator('#vx-log')).toContainText('Tap anywhere to hear it');
+    await expect.poll(() => beacons.some(b => b.includes('converse_remote_audio_blocked'))).toBe(true);
+    await page.evaluate(() => { (window as any).__blockPlay = false; });
+    const before = (await page.evaluate(() => (window as any).__plays)).length;
+    await page.locator('#vx-log').click();
+    await expect.poll(() => page.evaluate(n => (window as any).__plays.slice(n).some((p: any) => p.live), before)).toBe(true);
+    await expect.poll(() => beacons.some(b => b.includes('converse_remote_audio_resumed'))).toBe(true);
+    // Ending the call takes the element off the page.
+    await page.locator('#vx-call').click();
+    await expect(page.locator('#vx-call-lbl')).toHaveText('Start');
+    await expect(page.locator('body > audio[hidden]')).toHaveCount(0);
+  } finally {
+    await cleanup();
+  }
+});
+
+// Owner, 2026-12-23: "converse does not work at all on mobile". The phone app's
+// call reached OpenAI, which had no credits left, and the page went no further.
+test('Converse: with no OpenAI credits the call carries on with the free voice, on a device with no speech recognition', async ({ page, request }, testInfo) => {
+  test.setTimeout(90_000);
+  const { worker, cleanup } = await boot(page, request, testInfo, 'nocred');
+  // The iPhone app: its own call bridge, and no speech recognition in the page.
+  // Speech is a tone the test turns on and off.
+  const asApp = () => {
+    const w = window as any;
+    delete w.SpeechRecognition; delete w.webkitSpeechRecognition;
+    w.__native = [];
+    w.webkit = Object.assign(w.webkit || {}, { messageHandlers: Object.assign((w.webkit || {}).messageHandlers || {}, { amuxConverse: { postMessage: (m: any) => w.__native.push(m) } }) });
+    // On the prototype: Safari can drop a property set on navigator.mediaDevices itself.
+    MediaDevices.prototype.getUserMedia = async () => {
+      const ctx = new AudioContext(), osc = ctx.createOscillator(), gain = ctx.createGain(), dest = ctx.createMediaStreamDestination();
+      osc.frequency.value = 220; gain.gain.value = 0; osc.connect(gain); gain.connect(dest); osc.start();
+      w.__talk = (on: boolean) => { gain.gain.value = on ? 0.4 : 0; };
+      return dest.stream;
+    };
+    delete (navigator.mediaDevices as any).getUserMedia;
+    // Playwright cannot read a Blob body in Safari, so the page keeps each clip it sends.
+    w.__clips = [];
+    const send = w.fetch;
+    w.fetch = async (u: any, o: any) => {
+      if (String(u).includes('/api/dictate?') && o && o.body) w.__clips.push(Array.from(new Uint8Array(await new Response(o.body).arrayBuffer())));
+      return send(u, o);
+    };
+  };
+  await page.evaluate(asApp);
+  const chat = chatStub(page, worker, { reply: () => [REPLY_A, REPLY_B] });
+  await chat.install();
+  await page.route('**/api/converse/config**', async r => {
+    const d = await (await r.fetch()).json();
+    d.engines.find((e: any) => e.id === 'openai').available = true;
+    await r.fulfill({ json: d });
+  });
+  const clips: { url: string }[] = [];
+  await page.route('**/api/dictate?**', async r => {
+    clips.push({ url: r.request().url() });
+    await r.fulfill({ json: { id: 900000 + clips.length, text: clips.length === 1 ? 'what are you working on' : 'and what is next' } });
+  });
+  const dropped: string[] = [];
+  await page.route('**/api/dictation/history/9*', async r => { dropped.push(r.request().method()); await r.fulfill({ json: { ok: true } }); });
+  const say = async () => {
+    await page.evaluate(() => (window as any).__talk(true)); await page.waitForTimeout(900);
+    await page.evaluate(() => (window as any).__talk(false));
+  };
+  try {
+    const panel = await openConverse(page, worker);
+    // The menu is empty until /api/converse/config answers, and that answer sets
+    // the choice from the saved one, so wait for it and choose as a person does.
+    await expect(page.locator('#vx-engine option[value="openai"]:not([disabled])')).toHaveCount(1);
+    await page.evaluate(() => { const s = document.getElementById('vx-engine') as HTMLSelectElement; s.value = 'openai'; s.dispatchEvent(new Event('change')); });
+    await page.locator('#vx-call').click();
+    await expect.poll(() => page.evaluate(() => (window as any).__native.map((m: any) => m.op))).toEqual(['start']);
+    // What OpenAI answered on the owner's phone.
+    await page.evaluate(() => (window as any)._nativeConverseStatus({ active: true, state: 'Reconnecting', turns: [],
+      error: 'You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/.' }));
+    await expect(panel).toContainText('this call uses the free voice');
+    await expect(page.locator('#vx-log'), 'the log says it once').not.toContainText('OpenAI is out of credits');
+    await expect.poll(() => page.evaluate(() => (window as any).__native.map((m: any) => m.op))).toEqual(['start', 'stop']);
+    await expect(page.locator('#vx-call-lbl'), 'the same call goes on').toHaveText('End');
+    await page.waitForFunction(() => typeof (window as any).__talk === 'function');
+    await page.waitForTimeout(500);
+
+    // Speak, stop, and the words reach the worker's chat; the answer is spoken.
+    await say();
+    await expect.poll(() => clips.length, { timeout: 10_000 }).toBe(1);
+    const wav = Buffer.from(await page.evaluate(() => (window as any).__clips[0]));
+    expect(wav.subarray(0, 4).toString()).toBe('RIFF');
+    const secs = (wav.length - 44) / 32000;
+    expect(secs, 'the clip holds what was said, with a little before it').toBeGreaterThan(0.9);
+    expect(secs).toBeLessThan(4);
+    await expect.poll(() => chat.state.sends.some(s => s.includes('what are you working on'))).toBe(true);
+    await expect.poll(() => page.evaluate(() => (window as any).__spoken.join(' ')), { timeout: 15_000 }).toContain(REPLY_B.trim().slice(0, 20));
+    await expect.poll(() => dropped, 'the clip leaves no second row in Dictation history').toEqual(['DELETE']);
+    expect(chat.state.terminal, 'the worker is never interrupted').toBe(0);
+
+    // Silence sends nothing, and End lets go.
+    await page.waitForTimeout(1500);
+    expect(clips.length).toBe(1);
+    await page.locator('#vx-call').click();
+    await expect(page.locator('#vx-call-lbl')).toHaveText('Start');
+
+    // The next call does not go back to an account known to be empty.
+    await page.locator('#vx-call').click();
+    await page.waitForTimeout(800);
+    expect(await page.evaluate(() => (window as any).__native.map((m: any) => m.op)), 'no second try at OpenAI').toEqual(['start', 'stop']);
+    await say();
+    await expect.poll(() => clips.length, { timeout: 10_000 }).toBe(2);
+    await expect.poll(() => chat.state.sends.some(s => s.includes('and what is next'))).toBe(true);
+    await page.locator('#vx-call').click();
   } finally {
     await cleanup();
   }

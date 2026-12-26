@@ -65,6 +65,7 @@
 
 use super::AppState;
 use crate::integrations::browser as chrome;
+use crate::integrations::browser_input;
 use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -96,12 +97,17 @@ pub fn routes() -> Router<AppState> {
         .route("/profile-for", get(profile_for))
         .route("/profile/meta", post(profile_meta))
         .route("/sync-logins", post(sync_logins))
+        .route("/login-where", get(login_where))
+        .route("/sync-site", post(sync_site))
+        .route("/login-check", post(login_check))
         .route("/navigate", post(navigate))
         .route("/screenshot", get(screenshot))
         .route("/screenshot/file", get(screenshot_file))
         .route("/state", get(state_verb))
         .route("/keepalive", post(keepalive))
         .route("/hold", post(hold))
+        .route("/live", get(super::browser_live::live))
+        .route("/control", get(super::browser_takeover::get_control).post(super::browser_takeover::post_control))
         .route("/action", post(action))
         // Verb routes agents guess before reading the catalog (/eval, /click and
         // /resize each 404'd in the last 7 days). Each is /action with that verb.
@@ -119,6 +125,7 @@ pub fn routes() -> Router<AppState> {
         .route("/search", get(search))
         .route("/sessions", get(sessions))
         .route("/history", get(history))
+        .route("/trace", get(super::browser_trace::trace))
         .route("/pw-profiles", get(pw_profiles_list))
         .route("/save-profile", post(save_profile))
         .route("/agent", post(agent))
@@ -327,7 +334,10 @@ pub(crate) fn action_audit_fields(body: &Value, page_url: &str) -> Value {
     });
     let o = out.as_object_mut().expect("browser action audit object");
     match action {
-        "click" => {
+        "click" | "hover" | "drag" => {
+            for k in ["button", "count", "modifiers"] {
+                if let Some(v) = body.get(k) { o.insert(k.into(), v.clone()); }
+            }
             let target = if let Some(selector) = body.get("selector").and_then(Value::as_str) {
                 json!({"kind": "selector", "selector_chars": selector.chars().count()})
             } else if let Some(index) = body.get("index").and_then(Value::as_u64) {
@@ -352,12 +362,10 @@ pub(crate) fn action_audit_fields(body: &Value, page_url: &str) -> Value {
             o.insert("typed_chars".into(), json!(action_text_chars(body, "text")));
         }
         "key" => {
-            // Only named keys pass the action validator; printable keystrokes
-            // use `type`, whose contents are deliberately omitted above.
-            o.insert(
-                "key".into(),
-                body.get("key").cloned().unwrap_or(Value::Null),
-            );
+            // A single character is typed text: it is counted, never kept.
+            let name = crate::integrations::browser_input::parse_key(body.get("key").and_then(Value::as_str).unwrap_or(""))
+                .map(|k| k.audit_name()).unwrap_or_else(|_| "(unsupported)".into());
+            o.insert("key".into(), json!(name));
         }
         "scroll" => {
             o.insert(
@@ -475,12 +483,67 @@ pub(crate) async fn record_browser_event(
 /// What a triage needs beside the action: the page it ended on (`url` is the
 /// page it started on) and how long it took. Bounded to two seconds so a
 /// wedged page cannot hold the response.
-async fn finish_action_audit(cdp: &mut chrome::CdpClient, audit: &mut Value, started: std::time::Instant) {
+///
+/// A step that can change the page also gets a picture of where it left the
+/// page (`screenshot`), for the worker's Browser tab (api/browser_trace.rs).
+/// `latency_ms` is measured before the capture, so it stays the action's own.
+/// Steps whose record is still being written, by session.
+static CLOSING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Write the step's record. The trace picture takes as long as a small step
+/// does, so a step that takes one answers its worker first and is recorded
+/// behind it; `action_closed` keeps the session's next step from changing the
+/// page before the picture of this one is taken.
+async fn close_action(
+    state: &AppState,
+    actor: Option<&str>,
+    session: &str,
+    mut cdp: chrome::CdpClient,
+    mut audit: Value,
+    started: std::time::Instant,
+    status: StatusCode,
+) {
+    let pictured = super::browser_trace::wants_shot(audit.get("action").and_then(Value::as_str).unwrap_or(""));
+    let (state, actor, name) = (state.clone(), actor.map(str::to_string), session.to_string());
+    let write = async move {
+        finish_action_audit(&mut cdp, &mut audit, started, actor.as_deref().unwrap_or(&name)).await;
+        record_action_response(&state, actor.as_deref(), &name, audit, status).await;
+    };
+    if !pictured {
+        return write.await;
+    }
+    let task = tokio::spawn(write);
+    CLOSING.lock().unwrap_or_else(|p| p.into_inner()).insert(session.to_string(), task);
+}
+
+/// Wait for the last step's picture, which is itself bounded (6 s at worst).
+pub(crate) async fn action_closed(session: &str) {
+    let task = CLOSING.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
+    if let Some(t) = task {
+        if let Err(e) = t.await {
+            tracing::warn!(session, error = %e, measured = true, n_considered = 1, verdict = "browser_step_record_lost",
+                "the record of a browser step was not written");
+        }
+    }
+}
+
+async fn finish_action_audit(cdp: &mut chrome::CdpClient, audit: &mut Value, started: std::time::Instant, worker: &str) {
+    let latency = started.elapsed().as_millis() as u64;
     let after = cdp.eval("location.href", 2).await.ok().and_then(|v| v.as_str().map(audit_url));
+    let action = audit.get("action").and_then(Value::as_str).unwrap_or("").to_string();
+    let shot = if super::browser_trace::wants_shot(&action) {
+        super::browser_trace::capture(cdp, worker).await
+    } else {
+        None
+    };
     if let Some(o) = audit.as_object_mut() {
         o.insert("url_before".into(), o.get("url").cloned().unwrap_or(Value::Null));
         o.insert("url_after".into(), after.map(Value::from).unwrap_or(Value::Null));
-        o.insert("latency_ms".into(), json!(started.elapsed().as_millis() as u64));
+        o.insert("latency_ms".into(), json!(latency));
+        if let Some(p) = shot {
+            o.insert("screenshot".into(), json!(p));
+        }
     }
 }
 
@@ -821,7 +884,7 @@ mod launch_latency_tests {
 
 #[cfg(test)]
 mod idle_takeover_tests {
-    /// The auto-takeover predicate, as a table (Ethan, 2026-08-28).
+    /// The auto-takeover predicate, as a table (owner, 2026-08-28).
     ///
     /// He hit the refusal twice in twenty minutes on a browser held 18h with
     /// ZERO tabs. "Nothing to lose" must not be a conflict — but every other
@@ -832,7 +895,7 @@ mod idle_takeover_tests {
 
     #[test]
     fn only_an_idle_browser_with_no_real_pages_is_taken_without_asking() {
-        // Ethan's case: 18.4h, zero real pages, CDP answered.
+        // The owner's case: 18.4h, zero real pages, CDP answered.
         assert!(auto_takes(true, true, 66_240, 600));
 
         // CONTROL 1 — a single real page is STATE. The refusal's own history is
@@ -869,20 +932,20 @@ mod idle_takeover_tests {
 mod takeover_wording_tests {
     use super::*;
 
-    /// The refusal must not claim something the code cannot do (Ethan, 2026-08-28).
+    /// The refusal must not claim something the code cannot do (owner, 2026-08-28).
     ///
     /// It used to say a start "would DESTROY its state (staged logins
     /// included)". A completed staged login lives on disk under
     /// `playwright-auth/profiles/<name>/` and survives both a stop (SIGTERM, so
     /// storage flushes) and a takeover — the only `remove_dir_all` on a profile
-    /// is the explicit `delete_profile` verb. Ethan hit that sentence on a
+    /// is the explicit `delete_profile` verb. The owner hit that sentence on a
     /// browser held 18.1h with ZERO tabs, which is how a guard teaches people to
     /// stop reading guards.
     #[test]
     fn the_refusal_names_what_a_takeover_actually_destroys() {
         let v = takeover_refusal(
             "default",
-            "tubescience",
+            "tailspin",
             1_000,
             42,
             Some(0),
@@ -1019,7 +1082,7 @@ fn takeover_refusal(
         // supports no decision, and reads identically whether the holder is a
         // script on this box or a person signed in from another host.
         //
-        // NAMES WHAT IS ACTUALLY AT RISK (Ethan, 2026-08-28). This used to say
+        // NAMES WHAT IS ACTUALLY AT RISK (owner, 2026-08-28). This used to say
         // "would DESTROY its state (staged logins included)", which is wrong on
         // its most alarming term and fired regardless of the evidence below it.
         // A COMPLETED staged login lives on disk in
@@ -1032,7 +1095,7 @@ fn takeover_refusal(
         // What a takeover does destroy is open tabs and an auth flow that has
         // not persisted a cookie yet, which is exactly what the `idle` sentence
         // already says correctly. The headline overstating it is how a guard
-        // trains people to ignore guards: Ethan hit this on a browser held 18.1h
+        // trains people to ignore guards: The owner hit this on a browser held 18.1h
         // with ZERO tabs and was told staged logins were at stake.
         //
         // The refusal itself is UNCHANGED and still fires. Only the claim is
@@ -1184,6 +1247,10 @@ async fn relaunch_released(session: &str) -> Option<Result<(), Response>> {
 /// Decided on the TYPE, never by matching the message: a status code that
 /// depends on error wording breaks the first time someone rephrases it.
 fn cdp_status(e: &anyhow::Error) -> StatusCode {
+    // A pop-up holds the page: not a fault, and the caller can answer it.
+    if e.downcast_ref::<crate::integrations::browser_keeper::DialogOpen>().is_some() {
+        return StatusCode::CONFLICT;
+    }
     if e.downcast_ref::<chrome::CdpTimeout>().is_some() {
         StatusCode::GATEWAY_TIMEOUT
     } else if e.downcast_ref::<chrome::PageException>().is_some() {
@@ -1193,8 +1260,31 @@ fn cdp_status(e: &anyhow::Error) -> StatusCode {
     }
 }
 
-/// Resolve session → page → connected CDP client, or the mapped error.
+/// The reply when a page is showing a pop-up: what it says and how to answer it.
+fn dialog_reply(dialog: crate::integrations::browser_keeper::Dialog, during: bool) -> Response {
+    let shown = dialog.json();
+    let e = crate::integrations::browser_keeper::DialogOpen { dialog, during };
+    err(StatusCode::CONFLICT, json!({
+        "error": with_cause(&e), "dialog": shown,
+        "code": if during { "dialog_open" } else { "dialog_blocking" },
+    }))
+}
+
+/// Resolve session → page → connected CDP client, or the mapped error. A page
+/// showing a pop-up answers nothing, so that is an error here; only the
+/// `dialog` action goes on ([`connect_session_any`]).
 pub(crate) async fn connect_session(
+    session: &str,
+    create_url: Option<&str>,
+) -> Result<(chrome::DriverPage, chrome::CdpClient), Response> {
+    let (page, cdp) = connect_session_any(session, create_url).await?;
+    match crate::integrations::browser_keeper::dialog(&page.ws_url) {
+        Some(d) => Err(dialog_reply(d, false)),
+        None => Ok((page, cdp)),
+    }
+}
+
+async fn connect_session_any(
     session: &str,
     create_url: Option<&str>,
 ) -> Result<(chrome::DriverPage, chrome::CdpClient), Response> {
@@ -1228,7 +1318,11 @@ pub(crate) async fn connect_session(
         Err(e) => return Err(driver_err(e)),
     };
     let first = match chrome::CdpClient::connect(&page.ws_url).await {
-        Ok(cdp) => return Ok((page, cdp)),
+        Ok(cdp) => {
+            crate::integrations::browser_keeper::keep(&page.ws_url).await;
+            chrome::keep_awake(&page.ws_url);
+            return Ok((page, cdp));
+        }
         Err(e) => e,
     };
     // ONE retry, against a DIFFERENT target (AMUX-3708).
@@ -1247,6 +1341,8 @@ pub(crate) async fn connect_session(
     if let Ok(p2) = retried {
         if p2.target_id != page.target_id {
             if let Ok(cdp) = chrome::CdpClient::connect(&p2.ws_url).await {
+                crate::integrations::browser_keeper::keep(&p2.ws_url).await;
+                chrome::keep_awake(&p2.ws_url);
                 return Ok((p2, cdp));
             }
         }
@@ -1334,12 +1430,22 @@ async fn start(
     let reason = body.as_ref().and_then(|Json(b)| b.cdp_reason.clone());
     let session = explicit_session(body.as_ref().and_then(|Json(b)| b.session.as_deref()), &headers)
         .unwrap_or_else(|| "owner".to_string());
+    let mut body = body;
+    let no_window = body.as_mut().is_some_and(|Json(b)| {
+        let worker = explicit_session(b.session.as_deref(), &headers).unwrap_or_default();
+        !worker.trim().is_empty() && keep_off_owner_screen(&worker, &b.profile, &mut b.headless)
+    });
     let resp = start_inner(State(state.clone()), headers, body).await;
     let (parts, b) = resp.into_parts();
     let bytes = axum::body::to_bytes(b, 16 << 20).await.unwrap_or_default();
     let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) else {
         return Response::from_parts(parts, axum::body::Body::from(bytes));
     };
+    if let (true, Some(o)) = (no_window && parts.status.is_success(), v.as_object_mut()) {
+        o.insert("window_note".into(), json!(format!("No window was opened: a worker's window would land on the owner's screen. \
+            The page runs without one. To sign in, the owner uses the dashboard Browser tab (#browser={session}). \
+            A page that needs a real window goes to the computer: {}", super::browser_next::TO_COMPUTER)));
+    }
     super::cdp_proxy::gate(&state, &session, reason.as_deref(), &mut v, &[("/cdp_port", "/profile")]).await;
     (parts.status, Json(v)).into_response()
 }
@@ -1350,6 +1456,9 @@ async fn start_inner(
     body: Option<Json<StartBody>>,
 ) -> Response {
     let Json(mut body) = body.unwrap_or_default();
+    if let Some(r) = super::browser_takeover::gate(&headers, &resolve_session(body.session.as_deref(), &headers), "start", "") {
+        return r;
+    }
     // NO PROFILE NAMED -> THE DEFAULT IDENTITY, said out loud (2026-10-07).
     // Before, an empty name launched the grab-bag `default` profile, which is
     // how a lane paying a vendor landed on Brex's login page. Resolved before
@@ -1402,24 +1511,43 @@ async fn start_inner(
     {
         return denied.response();
     }
-    // NEVER ON THE OWNER'S SCREEN BY DEFAULT (owner, 12-11: "worker clicks
-    // and typing never land on the screen Ethan is using"). A worker's start
-    // is headless unless it asks for a window; asking is refused unless that
-    // worker is switched on with AMUX_BROWSER_OWNER_SCREEN=1. The owner's own
-    // starts (no worker attribution) are unchanged.
-    if let Some(worker) = attrib.as_deref().filter(|w| !w.trim().is_empty()) {
-        if body.headless == Some(false) && !owner_screen_allowed(&home, worker) {
-            tracing::warn!(worker, profile = %body.profile, measured = true, n_considered = 1,
-                verdict = "browser_owner_screen_refused",
-                "browser: a worker asked for a visible window on the owner's screen; refused");
-            return err(StatusCode::FORBIDDEN, json!({
-                "ok": false, "code": "owner_screen_refused", "desktop": DESKTOP_OWNER_SCREEN,
-                "error": "a visible window opens on the owner's screen; workers run headless",
-                "next": format!("Drop headless:false (the page runs headless; the owner signs in through the dashboard Browser tab's live view), \
-                    use the sandbox desktop (amux computer), or ask the owner to set {OWNER_SCREEN_KEY}=1 for {worker}."),
+    // A CHROME-SYNCED PROFILE NEEDS THE REAL KEYCHAIN (#568). Its copied
+    // cookies are encrypted with the owner's "Chrome Safe Storage" key. Chrome
+    // in --headless=new on macOS uses a mock keychain, cannot read them, drops
+    // them on load and writes the emptied jar back: 7, 40 and 58 cookies became
+    // 0, 0 and 1 after one headless start, signing out every worker on the
+    // profile. Such a start launches headed and minimized to the Dock instead
+    // (the publisher's way, never on the owner's screen), and is refused with
+    // the way that works when a minimized window is not available.
+    let asked_headless = body.headless.unwrap_or(true);
+    let keychain = keychain_launch(
+        asked_headless,
+        crate::integrations::browser_login_sync::synced_from_chrome(&chrome::registry_load(&home), &body.profile),
+        cfg!(target_os = "macos"),
+        chrome::start_minimized_by_default(),
+        chrome::headed_unavailable_reason().is_some(),
+    );
+    match keychain {
+        KeychainLaunch::AsAsked => {}
+        KeychainLaunch::HeadedMinimized => tracing::info!(profile = %body.profile,
+            session = attrib.as_deref().unwrap_or(""), measured = true, n_considered = 1,
+            verdict = "browser_synced_profile_headed_minimized",
+            "browser: a Chrome-synced profile launches headed and minimized so its copied logins decrypt"),
+        KeychainLaunch::Refuse => {
+            tracing::warn!(profile = %body.profile, session = attrib.as_deref().unwrap_or(""), measured = true,
+                n_considered = 1, verdict = "browser_synced_profile_headless_refused",
+                "browser: a headless start of a Chrome-synced profile would delete its copied logins; refused");
+            return err(StatusCode::CONFLICT, json!({
+                "ok": false, "code": "synced_profile_needs_keychain",
+                "error": format!("'{}' holds logins copied from the owner's Chrome. A headless Chrome on this host \
+                    cannot decrypt them and deletes them on load, signing out every worker on the profile.", body.profile),
+                "next": "Turn minimized starts back on (AMUX_BROWSER_START_MINIMIZED=1, so the profile opens headed and \
+                    minimized to the Dock), start it headed from the dashboard Browser tab, or use a profile that is not \
+                    synced from Chrome.",
             }));
         }
     }
+    let launch_headless = asked_headless && keychain != KeychainLaunch::HeadedMinimized;
     // TAKEOVER GUARD (AMUX-3063). One browser per machine means start REPLACES
     // whatever is running — including another session's staged, logged-in
     // page. Refuse a cross-session replace unless the caller says takeover
@@ -1497,7 +1625,7 @@ async fn start_inner(
                 .and_then(|v| v.as_array())
                 .map(|a| summarize_pages(a))
                 .unwrap_or_default();
-            // NOTHING TO LOSE IS NOT A CONFLICT (Ethan, 2026-08-28 12:39: "the
+            // NOTHING TO LOSE IS NOT A CONFLICT (owner, 2026-08-28 12:39: "the
             // browser shit needs to be more intuitive"). He hit this refusal
             // TWICE in twenty minutes against a browser held 18+ hours with
             // ZERO tabs, and the second time the wording was already accurate.
@@ -1572,14 +1700,20 @@ async fn start_inner(
         &body.url,
         &session,
         attrib.as_deref().unwrap_or(""),
-        body.headless.unwrap_or(true),
+        launch_headless,
     )
     .await
     {
         Ok(info) => {
             let mut v = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
             v["ok"] = json!(true);
-            v["headless"] = json!(body.headless.unwrap_or(true));
+            v["headless"] = json!(launch_headless);
+            if keychain == KeychainLaunch::HeadedMinimized {
+                v["headless_overridden"] = json!({
+                    "why": "this profile holds logins copied from the owner's Chrome, and a headless Chrome on this host cannot decrypt them",
+                    "launched": "headed, minimized to the Dock",
+                });
+            }
             // Apply the requested viewport to the tab start just opened —
             // same CDP call as the viewport action. A failure here degrades
             // the FIELD (`viewport_error`), never the start: the browser is
@@ -1616,7 +1750,7 @@ async fn start_inner(
             // off the owner's screen a beat after it appears. Off with
             // AMUX_BROWSER_START_MINIMIZED=0. The pointer notes it so a caller
             // that wants the window can raise it with `amux browser identify`.
-            let headless = body.headless.unwrap_or(true);
+            let headless = launch_headless;
             let minimized = !headless && chrome::start_minimized_by_default();
             v["desktop"] = json!(start_desktop(headless, minimized));
             if let Some(p) = headed_launch_pointer(headless, minimized, &body.profile) {
@@ -1649,7 +1783,7 @@ async fn start_inner(
                     "profile": body.profile,
                     "requested_url": audit_url(&body.url),
                     "url": v.get("launch_url").and_then(Value::as_str).map(audit_url),
-                    "headless": body.headless.unwrap_or(true),
+                    "headless": launch_headless,
                     "pid": v.get("pid"),
                     "cdp_port": v.get("cdp_port"),
                 }),
@@ -1793,7 +1927,7 @@ async fn status_inner() -> Response {
     // NEW process, so the record survives the restart that caused the death and
     // is then erased by the NEXT one. On this box the builder swaps the server on
     // every commit, so the explanation usually evaporates before anyone asks.
-    // Reported by tubescience: two browsers dying minutes apart, and all they saw
+    // Reported by tailspin: two browsers dying minutes apart, and all they saw
     // was ConnectionRefusedError on the CDP socket.
     //
     // The disk copy is tagged `from_disk` by `persisted_last_exit`, so a record
@@ -1964,12 +2098,81 @@ pub(crate) const DESKTOP_SANDBOX: &str = "sandbox desktop (amux computer)";
 /// The scoped switch that lets one worker open a visible window.
 pub(crate) const OWNER_SCREEN_KEY: &str = "AMUX_BROWSER_OWNER_SCREEN";
 
+/// How a start launches, given whether its profile holds logins copied from
+/// the owner's Chrome (#568).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeychainLaunch {
+    /// Launch the way the caller asked.
+    AsAsked,
+    /// Asked headless, launched headed and minimized, so the real keychain
+    /// decrypts the copied cookies.
+    HeadedMinimized,
+    /// Asked headless, and no minimized window is available: refused, since a
+    /// headless launch would delete the copied logins.
+    Refuse,
+}
+
+/// Pure, so every arm is tested without a Chrome. `mock_keychain_headless`
+/// is true where a headless Chrome cannot use the real keychain (macOS).
+pub(crate) fn keychain_launch(
+    headless: bool,
+    synced_from_chrome: bool,
+    mock_keychain_headless: bool,
+    minimized_available: bool,
+    headed_unavailable: bool,
+) -> KeychainLaunch {
+    if !headless || !synced_from_chrome || !mock_keychain_headless {
+        KeychainLaunch::AsAsked
+    } else if minimized_available && !headed_unavailable {
+        KeychainLaunch::HeadedMinimized
+    } else {
+        KeychainLaunch::Refuse
+    }
+}
+
 pub(crate) fn start_desktop(headless: bool, minimized: bool) -> &'static str {
     match (headless, minimized) {
         (true, _) => DESKTOP_HEADLESS,
         (false, true) => DESKTOP_OWNER_SCREEN_MINIMIZED,
         (false, false) => DESKTOP_OWNER_SCREEN,
     }
+}
+
+/// NEVER ON THE OWNER'S SCREEN BY DEFAULT (owner, 12-11: "worker clicks and
+/// typing never land on the screen the owner is using"). A worker's start that
+/// asks for a window runs without one, unless the owner switched that worker
+/// on (AMUX_BROWSER_OWNER_SCREEN=1). True when a window was asked for and not
+/// given. This was a 403 until 2026-12-24: 376 of 1,450 starts in 14 days, 323
+/// of them followed by the same start again.
+fn keep_off_owner_screen(worker: &str, profile: &str, headless: &mut Option<bool>) -> bool {
+    // The server's own publisher (social posts through a signed-in page) is
+    // not a worker: it needs a real, headed Chrome, because a page that reads
+    // "HeadlessChrome" in the user agent gets a sign-in challenge (LinkedIn
+    // signed the owner out on 2026-12-15). Its window launches minimized to
+    // the Dock, so it is never on the owner's screen.
+    let server_minimized = SERVER_DRIVE.try_with(|_| ()).is_ok() && chrome::start_minimized_by_default();
+    if server_minimized && *headless == Some(false) {
+        tracing::info!(session = worker, profile, measured = true, n_considered = 1,
+            verdict = "browser_server_publisher_minimized",
+            "browser: the server's own publisher opens a headed window, minimized to the Dock");
+    }
+    let off = window_off(headless, server_minimized, || owner_screen_allowed(&chrome::amux_home(), worker));
+    if off {
+        tracing::warn!(worker, profile, measured = true, n_considered = 1, verdict = "browser_window_not_opened",
+            "browser: a worker asked for a visible window; started without one");
+    }
+    off
+}
+
+/// Pure half: turns a worker's window request into a start with no window,
+/// unless it is the server's minimized publisher or a worker the owner
+/// switched on for his screen.
+fn window_off(headless: &mut Option<bool>, server_minimized: bool, owner_screen: impl FnOnce() -> bool) -> bool {
+    let off = *headless == Some(false) && !server_minimized && !owner_screen();
+    if off {
+        *headless = Some(true);
+    }
+    off
 }
 
 /// Process env first, then worker > group > global, like every scoped switch.
@@ -2019,6 +2222,29 @@ mod headed_pointer_tests {
             p.contains("WITHOUT that bar is theirs"),
             "the pointer never says what an unlabelled window means, which is the answer"
         );
+    }
+
+    /// #568: a headless start of a Chrome-synced profile on macOS never
+    /// launches headless, because that deletes the copied logins. It opens
+    /// headed and minimized, or is refused when that is not available.
+    #[test]
+    fn a_chrome_synced_profile_never_launches_headless_where_that_drops_its_logins() {
+        use KeychainLaunch::*;
+        // (headless, synced, mac, minimized, no display) -> launch
+        assert_eq!(keychain_launch(true, true, true, true, false), HeadedMinimized);
+        assert_eq!(keychain_launch(true, true, true, false, false), Refuse, "minimized off: refuse, never headless");
+        assert_eq!(keychain_launch(true, true, true, true, true), Refuse, "no display: refuse, never headless");
+        assert_eq!(keychain_launch(false, true, true, true, false), AsAsked, "headed already uses the real keychain");
+        assert_eq!(keychain_launch(true, false, true, true, false), AsAsked, "a profile not synced from Chrome is unchanged");
+        assert_eq!(keychain_launch(true, true, false, true, false), AsAsked, "a host whose headless reads the keychain");
+        let reg: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "ethan": {"sync": {"from": "chrome", "sites": ["github.com"]}},
+            "work": {"sync": {"from": "file"}},
+            "plain": {},
+        })).unwrap();
+        use crate::integrations::browser_login_sync::synced_from_chrome;
+        assert!(synced_from_chrome(&reg, "ethan"));
+        assert!(!synced_from_chrome(&reg, "work") && !synced_from_chrome(&reg, "plain") && !synced_from_chrome(&reg, "missing"));
     }
 
     /// The one cell that can catch this being pasted everywhere: a headless
@@ -2378,6 +2604,9 @@ async fn stop(
 ) -> Response {
     let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let binding_session = resolve_session(body.get("session").and_then(Value::as_str), &headers);
+    if let Some(r) = super::browser_takeover::gate(&headers, &binding_session, "stop", "") {
+        return r;
+    }
     // Explicit attribution only — the tab-binding default must not sign the
     // stop record as "amux" for an anonymous caller (amux-cloud's catch).
     let attrib = explicit_session(body.get("session").and_then(Value::as_str), &headers);
@@ -2408,7 +2637,7 @@ async fn stop(
     // mixpeek-homepage-claude measured it twice on 2026-09-14: it stopped
     // another lane's browser while the caller's stayed alive, and the second
     // time the body named the caller's own pid and profile and it still killed
-    // the other one. Victims were tubescience and ai-for-smbs.
+    // the other one. Victims were tailspin and ai-for-smbs.
     //
     // `stop_as`'s own doc says "The API layer always names one; this arm exists
     // for internal callers and tests". That was not true of this caller, which
@@ -2560,7 +2789,7 @@ struct ProfilesQuery {
 
 /// What a profile actually HOLDS, read from its own cookie jar.
 ///
-/// Ethan, 2026-09-11: "the problem is the profiles are hard to know which to
+/// The owner, 2026-09-11: "the problem is the profiles are hard to know which to
 /// use and how to use which". Measured that day: of 27 profiles, 7 had a label
 /// and 6 had domains. Everything else was a bare name, so the only way to learn
 /// what a profile was for was to launch it and look — which is also the one
@@ -2688,7 +2917,7 @@ pub(crate) fn site_choice(
 /// Registered profiles that match an explicit identity or role but hold no
 /// browser data on this machine, so `site_choice` cannot offer them. Without
 /// this the refusal said nothing matched while the registry named the exact
-/// identity (esteininger21@gmail.com -> ethan-personal, 2026-10-18).
+/// identity (personal@example.com -> ethan-personal, 2026-10-18).
 fn unsynced_matches(list: &[chrome::BrowserProfile], identity: Option<&str>, role: Option<&str>) -> Vec<String> {
     if identity.is_none() && role.is_none() {
         return Vec::new();
@@ -2869,10 +3098,136 @@ struct SyncLoginsBody {
 /// pass the background job runs), for one profile or all that opt in.
 async fn sync_logins(body: Option<Json<SyncLoginsBody>>) -> Response {
     let only = body.and_then(|Json(b)| b.profile).filter(|p| !p.trim().is_empty());
-    match tokio::task::spawn_blocking(move || crate::runtime_jobs::browser_login_sync::run_pass(only.as_deref())).await {
+    // Spawned, so a caller that hangs up does not stop a pass between the copy
+    // and the check.
+    match tokio::spawn(async move { crate::runtime_jobs::browser_login_sync::run_pass(only.as_deref()).await }).await {
         Ok(reports) => Json(json!({ "ok": true, "measured": true, "n_considered": reports.len(), "profiles": reports })).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": with_cause(&e) })),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct LoginWhereQuery {
+    #[serde(default)]
+    url: String,
+}
+
+/// GET /login-where?url= : which browser and profile holds a login for this
+/// URL (AF-1947). Every Chrome profile and every saved amux profile, by
+/// cookie names and counts; values are never read out.
+async fn login_where(headers: HeaderMap, Query(q): Query<LoginWhereQuery>) -> Response {
+    let url = q.url.clone();
+    let Ok(Some((host, holders))) = tokio::task::spawn_blocking(move || crate::runtime_jobs::browser_login_sync::locate(&url)).await else {
+        return err(StatusCode::BAD_REQUEST, json!({"error": "url must be an http(s) URL", "measured": false}));
+    };
+    let worker = explicit_session(None, &headers).unwrap_or_default();
+    let (profile, _) = default_browser_profile(&worker);
+    let reg = chrome::registry_load(&chrome::amux_home());
+    let identity = reg.get(&profile).and_then(|e| e["sync"]["chrome_identity"].as_str().or(e["identity"].as_str())).map(str::to_string);
+    let chrome_with: Vec<&crate::integrations::browser_login_sync::LoginHolder> = holders.iter().filter(|h| h.browser == "chrome" && h.login).collect();
+    let amux_with: Vec<&crate::integrations::browser_login_sync::LoginHolder> = holders.iter().filter(|h| h.browser == "amux" && h.login).collect();
+    let (verdict, advice) = if !chrome_with.is_empty() {
+        ("login_in_chrome", format!(
+            "Chrome profile {} holds login cookies for {host}. Copy it into the amux profile and prove it: amux browser sync {}",
+            chrome_with.iter().map(|h| format!("{}{}", h.profile, h.account.as_deref().map(|a| format!(" ({a})")).unwrap_or_default())).collect::<Vec<_>>().join(", "),
+            q.url))
+    } else if !amux_with.is_empty() {
+        ("login_in_amux_profile", format!(
+            "amux profile {} holds login cookies for {host} (cookie names only; the page decides). Try: amux browser route start '{{\"profile\":\"{}\",\"url\":\"{}\"}}'",
+            amux_with.iter().map(|h| h.profile.as_str()).collect::<Vec<_>>().join(", "), amux_with[0].profile, q.url))
+    } else {
+        ("no_login_anywhere", crate::runtime_jobs::browser_login_sync::where_to_sign_in(&holders, identity.as_deref(), &host))
+    };
+    tracing::info!(target: "amux::browser", host = %host, worker = %worker, verdict, chrome_with = chrome_with.len(), amux_with = amux_with.len(),
+        measured = true, n_considered = holders.len(), "browser_login_where");
+    Json(json!({
+        "measured": true, "n_considered": holders.len(), "host": host, "verdict": verdict, "advice": advice,
+        "evidence": "unexpired cookie names a browser would send to this host; only a page load proves a login",
+        "holders": holders.iter().filter(|h| h.login).collect::<Vec<_>>(),
+        "checked": holders,
+    })).into_response()
+}
+
+/// Who may act on a browser profile's logins. A request naming no worker is
+/// read as the owner downstream (AccessIndex with no worker allows every
+/// profile), so it must carry the owner's proof. A request naming a worker
+/// whose minted token is missing or wrong is refused here even while the
+/// identity middleware only reports, since copying or loading the owner's
+/// logins is the step a borrowed name would be used for.
+pub(crate) fn unproven_caller_refusal(state: &AppState, headers: &HeaderMap, uri: &axum::http::Uri, worker: &str, what: &str) -> Option<Response> {
+    if worker.trim().is_empty() {
+        return super::land_approvals::owner_only(state, headers, uri, "browser_login_owner_only", what).err().map(|r| *r);
+    }
+    let token = headers.get(super::worker_identity::TOKEN_HEADER).and_then(|v| v.to_str().ok());
+    if super::worker_identity::check(&crate::config::amux_home(), worker, token) == super::worker_identity::Check::Invalid {
+        return Some(err(StatusCode::FORBIDDEN, json!({"ok": false, "verdict": "worker_unproven",
+            "error": format!("this request names {worker} without {worker}'s worker token; send it with the amux CLI")})));
+    }
+    None
+}
+
+#[derive(Deserialize, Default)]
+struct LoginCheckBody {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+/// POST /login-check {url, profile?} : load the URL in the amux profile and
+/// say whether its session there is live (AF-1947). Cached 10 minutes.
+async fn login_check(State(state): State<AppState>, OriginalUri(uri): OriginalUri, headers: HeaderMap, Json(b): Json<LoginCheckBody>) -> Response {
+    let worker = explicit_session(None, &headers).unwrap_or_default();
+    if let Some(refused) = unproven_caller_refusal(&state, &headers, &uri, &worker, "check a browser profile's login") {
+        return refused;
+    }
+    let profile = b.profile.clone().filter(|p| !p.trim().is_empty()).unwrap_or_else(|| default_browser_profile(&worker).0);
+    // The page loads with this profile's cookies, so a worker checks only a
+    // profile it may use, as sync_url already requires for a copy.
+    let access = super::browser_scope::AccessIndex::build(&super::session_verbs::home(), Some(worker.as_str()).filter(|w| !w.is_empty()));
+    if access.for_profile(&profile)["allowed_for_you"] == json!(false) {
+        return err(StatusCode::FORBIDDEN, json!({"ok": false, "verdict": "profile_not_allowed", "profile": profile,
+            "error": format!("{worker} may not use amux profile {profile}")}));
+    }
+    let out = crate::runtime_jobs::browser_login_sync::check_live(&profile, &b.url).await;
+    let code = if out["verdict"] == "bad_url" { StatusCode::BAD_REQUEST } else { StatusCode::OK };
+    (code, Json(out)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct SyncSiteBody {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// POST /sync-site {url, profile?, from?, reason} : copy this URL's login from
+/// the owner's Chrome into an amux profile now and load the page to prove it
+/// (AF-1947). For the moment the owner says "I signed in to X", which the 6 h
+/// pass of listed sites never reached.
+async fn sync_site(State(state): State<AppState>, OriginalUri(uri): OriginalUri, headers: HeaderMap, Json(b): Json<SyncSiteBody>) -> Response {
+    let worker = explicit_session(None, &headers).unwrap_or_default();
+    if let Some(refused) = unproven_caller_refusal(&state, &headers, &uri, &worker, "copy a login from the owner's Chrome") {
+        return refused;
+    }
+    let reason = b.reason.clone().unwrap_or_default();
+    if reason.trim().len() < 12 {
+        return err(StatusCode::BAD_REQUEST, json!({"error": "say why (reason, 12+ characters), such as the owner's message saying he signed in; it is logged with the copy", "verdict": "reason_required"}));
+    }
+    let profile = b.profile.clone().filter(|p| !p.trim().is_empty()).unwrap_or_else(|| default_browser_profile(&worker).0);
+    let out = crate::runtime_jobs::browser_login_sync::sync_url(&profile, &b.url, b.from.as_deref(), &worker, reason.trim()).await;
+    let code = match out["verdict"].as_str() {
+        Some("bad_url") => StatusCode::BAD_REQUEST,
+        Some("profile_not_allowed") | Some("held_for_scope") | Some("session_bound") => StatusCode::FORBIDDEN,
+        Some("profile_running") => StatusCode::CONFLICT,
+        _ => StatusCode::OK,
+    };
+    (code, Json(out)).into_response()
 }
 
 async fn profiles(headers: HeaderMap, Query(q): Query<ProfilesQuery>) -> Response {
@@ -3322,6 +3677,12 @@ async fn profile_combine(
     .into_response()
 }
 
+/// Whether a new profile's sign-in page opens in the Browser tab's live view
+/// instead of a window: yes for a worker's request, no for the owner's own.
+fn opens_in_live_view(worker: Option<&str>) -> bool {
+    worker.is_some()
+}
+
 async fn profile_create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3374,6 +3735,10 @@ async fn profile_create(
     // that as a defect: one such request was reported at 10.5s under 1.09x host
     // load, which is the work, not a fault.
     let mut launch_ms: u128 = 0;
+    // A window on the owner's screen is for the owner, who asks from the
+    // dashboard and names no worker. A worker's page opens without one, and
+    // the owner signs in through the Browser tab's live view.
+    let in_live_view = opens_in_live_view(explicit_session(body.session.as_deref(), &headers).as_deref());
     if !body.url.trim().is_empty() {
         let session = resolve_session(body.session.as_deref(), &headers);
         let attrib = explicit_session(body.session.as_deref(), &headers);
@@ -3384,9 +3749,7 @@ async fn profile_create(
             body.url.trim(),
             &session,
             attrib.as_deref().unwrap_or(""),
-            // create-profile launches headfully by definition: its purpose is a
-            // human logging in (AMUX-3508's headless is for REUSING the result).
-            false,
+            in_live_view,
         )
         .await
         {
@@ -3396,13 +3759,13 @@ async fn profile_create(
         launch_ms = launch_started.elapsed().as_millis();
     }
     // A requested sign-in window that never opened is a failure, not a 200
-    // with `launched:false` beside `ok:true` (wexus.amux.io, 2026-10-06: a
+    // with `launched:false` beside `ok:true` (contoso.amux.io, 2026-10-06: a
     // caller reading `ok` was told the window it asked for existed).
     let wants_launch = !body.url.trim().is_empty();
     let ok = !wants_launch || launched;
     // On a display-less host chrome::start launched it headless; the human
     // signs in through the dashboard Browser tab's live view instead.
-    let headless_fallback = if wants_launch && launched {
+    let headless_fallback = if wants_launch && launched && !in_live_view {
         chrome::headed_unavailable_reason().map(|why| {
             json!({
                 "why": why,
@@ -3412,7 +3775,9 @@ async fn profile_create(
     } else {
         None
     };
-    let note = if headless_fallback.is_some() {
+    let note = if in_live_view {
+        "no window opened on the owner's screen: the owner signs in from the dashboard Browser tab (Take over on this worker's page), then POST /api/browser/stop to flush the profile"
+    } else if headless_fallback.is_some() {
         "no display on this host: open the dashboard Browser tab, sign in through the live view, then POST /api/browser/stop to flush the profile"
     } else {
         "sign in through the opened window, then POST /api/browser/stop to flush the profile"
@@ -3425,6 +3790,7 @@ async fn profile_create(
         "launch_ms": launch_ms,
         "launch_error": launch_error,
         "headless_fallback": headless_fallback,
+        "live_view": wants_launch && launched && in_live_view,
         "note": note,
     });
     let binding_session = resolve_session(body.session.as_deref(), &headers);
@@ -3504,7 +3870,17 @@ async fn navigate(
         return err(StatusCode::BAD_REQUEST, json!({ "error": "url required", "example": {"url": "https://example.com"} }));
     }
     let session = resolve_session(b.session.as_deref(), &headers);
+    if let Some(r) = super::browser_takeover::gate(&headers, &session, "navigate", "") {
+        return r;
+    }
     let actor = explicit_session(b.session.as_deref(), &headers);
+    if actor.is_some() && super::outbound_form::sends_by_address(&url) {
+        tracing::warn!(session = %session, measured = true, n_considered = 1, verdict = "outbound_form_by_address_refused",
+            "a worker tried to send a form by opening its address");
+        return err(StatusCode::FORBIDDEN, json!({"ok": false, "code": "form_by_address",
+            "error": "opening this address sends a form to someone outside; open the form, fill it in and submit it, so it can be approved"}));
+    }
+    action_closed(&session).await;
     let (page, mut cdp) = match connect_session(&session, Some(&url)).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -3525,6 +3901,8 @@ async fn navigate(
                     );
                 }
             }
+            // Where the navigation landed, for the worker's Browser tab.
+            let shot = super::browser_trace::capture(&mut cdp, actor.as_deref().unwrap_or(&session)).await;
             record_browser_event(
                 &state,
                 actor.as_deref(),
@@ -3535,6 +3913,7 @@ async fn navigate(
                     "url": v.get("url").and_then(Value::as_str).map(audit_url),
                     "ready_state": v.get("ready_state"),
                     "nav_failed": v.get("nav_failed").and_then(Value::as_bool).unwrap_or(false),
+                    "screenshot": shot,
                 }),
             )
             .await;
@@ -3552,8 +3931,9 @@ struct ShotQuery {
     url: Option<String>,
 }
 
-async fn screenshot(headers: HeaderMap, Query(q): Query<ShotQuery>) -> Response {
+async fn screenshot(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<ShotQuery>) -> Response {
     let session = resolve_session(q.session.as_deref(), &headers);
+    let actor = explicit_session(q.session.as_deref(), &headers);
     let (page, mut cdp) = match connect_session(&session, None).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -3577,13 +3957,28 @@ async fn screenshot(headers: HeaderMap, Query(q): Query<ShotQuery>) -> Response 
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or(page.url);
+            // A screenshot the worker took is a step it looked at: keep a copy
+            // in its trace (the file above is overwritten by the next one).
+            let worker = actor.clone().unwrap_or_else(|| session.clone());
+            let kept = match tokio::fs::read(&path).await {
+                Ok(bytes) => super::browser_trace::save(&super::browser_trace::shot_dir(), &worker, &bytes, "png").await,
+                Err(_) => None,
+            };
+            record_browser_event(
+                &state,
+                actor.as_deref(),
+                &session,
+                "screenshot",
+                json!({ "url": audit_url(&url), "screenshot": kept, "size": size }),
+            )
+            .await;
             Json(json!({
                 "ok": true,
-                // WHICH SESSION'S BINDING THIS IS (AMUX-3834, tubescience).
+                // WHICH SESSION'S BINDING THIS IS (AMUX-3834, tailspin).
                 // `resolve_session` falls back explicit-param -> X-Amux-Session
                 // -> "amux", silently. A caller who omits the header on ONE verb
                 // drives a different binding than their other calls and has no
-                // way to see it: tubescience spent a session on "screenshot and
+                // way to see it: tailspin spent a session on "screenshot and
                 // eval are on different targets" that was two SESSIONS, not two
                 // resolvers, and only found it by curling both ways side by
                 // side. Echoing the resolved name makes the next occurrence
@@ -3932,15 +4327,20 @@ async fn action_as(
 /// `help`, an empty action and an unknown one answer with this list
 /// (NetSuite, 2026-10-26: "unknown action: help" listed nothing).
 pub(crate) const BROWSER_ACTIONS: &[(&str, &str)] = &[
-    ("click", "ref + observation_id from state, or selector, index, or x,y"),
+    ("click", "ref + observation_id from state, or selector, index, or x,y; optional button (left, right, middle), count (2 = double click), modifiers [shift, cmd, ctrl, alt]; aliases double_click, right_click"),
+    ("hover", "ref, selector, index, or x,y: moves the pointer there and leaves it"),
+    ("drag", "from ref, selector, index, or x,y; to: {ref, selector or x,y}, or {dx,dy} from where it starts"),
     ("input", "ref or index (or selector on a route) + text: REPLACES the field's contents; alias fill"),
     ("type", "text, at the caret; with a selector it replaces the field unless append:true; replace:true clears the focused field first"),
-    ("key", "key: Enter, Tab, Escape, Backspace, arrows"),
-    ("scroll", "dy (or amount), dx"),
+    ("key", "key: Enter, Tab, Escape, Backspace, Delete, Home, End, PageUp, PageDown, arrows, F1-F12, one character, or a combination such as shift+Tab or cmd+a"),
+    ("scroll", "dy (or amount), dx: scrolls the page, or the pane at ref, selector or x,y, and says how far it moved; ref or selector alone brings that element into view"),
     ("eval", "script: a JavaScript EXPRESSION, its value is returned; aliases evaluate, js; script may also be named expression or code"),
     ("wait", "selector or text"),
     ("extract", "page text and elements"),
     ("back", ""),
+    ("forward", ""),
+    ("reload", "loads the page again"),
+    ("dialog", "accept: true or false, optional text for a prompt: answers the pop-up (alert, confirm, prompt, leave page) the page is showing"),
     ("viewport", "width+height, or device=iphone|iphone-se|ipad|desktop"),
     ("files", "selector + files[]: absolute paths for an <input type=file>"),
     ("download", "url (absolute or relative), optional filename: fetched with the page's cookies, saved under ~/.amux/downloads/<session>/, path returned"),
@@ -3957,6 +4357,14 @@ pub(crate) fn normalize_action_body(body: &mut Value) -> String {
         "evaluate" | "js" | "javascript" | "run" => "eval",
         "fill" => "input",
         "press" => "key",
+        "double_click" | "doubleclick" | "dblclick" => {
+            o.insert("count".into(), json!(2));
+            "click"
+        }
+        "right_click" | "rightclick" | "context_click" => {
+            o.insert("button".into(), json!("right"));
+            "click"
+        }
         other => other,
     }
     .to_string();
@@ -3991,7 +4399,14 @@ pub(crate) fn download_file_name(asked: Option<&str>, disposition: &str, url: &s
 /// Select element `e`'s contents (JS, `e` in scope), so typed text replaces them.
 const SELECT_E_CONTENTS: &str = "if(typeof e.select==='function'&&('value' in e)){e.select();}\
 else{var r=document.createRange();r.selectNodeContents(e);var s=getSelection();s.removeAllRanges();s.addRange(r);}";
-/// The same for whatever is focused (`type` with replace:true).
+/// True when typed text would be lost: what has focus takes none. A frame, an
+/// embed or a closed shadow root cannot be looked into, so it is let through.
+const NOTHING_TO_TYPE_IN: &str = "(function(){var e=document.activeElement;\
+     while(e&&e.shadowRoot&&e.shadowRoot.activeElement)e=e.shadowRoot.activeElement;\
+     if(document.designMode==='on')return false;\
+     e=e||document.body;if(!e)return true;\
+     return !(e.isContentEditable||/^(INPUT|TEXTAREA|IFRAME|FRAME|EMBED|OBJECT)$/.test(e.tagName)||(e.tagName.indexOf('-')>0&&!e.shadowRoot));})()";
+/// The same as SELECT_E_CONTENTS for whatever is focused (`type` with replace:true).
 const SELECT_FOCUSED_CONTENTS: &str = "(function(){var e=document.activeElement;if(!e||e===document.body)return false;\
 if(typeof e.select==='function'&&('value' in e)){e.select();return true}\
 if(e.isContentEditable){var r=document.createRange();r.selectNodeContents(e);var s=getSelection();s.removeAllRanges();s.addRange(r);return true}return false})()";
@@ -4058,6 +4473,54 @@ async fn drive_status_inner(state: &AppState, session: &str, verb: &str, body: V
     } else {
         Err((status, format!("browser {verb}: HTTP {status}: {}", v["error"].as_str().map(String::from).unwrap_or_else(|| v.to_string()))))
     }
+}
+
+/// One verb of a route that is on the amux browser, answered without the Node
+/// driver. The same handlers the driver reaches over HTTP, called with the
+/// same identity, so every check in them (profile scope, the outbound
+/// approval, the take over) and every audit event is the same one. `None`
+/// means the driver must serve it. Keep in step with `native()` in
+/// scripts/browser-route-driver.mjs; tests/fixtures/route-parity.json pins both.
+pub(crate) async fn serve_for_route(state: &AppState, session: &str, pass: Option<&str>, verb: &str, body: &Value) -> Option<Response> {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-amux-session", axum::http::HeaderValue::from_str(session).ok()?);
+    if let Some(p) = pass {
+        headers.insert(super::browser_takeover::PASS_HEADER, axum::http::HeaderValue::from_str(p).ok()?);
+    }
+    let own = Some(session.to_string());
+    let st = || State(state.clone());
+    let mut body = if body.is_null() { json!({}) } else { body.clone() };
+    body.as_object_mut()?.insert("session".into(), json!(session));
+    Some(match verb {
+        "state" => state_verb(st(), headers, Query(SessionQuery { session: own })).await,
+        "screenshot" => screenshot(st(), headers, Query(ShotQuery { session: own, url: None })).await,
+        "status" => status(st(), headers, Query(Default::default())).await,
+        "inspect" => inspect(headers, Query(InspectQuery::default())).await,
+        "inspect/clear" => inspect_clear(headers, Some(Json(body))).await,
+        "keepalive" => keepalive(headers, Query(SessionQuery::default())).await,
+        "navigate" => navigate(st(), headers, Some(Json(serde_json::from_value(body).ok()?))).await,
+        "action" => {
+            // The driver turns a selector click into the point it is at.
+            let selector = body.get("selector").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            if let (Some("click"), Some(sel)) = (body.get("action").and_then(Value::as_str), selector) {
+                let script = format!("(()=>{{const e=document.querySelector({});if(!e)throw Error('selector missing');e.scrollIntoView({{block:'center'}});const r=e.getBoundingClientRect();return {{x:r.x+r.width/2,y:r.y+r.height/2}};}})()", json!(sel));
+                let seen = action(st(), headers.clone(), Some(Json(json!({"action": "eval", "script": script, "session": session})))).await;
+                if !seen.status().is_success() {
+                    return Some(seen);
+                }
+                let bytes = axum::body::to_bytes(seen.into_body(), 1 << 20).await.ok()?;
+                let v: Value = serde_json::from_slice(&bytes).ok()?;
+                if v.get("error").is_some_and(|e| !e.is_null()) {
+                    return Some(Json(v).into_response());
+                }
+                let o = body.as_object_mut()?;
+                o.extend(v.pointer("/data/result").and_then(Value::as_object).cloned().unwrap_or_default());
+                o.remove("selector");
+            }
+            action(st(), headers, Some(Json(body))).await
+        }
+        _ => return None,
+    })
 }
 
 async fn action_inner(
@@ -4133,20 +4596,6 @@ async fn action_inner(
                 );
             }
         }
-        "key" => {
-            let k = get_str("key").unwrap_or_default();
-            if !chrome::CDP_KEYS.iter().any(|(n, ..)| *n == k) {
-                let supported = chrome::CDP_KEYS
-                    .iter()
-                    .map(|(n, ..)| *n)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": format!("unsupported key {k:?} (supported: {supported})") }),
-                );
-            }
-        }
         "viewport" => {
             let dev = get_str("device").unwrap_or_default().trim().to_lowercase();
             let named = VIEWPORT_DEVICES
@@ -4195,11 +4644,29 @@ async fn action_inner(
                 return err(StatusCode::BAD_REQUEST, json!({ "error": "download needs url (absolute, or relative to the page)" }));
             }
         }
-        "type" | "scroll" | "back" | "extract" => {}
+        "dialog" => {
+            if body.get("accept").and_then(Value::as_bool).is_none() {
+                return err(StatusCode::BAD_REQUEST, json!({ "error": "dialog needs accept: true (OK) or false (Cancel)" }));
+            }
+        }
+        "type" | "key" | "scroll" | "back" | "forward" | "reload" | "extract" | "hover" | "drag" => {}
         other => return err(StatusCode::BAD_REQUEST, actions_help(other)),
     }
 
-    let (page, mut cdp) = match connect_session(&session, None).await {
+    if let Err(error) = browser_input::check(&action, &body) {
+        return err(StatusCode::BAD_REQUEST, json!({ "error": error }));
+    }
+
+    if let Some(r) = super::browser_takeover::gate(&headers, &session, "action", &action) {
+        return r;
+    }
+    action_closed(&session).await;
+    let connected = if action == "dialog" {
+        connect_session_any(&session, None).await
+    } else {
+        connect_session(&session, None).await
+    };
+    let (page, mut cdp) = match connected {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -4211,25 +4678,33 @@ async fn action_inner(
             if let Some(refused) = super::outbound::browser_gate(&state, worker, &page.url, &action, &body) {
                 return refused;
             }
+            // Submitting a website form is a message too (api/outbound_form.rs).
+            if let Some(js) = super::outbound_form::probe(&page.url, &action, &body) {
+                let form = cdp.eval(&js, 5).await.unwrap_or_else(|e| json!({"form": false, "error": with_cause(&e)}));
+                if let Some(refused) = super::outbound_form::gate(&state, worker, &page.url, &action, &form).await {
+                    return refused;
+                }
+            }
         }
     }
     crate::integrations::browser::touch_verb_for_session(&session);
     let ten = Duration::from_secs(10);
-    let mut audit = action_audit_fields(&body, &page.url);
+    let audit = action_audit_fields(&body, &page.url);
     let action_started = std::time::Instant::now();
 
     macro_rules! audited_return {
         ($response:expr) => {{
             let response = $response;
             let status = response.status();
-            finish_action_audit(&mut cdp, &mut audit, action_started).await;
-            record_action_response(&state, actor.as_deref(), &session, audit.clone(), status).await;
+            close_action(&state, actor.as_deref(), &session, cdp, audit, action_started, status).await;
             return response;
         }};
     }
 
+    // More than a plain left click takes the real pointer path.
+    let pointer = matches!(action.as_str(), "hover" | "drag") || matches!(browser_input::click_how(&body), Ok(Some(_)));
     let response = match action.as_str() {
-        "click" => {
+        "click" | "hover" | "drag" => {
             // GROUNDED path: a ref (or an index carrying its observation_id)
             // gets the stale check, the stability/hit test and a real pointer
             // click. The legacy selector/index/x,y paths keep their behaviour
@@ -4240,7 +4715,9 @@ async fn action_inner(
                 .or_else(|| obs.as_ref().and(get_usize("index")));
             let expect = body.get("expect").cloned();
             let pre = cdp.eval(chrome::EFFECT_PRE_JS, 10).await.unwrap_or(Value::Null);
-            let dispatched: Result<Result<Value, (u16, Value)>, anyhow::Error> = if let Some(i) = grounded_index {
+            let dispatched: Result<Result<Value, (u16, Value)>, anyhow::Error> = if pointer {
+                browser_input::pointer(&mut cdp, &action, &body).await
+            } else if let Some(i) = grounded_index {
                 let what = match get_str("ref") { Some(r) => format!("ref {r}"), None => format!("element index {i}") };
                 chrome::click_grounded(
                     &mut cdp, i, obs.as_deref(),
@@ -4278,9 +4755,9 @@ async fn action_inner(
                         else if effect["navigating"] == json!(true) { "navigating" }
                         else { "dom_changed" };
                     let method = v["method"].as_str().unwrap_or("").to_string();
-                    tracing::info!(session = %session, verdict = "browser_act", method = %method,
+                    tracing::info!(session = %session, verdict = "browser_act", action = %action, method = %method,
                         effect = kind, expect_met = ?met, measured = true, n_considered = 1,
-                        "browser click dispatched; effect {kind}");
+                        "browser {action} dispatched; effect {kind}");
                     if body.get("observe_after").and_then(Value::as_bool).unwrap_or(false) {
                         if let Ok(next) = state_payload(&mut cdp, &session).await { v["next"] = next; }
                     }
@@ -4306,6 +4783,15 @@ async fn action_inner(
         }
         "type" => {
             let text = get_str("text").unwrap_or_default();
+            // Text typed while a button, a box or nothing has focus goes nowhere,
+            // and Chrome still answers ok.
+            if cdp.eval(NOTHING_TO_TYPE_IN, 10).await.ok() == Some(json!(true)) {
+                tracing::warn!(session = %session, verdict = "browser_act_refused", code = "no_focus",
+                    measured = true, n_considered = 1, "browser type refused: what has focus takes no text");
+                audited_return!(err(StatusCode::BAD_REQUEST, json!({ "code": "no_focus",
+                    "error": "no field has focus, so the text would go nowhere; nothing was typed",
+                    "hint": "click the field first, or use input with its ref to fill it in one step" })));
+            }
             // replace:true clears the focused field first (select its contents,
             // so the text replaces them through the browser's own input path).
             if body.get("replace").and_then(Value::as_bool) == Some(true) {
@@ -4319,10 +4805,11 @@ async fn action_inner(
                     // What the focused field holds now, so typing into a
                     // pre-filled field shows the doubled value in this very
                     // reply (2026-10-26) instead of six steps later. A
-                    // password field reports its length only.
+                    // secret field (SECRET_FIELD_JS) reports its length only.
                     let back = cdp
-                        .eval("(function(){var e=document.activeElement;if(!e||!('value' in e))return null;\
-                               return e.type==='password'?{length:String(e.value).length}:{value:String(e.value).slice(0,500)};})()", 10)
+                        .eval(&format!("(function(){{{}\nvar e=document.activeElement;if(!e||!('value' in e))return null;\
+                               return amuxSecret(e)?{{length:String(e.value).length}}:{{value:String(e.value).slice(0,500)}};}})()",
+                               chrome::SECRET_FIELD_JS), 10)
                         .await
                         .ok()
                         .filter(|v| !v.is_null());
@@ -4412,20 +4899,32 @@ async fn action_inner(
         }
         "key" => {
             let k = get_str("key").unwrap_or_default();
-            match chrome::dispatch_key(&mut cdp, &k).await {
+            let pressed = match browser_input::parse_key(&k) {
+                Ok(combo) => browser_input::press(&mut cdp, &combo).await,
+                Err(e) => Err(anyhow::anyhow!(e)),
+            };
+            match pressed {
                 Ok(()) => Json(json!({ "ok": true, "key": k })).into_response(),
                 Err(e) => err(cdp_status(&e), json!({ "error": with_cause(&e) })),
             }
         }
-        "scroll" => {
-            let dy = body.get("dy").and_then(Value::as_i64).unwrap_or(500);
-            match cdp.eval(&format!("window.scrollBy(0,{dy})"), 10).await {
-                Ok(_) => Json(json!({ "ok": true, "dy": dy })).into_response(),
-                Err(e) => err(cdp_status(&e), json!({ "error": with_cause(&e) })),
-            }
-        }
+        "scroll" => match browser_input::scroll(&mut cdp, &body).await {
+            Ok(Ok(v)) => Json(v).into_response(),
+            Ok(Err((code, v))) => err(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), v),
+            Err(e) => err(cdp_status(&e), json!({ "error": with_cause(&e) })),
+        },
         "eval" => {
             let script = get_str("script").unwrap_or_default();
+            // `focused`: the page believes its window has focus while this
+            // script runs. A minimized window has none, and an editor that
+            // commits only while focused drops what a script types into it.
+            // The override ends with this connection.
+            if body.get("focused").and_then(Value::as_bool).unwrap_or(false) {
+                if let Err(e) = cdp.call("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), ten).await {
+                    tracing::warn!(session = %session, error = %with_cause(&e), measured = true, n_considered = 1,
+                        verdict = "browser_focus_emulation_failed", "a focused eval runs without focus: the page may drop typed text");
+                }
+            }
             match cdp.eval(&script, 30).await {
                 Ok(mut result) => {
                     // AMUX-3062: an eval result over the cap was truncated with the
@@ -4471,7 +4970,7 @@ async fn action_inner(
                 ),
             }
         }
-        // TUBES-2343: attach local files to an <input type=file>.
+        // TSPIN-2343: attach local files to an <input type=file>.
         //
         // Every other action here drives the page through `Runtime.evaluate`,
         // and this one CANNOT: `input.files` is not assignable from page script
@@ -4551,7 +5050,18 @@ async fn action_inner(
                 Err(e) => err(cdp_status(&e), json!({ "error": with_cause(&e) })),
             }
         }
-        "back" => match cdp.eval("history.back()", 10).await {
+        "dialog" => {
+            let accept = body.get("accept").and_then(Value::as_bool).unwrap_or(false);
+            match crate::integrations::browser_keeper::answer(&page.ws_url, accept, get_str("text").as_deref()).await {
+                Ok(d) => Json(json!({ "ok": true, "accepted": accept, "dialog": d.json() })).into_response(),
+                Err(e) => err(StatusCode::CONFLICT, json!({ "error": e, "code": "no_dialog" })),
+            }
+        }
+        "back" | "forward" | "reload" => match cdp.eval(match action.as_str() {
+            "back" => "history.back()",
+            "forward" => "history.forward()",
+            _ => "location.reload()",
+        }, 10).await {
             Ok(_) => Json(json!({ "ok": true })).into_response(),
             Err(e) => err(cdp_status(&e), json!({ "error": with_cause(&e) })),
         },
@@ -4651,9 +5161,14 @@ async fn action_inner(
         }
         _ => unreachable!("validated above"),
     };
+    // A pop-up this step opened is the thing to know, whatever the handler
+    // made of the call it cut short.
+    let response = match crate::integrations::browser_keeper::dialog(&page.ws_url) {
+        Some(d) => dialog_reply(d, true),
+        None => response,
+    };
     let status = response.status();
-    finish_action_audit(&mut cdp, &mut audit, action_started).await;
-    record_action_response(&state, actor.as_deref(), &session, audit, status).await;
+    close_action(&state, actor.as_deref(), &session, cdp, audit, action_started, status).await;
     response
 }
 
@@ -5141,20 +5656,20 @@ mod unsynced_tests {
     #[test]
     fn a_registered_identity_with_no_data_on_disk_is_named_rather_than_reported_missing() {
         let list = vec![
-            profile("ethan", "ethan@mixpeek.com", "primary", true),
-            profile("ethan-personal", "esteininger21@gmail.com", "personal", false),
-            profile("ethan-money", "ethan@mixpeek.com", "restricted", false),
+            profile("owner", "owner@mixpeek.com", "primary", true),
+            profile("owner-personal", "personal@example.com", "personal", false),
+            profile("owner-money", "owner@mixpeek.com", "restricted", false),
         ];
-        assert_eq!(unsynced_matches(&list, Some("ESTEININGER21@gmail.com"), None), vec!["ethan-personal"]);
-        assert_eq!(unsynced_matches(&list, Some("ethan@mixpeek.com"), Some("restricted")), vec!["ethan-money"]);
+        assert_eq!(unsynced_matches(&list, Some("personal@example.com"), None), vec!["owner-personal"]);
+        assert_eq!(unsynced_matches(&list, Some("owner@mixpeek.com"), Some("restricted")), vec!["owner-money"]);
         assert!(unsynced_matches(&list, Some("nobody@example.com"), None).is_empty(), "an unknown identity is still a plain miss");
-        assert!(unsynced_matches(&list, Some("ethan@mixpeek.com"), Some("primary")).is_empty(), "a profile on disk is not unsynced");
+        assert!(unsynced_matches(&list, Some("owner@mixpeek.com"), Some("primary")).is_empty(), "a profile on disk is not unsynced");
         assert!(unsynced_matches(&list, None, None).is_empty(), "no filter, nothing to explain");
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// MHC-816, reported by mixpeek-homepage-claude with two measured incidents
     /// on 2026-09-14: `/api/browser/stop` killed another lane's browser while
     /// the caller's stayed alive, and the second time the body named the
@@ -5175,7 +5690,7 @@ mod tests {
         let running = vec![
             (
                 "alpha".to_string(),
-                "tubescience".to_string(),
+                "tailspin".to_string(),
                 100i64,
                 111u32,
                 9001u16,
@@ -5211,11 +5726,11 @@ mod tests {
         // be cleanable by whoever notices. What changed is that it happens only
         // when asked for by name.
         let got = super::resolve_stop_target(&running, Some("alpha"), None, None);
-        assert_eq!(got, Some(("alpha".into(), "tubescience".into(), 111)));
+        assert_eq!(got, Some(("alpha".into(), "tailspin".into(), 111)));
 
         // BY SESSION, when that lane owns exactly one.
-        let got = super::resolve_stop_target(&running, None, None, Some("tubescience"));
-        assert_eq!(got, Some(("alpha".into(), "tubescience".into(), 111)));
+        let got = super::resolve_stop_target(&running, None, None, Some("tailspin"));
+        assert_eq!(got, Some(("alpha".into(), "tailspin".into(), 111)));
 
         // AMBIGUOUS: two running, nothing named. Stopping nothing is the whole
         // fix; the old code stopped the oldest and told the caller it had
@@ -5286,7 +5801,7 @@ mod tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_state() -> AppState {
+    pub(crate) fn test_state() -> AppState {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(crate::db::Store::open(&dir.path().join("t.db")).unwrap());
         crate::test_tempdirs::keep(dir);
@@ -5305,20 +5820,27 @@ mod tests {
             .with_state(test_state())
     }
 
-    /// Owner, 12-11: worker clicks never land on the owner's screen. A
-    /// worker asking for a visible window is refused before any launch.
-    #[tokio::test]
-    async fn a_workers_visible_window_is_refused_before_launch() {
+    /// Owner, 12-11: worker clicks never land on the owner's screen. A worker
+    /// asking for a visible window gets the page without one.
+    #[test]
+    fn a_workers_visible_window_never_opens() {
+        let run = |asked: Option<bool>, publisher: bool, switched_on: bool| {
+            let mut h = asked;
+            let off = window_off(&mut h, publisher, || switched_on);
+            (off, h)
+        };
+        assert_eq!(run(Some(false), false, false), (true, Some(true)), "a worker's window becomes headless");
+        assert_eq!(run(Some(true), false, false), (false, Some(true)));
+        assert_eq!(run(None, false, false), (false, None), "unset already launches headless");
+        assert_eq!(run(Some(false), false, true), (false, Some(false)), "a worker the owner switched on");
+        assert_eq!(run(Some(false), true, false), (false, Some(false)), "the server's minimized publisher");
         assert_eq!(start_desktop(true, false), DESKTOP_HEADLESS);
         assert_eq!(start_desktop(false, true), DESKTOP_OWNER_SCREEN_MINIMIZED);
-        if std::env::var(OWNER_SCREEN_KEY).is_ok() {
-            return; // the process env would allow it; nothing to assert here
+        if std::env::var(OWNER_SCREEN_KEY).is_err() {
+            let mut h = Some(false);
+            assert!(keep_off_owner_screen("owner-screen-test-worker", "owner-screen-test", &mut h));
+            assert_eq!(h, Some(true), "through the scoped switch too");
         }
-        let (st, v, _) = send(&app(), "POST", "/api/browser/start",
-            Some(r#"{"session":"owner-screen-test-worker","profile":"owner-screen-test","headless":false,"url":"about:blank"}"#)).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
-        assert_eq!(v["code"], "owner_screen_refused", "{v}");
-        assert!(v["next"].as_str().unwrap_or("").contains(OWNER_SCREEN_KEY), "{v}");
     }
 
     async fn send(
@@ -5345,7 +5867,7 @@ mod tests {
         (status, v, proxied)
     }
 
-    /// Ethan 2026-10-02 ("make amux browser more robust"): the verb routes
+    /// The owner 2026-10-02 ("make amux browser more robust"): the verb routes
     /// agents guess reach the action handler instead of the 404 catalog, and the
     /// guessed list route answers.
     #[tokio::test]
@@ -5461,7 +5983,7 @@ mod tests {
         std::fs::write(h.join("sessions/w1.env"), "CC_TAGS=gtm\n").unwrap();
         std::fs::create_dir_all(h.join("env")).unwrap();
         std::fs::write(h.join("env/gtm.env"), "AMUX_BROWSER_PROFILES_ALLOW=persona-*\n").unwrap();
-        for p in ["netsuite", "persona-a", "ethan-tubescience"] {
+        for p in ["netsuite", "persona-a", "owner-tailspin"] {
             std::fs::create_dir_all(h.join("playwright-auth/profiles").join(p)).unwrap();
         }
         let app = app();
@@ -5500,7 +6022,7 @@ mod tests {
             &app,
             "POST",
             "/api/browser/profile/create",
-            Some(r#"{"name":"ethan-new","session":"w1"}"#),
+            Some(r#"{"name":"owner-new","session":"w1"}"#),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
@@ -6076,8 +6598,8 @@ mod tests {
         // agent's retry watcher from turning one locked profile into dozens of
         // user-visible tabs.
         let external = anyhow::Error::new(chrome::ExternalProfileInUse {
-            profile: "ethan-tubescience".into(),
-            user_data_dir: "/Users/ethan/Library/Application Support/Google/Chrome".into(),
+            profile: "owner-tailspin".into(),
+            user_data_dir: "/Users/owner/Library/Application Support/Google/Chrome".into(),
             owner_pid: 97230,
         });
         let (status, body) = start_failure(&external);
@@ -6086,7 +6608,7 @@ mod tests {
         assert_eq!(body["retryable"], false);
         assert_eq!(body["spawned"], false);
         assert_eq!(body["lock_owner_pid"], 97230);
-        assert_eq!(body["profile"], "ethan-tubescience");
+        assert_eq!(body["profile"], "owner-tailspin");
         assert!(body["use_instead"]["live_browser"]
             .as_str()
             .unwrap()
@@ -6123,13 +6645,13 @@ mod tests {
             "{message}"
         );
         // GitHub #468: the refusal names the profiles that do exist.
-        std::fs::create_dir_all(home.path().join("playwright-auth/profiles/ethan")).unwrap();
+        std::fs::create_dir_all(home.path().join("playwright-auth/profiles/owner")).unwrap();
         let (status, body) = start_failure_in(&missing, home.path());
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error_code"], "browser_profile_missing");
         assert_eq!(body["retryable"], false);
         assert_eq!(body["profile"], "no-such-profile");
-        assert_eq!(body["profiles"], json!(["ethan"]));
+        assert_eq!(body["profiles"], json!(["owner"]));
         let wrapped = chrome::import_chrome_profile(home.path(), &chrome_dir, "no-such-profile")
             .unwrap_err()
             .context("while starting the browser");
@@ -6318,7 +6840,7 @@ mod tests {
     /// AMUX-3711: the refusal must name WHAT is open, because the counts pointed
     /// the wrong way.
     ///
-    /// THE SPECIMEN IS THE FIXTURE, exactly as Ethan hit it on 2026-08-25. The
+    /// THE SPECIMEN IS THE FIXTURE, exactly as the owner hit it on 2026-08-25. The
     /// refusal said "held 0.0h with 4 tab(s) open" while GET /api/browser/status
     /// showed those four targets were two `browser_ui` omnibox popups, one
     /// `iframe`, and ONE page: a live Google sign-in on the
@@ -6678,7 +7200,7 @@ mod tests {
         // stopped it, so every `cargo test -p amux-server` on a machine with
         // Chrome installed left one live browser and an ~87 MB profile behind.
         // Measured 2026-08-31: 66 leaked profile dirs, 5.5 GB, oldest a day old,
-        // and a dock full of empty windows that Ethan reported twice.
+        // and a dock full of empty windows that the owner reported twice.
         //
         // IT IS HERMETIC ON CI AND NOT ON A LAPTOP, which is why it survived.
         // `chrome_binary()` probes two fixed macOS paths and then PATH; on a
@@ -6827,7 +7349,7 @@ mod tests {
             ),
             (r#"{"action":"wait"}"#, "wait needs selector or text"),
             (r#"{"action":"dance"}"#, "unknown action: dance"),
-            // TUBES-2343.
+            // TSPIN-2343.
             (
                 r#"{"action":"files","files":["/tmp/x"]}"#,
                 "files needs a selector",
@@ -6864,7 +7386,7 @@ mod tests {
                 "{body}: {v}"
             );
         }
-        // A MISSING FILE IS A BAD REQUEST, NOT A BROKEN UPLOAD (TUBES-2343).
+        // A MISSING FILE IS A BAD REQUEST, NOT A BROKEN UPLOAD (TSPIN-2343).
         // `DOM.setFileInputFiles` accepts a path that is not there and reports
         // SUCCESS, leaving the page with an input whose file has no bytes — so
         // the fault surfaces later, inside whatever upload was under test,
@@ -7093,3 +7615,7 @@ mod action_names_tests {
         assert!(!SELECT_E_CONTENTS.contains("e.value=''"));
     }
 }
+
+#[cfg(test)]
+#[path = "browser_gates_indep_tests.rs"]
+mod browser_gates_indep_tests;

@@ -749,7 +749,9 @@ pub(crate) async fn fill_with_frames(
     let mut want = serde_json::Map::new();
     for k in FRAME_KEYS {
         let v = &values[k];
-        if !done.iter().any(|d| d == k || (k.starts_with("exp") && d.starts_with("exp")))
+        // The billing ZIP goes to a card frame even when the page took one:
+        // a card frame asks for its own postal code (12-23, Eventbrite).
+        if (k == "zip" || !done.iter().any(|d| d == k || (k.starts_with("exp") && d.starts_with("exp"))))
             && v.as_str().is_some_and(|s| !s.is_empty())
         {
             want.insert(k.to_string(), v.clone());
@@ -815,7 +817,11 @@ pub(crate) async fn fill_with_frames(
 /// The submit button inside a payment provider's frame: a real submit button,
 /// named by Stripe's test id or by a pay verb. "Pay with" (Link) is a plain
 /// button and is never clicked.
+///
+/// `LIVE` is false here and only `live_script` makes it true, so a run that was
+/// never told to buy stops before the click (GitHub #525, `--dry-run`).
 pub(crate) const FRAME_SUBMIT_JS: &str = r#"(async () => {
+  const LIVE = false;
   const btn = document.querySelector('button[type="submit"][data-testid="payment-form-submit-button"]')
     || [...document.querySelectorAll('button[type="submit"]')].find(
       b => !b.disabled && /^\s*(subscribe|pay\b|place order|complete|confirm|start trial|submit)/i.test(b.innerText || b.textContent || ''));
@@ -838,27 +844,106 @@ pub(crate) const FRAME_SUBMIT_JS: &str = r#"(async () => {
     || /stripepass/i.test(c.id || c.name || ''));
   let link_unticked = false;
   if (link && link.checked) { link.click(); link_unticked = true; await new Promise(r => setTimeout(r, 400)); }
+  // Which button it pressed, so an outcome nobody can explain names it (MF-5243).
+  const button = (btn.innerText || btn.textContent || '').trim().slice(0, 40);
+  const testid = btn.getAttribute('data-testid') || '';
+  const seen = () => [...new Set([...document.querySelectorAll('[role="alert"], .p-FieldError, .p-Error, .Error')]
+    .map(e => (e.innerText || e.textContent || '').trim()).filter(t => t))].slice(0, 6);
+  if (!LIVE) return { submitted: false, located: true, button, testid, link_unticked, errors: seen(), fields: fields(),
+    reason: "dry run: stopped before the click" };
   btn.click();
   // What the form says after the click: a refused field or a decline shows
   // as an alert or a field error inside this frame (AF-1617, run 29 read
   // "order submitted" while the session stayed open).
-  const seen = () => [...new Set([...document.querySelectorAll('[role="alert"], .p-FieldError, .p-Error, .Error')]
-    .map(e => (e.innerText || e.textContent || '').trim()).filter(t => t))].slice(0, 6);
   let errors = [];
   for (let i = 0; i < 12; i++) { await new Promise(r => setTimeout(r, 500)); errors = seen(); if (errors.length) break; }
-  // Which button it pressed, so an outcome nobody can explain names it (MF-5243).
-  const button = (btn.innerText || btn.textContent || '').trim().slice(0, 40);
-  return { submitted: true, errors, link_unticked, button, testid: btn.getAttribute('data-testid') || '',
+  return { submitted: true, errors, link_unticked, button, testid,
     fields: errors.length ? fields() : [] };
 })()"#;
+
+/// The submit button on the checkout page itself. `LIVE` as in FRAME_SUBMIT_JS.
+pub(crate) const PAGE_SUBMIT_JS: &str = r#"(async () => {
+  const LIVE = false;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // The page and its own-site frames, two levels deep: Eventbrite's "Place
+  // Order" sits in its widget-modal frame, beside the card frame (12-23).
+  const docs = [document];
+  for (let i = 0; i < docs.length && docs.length < 12; i++)
+    for (const f of docs[i].querySelectorAll('iframe')) { try { if (f.contentDocument && f.contentDocument.body && !docs.includes(f.contentDocument)) docs.push(f.contentDocument); } catch (e) {} }
+  const label = b => (b.innerText || b.textContent || b.value || '').trim();
+  const shown = b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  // Exact whole labels only for a button that is not a form submit.
+  const EXACT = /^\s*(place (your )?order|pay now|complete (order|purchase|payment)|submit order|confirm (and|&) pay|buy now)\s*$/i;
+  const inDoc = d => d.querySelector(
+    '#place_order, button[name="woocommerce_checkout_place_order"], ' +
+    'input[type="submit"][name="woocommerce_checkout_place_order"], ' +
+    'button[type="submit"][class*="place-order"], ' +
+    'button[type="submit"][class*="checkout"]'
+  ) || [...d.querySelectorAll('button[type="submit"]')].find(
+    b => /place order|complete|pay now|submit order|confirm/i.test(b.textContent)
+  ) || [...d.querySelectorAll('button, [role="button"]')].find(b => shown(b) && !b.disabled && EXACT.test(label(b)));
+  let btn = null, where = 'page';
+  for (const d of docs) {
+    btn = inDoc(d);
+    if (btn) { if (d !== document) { try { where = 'frame:' + d.location.pathname.slice(0, 60); } catch (e) { where = 'frame'; } } break; }
+  }
+  if (!btn) return { submitted: false, reason: "no submit button found on the page or its own-site frames (" + docs.length + " documents)" };
+  if (btn.disabled) return { submitted: false, reason: "the submit button is disabled", where };
+  if (!LIVE) return { submitted: false, located: true, button: label(btn).slice(0, 40), where,
+    errors: [...new Set(docs.flatMap(d => [...d.querySelectorAll('[role="alert"], .woocommerce-error, .Error')])
+      .map(e => (e.innerText || e.textContent || '').trim()).filter(t => t && t.length < 300))].slice(0, 6),
+    reason: "dry run: stopped before the click" };
+  btn.click();
+  await sleep(2000);
+  return { submitted: true, url: location.href, button: label(btn).slice(0, 40), where };
+})()"#;
+
+/// A submit script that clicks. The scripts ship unable to click, so a missed
+/// replacement submits nothing rather than charging a dry run.
+fn live_script(js: &str, live: bool) -> String {
+    if live { js.replacen("const LIVE = false;", "const LIVE = true;", 1) } else { js.to_string() }
+}
+
+/// After a dry run: take the filled card off the page. The page is in the
+/// worker's own browser, so a form left filled could be submitted by hand
+/// after its spend was given back. Leaves the page, drops the tab's history
+/// (Back would restore the form), and reads the address to confirm. `Ok` only
+/// when the page had not moved or confirmed an order first.
+async fn wipe_dry_run(cdp: &mut crate::integrations::browser::CdpClient, filled_at: &str) -> Result<(), String> {
+    let seen = cdp.eval(ORDER_OUTCOME_JS, 10).await;
+    cdp.call("Page.navigate", json!({"url": "about:blank"}), std::time::Duration::from_secs(15)).await.map_err(|e| format!("could not leave the page: {e}"))?;
+    let mut fresh = cdp.reopen().await.map_err(|e| format!("could not check the page was left: {e}"))?;
+    let mut at = String::new();
+    for _ in 0..10 {
+        at = fresh.eval("location.href", 5).await.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        if at == "about:blank" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    if at != "about:blank" {
+        return Err("the filled page is still open".into());
+    }
+    fresh.call("Page.resetNavigationHistory", json!({}), std::time::Duration::from_secs(10)).await.map_err(|e| format!("could not clear the tab's history: {e}"))?;
+    let seen = seen.map_err(|e| format!("could not read the page before leaving it: {e}"))?;
+    if dry_run_untouched(&seen, filled_at) { Ok(()) } else { Err("the page moved or showed a confirmation during the dry run".into()) }
+}
+
+/// Did the checkout stay where the fill left it, with no sign of an order?
+fn dry_run_untouched(seen: &Value, filled_at: &str) -> bool {
+    let now = seen["url"].as_str().unwrap_or("");
+    !now.is_empty() && !filled_at.is_empty() && page_of(now) == page_of(filled_at) && seen["success"].as_bool() != Some(true)
+}
 
 /// What the page says after a submit (AF-1831): its address, any refusal shown
 /// as an alert or field error, and whether a heading reads as a confirmation.
 pub(crate) const ORDER_OUTCOME_JS: &str = r#"(() => {
   const txt = e => (e.innerText || e.textContent || '').trim();
-  const errors = [...new Set([...document.querySelectorAll('[role="alert"], .p-FieldError, .p-Error, .FieldError, .Error')]
+  // The page and its own-site frames: a checkout in a modal frame shows
+  // its errors and its confirmation there (12-23, Eventbrite).
+  const docs = [document];
+  for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument && f.contentDocument.body) docs.push(f.contentDocument); } catch (e) {} }
+  const errors = [...new Set(docs.flatMap(d => [...d.querySelectorAll('[role="alert"], .p-FieldError, .p-Error, .FieldError, .Error')])
     .map(txt).filter(t => t && t.length < 300))].slice(0, 6);
-  const heading = [...document.querySelectorAll('h1, h2, [role="status"]')].map(txt).filter(t => t).join(' | ').slice(0, 300);
+  const heading = docs.flatMap(d => [...d.querySelectorAll('h1, h2, [role="status"]')]).map(txt).filter(t => t).join(' | ').slice(0, 300);
   const success = /thank|success|confirmed|you('| a)re subscribed|payment (complete|received|successful)|order (received|complete)/i.test(heading);
   const failed = /declin|fail|unsuccessful|denied|cancel|could not|try again|went wrong|expired/i.test(heading);
   // The form's visible fields by name and label, with whether each is empty
@@ -887,23 +972,172 @@ pub(crate) const ORDER_OUTCOME_JS: &str = r#"(() => {
   return { url: location.href, errors, heading, success, failed, fields: fields(), challenges, submit_buttons, dialogs };
 })()"#;
 
+/// Words a checkout uses when it refuses a payment or a field: a decline, an
+/// invalid or missing field, a failure. Text on an alert that carries none of
+/// them is a notice, never a refusal.
+///
+/// 12-23: a Stripe Checkout with Link showed "Use Link to check out" and
+/// "Sign in" in an alert region right after the click. The submit read that as
+/// the form refusing the payment and printed order_submit_rejected, while the
+/// charge went through and the page moved to the merchant's dashboard. A
+/// worker told "rejected" retries, and a retry of a paid order is a second
+/// charge.
+static REFUSAL_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?i)declin|invalid|incorrect|incomplete|required|expired|insufficient|fail|",
+        r"could ?n[o']?t|unable|try again|not supported|not accepted|denied|blocked|",
+        r"problem|went wrong|error|missing|cannot|can't|too (short|long)|exceed|not enough|",
+        r"unsuccessful|not valid|doesn't match|does not match"
+    )).expect("refusal words")
+});
+
+/// Split what a checkout's alert regions said into refusals (text naming a
+/// decline or a refused field) and notices (everything else, such as Link's
+/// "Use Link to check out / Sign in"). Only a refusal may call a submit
+/// rejected.
+pub(crate) fn split_refusals<'a>(texts: impl IntoIterator<Item = &'a str>) -> (Vec<String>, Vec<String>) {
+    let (mut refusals, mut notices) = (Vec::new(), Vec::new());
+    for t in texts {
+        let t = t.trim();
+        if t.is_empty() { continue; }
+        if REFUSAL_WORDS.is_match(t) { refusals.push(t.to_string()) } else { notices.push(t.to_string()) }
+    }
+    (refusals, notices)
+}
+
+fn strs(v: &Value) -> Vec<&str> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
 /// The submit outcome from what one read of the page showed, in rank order
-/// (land review F1, F2): an error, a success heading, a failure heading or
+/// (land review F1, F2): a refusal, a success heading, a failure heading or
 /// address, a new page. None means keep watching.
-fn decide_order_outcome(has_error: bool, success: bool, failed: bool, moved: bool, timed_out: bool) -> Option<&'static str> {
-    if has_error {
+///
+/// `uncertain` is every end that proves neither a payment nor a refusal: the
+/// page moved on while still showing text that is neither, or nothing
+/// decided within the wait. It is reported as "check the merchant before
+/// retrying" and holds a retry at that merchant until the owner looks
+/// (order holds below), since a click may have charged the card.
+fn decide_order_outcome(refused: bool, success: bool, failed: bool, moved: bool, notices: bool, timed_out: bool) -> Option<&'static str> {
+    if refused {
         Some("rejected")
     } else if success {
         Some("confirmed")
     } else if failed {
         Some("rejected")
+    } else if moved && notices {
+        Some("uncertain")
     } else if moved {
         Some("confirmed")
     } else if timed_out {
-        Some("unconfirmed")
+        Some("uncertain")
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Order holds: a submit whose outcome is uncertain blocks a retry at that
+// merchant until the owner has looked.
+// ---------------------------------------------------------------------------
+
+fn order_holds_path(home: &Path) -> PathBuf {
+    vault_dir(home).join("order_holds.json")
+}
+
+/// The merchant a hold covers, compared without case or spacing, so a retry
+/// that spells it differently is still held. A hold covers every card and
+/// every amount at that merchant: a second card charged for the same order is
+/// the same double charge.
+fn merchant_key(m: &str) -> String {
+    m.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+pub(crate) fn load_order_holds(home: &Path) -> Vec<Value> {
+    std::fs::read_to_string(order_holds_path(home)).ok()
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_order_holds(home: &Path, holds: &[Value]) -> std::io::Result<()> {
+    let dir = vault_dir(home);
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!(".order_holds.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(holds).unwrap_or_default())?;
+    std::fs::rename(&tmp, order_holds_path(home))
+}
+
+/// Record that a submit at `merchant` may have charged the card. Returns the
+/// hold's id. No card value is stored: the item id, the stated amount and
+/// what the page showed (address and heading).
+pub(crate) fn record_order_hold(home: &Path, item: &str, amount: f64, merchant: &str, session: &str, seen: &Value) -> String {
+    let id = format!("hold_{:x}", (now_f64() * 1e6) as u128);
+    let mut holds = load_order_holds(home);
+    holds.push(json!({"id": id, "merchant": merchant, "merchant_key": merchant_key(merchant), "item": item,
+        "amount_usd": amount, "session": session, "at": now_f64(), "url_after": seen["url_after"],
+        "heading": seen["heading"], "notices": seen["notices"]}));
+    if let Err(e) = save_order_holds(home, &holds) {
+        tracing::warn!(error = %e, merchant = %merchant, verdict = "order_hold_unwritable",
+            "could not record an uncertain order's hold; a retry will not be refused");
+    }
+    id
+}
+
+/// The open hold at this merchant, if any.
+pub(crate) fn order_hold_for(home: &Path, merchant: &str) -> Option<Value> {
+    let k = merchant_key(merchant);
+    load_order_holds(home).into_iter().find(|h| h["merchant_key"].as_str() == Some(k.as_str()))
+}
+
+/// Refuse a charge at a merchant with an open hold, before any approval is
+/// spent or any spend reserved. Audited and logged.
+fn refuse_if_held(home: &Path, merchant: &str, session: &str, base_audit: &Value) -> Option<Response> {
+    let h = order_hold_for(home, merchant)?;
+    let mut a = base_audit.clone();
+    a["decision"] = json!("refused_order_held");
+    a["hold"] = h["id"].clone();
+    audit(home, a);
+    tracing::warn!(session = %session, merchant = %merchant, hold = %h["id"], measured = true, n_considered = 1,
+        verdict = "order_retry_held",
+        "charge refused: an earlier submit at this merchant has an uncertain outcome and the owner has not cleared it");
+    Some(err(StatusCode::CONFLICT, json!({"ok": false, "held": true, "hold": h,
+        "error": format!("uncertain: an earlier submit at {merchant} may already have charged the card. Check the merchant before retrying. \
+            A retry here is refused until the owner clears hold {} (verdict=order_retry_held)", h["id"].as_str().unwrap_or("?")),
+        "next": "tell the owner. The owner checks the merchant, then clears it with DELETE /api/vault/order-holds/<id>."})))
+}
+
+async fn list_order_holds() -> Response {
+    Json(json!({"holds": load_order_holds(&amux_home())})).into_response()
+}
+
+/// The owner clears a hold once the merchant shows whether it was paid.
+async fn clear_order_hold(headers: HeaderMap, AxPath(hid): AxPath<String>) -> Response {
+    if non_owner_worker(&headers, "vault_order_hold_clear") {
+        return err(StatusCode::FORBIDDEN, json!({"error": "a worker may not clear an order hold",
+            "why": "the hold exists so the owner checks the merchant before any retry"}));
+    }
+    let by = if is_worker_origin(&headers) {
+        origin_name(&headers)
+    } else {
+        match owner_decider(&headers, "vault_order_hold_clear") {
+            Ok(by) => by,
+            Err(refused) => return refused,
+        }
+    };
+    let home = amux_home();
+    let mut holds = load_order_holds(&home);
+    let before = holds.len();
+    holds.retain(|h| h["id"].as_str() != Some(hid.as_str()));
+    if holds.len() == before {
+        return err(StatusCode::NOT_FOUND, json!({"error": "no such order hold"}));
+    }
+    if let Err(e) = save_order_holds(&home, &holds) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": format!("could not save order holds: {e}")}));
+    }
+    audit(&home, json!({"ts": now_f64(), "event": "order_hold_cleared", "hold": hid, "by": by}));
+    tracing::info!(hold = %hid, by = %by, measured = true, n_considered = 1, verdict = "order_hold_cleared",
+        "an uncertain order's hold was cleared");
+    Json(json!({"ok": true})).into_response()
 }
 
 /// An address that names a failed or abandoned checkout (a cancel_url, a
@@ -970,15 +1204,17 @@ async fn order_outcome(
         // or a failure address is `rejected`; then a new page is `confirmed`.
         let success = last["success"].as_bool() == Some(true);
         let failed = last["failed"].as_bool() == Some(true) || failure_address(&now);
-        let outcome = decide_order_outcome(!errors.is_empty(), success, failed, moved,
+        // Only text naming a refusal rejects (12-23: Link's "Sign in" did).
+        let (mut refusals, notices) = split_refusals(errors.iter().map(String::as_str));
+        let outcome = decide_order_outcome(!refusals.is_empty(), success, failed, moved, !notices.is_empty(),
             std::time::Instant::now() >= deadline);
-        if outcome == Some("rejected") && errors.is_empty() {
-            errors.push(last["heading"].as_str().filter(|h| !h.is_empty()).unwrap_or("the page moved to a failure address").to_string());
+        if outcome == Some("rejected") && refusals.is_empty() {
+            refusals.push(last["heading"].as_str().filter(|h| !h.is_empty()).unwrap_or("the page moved to a failure address").to_string());
         }
         if let Some(o) = outcome {
             return json!({"outcome": o, "url_after": now, "heading": last["heading"],
-                "page_errors": errors, "fields": if o == "confirmed" { json!([]) } else { json!(fields) },
-                "pending": if o == "unconfirmed" { pending } else { json!({}) }, "polls": polls});
+                "page_errors": refusals, "notices": notices, "fields": if o == "confirmed" { json!([]) } else { json!(fields) },
+                "pending": if o == "uncertain" { pending } else { json!({}) }, "polls": polls});
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
@@ -990,6 +1226,7 @@ async fn order_outcome(
 async fn submit_in_payment_frames(
     cdp: &mut crate::integrations::browser::CdpClient,
     allowed: &[String],
+    live: bool,
 ) -> (Option<Value>, usize) {
     let Ok(attached) = cdp.attach_frames(std::time::Duration::from_millis(600)).await else {
         return (None, 0);
@@ -1003,7 +1240,7 @@ async fn submit_in_payment_frames(
         let Some(host) = payment_frame_host(url, allowed) else { continue };
         tried += 1;
         let page = url.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("").split('-').take(3).collect::<Vec<_>>().join("-");
-        let mut r = match cdp.eval_in(sid, FRAME_SUBMIT_JS, 30).await {
+        let mut r = match cdp.eval_in(sid, &live_script(FRAME_SUBMIT_JS, live), 30).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(host = %host, error = %e, verdict = "order_submit_frame_unreachable",
@@ -1015,7 +1252,7 @@ async fn submit_in_payment_frames(
         r["where"] = json!(host);
         answers.push(format!("{page}: {}", if r["submitted"].as_bool() == Some(true) { "submitted" }
             else { r["reason"].as_str().unwrap_or("no answer") }));
-        if r["submitted"].as_bool() == Some(true) {
+        if r["submitted"].as_bool() == Some(true) || r["located"].as_bool() == Some(true) {
             r["frames"] = json!(answers);
             return (Some(r), tried);
         }
@@ -1064,7 +1301,8 @@ pub(crate) fn fill_outcome(r: &Value) -> FillOutcome {
 /// audited and logged.
 #[allow(clippy::too_many_arguments)]
 fn gate_charge(home: &Path, id: &str, item: &Value, session: &str, amount: f64, currency: &str,
-    merchant: &str, purpose: &str, path: &str, base_audit: &Value) -> Result<String, Box<Response>> {
+    merchant: &str, purpose: &str, path: &str, base_audit: &Value) -> Result<Reserved, Box<Response>> {
+    let (mut approval, mut approval_target): (Option<Value>, String) = (None, String::new());
     let refuse_limit = |b: &super::vault_spend::Breach| {
         let mut a = base_audit.clone();
         a["decision"] = json!("refused_spend_limit");
@@ -1097,7 +1335,11 @@ fn gate_charge(home: &Path, id: &str, item: &Value, session: &str, amount: f64, 
         // the amount the owner approved, answers it without a grant
         // (governance PR 12). The spending limits above still applied.
         // take_allowance CONSUMES a one-shot approval: call it exactly once.
-        let allowed_once = super::grants::take_allowance(home, session, &target).is_some();
+        // The record is kept so a charge whose card provably reached no field
+        // can give it back (give_back_approval).
+        approval = super::grants::take_allowance_record(home, session, &target);
+        approval_target = target.clone();
+        let allowed_once = approval.is_some();
         let remembered = (!allowed_once).then(|| {
             super::approval_cards::standing_use_sync("grant", session, &super::approval_cards::grant_key(merchant),
                 Some(amount), &format!("grant:standing:{merchant}"), &format!("{currency} {amount:.2} at {merchant}: {purpose}"))
@@ -1147,10 +1389,16 @@ fn gate_charge(home: &Path, id: &str, item: &Value, session: &str, amount: f64, 
         }
     }
     let charge = super::vault_spend::Charge { amount_usd: amount, merchant, purpose, session, path };
+    let reserved = |spend: String| Reserved { spend, approval: approval.clone(), target: approval_target.clone() };
+    let unused = reserved(String::new());
     match super::vault_spend::reserve(home, item, &charge) {
-        Ok(spend) => Ok(spend),
-        Err(super::vault_spend::ReserveError::Limit(b)) => Err(Box::new(refuse_limit(&b))),
+        Ok(spend) => Ok(reserved(spend)),
+        Err(super::vault_spend::ReserveError::Limit(b)) => {
+            give_back_approval(home, session, &unused, "the spend was refused before any page was touched", &mut json!({}));
+            Err(Box::new(refuse_limit(&b)))
+        }
         Err(super::vault_spend::ReserveError::Io(e)) => {
+            give_back_approval(home, session, &unused, "the spend ledger could not be written", &mut json!({}));
             let mut a = base_audit.clone();
             a["decision"] = json!("refused_ledger_unwritable");
             a["why"] = json!(e);
@@ -1188,10 +1436,14 @@ async fn fill(headers: HeaderMap, AxPath(id): AxPath<String>, Json(body): Json<V
     };
     let base_audit = json!({"ts": now_f64(), "event": "fill", "item": id, "session": session,
         "amount_usd": amount, "currency": currency, "merchant": merchant, "purpose": purpose});
-    let spend = match gate_charge(&home, &id, &item, &session, amount, &currency, &merchant, &purpose, "fill", &base_audit) {
+    if let Some(r) = refuse_if_held(&home, &merchant, &session, &base_audit) {
+        return r;
+    }
+    let reserved = match gate_charge(&home, &id, &item, &session, amount, &currency, &merchant, &purpose, "fill", &base_audit) {
         Ok(s) => s,
         Err(r) => return *r,
     };
+    let spend = reserved.spend.clone();
     // Fill the worker's own amux browser page.
     let f = &item["fields"];
     let yy: String = f["exp_year"].as_str().unwrap_or("").chars().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect();
@@ -1215,6 +1467,7 @@ async fn fill(headers: HeaderMap, AxPath(id): AxPath<String>, Json(body): Json<V
         Ok(r) => {
             let o = fill_outcome(&r);
             release_if_nothing_typed(&home, &spend, &o, &mut a);
+            restore_approval_if_no_field(&home, &session, &reserved, &o, &mut a);
             a["decision"] = json!(if o.complete { "filled" } else { "fill_incomplete" });
             a["filled"] = o.filled.clone();
             a["not_found"] = o.not_found.clone();
@@ -1246,6 +1499,7 @@ async fn fill(headers: HeaderMap, AxPath(id): AxPath<String>, Json(body): Json<V
             if !reached_page {
                 super::vault_spend::release(&home, &spend, "no browser page: the card never reached a page");
                 a["spend_released"] = json!(true);
+                give_back_approval(&home, &session, &reserved, "no browser page: the card never reached a page", &mut a);
             }
             audit(&home, a);
             err(StatusCode::BAD_GATEWAY, json!({"ok": false, "error": e}))
@@ -1260,6 +1514,43 @@ fn release_if_nothing_typed(home: &Path, spend: &str, o: &FillOutcome, a: &mut V
     if o.filled.as_array().is_none_or(Vec::is_empty) {
         super::vault_spend::release(home, spend, "the fill typed no field");
         a["spend_released"] = json!(true);
+    }
+}
+
+/// What the money gate handed out: the spend ledger id, and the owner's
+/// one-shot approval it used, if it used one.
+pub(crate) struct Reserved {
+    pub spend: String,
+    pub approval: Option<Value>,
+    pub target: String,
+}
+
+/// True only when the card provably reached no field: nothing kept a value
+/// and nothing was written that failed to keep one. A payment frame whose
+/// script ran but found no field holds no card in any field.
+pub(crate) fn card_reached_no_field(o: &FillOutcome) -> bool {
+    o.filled.as_array().is_none_or(Vec::is_empty) && o.mismatched.as_array().is_none_or(Vec::is_empty)
+}
+
+/// Give the owner's one-shot approval back after a charge that cannot have
+/// moved money (12-23: a fill on a checkout whose card form Link had hidden
+/// filled nothing, read "not found: number, exp, cvc", and still spent the
+/// approval, so the owner approved the same charge twice). Called only when
+/// the card never reached a page or a field. The record goes back as it was,
+/// so the approval's expiry does not move.
+fn give_back_approval(home: &Path, session: &str, r: &Reserved, why: &str, a: &mut Value) {
+    let Some(doc) = &r.approval else { return };
+    super::grants::restore_allowance(home, session, &r.target, doc);
+    a["approval_restored"] = json!(true);
+    tracing::info!(session = %session, target = %r.target, grant = %doc["grant"], why = %why,
+        measured = true, n_considered = 1, verdict = "vault_approval_restored",
+        "the owner's one-shot approval was given back: the card reached no field");
+}
+
+/// After a fill: give the approval back when the card reached no field.
+fn restore_approval_if_no_field(home: &Path, session: &str, r: &Reserved, o: &FillOutcome, a: &mut Value) {
+    if card_reached_no_field(o) {
+        give_back_approval(home, session, r, "the fill put the card in no field", a);
     }
 }
 
@@ -1411,12 +1702,17 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
     let url = body["url"].as_str().unwrap_or("").trim().to_string();
     let quantity = body["quantity"].as_u64().unwrap_or(1).max(1);
     let auto_submit = body["auto_submit"].as_bool().unwrap_or(false);
+    let dry_run = body["dry_run"].as_bool().unwrap_or(false);
     let profile = body["profile"].as_str().unwrap_or("default").to_string();
+    let ticket_label = body["ticket_label"].as_str().unwrap_or("").trim().to_string();
     if merchant.is_empty() || purpose.is_empty() {
         return err(
             StatusCode::BAD_REQUEST,
             json!({"error": "merchant and purpose are required"}),
         );
+    }
+    if dry_run && auto_submit {
+        return err(StatusCode::BAD_REQUEST, json!({"ok": false, "error": "dry_run and auto_submit exclude each other"}));
     }
     // AF-1831: a url that is not a web address is refused before any spend.
     // On 12-12 a caller passed a log line as its url; the navigation to it
@@ -1427,39 +1723,43 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
         return err(StatusCode::BAD_REQUEST, json!({"ok": false,
             "error": "url must be an http(s) address of the checkout or product page"}));
     }
+    if !ticket_label.is_empty() && url.is_empty() {
+        return err(StatusCode::BAD_REQUEST, json!({"ok": false,
+            "error": "a ticket label picks a ticket on the event page, so it needs --url; on a page you already walked to checkout, leave it out"}));
+    }
     let items = load_items(&home);
-    let item = if item_name.is_empty() {
-        items
-            .iter()
-            .find(|i| i["status"].as_str() == Some("active") && i["kind"].as_str() != Some("login"))
-    } else {
-        items.iter().find(|i| {
-            i["status"].as_str() == Some("active")
-                && i["kind"].as_str() != Some("login")
-                && i["name"]
-                    .as_str()
-                    .is_some_and(|n| n.to_lowercase().contains(&item_name))
-        })
-    };
-    let Some(item) = item.cloned() else {
+    let Some(item) = pick_order_item(&items, &item_name).cloned() else {
+        // Which active payment items exist, by id and name (never a value),
+        // so a caller that named the wrong one can name the right one.
+        let available: Vec<Value> = items.iter().filter(|i| order_item_usable(i))
+            .map(|i| json!({"id": i["id"], "name": i["name"]})).collect();
+        tracing::warn!(session = %session, item = %item_name, n_considered = items.len(), measured = true,
+            available = available.len(), verdict = "order_item_not_found",
+            "complete-order: no active payment item matches the requested id or name");
         return err(
             StatusCode::NOT_FOUND,
-            json!({"error": "no active vault item found",
-                   "hint": "the owner activates items from the dashboard"}),
+            json!({"error": if item_name.is_empty() { "no active vault item found".to_string() }
+                       else { format!("no active vault item has the id or a name containing '{item_name}'") },
+                   "available": available,
+                   "hint": "--item takes an item id (vlt_...) or part of its name; the owner activates items from the dashboard"}),
         );
     };
     let id = item["id"].as_str().unwrap_or("").to_string();
     let base_audit = json!({"ts": now_f64(), "event": "complete_order", "item": id,
         "session": session, "amount_usd": amount, "currency": currency,
-        "merchant": merchant, "purpose": purpose, "url": url});
-    let spend = match gate_charge(&home, &id, &item, &session, amount, &currency, &merchant, &purpose, "complete_order", &base_audit) {
+        "merchant": merchant, "purpose": purpose, "url": url, "dry_run": dry_run});
+    if let Some(r) = refuse_if_held(&home, &merchant, &session, &base_audit) {
+        return r;
+    }
+    let reserved = match gate_charge(&home, &id, &item, &session, amount, &currency, &merchant, &purpose, "complete_order", &base_audit) {
         Ok(s) => s,
         Err(r) => return *r,
     };
+    let spend = reserved.spend.clone();
 
     // If a URL is provided, drive the full checkout flow server-side
     let cdp_result = if !url.is_empty() {
-        checkout_with_url(&home, &session, &url, &profile, quantity).await
+        checkout_with_url(&home, &session, &url, &profile, quantity, &ticket_label).await
     } else {
         // Legacy path: this session's own browser only (AF-1831), never the
         // only running browser, which can be another session's checkout.
@@ -1490,6 +1790,7 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
             a["spend"] = json!(spend);
             a["spend_released"] = json!(true);
             super::vault_spend::release(&home, &spend, "no browser page: the card never reached a page");
+            give_back_approval(&home, &session, &reserved, "no browser page: the card never reached a page", &mut a);
             audit(&home, a);
             return err(StatusCode::BAD_GATEWAY, json!({"ok": false, "error": e}));
         }
@@ -1514,34 +1815,40 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
         "address": f["address"], "city": f["city"], "state": f["state"],
         "zip": f["zip"], "country": f["country"], "email": f["email"],
     });
+    // Link's "Confirm it's you" step hides the card form; step past it first.
+    let link_gate = pass_link_gate(&mut cdp, &payment_frame_hosts()).await;
+    if link_gate["gate"] == true {
+        tracing::info!(session = %session, clicked = %link_gate["clicked"], cleared = %link_gate["cleared"],
+            place = %link_gate["where"], measured = true, n_considered = link_gate["documents"].as_u64().unwrap_or(0),
+            verdict = "order_link_gate", "the checkout showed Link's confirm step; clicked Pay without Link where found");
+        // The card frames mount only after the click: give them time
+        // before the fill attaches to them (AF-1948 addendum).
+        if link_gate["clicked"] == true {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+    }
+    // A CAPTCHA, or a form inside an own-site frame, is read before the fill
+    // and reported if the fill falls short (12-23: hCaptcha before an
+    // Eventbrite checkout). Nothing here clicks or types.
+    let blockers = scan_order_page(&mut cdp, &payment_frame_hosts()).await;
+    if blockers["captcha"].as_array().is_some_and(|c| !c.is_empty()) {
+        tracing::warn!(session = %session, captcha = %blockers["captcha"], measured = true, n_considered = 1,
+            verdict = "order_captcha_showing", "a CAPTCHA is on show; amux never solves one");
+    }
     let fill_result = fill_with_frames(&mut cdp, &values, &payment_frame_hosts())
         .await
         .map_err(|e| e.to_string());
 
     // Optionally click submit/place-order
     let fill_complete = fill_result.as_ref().map(|r| fill_outcome(r).complete).unwrap_or(false);
-    let submit_result = if auto_submit {
+    let submit_result = if auto_submit || dry_run {
         if fill_complete {
-            let submit_js = r#"(async () => {
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  const btn = document.querySelector(
-    '#place_order, button[name="woocommerce_checkout_place_order"], ' +
-    'input[type="submit"][name="woocommerce_checkout_place_order"], ' +
-    'button[type="submit"][class*="place-order"], ' +
-    'button[type="submit"][class*="checkout"]'
-  ) || [...document.querySelectorAll('button[type="submit"]')].find(
-    b => /place order|complete|pay now|submit order|confirm/i.test(b.textContent)
-  );
-  if (!btn) return { submitted: false, reason: "no submit button found" };
-  btn.click();
-  await sleep(2000);
-  return { submitted: true, url: location.href };
-})()"#;
-            let top = cdp.eval(submit_js, 30).await.ok();
+            let top = cdp.eval(&live_script(PAGE_SUBMIT_JS, !dry_run), 30).await.ok();
             let mut tried = 1usize;
-            let r = if top.as_ref().and_then(|t| t["submitted"].as_bool()) == Some(true) {
+            let hit = |t: &Value| t["submitted"].as_bool() == Some(true) || t["located"].as_bool() == Some(true);
+            let r = if top.as_ref().is_some_and(hit) {
                 top.map(|mut t| {
-                    t["where"] = json!("page");
+                    if t["where"].is_null() { t["where"] = json!("page"); }
                     t
                 })
             } else {
@@ -1560,17 +1867,17 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     }
                     let (f, n) = match cdp.reopen().await {
-                        Ok(mut fresh) => submit_in_payment_frames(&mut fresh, &payment_frame_hosts()).await,
+                        Ok(mut fresh) => submit_in_payment_frames(&mut fresh, &payment_frame_hosts(), !dry_run).await,
                         Err(e) => {
                             tracing::warn!(error = %e, verdict = "order_submit_reopen_failed", "submit: could not open a fresh connection; using the fill's");
-                            submit_in_payment_frames(&mut cdp, &payment_frame_hosts()).await
+                            submit_in_payment_frames(&mut cdp, &payment_frame_hosts(), !dry_run).await
                         }
                     };
                     tried += n;
                     if let Some(fs) = f.as_ref().and_then(|v| v["frames"].as_array()) {
                         all_frames.extend(fs.iter().map(|x| json!(format!("attempt {}: {}", attempt + 1, x.as_str().unwrap_or("?")))));
                     }
-                    let done = f.as_ref().and_then(|v| v["submitted"].as_bool()) == Some(true);
+                    let done = f.as_ref().is_some_and(hit);
                     found = f.or(found);
                     if done {
                         break;
@@ -1582,7 +1889,15 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
                 found.or(top)
             };
             let mut r = r.unwrap_or_else(|| json!({"submitted": false, "reason": "the submit step did not run"}));
-            let refused_at_click = r["errors"].as_array().is_some_and(|e| !e.is_empty());
+            // What the form said at the click, split: a refusal rejects, a
+            // notice (Link's "Use Link to check out / Sign in") does not, and
+            // the page is then watched like any other submit (12-23).
+            let (refusals, notices) = split_refusals(strs(&r["errors"]));
+            r["errors"] = json!(refusals);
+            if !notices.is_empty() {
+                r["notices"] = json!(notices);
+            }
+            let refused_at_click = !refusals.is_empty();
             if r["submitted"].as_bool() == Some(true) && !refused_at_click {
                 let before = fill_result.as_ref().ok().and_then(|f| f["url"].as_str()).unwrap_or("").to_string();
                 let o = order_outcome(&mut cdp, &before, &payment_frame_hosts(), std::time::Duration::from_secs(45)).await;
@@ -1590,9 +1905,16 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
                     r["errors"] = o["page_errors"].clone();
                     r["fields"] = o["fields"].clone();
                 }
-                if o["outcome"] == "unconfirmed" {
+                if o["outcome"] == "uncertain" {
                     r["fields"] = o["fields"].clone();
                     r["pending"] = o["pending"].clone();
+                    r["notices"] = o["notices"].clone();
+                    let hold = record_order_hold(&home, &id, amount, &merchant, &session, &o);
+                    tracing::warn!(item = %id, session = %session, merchant = %merchant, hold = %hold,
+                        url_after = %o["url_after"], heading = %o["heading"], notices = %o["notices"],
+                        measured = true, n_considered = 1, verdict = "order_submit_uncertain",
+                        "submit clicked; the page proved neither a payment nor a refusal. A retry at this merchant is held for the owner");
+                    r["hold"] = json!(hold);
                 }
                 tracing::info!(item = %id, session = %session, outcome = %o["outcome"], url_after = %o["url_after"],
                     heading = %o["heading"], page_errors = %o["page_errors"], pending = %o["pending"], fields = %o["fields"],
@@ -1608,7 +1930,7 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
                 place = %r["where"].as_str().unwrap_or("-"), reason = %r["reason"].as_str().unwrap_or(""),
                 form_errors = %r["errors"], frames = %r["frames"],
                 link_unticked = %r["link_unticked"], fields = %r["fields"],
-                measured = true, n_considered = tried, verdict = "order_submit",
+                dry_run, measured = true, n_considered = tried, verdict = "order_submit",
                 "order auto-submit (values not logged)");
             Some(r)
         } else {
@@ -1620,10 +1942,32 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
 
     let mut a = base_audit;
     a["spend"] = json!(spend);
+    // A dry run ends with the card off the page. Its spend is given back only
+    // once that is confirmed; otherwise it stays counted against the limits.
+    let wiped = if dry_run {
+        let at = fill_result.as_ref().ok().and_then(|f| f["url"].as_str()).unwrap_or("").to_string();
+        let w = wipe_dry_run(&mut cdp, &at).await;
+        match &w {
+            Ok(()) => {
+                super::vault_spend::release(&home, &spend, "dry run: nothing was submitted and the form was cleared");
+                a["spend_released"] = json!(true);
+                tracing::info!(item = %id, session = %session, measured = true, n_considered = 1, verdict = "order_dry_run_cleared",
+                    "dry run: the filled page was cleared and its spend given back");
+            }
+            Err(why) => tracing::warn!(item = %id, session = %session, why = %why, measured = true, n_considered = 1,
+                verdict = "order_dry_run_not_cleared", "dry run: the page could not be confirmed clear, so its spend stays counted"),
+        }
+        Some(w)
+    } else {
+        None
+    };
     match fill_result {
         Ok(r) => {
             let o = fill_outcome(&r);
-            release_if_nothing_typed(&home, &spend, &o, &mut a);
+            if wiped.is_none() {
+                release_if_nothing_typed(&home, &spend, &o, &mut a);
+            }
+            restore_approval_if_no_field(&home, &session, &reserved, &o, &mut a);
             a["decision"] = json!(if o.complete { "filled" } else { "fill_incomplete" });
             a["filled"] = o.filled.clone();
             a["not_found"] = o.not_found.clone();
@@ -1632,17 +1976,56 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
             if let Some(ref sr) = submit_result {
                 a["submit"] = sr.clone();
             }
+            let approval_restored = a["approval_restored"].as_bool() == Some(true);
             audit(&home, a);
             if !o.complete {
                 tracing::warn!(item = %id, session = %session, amount, merchant = %merchant,
                     filled = %o.filled, not_found = %o.not_found, mismatched = %o.mismatched,
-                    auto_submit, measured = true, n_considered = 1, verdict = "order_fill_incomplete",
+                    auto_submit, approval_restored, measured = true, n_considered = 1, verdict = "order_fill_incomplete",
                     "order form NOT filled by the harness; nothing was submitted (values not logged)");
-                return err(StatusCode::UNPROCESSABLE_ENTITY, json!({"ok": false, "error": o.why,
+                let mut body = json!({"ok": false, "error": o.why,
                     "filled": o.filled, "not_found": o.not_found, "mismatched": o.mismatched,
                     "payment_iframes": r.get("payment_iframes"), "frames": r.get("frames"),
                     "frames_skipped": r.get("frames_skipped"), "page": r.get("url"),
-                    "submitted": false}));
+                    "submitted": false, "approval_restored": approval_restored});
+                if link_gate["gate"] == true {
+                    tracing::warn!(session = %session, clicked = %link_gate["clicked"], measured = true, n_considered = 1,
+                        verdict = "order_link_gate_blocked", "Link's confirm step kept the card form hidden; manual steps returned");
+                    body["link_gate"] = link_gate.clone();
+                    body["error"] = json!(format!("the checkout is showing Link's \"Confirm it's you\" step, which hides the card form ({})", o.why));
+                    body["manual_steps"] = json!(LINK_GATE_STEPS);
+                    body["verdict"] = json!("order_link_gate_blocked");
+                }
+                let captcha = blockers["captcha"].as_array().cloned().unwrap_or_default();
+                let frames_with_forms = strs(&blockers["form_frames"]).into_iter()
+                    .filter(|s| s.starts_with("http")).map(str::to_string).collect::<Vec<_>>();
+                if !captcha.is_empty() {
+                    tracing::warn!(session = %session, captcha = %json!(captcha), measured = true, n_considered = 1,
+                        verdict = "order_captcha_blocked", "a CAPTCHA kept the payment form out of reach; hand-off steps returned");
+                    body["captcha"] = json!(captcha);
+                    body["error"] = json!(format!("a CAPTCHA is showing ({}); amux does not solve CAPTCHAs, so the payment form was not reached ({})",
+                        strs(&json!(captcha)).join(", "), o.why));
+                    body["manual_steps"] = json!(CAPTCHA_STEPS);
+                    body["verdict"] = json!("order_captcha_blocked");
+                } else if !frames_with_forms.is_empty() && body["manual_steps"].is_null() {
+                    tracing::warn!(session = %session, frames = ?frames_with_forms, measured = true, n_considered = frames_with_forms.len(),
+                        verdict = "order_form_in_frame", "the form is inside an own-site frame the fill does not reach");
+                    body["form_frames"] = json!(frames_with_forms);
+                    body["manual_steps"] = json!([
+                        format!("the form is inside a frame of the merchant's own site. Open that frame's address in your own amux browser: {}", frames_with_forms[0]),
+                        "run amux order again WITHOUT --url, so it fills the page your browser is on".to_string(),
+                    ]);
+                    body["verdict"] = json!("order_form_in_frame");
+                }
+                // Say WHICH case this was (AF-1948), beside the raw lists.
+                let case = classify_order_case(&blockers, &link_gate, card_reached_no_field(&o));
+                tracing::warn!(session = %session, case, documents = %blockers["documents"], measured = true,
+                    n_considered = blockers["documents"].as_u64().unwrap_or(0), verdict = "order_case",
+                    "what kind of page kept the order from filling");
+                body["case"] = json!(case);
+                body["next"] = json!(order_case_next(case));
+                body["page_scan"] = blockers.clone();
+                return err(StatusCode::UNPROCESSABLE_ENTITY, body);
             }
             tracing::info!(item = %id, session = %session, amount, merchant = %merchant,
                 measured = true, n_considered = 1, verdict = "order_completed",
@@ -1652,6 +2035,14 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
                 "note": "the harness filled the order form. Values are not returned."});
             if let Some(sr) = submit_result {
                 resp["submit"] = sr;
+            }
+            if let Some(w) = wiped {
+                resp["dry_run"] = json!(true);
+                resp["frames"] = r.get("frames").cloned().unwrap_or(Value::Null);
+                resp["cleared"] = json!(w.is_ok());
+                resp["spend_released"] = json!(w.is_ok());
+                if let Err(why) = w { resp["not_cleared_why"] = json!(why); }
+                resp["note"] = json!("dry run: nothing was submitted. Values are not returned.");
             }
             Json(resp).into_response()
         }
@@ -1664,6 +2055,407 @@ async fn complete_order(headers: HeaderMap, Json(body): Json<Value>) -> Response
     }
 }
 
+/// Stripe Checkout with Link and a prefilled email shows "Confirm it's you"
+/// (a code sent to the customer) and hides the card form behind it, so every
+/// card field read not_found (12-23). The page offers "Pay without Link", a
+/// plain button that reveals the form; it carries no card data and charges
+/// nothing, so it is clicked. Only a visible button, link or button-role
+/// element whose WHOLE text is "Pay without Link" is clicked; "Pay with Link"
+/// and the code inputs are never touched. The fill script then chooses Card
+/// (AF-1617).
+pub(crate) const LINK_GATE_JS: &str = r#"(async () => {
+  const txt = e => (e.innerText || e.textContent || '').trim();
+  const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const CONFIRM = /confirm it(['\u2019]s| is) you/i;
+  const page = () => (document.body && document.body.innerText) || '';
+  if (!CONFIRM.test(page()) && !/pay without link/i.test(page())) return { gate: false };
+  const skip = [...document.querySelectorAll('button, a, [role="button"]')]
+    .find(b => shown(b) && /^\s*pay without link\s*$/i.test(txt(b)));
+  if (!skip) return { gate: true, clicked: false, cleared: false, reason: 'no "Pay without Link" button in this document' };
+  skip.click();
+  for (let i = 0; i < 30 && CONFIRM.test(page()); i++) await new Promise(r => setTimeout(r, 100));
+  return { gate: true, clicked: true, cleared: !CONFIRM.test(page()) };
+})()"#;
+
+/// What a caller does by hand when the Link step could not be passed.
+pub(crate) const LINK_GATE_STEPS: [&str; 4] = [
+    "open the same checkout in your own amux browser: amux browser start <profile> <checkout url>",
+    "click \"Pay without Link\" under the \"Confirm it's you\" prompt",
+    "choose Card as the payment method",
+    "run amux order again WITHOUT --url, so it fills the page your browser is on",
+];
+
+/// Step past Link's confirm prompt on the page, then in the payment frames.
+/// Returns what it saw: `gate` (the prompt showed), `clicked`, `cleared`,
+/// `where`, and `documents` (how many it read).
+async fn pass_link_gate(cdp: &mut crate::integrations::browser::CdpClient, allowed: &[String]) -> Value {
+    let mut seen = json!({"gate": false, "documents": 0});
+    let mut docs = 0u64;
+    if let Ok(v) = cdp.eval(LINK_GATE_JS, 10).await {
+        docs += 1;
+        if v["gate"] == true {
+            seen = v;
+            seen["where"] = json!("page");
+            if seen["clicked"] == true {
+                seen["documents"] = json!(docs);
+                return seen;
+            }
+        }
+    }
+    if let Ok(frames) = cdp.attach_frames(std::time::Duration::from_millis(600)).await {
+        for (sid, url) in &frames {
+            let Some(host) = payment_frame_host(url, allowed) else { continue };
+            let Ok(mut v) = cdp.eval_in(sid, LINK_GATE_JS, 10).await else { continue };
+            docs += 1;
+            if v["gate"] == true && (seen["gate"] != true || v["clicked"] == true) {
+                v["where"] = json!(host);
+                seen = v;
+                if seen["clicked"] == true { break; }
+            }
+        }
+    }
+    seen["documents"] = json!(docs);
+    seen
+}
+
+/// Pick a ticket type on an event page whose tickets each have their own
+/// +/- stepper (12-23, Eventbrite: "Get tickets" opens a modal frame, one
+/// stepper per ticket type, then "Continue"; there is no quantity input and
+/// no add-to-cart for the generic script).
+///
+/// One short synchronous step per call, chosen by MODE, so no single
+/// evaluate can hang: `find` (the row matching LABEL and the rows seen),
+/// `open` (click the "Get tickets" opener), `plus` (one click on the row's +),
+/// `continue` (the row's Continue / Check out). The live run on 12-23 timed
+/// out after 40 s inside one long script with nothing to say which part.
+/// Each step reads its document and that document's own-site frames; a
+/// cross-site frame is reached by running the step inside it (pick_ticket).
+/// Only steppers and those buttons are clicked: nothing is typed or paid.
+pub(crate) const TICKET_STEP_JS: &str = r#"(() => {
+  const LABEL = __LABEL__, MODE = __MODE__;
+  const txt = e => (e.innerText || e.textContent || '').trim();
+  const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const docs = () => { const out = [document];
+    for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument && f.contentDocument.body) out.push(f.contentDocument); } catch (e) {} }
+    return out; };
+  const PLUS = b => /increase|increment|plus|add (one|a |ticket)/i.test([b.getAttribute('aria-label'), b.getAttribute('data-testid'), b.title].join(' '))
+    || /^\s*\+\s*$/.test(txt(b));
+  const rows = () => { const out = [];
+    for (const d of docs()) {
+      const pluses = [...d.querySelectorAll('button')].filter(b => PLUS(b) && shown(b));
+      for (const b of pluses) {
+        // The row: the widest ancestor holding this + button and no other.
+        let row = b;
+        while (row.parentElement && row.parentElement !== d.body && pluses.filter(p => row.parentElement.contains(p)).length === 1) row = row.parentElement;
+        // Its name: the first text leaf with words that is not a button.
+        const leaf = [...row.querySelectorAll('*')].find(e => !e.children.length && e.tagName !== 'BUTTON' && /[a-z]{3}/i.test(txt(e)));
+        const name = leaf ? txt(leaf) : (txt(row).split('\n').map(s => s.trim()).find(s => /[a-z]{3}/i.test(s)) || '');
+        out.push({ doc: d, btn: b, row, name });
+      }
+    }
+    return out; };
+  const want = LABEL.toLowerCase();
+  const find = () => { const rs = rows(); return rs.find(r => r.name.toLowerCase().includes(want)) || rs.find(r => txt(r.row).toLowerCase().includes(want)); };
+  const labels = () => rows().map(r => r.name.slice(0, 60)).filter(Boolean).slice(0, 12);
+  if (MODE === 'find') { const h = find(); return { found: !!h, ticket: h ? h.name.slice(0, 80) : null, labels: labels() }; }
+  if (MODE === 'open') {
+    const opener = [...document.querySelectorAll('button, a, [role="button"]')]
+      .find(b => shown(b) && /^\s*((get|buy|reserve) (a )?tickets?|tickets|register|reserve a spot)\s*$/i.test(txt(b)));
+    if (!opener) return { opened: null };
+    opener.click();
+    return { opened: txt(opener).slice(0, 40) };
+  }
+  if (MODE === 'plus') {
+    const h = find();
+    if (!h) return { clicked: false, reason: 'the ticket row is gone' };
+    if (h.btn.disabled || h.btn.getAttribute('aria-disabled') === 'true') return { clicked: false, reason: 'the + button is disabled' };
+    h.btn.click();
+    return { clicked: true };
+  }
+  if (MODE === 'continue') {
+    const h = find();
+    const cont = [...(h ? h.doc : document).querySelectorAll('button, a, [role="button"]')]
+      .find(b => shown(b) && !b.disabled && /^\s*(continue|check ?out|register|next|proceed( to checkout)?)\s*$/i.test(txt(b)));
+    if (!cont) return { continued: null };
+    cont.click();
+    return { continued: txt(cont).slice(0, 40) };
+  }
+  return { error: 'unknown mode' };
+})()"#;
+
+pub(crate) fn ticket_step_script(label: &str, mode: &str) -> String {
+    TICKET_STEP_JS.replacen("__LABEL__", &serde_json::to_string(label).unwrap_or_else(|_| "\"\"".into()), 1)
+        .replacen("__MODE__", &serde_json::to_string(mode).unwrap_or_else(|_| "\"\"".into()), 1)
+}
+
+/// Where a ticket step runs: `None` is the page, `"ctx:<id>"` an isolated
+/// world in a cross-site frame that shares the page's process, anything else
+/// the session of an attached out-of-process frame.
+async fn eval_on(cdp: &mut crate::integrations::browser::CdpClient, target: Option<&str>, js: &str, secs: u64) -> anyhow::Result<Value> {
+    match target {
+        None => cdp.eval(js, secs).await,
+        Some(t) => match t.strip_prefix("ctx:").and_then(|n| n.parse::<i64>().ok()) {
+            Some(ctx) => {
+                let r = cdp.call_in(None, "Runtime.evaluate",
+                    json!({"expression": js, "returnByValue": true, "awaitPromise": true, "contextId": ctx}),
+                    std::time::Duration::from_secs(secs), None).await?;
+                if let Some(ex) = r.get("exceptionDetails") {
+                    anyhow::bail!("frame threw: {}", ex.pointer("/exception/description").and_then(Value::as_str)
+                        .or_else(|| ex.get("text").and_then(Value::as_str)).unwrap_or("page threw"));
+                }
+                Ok(r.pointer("/result/value").cloned().unwrap_or(Value::Null))
+            }
+            None => cdp.eval_in(t, js, secs).await,
+        },
+    }
+}
+
+/// Cross-site frames that run in the page's own process (no site
+/// isolation), each with an isolated world a step can run in: the page
+/// script cannot read them and they have no target of their own to attach.
+async fn in_process_frames(cdp: &mut crate::integrations::browser::CdpClient) -> Vec<(String, String)> {
+    let d = std::time::Duration::from_secs(5);
+    let Ok(tree) = cdp.call_in(None, "Page.getFrameTree", json!({}), d, None).await else { return Vec::new() };
+    let origin = |u: &str| reqwest::Url::parse(u).ok().map(|x| x.origin().ascii_serialization());
+    let top = origin(tree.pointer("/frameTree/frame/url").and_then(Value::as_str).unwrap_or(""));
+    let mut stack: Vec<Value> = tree.pointer("/frameTree/childFrames").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    while let Some(f) = stack.pop() {
+        stack.extend(f["childFrames"].as_array().cloned().unwrap_or_default());
+        let (id, url) = (f.pointer("/frame/id").and_then(Value::as_str).unwrap_or(""), f.pointer("/frame/url").and_then(Value::as_str).unwrap_or(""));
+        if id.is_empty() || origin(url).is_none() || origin(url) == top || out.len() >= 8 { continue; }
+        // An out-of-process frame is not in this target's tree; one that is
+        // and fails to give a world is skipped, never fatal.
+        if let Ok(w) = cdp.call_in(None, "Page.createIsolatedWorld", json!({"frameId": id, "worldName": "amux_ticket"}), d, None).await {
+            if let Some(ctx) = w["executionContextId"].as_i64() {
+                out.push((format!("ctx:{ctx}"), url.split('?').next().unwrap_or("").chars().take(120).collect()));
+            }
+        }
+    }
+    out
+}
+
+/// Choose `qty` of the ticket named `label`, step by step, in whichever
+/// document holds its stepper: the page with its own-site frames, or a
+/// cross-site frame such as a widget modal. Each step is one evaluate of at
+/// most 5 s; a step that times out is logged by name
+/// (verdict=order_ticket_step_timeout) and named in `timeouts`.
+pub(crate) async fn pick_ticket(cdp: &mut crate::integrations::browser::CdpClient, label: &str, qty: u64) -> Value {
+    const STEP_S: u64 = 5;
+    let mut timeouts: Vec<String> = Vec::new();
+    let mut labels: Vec<Value> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut note = |timeouts: &mut Vec<String>, step: &str, place: &str, e: &anyhow::Error| {
+        let why = e.to_string();
+        if errors.len() < 6 { errors.push(format!("{step} in {place}: {}", why.chars().take(160).collect::<String>())); }
+        if why.contains("timed out") {
+            tracing::warn!(step, place, error = %why, measured = true, n_considered = 1,
+                verdict = "order_ticket_step_timeout", "a ticket step did not answer in time");
+            timeouts.push(format!("{step} in {place}"));
+        }
+    };
+    // Every document a stepper can be in: the page, then each frame.
+    async fn targets(cdp: &mut crate::integrations::browser::CdpClient) -> Vec<(Option<String>, String)> {
+        let mut t = vec![(None, "page".to_string())];
+        if let Ok(frames) = cdp.attach_frames(std::time::Duration::from_millis(300)).await {
+            t.extend(frames.into_iter().map(|(sid, url)| (Some(sid), url.split('?').next().unwrap_or("").chars().take(120).collect())));
+        }
+        t.extend(in_process_frames(cdp).await.into_iter().map(|(ctx, url)| (Some(ctx), url)));
+        t
+    }
+    let find_js = ticket_step_script(label, "find");
+    let mut hit: Option<(Option<String>, String, Value)> = None;
+    let mut opened = Value::Null;
+    for round in 0..21 {
+        for (sid, place) in targets(cdp).await {
+            match eval_on(cdp, sid.as_deref(), &find_js, STEP_S).await {
+                Ok(v) => {
+                    for l in v["labels"].as_array().cloned().unwrap_or_default() {
+                        if !labels.contains(&l) { labels.push(l); }
+                    }
+                    if v["found"] == true { hit = Some((sid, place, v)); break; }
+                }
+                Err(e) => note(&mut timeouts, "find", &place, &e),
+            }
+        }
+        if hit.is_some() { break; }
+        if round == 0 {
+            match eval_on(cdp, None, &ticket_step_script(label, "open"), STEP_S).await {
+                Ok(v) => { opened = v["opened"].clone(); if opened.is_null() { break; } }
+                Err(e) => { note(&mut timeouts, "open", "page", &e); }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let Some((sid, place, found)) = hit else {
+        return json!({"found": false, "opened": opened, "clicks": 0, "labels": labels, "timeouts": timeouts, "errors": errors});
+    };
+    let plus_js = ticket_step_script(label, "plus");
+    let (mut clicks, mut stopped) = (0u64, Value::Null);
+    for _ in 0..qty {
+        match eval_on(cdp, sid.as_deref(), &plus_js, STEP_S).await {
+            Ok(v) if v["clicked"] == true => clicks += 1,
+            Ok(v) => { stopped = v["reason"].clone(); break; }
+            Err(e) => { note(&mut timeouts, "plus", &place, &e); break; }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let mut continued = Value::Null;
+    if clicks == qty {
+        match eval_on(cdp, sid.as_deref(), &ticket_step_script(label, "continue"), STEP_S).await {
+            Ok(v) => continued = v["continued"].clone(),
+            Err(e) => note(&mut timeouts, "continue", &place, &e),
+        }
+    }
+    json!({"found": true, "ticket": found["ticket"], "where": place, "opened": opened, "clicks": clicks,
+        "stopped": stopped, "continued": continued, "labels": labels, "timeouts": timeouts, "errors": errors})
+}
+
+/// What stands between the harness and a payment form, read before the
+/// fill: a CAPTCHA on show (never solved or bypassed by amux; it is the
+/// owner's), and own-site frames that hold a form, which the fill script
+/// cannot reach from the page.
+pub(crate) const ORDER_BLOCKERS_JS: &str = r#"(() => {
+  const shown = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+    return r.width > 40 && r.height > 40 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
+  const docs = [document];
+  for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument && f.contentDocument.body) docs.push(f.contentDocument); } catch (e) {} }
+  const captcha = [];
+  for (const d of docs) for (const f of d.querySelectorAll('iframe')) {
+    if (!/hcaptcha|recaptcha|captcha|challenges\.cloudflare|turnstile|arkoselabs|funcaptcha/i.test([f.src, f.title, f.name].join(' ')) || !shown(f)) continue;
+    try { captcha.push(new URL(f.src).host); } catch (e) { captcha.push((f.title || 'captcha').slice(0, 60)); }
+  }
+  const form_frames = [];
+  for (const f of document.querySelectorAll('iframe')) {
+    try { const d = f.contentDocument; if (d && shown(f) && d.querySelector('input:not([type="hidden"]), select')) form_frames.push((f.src || '').slice(0, 300)); } catch (e) {}
+  }
+  // Which kind of page this is, so a fill that falls short can say WHICH
+  // case it hit (AF-1948): a sign-in wall, an add-credits dialog opener, a
+  // Link checkout offering a saved card, a ticket picker. Names only.
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const t = e => (e.innerText || e.textContent || '').trim();
+  const clickables = docs.flatMap(d => [...d.querySelectorAll('button, a, [role="button"]')]).filter(vis);
+  const text = docs.map(d => (d.body && d.body.innerText) || '').join('\n');
+  const card_field = docs.some(d => [...d.querySelectorAll('[autocomplete="cc-number"], input[name*="cardnumber" i], input[name="number"][inputmode="numeric"]')].some(vis));
+  const sign_in = docs.some(d => [...d.querySelectorAll('input[type="password"]')].some(vis))
+    || clickables.some(b => /^\s*(sign in|log in)( with \w+)?\s*$/i.test(t(b))) && !card_field && /sign in|log in/i.test(text.slice(0, 400));
+  const add_credits = clickables.filter(b => /^\s*(\+\s*)?(add|buy|purchase) credits?\s*$|^\s*top ?up\s*$|^\s*add funds\s*$/i.test(t(b))).map(b => t(b).slice(0, 40));
+  const saved_card = /(•|\*){4}\s?\d{4}|ending in \d{4}/i.test(text) && clickables.some(b => /^\s*pay\b/i.test(t(b)));
+  const ticket_ui = clickables.some(b => /^\s*((get|buy|reserve) (a )?tickets?|tickets)\s*$/i.test(t(b))
+    || /increase|increment/i.test(b.getAttribute('aria-label') || ''));
+  return { captcha: [...new Set(captcha)], form_frames, card_field, sign_in, add_credits: [...new Set(add_credits)], saved_card, ticket_ui };
+})()"#;
+
+/// ORDER_BLOCKERS_JS on the page and in each payment provider's frame (a
+/// hosted Stripe checkout keeps its fields, and Link's saved card, in
+/// js.stripe.com frames), merged: a flag is set if any document set it.
+async fn scan_order_page(cdp: &mut crate::integrations::browser::CdpClient, allowed: &[String]) -> Value {
+    let mut scans = Vec::new();
+    if let Ok(v) = cdp.eval(ORDER_BLOCKERS_JS, 10).await {
+        scans.push(v);
+    }
+    if let Ok(frames) = cdp.attach_frames(std::time::Duration::from_millis(400)).await {
+        for (sid, url) in &frames {
+            if payment_frame_host(url, allowed).is_none() { continue; }
+            if let Ok(v) = cdp.eval_in(sid, ORDER_BLOCKERS_JS, 5).await {
+                scans.push(v);
+            }
+        }
+    }
+    merge_scans(&scans)
+}
+
+pub(crate) fn merge_scans(scans: &[Value]) -> Value {
+    let mut out = json!({"documents": scans.len()});
+    for s in scans {
+        let Some(o) = s.as_object() else { continue };
+        for (k, v) in o {
+            match v {
+                Value::Bool(b) => { if *b || out.get(k).is_none() { out[k] = json!(*b); } }
+                Value::Array(a) => {
+                    let mut cur = out[k].as_array().cloned().unwrap_or_default();
+                    for x in a { if !cur.contains(x) { cur.push(x.clone()); } }
+                    out[k] = json!(cur);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// What a payment page was, from the page scan, the Link step and the fill,
+/// in the order a person would deal with them (AF-1948: "no payment field"
+/// said nothing about which wall it hit). Pure, so every case is tested.
+pub(crate) fn classify_order_case(scan: &Value, link_gate: &Value, card_reached_nothing: bool) -> &'static str {
+    let yes = |k: &str| scan[k] == true || scan[k].as_array().is_some_and(|a| !a.is_empty());
+    if yes("captcha") {
+        "captcha"
+    } else if link_gate["gate"] == true && link_gate["cleared"] != true {
+        "link_confirm_code"
+    } else if !card_reached_nothing {
+        "card_form"
+    } else if yes("sign_in") && !yes("card_field") {
+        "sign_in_wall"
+    } else if yes("saved_card") && !yes("card_field") {
+        "link_saved_card"
+    } else if yes("add_credits") {
+        "add_credits_dialog"
+    } else if yes("ticket_ui") {
+        "ticket_picker"
+    } else if yes("form_frames") {
+        "form_in_frame"
+    } else {
+        "no_payment_field"
+    }
+}
+
+/// One line per case: what the worker does next. Never "solve" a CAPTCHA,
+/// never read a code from anywhere but the owner.
+pub(crate) fn order_case_next(case: &str) -> &'static str {
+    match case {
+        "captcha" => "a CAPTCHA is showing; amux never solves one. Follow manual_steps: the owner solves it in a headed browser, then rerun without --url",
+        "link_confirm_code" => "Link wants a one-time code sent to the owner. Do not look for the code yourself. Ask the owner to finish Link in a headed amux browser (or click Pay without Link), then rerun without --url",
+        "sign_in_wall" => "the page wants a sign-in first. Sign in (a vault login item fills it without you seeing the password) or ask the owner, then rerun",
+        "link_saved_card" => "the checkout offers a card saved in Link, with no card form. amux does not pay with a Link-saved card yet: click Pay without Link (or another way to enter a card), then rerun without --url, or ask the owner",
+        "add_credits_dialog" => "the site pays through an add-credits dialog. Open it, enter the amount, continue to its checkout page, then rerun without --url",
+        "ticket_picker" => "this is an event page. Rerun with --ticket \"<ticket name>\" so amux picks the ticket and continues to checkout",
+        "form_in_frame" => "the form is inside a frame of the merchant's own site. Open that frame's address (form_frames) in your browser, then rerun without --url",
+        "card_form" => "a card field was reached but the form is not complete; see filled, not_found and mismatched",
+        _ => "no payment field was found on this page or in a payment provider's frame; check you are on the payment step",
+    }
+}
+
+/// The hand-off when a CAPTCHA blocks the page: the owner solves it in a
+/// browser they can see, the worker walks to the payment page, and
+/// `amux order` without --url fills that page.
+pub(crate) const CAPTCHA_STEPS: [&str; 4] = [
+    "amux never solves or bypasses a CAPTCHA. Open the checkout in a browser window the owner can see: amux browser start <profile> <url> --headed",
+    "pick the ticket and continue toward checkout in that window; ask the owner to solve the CAPTCHA there",
+    "once the payment form shows, run amux order again WITHOUT --url (same --amount, --merchant, --purpose), so it fills the page that browser is on",
+    "without --auto-submit, check the page and click the final pay button yourself; with it, amux clicks it and checks the result",
+];
+
+fn order_item_usable(i: &Value) -> bool {
+    i["status"].as_str() == Some("active") && i["kind"].as_str() != Some("login")
+}
+
+/// The payment item an order names. Empty: the first active one. Otherwise an
+/// exact id first (12-23: `--item vlt_...` answered "no active vault item
+/// found" because only names were compared), then a name containing the
+/// filter. Both compared without case; `filter` arrives lowercased.
+pub(crate) fn pick_order_item<'a>(items: &'a [Value], filter: &str) -> Option<&'a Value> {
+    let filter = filter.trim().to_lowercase();
+    let mut usable = items.iter().filter(|i| order_item_usable(i));
+    if filter.is_empty() {
+        return usable.next();
+    }
+    let usable: Vec<&Value> = usable.collect();
+    usable.iter().find(|i| i["id"].as_str().is_some_and(|id| id.to_lowercase() == filter))
+        .or_else(|| usable.iter().find(|i| i["name"].as_str().is_some_and(|n| n.to_lowercase().contains(&filter))))
+        .copied()
+}
+
 /// Drive the full checkout flow: start browser, navigate, walk through
 /// add-to-cart and checkout pages, and return a connected CDP client on the
 /// checkout page ready for payment field filling.
@@ -1673,6 +2465,7 @@ async fn checkout_with_url(
     url: &str,
     profile: &str,
     quantity: u64,
+    ticket_label: &str,
 ) -> Result<crate::integrations::browser::CdpClient, String> {
     use crate::integrations::browser as chrome;
 
@@ -1722,6 +2515,39 @@ async fn checkout_with_url(
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     }
 
+    // A named ticket type: its own row's + stepper, then Continue (12-23,
+    // Eventbrite). The generic script below would click whatever submit
+    // button the page has, so it is skipped once a ticket was chosen.
+    if !ticket_label.trim().is_empty() {
+        let t = pick_ticket(&mut cdp, ticket_label, quantity).await;
+        let ok = t["found"] == true && t["clicks"].as_u64() == Some(quantity);
+        tracing::info!(session, url, ticket = %ticket_label, found = %t["found"], clicks = %t["clicks"],
+            continued = %t["continued"], opened = %t["opened"], labels = %t["labels"], measured = true,
+            n_considered = t["labels"].as_array().map_or(1, Vec::len),
+            verdict = if ok { "order_ticket_chosen" } else { "order_ticket_not_chosen" },
+            "ticket type chosen by its row's + stepper");
+        if !ok {
+            let seen = strs(&t["labels"]).join("; ");
+            let slow = strs(&t["timeouts"]).join("; ");
+            let mut slow = if slow.is_empty() { String::new() } else { format!("; steps that timed out: {slow} (verdict=order_ticket_step_timeout)") };
+            let failed = strs(&t["errors"]).join("; ");
+            if !failed.is_empty() { slow.push_str(&format!("; step errors: {failed}")); }
+            return Err(if t["found"] == true {
+                format!("ticket '{ticket_label}' was found but its + stepper took {} of {quantity} clicks ({}){slow}",
+                    t["clicks"].as_u64().unwrap_or(0), t["stopped"].as_str().unwrap_or("sold out or a per-order limit?"))
+            } else {
+                format!("no ticket row matching '{ticket_label}' with a + stepper{}{slow} (verdict=order_ticket_not_chosen)",
+                    if seen.is_empty() { " was found on the page or in any of its frames".to_string() } else { format!("; ticket rows seen: {seen}") })
+            });
+        }
+        if t["continued"].is_null() {
+            tracing::warn!(session, url, ticket = %ticket_label, measured = true, n_considered = 1,
+                verdict = "order_ticket_no_continue", "ticket chosen, but no Continue/Check out button was found");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        return Ok(cdp);
+    }
+
     // Run the checkout navigation script
     let nav_result = cdp
         .eval(&checkout_navigate_script(quantity), 30)
@@ -1750,6 +2576,8 @@ pub fn routes() -> Router<super::AppState> {
         .route("/api/vault/{id}", axum::routing::patch(update).delete(remove))
         .route("/api/vault/{id}/fill", post(fill))
         .route("/api/browser/complete-order", post(complete_order))
+        .route("/api/vault/order-holds", get(list_order_holds))
+        .route("/api/vault/order-holds/{id}", axum::routing::delete(clear_order_hold))
 }
 
 #[cfg(test)]
@@ -1773,14 +2601,128 @@ mod tests {
     /// word ("you can cancel anytime"); a failure page rejects though it moved;
     /// a plain new page confirms; nothing yet keeps watching until time is up.
     #[test]
+    fn a_dry_run_cannot_click_and_gives_spend_back_only_for_an_untouched_page() {
+        for js in [FRAME_SUBMIT_JS, PAGE_SUBMIT_JS] {
+            assert_eq!(js.matches("const LIVE = false;").count(), 1);
+            assert_eq!(live_script(js, false), js, "a dry run gets the script that cannot click");
+            assert!(live_script(js, true).contains("const LIVE = true;"));
+            let stop = js.find("if (!LIVE) return").expect("the dry-run stop");
+            assert!(stop < js.find("btn.click()").expect("the click"), "the stop comes before the click");
+        }
+        let at = "https://pay.example/c/1?x=1";
+        assert!(dry_run_untouched(&json!({"url": at, "success": false}), at));
+        assert!(!dry_run_untouched(&json!({"url": at, "success": true}), at), "a confirmation is a purchase");
+        assert!(!dry_run_untouched(&json!({"url": "https://pay.example/thanks", "success": false}), at), "the page moved");
+        assert!(!dry_run_untouched(&json!({}), at), "an unread page proves nothing");
+    }
+
+    #[test]
     fn a_submit_outcome_ranks_error_success_failure_then_a_new_page() {
-        //                         error  success failed moved  timed_out
-        assert_eq!(decide_order_outcome(true, true, false, true, false), Some("rejected"));
-        assert_eq!(decide_order_outcome(false, true, true, true, false), Some("confirmed"), "a thank-you heading that mentions cancel");
-        assert_eq!(decide_order_outcome(false, false, true, true, false), Some("rejected"), "a redirect to a cancel page");
-        assert_eq!(decide_order_outcome(false, false, false, true, false), Some("confirmed"));
-        assert_eq!(decide_order_outcome(false, false, false, false, false), None);
-        assert_eq!(decide_order_outcome(false, false, false, false, true), Some("unconfirmed"));
+        //                         refused success failed moved notices timed_out
+        assert_eq!(decide_order_outcome(true, true, false, true, false, false), Some("rejected"));
+        assert_eq!(decide_order_outcome(false, true, true, true, false, false), Some("confirmed"), "a thank-you heading that mentions cancel");
+        assert_eq!(decide_order_outcome(false, false, true, true, false, false), Some("rejected"), "a redirect to a cancel page");
+        assert_eq!(decide_order_outcome(false, false, false, true, false, false), Some("confirmed"));
+        assert_eq!(decide_order_outcome(false, false, false, true, true, false), Some("uncertain"), "moved, still showing a notice");
+        assert_eq!(decide_order_outcome(false, false, false, false, true, false), None, "a notice alone is no answer yet");
+        assert_eq!(decide_order_outcome(false, false, false, false, false, false), None);
+        assert_eq!(decide_order_outcome(false, false, false, false, true, true), Some("uncertain"));
+        assert_eq!(decide_order_outcome(false, false, false, false, false, true), Some("uncertain"));
+    }
+
+    /// 12-23: a paid Stripe Checkout with Link showed "Use Link to check out"
+    /// and "Sign in" in an alert region, and the submit called the payment
+    /// rejected. Link text is a notice; a decline or a refused field is a
+    /// refusal.
+    #[test]
+    fn link_text_on_a_healthy_checkout_is_not_a_refusal() {
+        let (r, n) = split_refusals(["Use Link to check out", "Sign in", "Confirm it's you", "Pay without Link",
+            "Save my info for faster checkout"]);
+        assert!(r.is_empty(), "{r:?}");
+        assert_eq!(n.len(), 5);
+        let (r, n) = split_refusals(["Your card was declined.", "Your card number is incomplete.",
+            "Your card's security code is invalid.", "This field is required", "Something went wrong. Try again.",
+            "Your card has insufficient funds."]);
+        assert_eq!(r.len(), 6, "{r:?}");
+        assert!(n.is_empty());
+    }
+
+    /// AF-1948: a fill that falls short names the case it hit, in the order a
+    /// person would deal with them, and frame scans merge into one.
+    #[test]
+    fn a_short_fill_names_the_case_it_hit() {
+        let none = json!({});
+        let c = |scan: Value, gate: Value, nothing: bool| classify_order_case(&scan, &gate, nothing);
+        assert_eq!(c(json!({"captcha": ["hcaptcha.com"], "sign_in": true}), none.clone(), true), "captcha");
+        assert_eq!(c(json!({"saved_card": true}), json!({"gate": true, "cleared": false}), true), "link_confirm_code");
+        assert_eq!(c(json!({"saved_card": true}), json!({"gate": true, "cleared": true}), true), "link_saved_card");
+        assert_eq!(c(json!({"sign_in": true}), none.clone(), true), "sign_in_wall");
+        assert_eq!(c(json!({"sign_in": true, "card_field": true}), none.clone(), true), "no_payment_field");
+        assert_eq!(c(json!({"add_credits": ["Add credits"]}), none.clone(), true), "add_credits_dialog");
+        assert_eq!(c(json!({"add_credits": []}), none.clone(), true), "no_payment_field");
+        assert_eq!(c(json!({"ticket_ui": true}), none.clone(), true), "ticket_picker");
+        assert_eq!(c(json!({"form_frames": ["https://shop.example/f"]}), none.clone(), true), "form_in_frame");
+        assert_eq!(c(json!({"sign_in": true}), none.clone(), false), "card_form", "a card that reached a field is a form problem");
+        for case in ["captcha", "link_confirm_code", "sign_in_wall", "link_saved_card", "add_credits_dialog", "ticket_picker", "form_in_frame", "card_form"] {
+            assert_ne!(order_case_next(case), order_case_next("no_payment_field"), "{case} has its own next step");
+        }
+        assert!(!order_case_next("captcha").contains("solve it yourself"));
+        let m = merge_scans(&[json!({"saved_card": false, "captcha": [], "add_credits": ["Add credits"]}),
+            json!({"saved_card": true, "captcha": ["x"], "add_credits": ["Add credits"]})]);
+        assert_eq!(m["saved_card"], true);
+        assert_eq!(m["captcha"], json!(["x"]));
+        assert_eq!(m["add_credits"], json!(["Add credits"]));
+        assert_eq!(m["documents"], 2);
+    }
+
+    /// An approval comes back only when no field holds or held the card: a
+    /// field written that did not keep its value counts as reached.
+    #[test]
+    fn an_approval_comes_back_only_when_the_card_reached_no_field() {
+        let none = fill_outcome(&json!({"filled": [], "not_found": ["number", "exp", "cvc"], "mismatched": []}));
+        assert!(card_reached_no_field(&none));
+        let typed = fill_outcome(&json!({"filled": ["number"], "not_found": [], "mismatched": []}));
+        assert!(!card_reached_no_field(&typed));
+        let written = fill_outcome(&json!({"filled": [], "not_found": [], "mismatched": [{"key": "number"}]}));
+        assert!(!card_reached_no_field(&written));
+    }
+
+    /// `--item` takes an id or part of a name; an inactive or login item is
+    /// never picked.
+    #[test]
+    fn an_order_item_is_named_by_id_or_by_name() {
+        let items = vec![
+            json!({"id": "vlt_aaa1", "name": "Ops card", "status": "active", "kind": "card"}),
+            json!({"id": "vlt_bbb2", "name": "Travel card", "status": "active", "kind": "card"}),
+            json!({"id": "vlt_ccc3", "name": "Old card", "status": "pending", "kind": "card"}),
+            json!({"id": "vlt_ddd4", "name": "Portal login", "status": "active", "kind": "login"}),
+        ];
+        let id = |f: &str| pick_order_item(&items, f).map(|i| i["id"].as_str().unwrap().to_string());
+        assert_eq!(id("").as_deref(), Some("vlt_aaa1"));
+        assert_eq!(id("vlt_bbb2").as_deref(), Some("vlt_bbb2"), "an id names its item");
+        assert_eq!(id("VLT_BBB2").as_deref(), Some("vlt_bbb2"));
+        assert_eq!(id("travel").as_deref(), Some("vlt_bbb2"), "part of a name still works");
+        assert_eq!(id("vlt_ccc3"), None, "an inactive item is never picked");
+        assert_eq!(id("vlt_ddd4"), None, "a login is never a payment item");
+        assert_eq!(id("vlt_zzz9"), None);
+    }
+
+    /// An uncertain submit holds every retry at that merchant (any card, any
+    /// amount, any spelling) until the owner clears it.
+    #[test]
+    fn an_uncertain_order_holds_a_retry_at_that_merchant() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert!(order_hold_for(home, "Example Shop").is_none());
+        let id = record_order_hold(home, "vlt_fake1", 12.0, "Example Shop", "w1",
+            &json!({"url_after": "https://shop.example/dash", "heading": "", "notices": ["Sign in"]}));
+        let h = order_hold_for(home, "  example   SHOP ").expect("held");
+        assert_eq!(h["id"], json!(id));
+        assert!(order_hold_for(home, "Another Shop").is_none());
+        let refused = refuse_if_held(home, "Example shop", "w1", &json!({})).expect("refused");
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let audit = std::fs::read_to_string(audit_path(home)).unwrap();
+        assert!(audit.contains("refused_order_held"), "{audit}");
     }
 
     #[test]
@@ -1926,6 +2868,238 @@ setInterval(()=>{if(n.value&&!n.dataset.t)n.value=''},0);n.addEventListener('bef
         let _ = child.kill().await;
     }
 
+    /// 12-23: Link's "Confirm it's you" step hides the card form. The gate
+    /// script clicks "Pay without Link" and nothing else: a page with only a
+    /// "Pay with Link" button is left alone. A fake page in real Chromium;
+    /// passes with a note when no headless Chromium exists, as above.
+    #[tokio::test]
+    async fn the_link_confirm_step_is_passed_by_pay_without_link_only() {
+        let Some(chrome) = test_chrome() else {
+            eprintln!("SKIPPED the_link_confirm_step_is_passed_by_pay_without_link_only: no headless Chromium (set AMUX_TEST_CHROME)");
+            return;
+        };
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port();
+        let gated = r#"<div id="g"><h2>Confirm it's you</h2><input id="otp" aria-label="code">
+<button id="wl" onclick="window.__withLink=1">Pay with Link</button>
+<button id="skip" onclick="document.getElementById('g').remove();document.getElementById('f').style.display='block'">Pay without Link</button></div>
+<div id="f" style="display:none"><input autocomplete="cc-number" id="n"></div>"#;
+        let plain = r#"<button id="wl" onclick="window.__withLink=1">Pay with Link</button><input autocomplete="cc-number" id="n">"#;
+        let routes = [("/gated", gated.to_string()), ("/plain", plain.to_string())];
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let body = routes.iter().find(|(p, _)| *p == path).map(|(_, b)| b.clone()).unwrap_or_default();
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(&chrome)
+            .args(["--headless", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"])
+            .arg(format!("--user-data-dir={}", dir.path().display()))
+            .arg("about:blank")
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let port = {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+            let mut port = 0u16;
+            while let Ok(Ok(Some(l))) = tokio::time::timeout(std::time::Duration::from_secs(20), lines.next_line()).await {
+                if let Some(rest) = l.split("ws://127.0.0.1:").nth(1) {
+                    port = rest.split('/').next().unwrap().parse().unwrap();
+                    break;
+                }
+            }
+            port
+        };
+        assert!(port > 0, "chrome did not report its DevTools port");
+        let tab = crate::integrations::browser::cdp_new_tab(port, "about:blank").await.unwrap();
+        let mut cdp = crate::integrations::browser::CdpClient::connect(tab["webSocketDebuggerUrl"].as_str().unwrap()).await.unwrap();
+        let open = |path: &'static str| format!("http://127.0.0.1:{p}{path}");
+        for (path, want_gate) in [("/gated", true), ("/plain", false)] {
+            cdp.call("Page.navigate", json!({"url": open(path)}), std::time::Duration::from_secs(10)).await.unwrap();
+            for _ in 0..50 {
+                if cdp.eval("!!document.getElementById('n')", 5).await.ok() == Some(json!(true)) { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let r = pass_link_gate(&mut cdp, &[]).await;
+            assert_eq!(r["gate"], json!(want_gate), "{path}: {r}");
+            let with_link = cdp.eval("!!window.__withLink", 5).await.unwrap();
+            assert_eq!(with_link, json!(false), "{path}: Pay with Link must never be clicked");
+            if want_gate {
+                assert_eq!(r["clicked"], true, "{r}");
+                assert_eq!(r["cleared"], true, "{r}");
+                assert_eq!(r["where"], "page", "{r}");
+                let card_shown = cdp.eval("document.getElementById('n').getBoundingClientRect().width > 0", 5).await.unwrap();
+                assert_eq!(card_shown, json!(true), "the card form shows after Pay without Link");
+            }
+        }
+        let _ = child.kill().await;
+    }
+
+    /// A headless Chromium on fake pages served from 127.0.0.1, for the page
+    /// scripts. None (and a SKIPPED note) when no Chromium is installed.
+    async fn fake_site(name: &str, routes: Vec<(&'static str, String)>)
+        -> Option<(tokio::process::Child, tempfile::TempDir, crate::integrations::browser::CdpClient, u16)> {
+        let Some(chrome) = test_chrome() else {
+            eprintln!("SKIPPED {name}: no headless Chromium (set AMUX_TEST_CHROME)");
+            return None;
+        };
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let body = routes.iter().find(|(p, _)| *p == path).map(|(_, b)| b.clone()).unwrap_or_default();
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(&chrome)
+            .args(["--headless", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"])
+            .arg(format!("--user-data-dir={}", dir.path().display()))
+            .arg("about:blank")
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let port = {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+            let mut port = 0u16;
+            while let Ok(Ok(Some(l))) = tokio::time::timeout(std::time::Duration::from_secs(20), lines.next_line()).await {
+                if let Some(rest) = l.split("ws://127.0.0.1:").nth(1) {
+                    port = rest.split('/').next().unwrap().parse().unwrap();
+                    break;
+                }
+            }
+            port
+        };
+        assert!(port > 0, "chrome did not report its DevTools port");
+        let tab = crate::integrations::browser::cdp_new_tab(port, "about:blank").await.unwrap();
+        let cdp = crate::integrations::browser::CdpClient::connect(tab["webSocketDebuggerUrl"].as_str().unwrap()).await.unwrap();
+        Some((child, dir, cdp, p))
+    }
+
+    async fn open_fake(cdp: &mut crate::integrations::browser::CdpClient, url: &str, ready: &str) {
+        cdp.call("Page.navigate", json!({"url": url}), std::time::Duration::from_secs(10)).await.unwrap();
+        for _ in 0..50 {
+            if cdp.eval(ready, 5).await.ok() == Some(json!(true)) { return; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("{url} did not become ready ({ready})");
+    }
+
+    /// 12-23, Eventbrite: tickets sit in a modal (an own-site frame) behind
+    /// "Get tickets", one +/- stepper per ticket type, then Continue. The
+    /// picker opens it, clicks only the named row's + the asked number of
+    /// times, and continues; an unknown name lists the rows it saw. A
+    /// visible hCaptcha frame is reported, never touched.
+    #[tokio::test]
+    async fn a_ticket_type_is_chosen_by_its_own_stepper_and_a_captcha_is_reported() {
+        let modal = r#"<div class="list"><div class="row"><span>General Admission</span><b id="ga">0</b>
+<button aria-label="Decrease quantity" onclick="ga.textContent--">-</button><button aria-label="Increase quantity" onclick="ga.textContent++">+</button></div>
+<div class="row"><span>VIP Pass</span><b id="vip">0</b>
+<button aria-label="Decrease quantity" onclick="vip.textContent--">-</button><button aria-label="Increase quantity" onclick="vip.textContent++">+</button></div></div>
+<button onclick="parent.postMessage([ga.textContent, vip.textContent].join(','), '*')">Continue</button>"#;
+        let event = r#"<script>addEventListener('message', e => window.__continued = e.data)</script>
+<h1>Fake event</h1><button id="get" onclick="document.getElementById('m').style.display='block'">Get tickets</button>
+<iframe id="m" src="/modal" style="display:none;width:600px;height:400px"></iframe>"#;
+        // The modal from another site, as a widget frame: a separate process
+        // the page script cannot reach, so the steps run inside it.
+        let event_x = r#"<script>addEventListener('message', e => window.__continued = e.data)</script>
+<h1>Fake event</h1><button id="get" onclick="document.getElementById('m').style.display='block'">Get tickets</button>
+<iframe id="m" onload="window.__loaded=1" style="display:none;width:600px;height:400px"></iframe>
+<script>document.getElementById('m').src = 'http://localhost:' + location.port + '/modal'</script>"#;
+        let blocked = r#"<h1>Checkout</h1><iframe src="/hcaptcha-checkbox.html" title="Widget containing checkbox for hCaptcha security challenge" style="width:300px;height:80px"></iframe>"#;
+        let Some((mut child, _dir, mut cdp, p)) = fake_site("a_ticket_type_is_chosen_by_its_own_stepper_and_a_captcha_is_reported",
+            vec![("/event", event.to_string()), ("/event-x", event_x.to_string()), ("/modal", modal.to_string()), ("/blocked", blocked.to_string()),
+                 ("/hcaptcha-checkbox.html", "<input type=checkbox>".to_string())]).await else { return };
+        let frame_ready = "!!(document.getElementById('m') && document.getElementById('m').contentDocument && document.getElementById('m').contentDocument.getElementById('vip'))";
+        open_fake(&mut cdp, &format!("http://127.0.0.1:{p}/event"), frame_ready).await;
+        let r = pick_ticket(&mut cdp, "vip", 2).await;
+        assert_eq!(r["found"], true, "{r}");
+        assert_eq!(r["where"], "page", "{r}");
+        assert_eq!(r["opened"], "Get tickets", "{r}");
+        assert_eq!(r["clicks"], 2, "{r}");
+        assert_eq!(r["continued"], "Continue", "{r}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(cdp.eval("window.__continued", 5).await.unwrap(), json!("0,2"), "only the VIP row's + was clicked, twice");
+
+        open_fake(&mut cdp, &format!("http://127.0.0.1:{p}/event"), frame_ready).await;
+        let r = pick_ticket(&mut cdp, "Balcony", 1).await;
+        assert_eq!(r["found"], false, "{r}");
+        assert_eq!(r["labels"], json!(["General Admission", "VIP Pass"]), "{r}");
+        assert_eq!(cdp.eval("window.__continued === undefined", 5).await.unwrap(), json!(true), "nothing continued");
+
+        // 12-23 live: the ticket modal was a cross-site frame and one long
+        // script timed out. The steps run inside the frame that has them.
+        open_fake(&mut cdp, &format!("http://127.0.0.1:{p}/event-x"), "window.__loaded === 1").await;
+        let r = pick_ticket(&mut cdp, "vip", 3).await;
+        assert_eq!(r["found"], true, "{r}");
+        assert!(r["where"].as_str().unwrap_or("").contains("localhost"), "the steps ran in the widget frame: {r}");
+        assert_eq!(r["clicks"], 3, "{r}");
+        assert_eq!(r["continued"], "Continue", "{r}");
+        assert_eq!(r["timeouts"], json!([]), "{r}");
+        let mut got = Value::Null;
+        for _ in 0..20 {
+            got = cdp.eval("window.__continued || null", 5).await.unwrap();
+            if !got.is_null() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(got, json!("0,3"), "only the VIP row's + was clicked, three times");
+
+        open_fake(&mut cdp, &format!("http://127.0.0.1:{p}/blocked"), "document.querySelectorAll('iframe').length === 1").await;
+        let b = cdp.eval(ORDER_BLOCKERS_JS, 10).await.unwrap();
+        assert_eq!(b["captcha"], json!([format!("127.0.0.1:{p}")]), "{b}");
+        open_fake(&mut cdp, &format!("http://127.0.0.1:{p}/event"), frame_ready).await;
+        let b = cdp.eval(ORDER_BLOCKERS_JS, 10).await.unwrap();
+        assert_eq!(b["captcha"], json!([]), "no CAPTCHA on the event page: {b}");
+        let _ = child.kill().await;
+    }
+
+    /// 12-23 live, Eventbrite without --url: the card frame's ZIP field was
+    /// left empty, and the "Place Order" button sat in the widget-modal frame,
+    /// so the run ended order_submit_missing. A ZIP named only by aria-label
+    /// that appears after the number is typed is filled, and the submit is
+    /// found in an own-site frame, clicked only by a live script.
+    #[tokio::test]
+    async fn a_late_zip_is_filled_and_place_order_is_found_in_the_modal_frame() {
+        let card = r#"<input autocomplete="cc-number" id="n">
+<script>n.addEventListener('input', () => setTimeout(() => { if (!document.getElementById('z')) {
+  const z = document.createElement('input'); z.id = 'z'; z.setAttribute('aria-label', 'ZIP'); document.body.appendChild(z); } }, 500));</script>"#;
+        let checkout = r#"<h1>Checkout</h1><iframe id="m" src="/modal-checkout" style="width:600px;height:300px"></iframe>"#;
+        let modal = r#"<h2>Order summary</h2><button type="button" onclick="parent.__placed=(parent.__placed||0)+1">Place Order</button>"#;
+        let Some((mut child, _dir, mut cdp, p)) = fake_site("a_late_zip_is_filled_and_place_order_is_found_in_the_modal_frame",
+            vec![("/card", card.to_string()), ("/checkout", checkout.to_string()), ("/modal-checkout", modal.to_string())]).await else { return };
+        open_fake(&mut cdp, &format!("http://127.0.0.1:{p}/card"), "!!document.getElementById('n')").await;
+        let r = cdp.eval(&fill_script(&json!({"number": "4242424242424242", "zip": "10001"})), 15).await.unwrap();
+        assert!(keys_of(&r["filled"]).contains(&"zip".to_string()), "the late ZIP was filled: {r}");
+        assert_eq!(cdp.eval("document.getElementById('z').value", 5).await.unwrap(), json!("10001"));
+
+        open_fake(&mut cdp, &format!("http://127.0.0.1:{p}/checkout"),
+            "!!(document.getElementById('m').contentDocument && document.getElementById('m').contentDocument.querySelector('button'))").await;
+        let dry = cdp.eval(&live_script(PAGE_SUBMIT_JS, false), 15).await.unwrap();
+        assert_eq!(dry["located"], true, "{dry}");
+        assert_eq!(dry["button"], "Place Order", "{dry}");
+        assert_eq!(dry["where"], "frame:/modal-checkout", "{dry}");
+        assert_eq!(cdp.eval("window.__placed || 0", 5).await.unwrap(), json!(0), "a dry run clicks nothing");
+        let live = cdp.eval(&live_script(PAGE_SUBMIT_JS, true), 15).await.unwrap();
+        assert_eq!(live["submitted"], true, "{live}");
+        assert_eq!(cdp.eval("window.__placed || 0", 5).await.unwrap(), json!(1), "Place Order clicked once");
+        let _ = child.kill().await;
+    }
+
     fn test_chrome() -> Option<std::path::PathBuf> {
         if let Ok(p) = std::env::var("AMUX_TEST_CHROME") {
             return Some(p.into());
@@ -2057,8 +3231,8 @@ setInterval(()=>{if(n.value&&!n.dataset.t)n.value=''},0);n.addEventListener('bef
         owner.insert(OWNER_PROOF_HEADER, axum::http::HeaderValue::from_static("1"));
         assert_eq!(creator(&owner), (false, "owner-token".to_string()));
         let _g = test_override::set(Mode::Report, true);
-        assert_eq!(creator(&HeaderMap::new()), (false, "unproven (no worker header)".to_string()),
-            "report mode keeps the old behaviour and records the caller as unproven, not 'owner'");
+        assert_eq!(creator(&HeaderMap::new()), (true, "unproven (no worker header)".to_string()),
+            "report mode also holds an unproven card for the owner (decision gates refuse in report mode, 068c79723)");
         test_override::clear();
     }
 }

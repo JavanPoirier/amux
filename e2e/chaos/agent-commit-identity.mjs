@@ -68,7 +68,7 @@ const commitAs = (lane, gitDir, subject) => {
   const g = (...args) => execFileSync('git', args, {cwd: gitDir, encoding: 'utf8', env});
   fs.appendFileSync(path.join(gitDir, 'f.txt'), subject + '\n');
   g('add', 'f.txt');
-  g('-c', 'user.name=Ethan', '-c', 'user.email=ethan@example.com', 'commit', '-q', '-m', subject);
+  g('-c', 'user.name=the owner', '-c', 'user.email=owner@example.com', 'commit', '-q', '-m', subject);
   return {author: g('log', '-1', '--format=%an <%ae>').trim(), committer: g('log', '-1', '--format=%cn <%ce>').trim(),
     body: g('log', '-1', '--format=%B')};
 };
@@ -110,7 +110,8 @@ try {
     && c1.body.includes(`Amux-Host: ${host}`) && c1.body.includes('On-behalf-of: owner'), c1.body);
 
   // c. A worker asks; A acts for its sponsor.
-  const sp = await amux.req('PUT', '/api/workers/ci-a/sponsor', {sponsor: 'member:sponsor@example.com'});
+  const sp = await amux.req('PUT', '/api/workers/ci-a/sponsor', {sponsor: 'member:sponsor@example.com'}, 30000,
+    {Authorization: 'Bearer ' + fs.readFileSync(path.join(amux.home, 'auth_token'), 'utf8').trim()});
   check('c. the owner sets A sponsor', sp.status < 300, sp);
   const tokB = tenv('ci-b', 'AMUX_WORKER_TOKEN');
   cli('ci-b', tokB, 'send', 'ci-a', 'identity e2e: B asks A');
@@ -134,7 +135,8 @@ try {
   await amux.down();
   amux.env.AMUX_AGENT_COMMIT_IDENTITY = 'human';
   await amux.up();
-  await amux.req('POST', '/api/sessions/ci-a/stop');
+  await amux.req('POST', '/api/sessions/ci-a/stop', {}, 30000,
+    {Authorization: 'Bearer ' + fs.readFileSync(path.join(amux.home, 'auth_token'), 'utf8').trim()});
   await waitFor('ci-a stopped', async () => !(await amux.req('GET', '/api/sessions/ci-a')).body.running, 30000).catch(() => {});
   const before = amux.fakeLog().filter(x => x.event === 'launch' && (x.argv || []).includes('ci-a')).length;
   const s2 = await amux.req('POST', '/api/sessions/ci-a/start');

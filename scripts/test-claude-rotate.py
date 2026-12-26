@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """claude-rotate switches BEFORE the current account hits its limit, and takes
-workers parked on Claude's limit prompt back to work (Ethan, 2026-10-15:
+workers parked on Claude's limit prompt back to work (owner, 2026-10-15:
 "workers shouldn't never be rate limited, u needs to switch login before then";
 amux-app sat on the weekly-limit prompt while three switches failed). Loads the
 shipped script as a module; no network, no CLI."""
@@ -37,6 +37,18 @@ def row(email, five, week, resets="2026-10-20T00:00:00-04:00"):
 
 
 old = {"switched_at": 0}
+# 12-15, owner: a pinned account does not rotate. On it, stay even when spent;
+# off it, go back to it; with its login unreachable, wait rather than pick another.
+_spent = dict(row("a", 99, 100), observed_at=rot.now().isoformat())
+expect(rot.decide("a", [_spent, row("b", 0, 20)], old, pinned="a") == (None, "pinned"), "a pinned, spent account is kept")
+expect(rot.decide("b", [_spent, row("b", 0, 20)], old, pinned="a") == ("a", "pinned_account"), "off the pinned account: back to it")
+expect(rot.decide("b", [_spent, row("b", 0, 20)], old, unreachable={"a"}, pinned="a") == (None, "pinned_unreachable"),
+       "a pinned account that cannot be reached is waited for, not replaced")
+expect(rot.decide("a", [_spent, row("b", 0, 20)], old, pinned=None)[0] == "b", "unpinned, a spent account still rotates")
+# pin / unpin write and clear the one file the server reads too.
+rot.cli_email = lambda: "b"
+expect(rot.main(["x", "pin", "A@Example.com"]) == 0 and rot.pinned_account() == "a@example.com", "pin stores the email, lowercased")
+expect(rot.main(["x", "unpin"]) == 0 and rot.pinned_account() is None, "unpin clears it")
 # 12-10: a 3-day-old 98% reading of the current account is not "spent": wait for a fresh one.
 import datetime as _dt
 _stale = dict(row("a", 22, 98.1), observed_at=(rot.now() - _dt.timedelta(days=3)).isoformat())
@@ -200,6 +212,56 @@ rot.probe = _probe_refreshing
 expect(rot.stored_switch("a@x", "b@x", "preempt_limit", _t.time()) == 0, "a proven login switches")
 expect(_j.loads(kc[(rot.CRED_SVC, rot.CRED_ACCT)])["claudeAiOauth"]["refreshToken"] == "a2",
        "with the refreshed token from the trial, not the stale saved one")
+
+# 2026-12-20 23:37: a login moved to an account pair nobody had approved yet, and
+# three background agents died on "This session belongs to another account"
+# (an agent has no screen for the dialog). The approval must be on file at the
+# moment the shared credential changes, not after a dialog is answered.
+_id = lambda n: "%08d-0000-4000-8000-%012d" % (n, n)
+_side = lambda n: "login:%s:%s" % (_id(n), _id(n + 100))
+_acct = lambda n, e: {"emailAddress": e, "accountUuid": _id(n), "organizationUuid": _id(n + 100)}
+_known = {_id(n): {"emailAddress": e, "organizations": {_id(n + 100): "org"}}
+          for n, e in ((1, "a@x"), (2, "b@x"), (3, "c@x"), (9, "stranger@y"))}
+rot.save(rot.ACCOUNTS, {"accounts": {"a@x": {}, "b@x": {}, "c@x": {}}})
+_old_key = f"{_side(2)}>{_side(1)}"
+_cfg0 = {"oauthAccount": _acct(1, "a@x"), "knownAccounts": _known, "approvedAccountMoves": {_old_key: True}, "other": 7}
+rot.probe = lambda config_dir=None: {"seven_day": {}}
+_at_swap = []
+def _w_seen(s, a, v):
+    if s == rot.CRED_SVC and a == rot.CRED_ACCT:
+        _at_swap.append(dict(rot.load(rot.CLAUDE_JSON, {}).get("approvedAccountMoves") or {}))
+    return _w(s, a, v)
+def _switch_to_b():
+    rot.save(rot.CLAUDE_JSON, _j.loads(_j.dumps(_cfg0)))
+    kc[(rot.STORE_SVC, "b@x")] = _j.dumps({"claudeAiOauth": {"refreshToken": "nb"}, "oauthAccount": _acct(2, "b@x")})
+    _at_swap.clear()
+    return rot.stored_switch("b@x", "a@x", "preempt_limit", _t.time())
+rot._kc_write = _w_seen
+expect(_switch_to_b() == 0 and len(_at_swap) == 1, "the switch writes the shared credential once")
+expect(set(_at_swap[0]) == {_old_key, f"{_side(1)}>{_side(2)}", f"{_side(3)}>{_side(2)}"},
+       f"every owner account -> the target is approved BEFORE the login changes: {sorted(_at_swap[0])}")
+expect(not any(_id(9) in k for k in _at_swap[0]), "an account the rotator does not manage is never approved")
+_after = rot.load(rot.CLAUDE_JSON, {})
+expect(_after["other"] == 7 and _after["oauthAccount"]["emailAddress"] == "b@x" and _old_key in _after["approvedAccountMoves"],
+       "and the rest of the Claude config is kept")
+expect("claude_rotate_moves_approved" in open(rot.LOG).read(), "with a verdict in the log")
+expect(rot.approve_moves("b@x", _acct(2, "b@x")) == 0, "a pair already on file is not written again")
+# Another CLI rewrites the file from its older copy during the switch.
+_real_write = rot._write_oauth_account
+def _clobber(acct):
+    rot.save(rot.CLAUDE_JSON, dict(_j.loads(_j.dumps(_cfg0)), oauthAccount=acct))
+rot._write_oauth_account = _clobber
+expect(_switch_to_b() == 0 and f"{_side(1)}>{_side(2)}" in rot.load(rot.CLAUDE_JSON, {})["approvedAccountMoves"],
+       "an approval lost to another writer during the switch is put back")
+rot._write_oauth_account = _real_write
+for _pol in ("off", "copy", "typo"):
+    os.environ["AMUX_ACCOUNT_SWITCH_ACTION"] = _pol
+    expect(_switch_to_b() == 0 and set(_at_swap[0]) == {_old_key}, f"the owner's `{_pol}` policy approves nothing")
+del os.environ["AMUX_ACCOUNT_SWITCH_ACTION"]
+_cfg0["approvedAccountMoves"] = {"v2/a/b": True}
+expect(_switch_to_b() == 0 and _at_swap[0] == {"v2/a/b": True}, "an unknown key format is left alone, and the switch still happens")
+expect("claude_rotate_moves_unapproved" in open(rot.LOG).read(), "and the log says agents may stop")
+rot._kc_write = _w
 
 # A login whose /usage is rate limited still answered, so the trial passes it.
 # The probe itself runs on tmux: drive the shipped function with a fake pane.
@@ -462,6 +524,23 @@ expect(rot.trial_login("cur@x", {"claudeAiOauth": {"refreshToken": "c"}}) is not
        "a rate-limited /usage with a prompt that answers still passes")
 _panes = {"w1": _ref + "\n❯\n", "w2": "working\n❯\n"}
 _real_amux = rot._amux
+_reads = []
+def _viewport(path):
+    _reads.append(path)
+    return {"output": _panes[path.split("/")[3]], "history": _ref}
+rot._amux = _viewport
+expect(rot.refused_workers([{"name": w, "running": True} for w in _panes] +
+                           [{"name": "raw", "isolated": True, "running": True}]) == ["w1"],
+       "refusal checks read only visible output on managed workers")
+expect(len(_reads) == 2 and all("live=1" in path and "notrim=1" in path for path in _reads),
+       "polls do not retrieve scrollback or trim the visible frame against the transcript")
+rot.status_frame({"name": "w1", "backend": "herdr"})
+rot.status_frame({"name": "w2", "provider": "codex"})
+expect(all(path.endswith("?lines=12") for path in _reads[-2:]), "other backends keep their capture path")
+from unittest.mock import patch
+with patch.dict(os.environ, {"AMUX_ROTATE_LIVE_PEEK": "0"}):
+    rot.status_frame({"name": "w1"})
+expect(_reads[-1].endswith("?lines=12"), "the operator can restore the earlier polling request")
 rot._amux = lambda path, body=None: (
     [{"name": n, "running": True} for n in _panes] if path == "/api/sessions"
     else {"output": _panes[path.split("/")[3]]})
@@ -504,7 +583,7 @@ expect(_api["seven_day"]["used_percentage"] == 99.1 and _api["five_hour"]["used_
 _m, _why = rot.merge_window({"used_percentage": 99, "resets_at": "2026-11-13T07:00:00-05:00"}, 0.0,
                             "2026-11-13T07:00:00-05:00", "usage-api", at=_dt.datetime.fromisoformat("2026-11-11T10:00:00-05:00"))
 expect(_m["used_percentage"] == 0.0 and _why == "probe", f"a usage-API 0% replaces a stale 99%, got {(_m, _why)}")
-expect(rot.reset_profile("ethan@getmixpeek.com") == "meta-claude-getmixpeek", "profile name from the domain")
+expect(rot.reset_profile("owner@getmixpeek.com") == "meta-claude-getmixpeek", "profile name from the domain")
 _acc = rot.load(rot.ACCOUNTS, {"accounts": {}})
 _acc["accounts"]["hello@amux.io"] = dict(_acc["accounts"].get("hello@amux.io") or {}, browser_profile="hello-amux-e2e")
 rot.save(rot.ACCOUNTS, _acc)

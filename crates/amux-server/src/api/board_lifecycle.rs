@@ -40,7 +40,7 @@ pub(crate) fn policy_enabled(value: Option<&str>) -> bool {
     })
 }
 
-/// "Force adherence to board" (Ethan, 2026-09-24: "all workers by default
+/// "Force adherence to board" (owner, 2026-09-24: "all workers by default
 /// should have 1 enabled, 2 disabled"). When ON, an owner's task-like message is
 /// withheld from the lane and only the planned cards reach it. When OFF (the
 /// default) the message is delivered as text immediately and the same planner
@@ -58,7 +58,7 @@ pub(crate) fn force_adherence(session: &str) -> bool {
 }
 pub(crate) const DECOMPOSE_KEY: &str = POLICY_KEY;
 
-/// THE BOARD RECORDS; IT DOES NOT ACT ON THE WORKER (Ethan, 2026-11-03: "board
+/// THE BOARD RECORDS; IT DOES NOT ACT ON THE WORKER (owner, 2026-11-03: "board
 /// tasks even if enabled shouldnt intervene"; 11-02: "the board is just
 /// getting in the models way"). With the Board switch on, cards are still filed
 /// and kept, and nothing is typed into the worker: no To Do pickup, no keep
@@ -72,7 +72,7 @@ pub(crate) fn board_steers(session: &str) -> bool {
     setting(session, STEERS_KEY).is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-/// BOARD OFF (Ethan, 2026-10-17: "make sure that if all these are off, the
+/// BOARD OFF (owner, 2026-10-17: "make sure that if all these are off, the
 /// board is not used - that means putting shit on the board, standing messages
 /// about the board, etc."). A worker whose own settings leave all four Board
 /// tab switches off (Board steers this worker, Start To Do cards, Keep going,
@@ -86,14 +86,13 @@ pub(crate) fn board_unused(session: &str) -> bool {
 }
 
 /// Does this worker have a board at all? The same predicate the board API's
-/// refusal uses (`isolated_no_board` unless admin, `board_off`). A board
+/// refusal uses (`board_off`). A board
 /// WARNING about a worker with no board is one nobody can act on from that
 /// worker: the gs12 review counted 54 `isolated_cards_unrouted` and 35
 /// `board_census_slow` WARNs for one isolated lane. Warnings scoped by this
 /// demote to debug for a boardless worker and say so in their fields.
 pub(crate) fn lane_has_board(session: &str) -> bool {
-    let isolated = session_verbs::session_is_isolated(session) && !session_verbs::is_admin_worker(session);
-    !isolated && !board_unused(session)
+    !board_unused(session)
 }
 
 /// The Board tab switches. Any of them on at the worker or group layer gives
@@ -113,7 +112,17 @@ pub(crate) fn board_unused_in(home: &std::path::Path, session: &str, drain_proce
     if session.is_empty() || !home.join("sessions").join(format!("{session}.env")).exists() {
         return false;
     }
-    // THE BOARD SWITCH IS THE ANSWER (Ethan, 2026-10-31: "make sure
+    // ISOLATED WORKERS MAY HAVE A BOARD (owner, 2026-12-21: "Isolated should
+    // still support board, isolated just means it cant communicate with other
+    // workers"; this replaces 2026-10-10's "isolated = no understanding of
+    // board"). Only the switch in the worker's OWN settings counts: a group or
+    // fleet default was written for harnessed workers, so it never gives an
+    // isolated one a board the owner did not choose for it.
+    let own = session_verbs::EnvFile::load(&home.join("sessions").join(format!("{session}.env")));
+    if session_verbs::env_flag_on(own.get("CC_ISOLATED")) {
+        return !own.get(FORCE_ADHERENCE_KEY).is_some_and(|v| auto_continue_on(Some(v)));
+    }
+    // THE BOARD SWITCH IS THE ANSWER (owner, 2026-10-31: "make sure
     // enable/disable board also makes it so board is not used if its disabled.
     // this is critical"). The worker page's one switch reads Off exactly when
     // steering is off, so an explicit Off at any scope means no board, whatever
@@ -124,7 +133,7 @@ pub(crate) fn board_unused_in(home: &std::path::Path, session: &str, drain_proce
     if steering.as_deref().is_some_and(|v| !auto_continue_on(Some(v))) {
         return true;
     }
-    // THE BOARD IS OPT-IN (Ethan, 2026-11-02: "i feel like the board is just
+    // THE BOARD IS OPT-IN (owner, 2026-11-02: "i feel like the board is just
     // getting in the models way", then "do that"). A worker uses the board
     // only when its own scope or its group turns a board switch on. A global
     // switch (amux.env's backlog refill, the process env) applies to workers
@@ -164,9 +173,9 @@ pub(crate) fn board_unused_in(home: &std::path::Path, session: &str, drain_proce
         && !crate::runtime_jobs::board_drive::dispatch_backlog_when_idle_in(home, session, drain_process_value)
 }
 
-/// No board for this worker: isolated, or every board switch off.
+/// No board for this worker: its Board switch is off, isolated or not.
 pub(crate) fn no_board(session: &str) -> bool {
-    session_verbs::session_is_isolated(session) || board_unused(session)
+    board_unused(session)
 }
 
 /// Whether an owner message is held for the board dispatcher instead of
@@ -680,6 +689,16 @@ fn apply(
         }
     }
     let origin = message_origin(conn, message_id)?;
+    let mtype: String = conn
+        .query_row("SELECT COALESCE(type,'') FROM cmd_history WHERE id=?1", [message_id], |r| r.get(0))
+        .unwrap_or_default();
+    let redirected = if mtype == "schedule" { schedule_steps_onto_named_card(d, text, rows) } else { None };
+    if let Some((_, card)) = &redirected {
+        tracing::info!(message_id, session, card = %card, measured = true, n_considered = 1,
+            verdict = "intake_schedule_appended_to_named_card",
+            "a schedule prompt naming an open card appended to it instead of creating a card about it");
+    }
+    let d = redirected.as_ref().map(|(d, _)| d).unwrap_or(d);
     let now = chrono::Utc::now().timestamp();
     let stamp = chrono::Local::now().format("%H:%M").to_string();
     let mut events = vec![];
@@ -971,7 +990,7 @@ fn apply(
 /// true means this path owns the receipt, including a deferred/failed attempt.
 /// false preserves the legacy path when explicitly disabled or in model-free tests.
 pub(crate) async fn capture(state: &AppState, id: i64, session: &str) -> bool {
-    if !enabled(session) || session_verbs::session_is_isolated(session) {
+    if !enabled(session) {
         return false;
     }
     let Some(client) = board_intake::model_client() else {
@@ -996,6 +1015,48 @@ pub(crate) async fn capture(state: &AppState, id: i64, session: &str) -> bool {
     }
     true
 }
+/// A schedule's prompt that interpretation could not structure files no card.
+/// Its text already reached the worker, and the schedule fires again, so a
+/// "Structure request" card asked the worker to reconcile an "owner request"
+/// that was the harness's own wake. summon-project, 2026-12-23: SCHED-5226's
+/// idle-recovery prompt became SP-1329, and the next wake, naming SP-1329,
+/// became SP-1330 about claiming it. Owner and peer messages keep the card.
+async fn retire_uninterpreted_schedule(state: &AppState, id: i64, session: &str) -> anyhow::Result<()> {
+    let result = json!({"state": "not_carded", "reason": "schedule prompt not interpreted; delivered to the worker as is"}).to_string();
+    state
+        .store
+        .write_async(move |c| {
+            c.execute(
+                "UPDATE cmd_history SET capture_pending=0, intake_result=?2 WHERE id=?1 AND capture_pending!=0",
+                rusqlite::params![id, result],
+            )?;
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        })
+        .await?;
+    tracing::warn!(message_id = id, session, measured = true, n_considered = 1, verdict = "intake_schedule_not_carded",
+        "a schedule prompt interpretation could not structure was left uncarded; the worker already has its text");
+    Ok(())
+}
+
+/// A schedule's step that would create a card while its text names one of the
+/// lane's open cards appends to that card instead. A wake that says "claim
+/// SP-1329" is about SP-1329; a new card "Claim and execute SP-1329" is work
+/// about the wake (summon-project, 2026-12-23, SP-1330).
+fn schedule_steps_onto_named_card(d: &Decision, text: &str, rows: &[Candidate]) -> Option<(Decision, String)> {
+    let named = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .find_map(|w| rows.iter().find(|r| r.id.eq_ignore_ascii_case(w)))?;
+    if !d.tasks.iter().any(|t| t.existing_id.is_none() && t.action == "create") {
+        return None;
+    }
+    let mut out = d.clone();
+    for t in out.tasks.iter_mut().filter(|t| t.existing_id.is_none() && t.action == "create") {
+        t.existing_id = Some(named.id.clone());
+        t.action = "append".into();
+    }
+    Some((out, named.id.clone()))
+}
+
 /// Failed interpretation is a bounded intake investigation on the SAME board,
 /// not an immortal pending receipt or a fabricated implementation task. The
 /// normal dispatcher/lease/gates own recovery, so there is no second retry loop.
@@ -1039,19 +1100,45 @@ async fn hand_intake_to_worker(
             telemetry["cache"] = json!("worker_intake_recovery");
             telemetry["recovery_model_calls"] = json!(0);
             telemetry["prior_interpretation"] = previous;
-            // ONE OPEN INTAKE CARD PER WORKER. Where interpretation keeps
-            // failing, every message used to become its own "Structure
-            // request:" card, "Updated now try" included: six in a row on the
-            // NetSuite worker's board (2026-10-26). A later message joins the
-            // worker's open intake card, as a request line on it, instead.
+            // A FOLLOW-UP JOINS THE OPEN INTAKE CARD; A NEW REQUEST GETS ITS
+            // OWN. Where interpretation keeps failing, every message used to
+            // become its own "Structure request:" card, "Updated now try"
+            // included: six in a row on the NetSuite worker's board
+            // (2026-10-26). The fix folded EVERY later message into the open
+            // intake card, however long after: amux-frustrations' AF-1969
+            // collected eight unrelated requests over a day, so a landed
+            // feature's message read as a backlog card about something else
+            // (owner, 2026-12-24). Only a message sent soon after the card's
+            // newest one joins it, and the card's log records why.
             let mut plan = plan.clone();
             let mut rows = vec![];
-            if let Some(open) = open_intake_card(conn, &session)? {
-                tracing::info!(message_id = id, session, card = %open.id, measured = true, n_considered = 1,
-                    verdict = "command_intake_folded", "a failed interpretation joined the worker's open intake card");
-                plan.tasks[0].existing_id = Some(open.id.clone());
-                plan.tasks[0].action = "append".into();
-                rows.push(open);
+            // The card a follow-up joins is the one its previous carded
+            // message is on, never merely the newest open one.
+            let this_ms: i64 = conn.query_row("SELECT COALESCE(ts,0) FROM cmd_history WHERE id=?1", [id], |r| r.get(0)).optional()?.unwrap_or(0);
+            let prev: Option<(i64, i64, String)> = conn.query_row(
+                "SELECT id, COALESCE(ts,0), card_id FROM cmd_history WHERE session=?1 AND id<>?2 AND COALESCE(ts,0)<=?3 \
+                 AND card_id IS NOT NULL AND card_id<>'' ORDER BY ts DESC, id DESC LIMIT 1",
+                rusqlite::params![session, id, this_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let open = match &prev {
+                Some((_, _, card)) => open_intake_card(conn, &session, card)?,
+                None => None,
+            };
+            if let Some(open) = open {
+                let newest = prev.as_ref().map(|(m, t, _)| (*m, *t));
+                match intake_follow_up(newest, this_ms, &open.id) {
+                    Ok(reason) => {
+                        tracing::info!(message_id = id, session, card = %open.id, measured = true, n_considered = 1,
+                            verdict = "command_intake_folded", %reason, "a failed interpretation joined the worker's open intake card");
+                        plan.reason = reason;
+                        plan.tasks[0].existing_id = Some(open.id.clone());
+                        plan.tasks[0].action = "append".into();
+                        rows.push(open);
+                    }
+                    Err(why) => {
+                        tracing::warn!(message_id = id, session, card = %open.id, measured = true, n_considered = 1,
+                            verdict = "command_intake_not_folded", %why, "a failed interpretation got its own intake card instead of joining an unrelated one");
+                    }
+                }
             }
             let out = apply(conn, id, &session, &text, &plan, &rows, &telemetry)?;
             if out.applied {
@@ -1070,14 +1157,34 @@ async fn hand_intake_to_worker(
     Ok(())
 }
 
-/// The worker's newest open intake card (a "Structure request:" not yet
-/// picked up), which a later failed interpretation joins.
-fn open_intake_card(conn: &Connection, session: &str) -> rusqlite::Result<Option<Candidate>> {
+/// How soon after the open intake card's newest message a failed message
+/// still counts as a follow-up to it. "Updated now try" arrives within a
+/// minute or two of what it follows; a new request an hour later is new work.
+pub(crate) const INTAKE_FOLLOW_UP_MS: i64 = 10 * 60 * 1000;
+
+/// Whether a failed message joins the open intake card: `Ok(reason)` when the
+/// card's newest message (id, ts ms) was sent at most [`INTAKE_FOLLOW_UP_MS`]
+/// before this one, the reason the card's log records; `Err(why)` otherwise.
+pub(crate) fn intake_follow_up(newest: Option<(i64, i64)>, this_ms: i64, card: &str) -> Result<String, String> {
+    let Some((prev, prev_ms)) = newest else {
+        return Err(format!("{card} holds no message to follow up on"));
+    };
+    let gap = this_ms - prev_ms;
+    if (0..=INTAKE_FOLLOW_UP_MS).contains(&gap) {
+        Ok(format!("Follow-up sent {}s after MSG-{prev}, which is already on {card}; automatic interpretation failed for both", gap / 1000))
+    } else {
+        Err(format!("sent {} min after MSG-{prev}, the newest message on {card}; a follow-up is at most {} min", gap / 60_000, INTAKE_FOLLOW_UP_MS / 60_000))
+    }
+}
+
+/// `card` when it is the worker's open intake card (a "Structure request:"
+/// not yet picked up), which a follow-up failed interpretation joins.
+fn open_intake_card(conn: &Connection, session: &str, card: &str) -> rusqlite::Result<Option<Candidate>> {
     conn.query_row(
         "SELECT id,COALESCE(session,''),title,substr(desc,1,700),status,COALESCE(type,'code'),rev,evidence,acceptance_criteria FROM issues \
-         WHERE deleted IS NULL AND archived=0 AND owner_type='agent' AND session=?1 \
-         AND title LIKE 'Structure request:%' AND status IN ('todo','backlog') ORDER BY updated DESC LIMIT 1",
-        [session],
+         WHERE id=?2 AND deleted IS NULL AND archived=0 AND owner_type='agent' AND session=?1 \
+         AND title LIKE 'Structure request:%' AND status IN ('todo','backlog')",
+        rusqlite::params![session, card],
         |r| {
             Ok(Candidate {
                 id: r.get(0)?,
@@ -1192,7 +1299,9 @@ pub(crate) async fn capture_inner(
     }
     if attempts >= ATTEMPT_LIMIT {
         // Do not race a live second attempt; its lease lasts until retry.
-        if retry <= now {
+        if retry <= now && kind == "schedule" {
+            retire_uninterpreted_schedule(state, id, session).await?;
+        } else if retry <= now {
             hand_intake_to_worker(state, id, session, &text, saved.as_deref()).await?;
         }
         return Ok(());
@@ -1491,13 +1600,13 @@ async fn commit_plan(
     state
         .store
         .write_async(move |c| {
-            if session_verbs::session_is_isolated(&session) {
+            if no_board(&session) {
                 c.execute("UPDATE cmd_history SET capture_pending=0 WHERE id=?1", [id])?;
                 tracing::info!(
                     session,
                     message_id = id,
-                    verdict = "isolated_plan_discarded",
-                    "isolation enabled during intake; no prepared board changes applied"
+                    verdict = "board_off_plan_discarded",
+                    "board switched off during intake; no prepared board changes applied"
                 );
                 return Ok(WriteOutcome {
                     applied: true,
@@ -1524,8 +1633,8 @@ async fn commit_plan(
         .await?;
     // A staged owner message planned as TASKS used to stop here: the worker got
     // the cards when the dispatcher reached them, and never the owner's words.
-    // Ethan, 2026-10-28 ("this is wrong"): three instructions to
-    // tubescience-parity in eight minutes ("until then just get the capability
+    // The owner, 2026-10-28 ("this is wrong"): three instructions to
+    // tailspin-parity in eight minutes ("until then just get the capability
     // and latency/perf parity", "we need the commitments made to yossi done
     // overnight") each read "not sent -> board", and the lane kept working on
     // the card it had. The plan is committed first, so the worker that reads
@@ -1636,7 +1745,7 @@ mod tests {
         assert!(!ids.contains(&"TP-118"), "a card holding an undelivered brief is not a fold target: {ids:?}");
         assert!(ids.contains(&"TP-200"), "an ordinary backlog card still is: {ids:?}");
     }
-    /// Ethan, 2026-09-24: decompose ON, force adherence OFF by default. The
+    /// The owner, 2026-09-24: decompose ON, force adherence OFF by default. The
     /// default must not withhold an owner's words; only an explicit override
     /// at the worker layer turns withholding on.
     #[test]
@@ -1663,6 +1772,11 @@ mod tests {
             ("default-on-off", "AMUX_BOARD_DEFAULT=on\nCC_AUTO_PICKUP=0\n", true),
             ("decompose-only", "AMUX_COMMAND_LIFECYCLE=1\n", true),
             ("iso", "CC_ISOLATED=1\nCC_AUTO_PICKUP=0\n", true),
+            // Isolated: only its own switch turns its board on (2026-12-21).
+            ("iso-unset", "CC_ISOLATED=1\n", true),
+            ("iso-off", "CC_ISOLATED=1\nAMUX_BOARD_FORCE_ADHERENCE=0\n", true),
+            ("iso-pickup-only", "CC_ISOLATED=1\nCC_AUTO_PICKUP=1\nAMUX_BOARD_DEFAULT=on\n", true),
+            ("iso-on", "CC_ISOLATED=1\nAMUX_BOARD_FORCE_ADHERENCE=1\n", false),
         ] {
             std::fs::write(s.join(format!("{name}.env")), env).unwrap();
             assert_eq!(board_unused_in(dir.path(), name, None), unused, "{name}");
@@ -1676,11 +1790,15 @@ mod tests {
         std::fs::write(dir.path().join("env").join("ops.env"), "CC_AUTO_PICKUP=1\n").unwrap();
         std::fs::write(s.join("grouped.env"), "CC_TAGS=ops\n").unwrap();
         assert!(!board_unused_in(dir.path(), "grouped", None), "a group switch gives its workers a board");
+        std::fs::write(dir.path().join("env").join("ops.env"), "CC_AUTO_PICKUP=1\nAMUX_BOARD_FORCE_ADHERENCE=1\n").unwrap();
+        std::fs::write(s.join("iso-grouped.env"), "CC_TAGS=ops\nCC_ISOLATED=1\n").unwrap();
+        assert!(board_unused_in(dir.path(), "iso-grouped", None), "a group switch never gives an isolated worker a board");
         // The global default switch brings the old default back for everyone.
         std::fs::write(dir.path().join("amux.env"), "AMUX_BOARD_DEFAULT=1\n").unwrap();
         assert!(!board_unused_in(dir.path(), "unset", None), "AMUX_BOARD_DEFAULT=1 globally restores the board");
         std::fs::remove_file(dir.path().join("amux.env")).unwrap();
-        assert!(no_board("off") && no_board("iso") && !no_board("steer"));
+        assert!(no_board("off") && no_board("iso") && !no_board("steer") && !no_board("iso-on"));
+        assert!(lane_has_board("iso-on") && !lane_has_board("iso-unset"));
         assert!(!enabled("off"), "no decomposition onto a board that is off");
         assert!(!enabled("off-standing"), "an explicit Off stops decomposition even with the planner key on");
         // Board automation is refused; other automation is not.
@@ -1768,6 +1886,57 @@ mod tests {
             .collect::<Result<_, _>>().unwrap();
         assert_eq!(cards.len(), 1, "one intake card, not one per message: {cards:?}");
         assert!(cards[0].1.contains("MSG-1") && cards[0].1.contains("MSG-2"), "both requests are on it: {}", cards[0].1);
+    }
+
+    /// AF-1969, 2026-12-24: eight unrelated owner requests sent over a day
+    /// all joined one "Structure request" card, so a landed feature's message
+    /// was linked to a backlog card about a different bug. A request sent
+    /// hours after the open intake card's newest message gets its own card.
+    #[tokio::test]
+    async fn a_request_sent_hours_later_gets_its_own_intake_card() {
+        struct Never;
+        impl mdai::ModelClient for Never {
+            fn complete(&self, _: &str, _: &str) -> Result<String, String> {
+                panic!("exhausted receipt bought another interpretation")
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::db::Store::open(&temp.path().join("nofold.db")).unwrap());
+        store.write_async(|c| {
+            receipt(c, 1, "I think this is a bug where messages I send to chat vanish");
+            receipt(c, 2, "Implement and integrate the complaints feature across the repo");
+            receipt(c, 3, "Updated now try");
+            // MSG-2 comes three hours after MSG-1; MSG-3 two minutes after MSG-2.
+            for (id, ts) in [(1, 1_000_000i64), (2, 1_000_000 + 3 * 3_600_000), (3, 1_000_000 + 3 * 3_600_000 + 120_000)] {
+                c.execute("UPDATE cmd_history SET ts=?3,intake_attempts=2,intake_retry_at=0,intake_result=?1 WHERE id=?2",
+                    rusqlite::params![json!({"state":"received","error":"model unavailable"}).to_string(), id, ts])?;
+            }
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).await.unwrap();
+        let state = AppState {
+            store,
+            started: std::time::Instant::now(),
+            build_hash: "test".into(),
+            auth_token: None,
+            reconciled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        for id in [1, 2, 3] {
+            capture_inner(&state, id, "fixture", Arc::new(Never)).await.unwrap();
+        }
+        let c = state.store.read().unwrap();
+        let card = |id: i64| -> String { c.query_row("SELECT card_id FROM cmd_history WHERE id=?1", [id], |r| r.get(0)).unwrap() };
+        assert_ne!(card(1), card(2), "a request three hours later is not folded into the first one's card");
+        assert_eq!(card(2), card(3), "a follow-up two minutes later joins the card it follows");
+        let log: String = c.query_row("SELECT log FROM issues WHERE id=?1", [card(3)], |r| r.get(0)).unwrap();
+        assert!(log.contains("Follow-up sent 120s after MSG-2"), "the fold records its reason: {log}");
+    }
+
+    #[test]
+    fn a_follow_up_is_measured_from_the_cards_newest_message() {
+        assert!(intake_follow_up(Some((7, 0)), INTAKE_FOLLOW_UP_MS, "X-1").is_ok());
+        assert!(intake_follow_up(Some((7, 0)), INTAKE_FOLLOW_UP_MS + 1, "X-1").is_err());
+        assert!(intake_follow_up(Some((7, 5_000)), 0, "X-1").is_err(), "an older message never follows a newer one");
+        assert!(intake_follow_up(None, 0, "X-1").is_err());
     }
 
     #[tokio::test]
@@ -2295,6 +2464,42 @@ mod tests {
         );
     }
 
+/// summon-project, 2026-12-23: a scheduled wake naming SP-1329 was planned as
+    /// a new card "Claim and execute SP-1329" (SP-1330). A schedule naming an
+    /// open card appends to it; an owner message naming one still creates.
+    #[test]
+    fn a_scheduled_wake_naming_an_open_card_appends_to_it_instead_of_creating() {
+        let run = |mtype: &str| {
+            let c = crate::db::migrate::test_memdb();
+            let named = bs::create_issue(&c, &new_issue("fixture", "Idle recovery review", "the open card", "investigation"), 1).unwrap();
+            let text = format!("Summon idle recovery · claim · {}. Recheck ownership.", named.id);
+            c.execute(
+                "INSERT INTO cmd_history(id,session,text,type,ts,capture_pending,origin) VALUES (1,'fixture',?1,?2,1,1,'[SCHED-5226] wake')",
+                rusqlite::params![text, mtype],
+            )
+            .unwrap();
+            let (rows, _) = candidates(&c, "fixture", &text, 24).unwrap();
+            let mut d = plan();
+            d.tasks.truncate(1);
+            d.tasks[0].existing_id = None;
+            d.tasks[0].action = "create".into();
+            d.tasks[0].title = format!("Claim and execute {}", named.id);
+            apply(&c, 1, "fixture", &text, &d, &rows, &json!({})).unwrap();
+            let n: i64 = c.query_row("SELECT count(*) FROM issues", [], |r| r.get(0)).unwrap();
+            (n, bs::get_issue(&c, &named.id).unwrap().unwrap())
+        };
+        let (n, card) = run("schedule");
+        assert_eq!(n, 1, "a scheduled wake naming an open card creates no card about it");
+        assert!(card.desc.contains("Request MSG-1"), "it appends to the named card: {:?}", card.desc);
+        let (n, _) = run("user");
+        assert_eq!(n, 2, "an owner message keeps its planned card");
+        // And a schedule prompt interpretation gave up on files no
+        // "Structure request" card (SP-1329); owner and peer messages still do.
+        let src = include_str!("board_lifecycle.rs");
+        assert!(src.contains("if retry <= now && kind == \"schedule\" {\n            retire_uninterpreted_schedule("),
+            "the give-up path must route a schedule away from hand_intake_to_worker");
+    }
+
     #[test]
     fn a_scheduled_prompt_naming_a_card_appends_and_never_rewrites_it() {
         let (before, after) = update_named_card_from("schedule", "[SCHED-3886] MF-4470: read cargo ref-check");
@@ -2430,7 +2635,7 @@ mod tests {
     fn receipt(c: &Connection, id: i64, text: &str) {
         c.execute("INSERT INTO cmd_history(id,session,text,type,ts,capture_pending) VALUES (?1,'fixture',?2,'user',1,1)",rusqlite::params![id,text]).unwrap();
     }
-    /// Ethan, 2026-10-28 ("this is wrong"): an owner message staged for the
+    /// The owner, 2026-10-28 ("this is wrong"): an owner message staged for the
     /// board and planned as tasks read "not sent -> TP-118" and never reached
     /// the worker. Its text is now queued verbatim once the plan commits, and
     /// delivering it stamps the row so it reads "delivered via board".

@@ -6,15 +6,12 @@
 // job runs. Live transcription and the jobs themselves are proven on real
 // speech by desktop/test/recorder-live-e2e.py.
 import { test, expect, Page } from './fixtures';
+import { useRecordingsDir } from './recordings-dir';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
 declare function switchView(view: string): void;
-
-async function token(page: Page): Promise<string> {
-  return page.evaluate(() => (window as any)._AMUX_AUTH_TOKEN as string);
-}
 
 function seed(dir: string, id: string) {
   const base = `2026-10-28_10-00-00_${id}`;
@@ -34,10 +31,11 @@ function seed(dir: string, id: string) {
     transcript: { status: 'done', engine: 'whisper.cpp', live: true, md: `${base}.md`, segments_file: `${base}.transcript.json`, words: 30, excerpt: 'Thanks everyone' },
     notes: { status: 'done', md: `${base}.notes.md`, title: 'AMUX Product Sync', summary: 'The team reviewed the recorder and planned worker integration.',
       key_points: ['macOS recording is stable', 'Workers can be tagged'], decisions: ['Ship the hotkey'],
-      action_items: [{ text: 'Finish worker tagging UI', owner: 'Sarah', done: false }, { text: 'Prepare beta plan', owner: 'Ethan', done: false }] },
+      chapters: [{ title: 'Worker integration', src: ['gone'], at_ms: 252_000, points: ['Two workers share one queue'] }], topics: ['recovery'],
+      action_items: [{ text: 'Finish worker tagging UI', owner: 'Sarah', done: false }, { text: 'Prepare beta plan', owner: 'Owner', done: false }] },
     about: { title: 'AMUX Product Sync', workers: ['rec-panes-w'], groups: [], why: 'It is about the recorder.' },
     meeting: { source: 'google', title: 'AMUX Product Sync', start: '2026-10-28T10:00:00-04:00', end: '2026-10-28T11:00:00-04:00',
-      attendees: ['ethan@example.com', 'sarah@example.com', 'james@example.com', 'maria@example.com', 'dan@example.com', 'lee@example.com'],
+      attendees: ['owner@example.com', 'sarah@example.com', 'james@example.com', 'maria@example.com', 'dan@example.com', 'lee@example.com'],
       meeting_url: 'https://zoom.us/j/1' },
     user_notes: '[04:12] worker integration matters',
   };
@@ -46,12 +44,10 @@ function seed(dir: string, id: string) {
 }
 
 async function setup(page: Page) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amux-e2e-recpanes-'));
   await page.addInitScript(() => { localStorage.setItem('amux_walkthrough_done', '1'); });
   await page.goto('/');
-  const tok = await token(page);
+  const { dir, token: tok } = await useRecordingsDir(page);
   const h = { Authorization: `Bearer ${tok}` };
-  expect((await page.request.post('/api/recordings/config', { headers: h, data: { dir } })).status()).toBe(200);
   // A worker to suggest and send to (created stopped: nothing starts).
   await page.request.post('/api/sessions', { headers: h, data: { name: 'rec-panes-w', dir: os.tmpdir(), desc: 'Catalogues meetings for presales.' } });
   const id = 'rpanes' + Date.now().toString(36);
@@ -88,6 +84,23 @@ test('a filed meeting opens into its transcript, notes, summary, action items, w
   await expect(page.locator('.rec-notes')).toContainText('Ship the hotkey');
   // Summary, then action items: a tick is saved on the recording.
   await expect(page.locator('#rec-side-body')).toContainText('planned worker integration');
+  // Who talked is counted from the lines (recording_insights.rs), no model.
+  await expect(page.locator('.rec-talk')).toContainText('You63% · 0:12');
+  await expect(page.locator('.rec-talk')).toContainText('Them37% · 0:07');
+  // The other side can be named; the name is on the lines too, and "" goes back.
+  await page.locator('.rec-them').click();
+  await page.locator('#modal-prompt-input').fill('Sarah');
+  await page.locator('#modal-prompt-input').press('Enter');
+  await expect(page.locator('.rec-talk')).toContainText('Sarah37%');
+  await expect(page.getByLabel('Notes format')).toHaveValue('');
+  await expect(page.getByLabel('Notes format').locator('option')).toHaveCount(8);
+  await page.screenshot({ path: test.info().outputPath('talk.png') });
+  await expect(page.locator('.rec-chapter .rec-ch-points li')).toHaveText(['Two workers share one queue']);
+  await page.locator('.rec-chapter .rec-src').click();
+  await expect(page.locator('#rec-lines .rec-line.at')).toContainText('worker integration');
+  await expect(page.locator('.rec-line.them .rec-line-who').first()).toHaveText('Sarah');
+  await page.locator('.rec-topics button', { hasText: 'recovery' }).click();
+  await expect(page.locator('#rec-lines .rec-line:visible')).toHaveCount(1);
   await page.locator('#rec-side .rec-tab[data-s="actions"]').click();
   await page.locator('.rec-action input').first().check();
   await expect.poll(() => {

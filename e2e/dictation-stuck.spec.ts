@@ -10,11 +10,12 @@
 // Here two pages of one context stand in for the two windows, and a stand-in
 // app sends every answer to the second page, as the app did.
 import { test, expect, allowUnusedRoute } from './fixtures';
+import { standInRecorder } from './stand-in-recorder';
 import type { Page } from '@playwright/test';
 
 async function settle(page: Page): Promise<void> {
   await page.addInitScript(() => {
-    localStorage.setItem('amux_walkthrough_done', '1');
+    localStorage.setItem('amux_walkthrough_done', '1'); localStorage.setItem('dict_native_ok', '1');
     (window as any)._asked = [];
     (window as any)._beacons = [];
     (window as any).webkit = { messageHandlers: { amuxDictation: { postMessage: (m: any) => (window as any)._asked.push(m) } } };
@@ -183,6 +184,7 @@ async function route(page: Page) {
   allowUnusedRoute(page, '**/api/dictate');   // a stuck take never reaches the names pass
 }
 async function micStub(page: Page) {
+  await standInRecorder(page);
   await page.addInitScript(() => {
     Object.defineProperty(MediaDevices.prototype, 'getUserMedia', { configurable: true, value: async () => {
       const ctx = new AudioContext(); const osc = ctx.createOscillator(); const dest = ctx.createMediaStreamDestination();
@@ -192,7 +194,7 @@ async function micStub(page: Page) {
 }
 async function settle2(page: Page) {
   await page.addInitScript(() => {
-    localStorage.setItem('amux_walkthrough_done', '1');
+    localStorage.setItem('amux_walkthrough_done', '1'); localStorage.setItem('dict_native_ok', '1');
     (window as any)._beacons = [];
     const f = window.fetch.bind(window);
     window.fetch = (u: any, o: any) => {

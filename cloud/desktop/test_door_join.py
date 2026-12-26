@@ -31,6 +31,7 @@ class DoorJoin(unittest.TestCase):
         home = os.path.join(cls.tmp, "home"); os.makedirs(home)
         cls.amux = subprocess.Popen([BIN], env={"HOME": home, "PATH": os.environ["PATH"], "AMUX_HOME": os.path.join(cls.tmp, "amux"),
                                     "AMUX_RS_PORT": str(cls.amux_port), "AMUX_NO_SELF_ADOPT": "1",
+                                    "AMUX_AUTH_TOKEN": "none",      # as bootstrap.sh sets it: the door is the sign-in
                                     # The apps origin binds AMUX_RS_PORT+1, often the door port picked next.
                                     "AMUX_APPS_PORT": "0"},
                                     stdout=open(os.path.join(cls.tmp, "amux.log"), "w"), stderr=subprocess.STDOUT)
@@ -69,11 +70,11 @@ class DoorJoin(unittest.TestCase):
             if p:
                 p.terminate(); p.wait(timeout=10)
 
-    def amux_as(self, member, method, path, body=None):
+    def amux_as(self, member, method, path, body=None, headers=None):
         """A request the way Caddy forwards it: the member cookie is the door's X-Amux-Member, empty for the owner."""
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(f"https://127.0.0.1:{self.amux_port}{path}", data=data, method=method,
-                                     headers={"Cookie": f"amux_member={member or ''}", "Content-Type": "application/json"})
+                                     headers={"Cookie": f"amux_member={member or ''}", "Content-Type": "application/json", **(headers or {})})
         try:
             with urllib.request.urlopen(req, context=CTX, timeout=10) as r:
                 return r.status, json.loads(r.read() or b"null")
@@ -99,7 +100,7 @@ class DoorJoin(unittest.TestCase):
 
     def test_1_owner_has_no_member_token_and_administers_the_org(self):
         code, user, member, _ = self.check(basic=f"{OWNER}:{OWNER_PW}")
-        self.assertEqual((code, user, member), (200, OWNER, None))
+        self.assertEqual((code, user, member), (200, OWNER, ""))
         self.assertEqual(self.amux_as(member, "GET", "/api/org/invites")[0], 200)
         self.assertEqual(self.check(basic=f"{OWNER}:wrong-password")[0], 401)
 
@@ -136,11 +137,53 @@ class DoorJoin(unittest.TestCase):
         self.assertEqual(self.check(cookie=cookie)[0], 401)
         self.assertEqual(self.check(basic="dana@example.com:dana-password-1")[0], 401)
 
+    def test_2c_a_removed_teammate_never_becomes_the_owner(self):
+        # 2026-12-19: the door caches a membership for up to a minute. In that minute amux no longer knew
+        # the cookie, so the request fell through to local trust and a teammate limited to one worker
+        # could read and change everything, team invites included, right after being removed.
+        for path in ("/api/org/invites", "/api/org/members", "/api/board", "/api/schedules"):
+            self.assertEqual(self.amux_as(None, "GET", path)[0], 200, path)
+        code, d = self.amux_as(None, "POST", "/api/sessions", {"name": "alice", "dir": self.tmp, "start": False})
+        self.assertIn(code, (200, 201), d)
+        code, d = self.amux_as(None, "POST", "/api/org/invites", {"email": "finn@example.com", "scope_level": "worker", "scope_name": "alice"})
+        self.assertIn(code, (200, 201), d)
+        inv = d.get("token") or d.get("url", "").rsplit("/", 1)[-1]
+        code, r, _ = self.door("POST", "/_door/join", form={"username": "finn@example.com", "password": "finn-password-1",
+                                                             "password2": "finn-password-1", "invite": inv})
+        self.assertEqual(code, 303)
+        via_door = {"X-Door-User": "finn@example.com"}
+        self.assertEqual(self.amux_as(inv, "GET", "/api/org/invites", headers=via_door)[0], 403)      # limited while a member
+        _, ms = self.amux_as(None, "GET", "/api/org/members")
+        mid = next(m["id"] for m in (ms.get("members") if isinstance(ms, dict) else ms) if m["email"] == "finn@example.com")
+        self.assertIn(self.amux_as(None, "DELETE", f"/api/org/members/{mid}")[0], (200, 204))
+        got = {path: self.amux_as(inv, "GET", path, headers=via_door)[0]
+               for path in ("/api/org/invites", "/api/org/members", "/api/board", "/api/schedules")}
+        got["invite themselves back"] = self.amux_as(inv, "POST", "/api/org/invites", {"email": "finn@example.com", "scope_level": "global"}, headers=via_door)[0]
+        self.assertEqual(got, {k: 401 for k in got})
+        self.assertEqual(self.amux_as(None, "GET", "/api/org/invites")[0], 200)                        # the owner is unaffected
+
+    def test_2b_an_invite_cannot_take_over_a_token_member(self):
+        # Security review 2026-12-14 #9: someone who joined by token (members file, no door password)
+        # is refused at /_door/join, so another invite cannot set a password on their email.
+        with open(self.members, "a") as f:
+            f.write("erin@example.com tok-erin-123\n")
+        # The refusal comes before the invite is read, so any invite value shows it.
+        code, _, page = self.door("POST", "/_door/join", form={"username": "erin@example.com", "password": "takeover-pass-1",
+                                                                "password2": "takeover-pass-1", "invite": "any-invite"})
+        self.assertEqual(code, 400)
+        self.assertIn(b"already has an account", page)
+        with open(self.joined) as f:
+            self.assertNotIn("erin@example.com", f.read())
+
     def test_3_status_page_reports_dashboard_and_commit(self):
         code, _, body = self.door("GET", "/_door/status")
         st = json.loads(body)
         self.assertEqual(code, 200)
         self.assertTrue(st["live_commit"]); self.assertIs(st["dashboard"], True); self.assertEqual(st["verdict"], "unknown")
+        # Signed out, it says the server is up without naming what it runs (security review #10).
+        self.assertEqual(st["live_commit"], "running")
+        self.assertTrue(st.get("redacted"))
+        self.assertFalse({"commit", "checkout", "digest"} & set(st))
 
 
     def entry(self, sub, aud="acme", exp=None, secret=None):
@@ -154,7 +197,7 @@ class DoorJoin(unittest.TestCase):
         code, r, _ = self.door("GET", "/_door/enter?t=" + self.entry(OWNER))
         self.assertEqual((code, r.getheader("Location")), (303, "/"))
         cookie = "; ".join(v.split(";")[0] for k, v in r.getheaders() if k.lower() == "set-cookie")
-        self.assertEqual(self.check(cookie=cookie)[:3], (200, OWNER, None))
+        self.assertEqual(self.check(cookie=cookie)[:3], (200, OWNER, ""))
         # Expired, forged, another server's, and a stranger's links do not sign anyone in.
         for t in (self.entry(OWNER, exp=time.time() - 1), self.entry(OWNER, secret="cd" * 32),
                   self.entry(OWNER, aud="other"), self.entry("stranger@example.com")):

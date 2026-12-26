@@ -19,9 +19,6 @@
   <meta property="og:type" content="article">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css?v=20261212">
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"amux","item":"https://amux.io/"},{"@type":"ListItem","position":2,"name":"Guides","item":"https://amux.io/guides/"},{"@type":"ListItem","position":3,"name":"Measuring AI Coding Agent ROI","item":"https://amux.io/guides/measuring-ai-coding-agent-roi/"}]}</script>
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"How to Measure AI Coding Agent ROI: The Engineering Leader's Framework (2026)","description":"Developers believe AI makes them 20% faster. Measurement shows a 19% slowdown. Only 5% of AI pilots deliver sustained value at scale. The vendor-neutral framework for measuring what AI coding agents actually deliver.","url":"https://amux.io/guides/measuring-ai-coding-agent-roi/","datePublished":"2026-05-22","dateModified":"2026-07-20","author":{"@type":"Organization","name":"amux","url":"https://amux.io/"},"publisher":{"@type":"Organization","name":"amux","url":"https://amux.io/","logo":{"@type":"ImageObject","url":"https://amux.io/icon.png"}}}</script>
@@ -82,16 +79,18 @@
   [data-theme="light"] .cmp-table th,
   [data-theme="light"] .cmp-table td   { border-bottom-color: var(--border); }
   </style>
-  <link rel="stylesheet" href="/nav.css?v=20261212">
+  <link rel="stylesheet" href="/nav.css?v=20261224">
   <meta property="og:site_name" content="amux">
   <meta name="twitter:image" content="https://amux.io/og/guides-measuring-ai-coding-agent-roi.jpg">
   <meta name="twitter:title" content="How to Measure AI Coding Agent ROI: The Engineering Leader&#x27;s Framework (2026)">
   <meta name="twitter:description" content="Developers believe AI makes them 20% faster. Measurement shows a 19% slowdown. The vendor-neutral framework for measuring what AI coding agents actually deliver.">
-  <script src="/site.js?v=20261212"></script>
+  <link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/site.js?v=20261224"></script>
+  <link rel="stylesheet" href="/stage.css?v=20261224">
 </head>
 <body>
   <header class="site-header">
-    <a class="logo" href="/">amux</a>
+    <a class="logo" href="/" aria-label="amux home"><svg class="logo-mark" viewBox="0 0 64 64" aria-hidden="true"><defs><mask id="amux-hdr-m"><rect width="64" height="64" fill="#fff"/><rect x="9.5" y="34" width="45" height="12" rx="6" fill="#000"/></mask></defs><path mask="url(#amux-hdr-m)" d="M32 9 L11 55 M32 9 L53 55" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="12" y="36.5" width="11" height="7" rx="3.5"/><rect x="26.5" y="36.5" width="11" height="7" rx="3.5"/><rect x="41" y="36.5" width="11" height="7" rx="3.5"/></svg>amux</a>
     <nav aria-label="Main">
       <details class="nav-drop" data-cta-loc="nav-solutions">
         <summary><span class="nd-label">solutions</span><span class="nd-sr">Menu</span><svg class="nd-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="nd-burger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
@@ -104,6 +103,7 @@
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
           <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
           <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
+          <a href="/solutions/law-firms/" data-cta-loc="nav-solutions-law-firms">Law firms</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
           <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
@@ -122,7 +122,8 @@
       <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
-  <main>
+  <main class="has-rail">
+    <aside class="rail"><div class="rail-in"><img class="rail-print" src="/art/prints/lanes-1.svg" width="1200" height="900" alt=""></div></aside>
     <div class="breadcrumb"><a href="/">amux</a> <span class="sep">&rsaquo;</span> <a href="/guides/">Guides</a> <span class="sep">&rsaquo;</span> <span>Measuring AI Coding Agent ROI</span></div>
     <span class="updated-badge">May 2026</span>
     <h1>How to Measure AI Coding Agent ROI</h1>
@@ -367,7 +368,7 @@
       <div class="phase-label">Phase 1 &mdash; Week 1&ndash;2</div>
       <h3>Establish Your Baseline</h3>
       <p>Measure the 7 metrics above for a 2&ndash;4 week period <em>before</em> changing anything. Use your existing git history and CI pipeline data. Critical: capture <strong>cycle time</strong>, <strong>review time</strong>, <strong>defect escape rate</strong>, and <strong>DORA metrics</strong> from the last 30 days as your baseline.</p>
-      <p>Tools: <a href="https://linearb.io/" target="_blank" rel="noopener">LinearB</a>, <a href="https://www.sleuth.io/" target="_blank" rel="noopener">Sleuth</a>, <a href="https://www.pluralsight.com/product/flow" target="_blank" rel="noopener">Pluralsight Flow</a>, <a href="https://waydev.co/" target="_blank" rel="noopener">Waydev</a>, or manual extraction from <a href="https://github.com/" target="_blank" rel="noopener">GitHub</a> / <a href="https://about.gitlab.com/" target="_blank" rel="noopener">GitLab</a> APIs.</p>
+      <p>Tools: <a href="https://linearb.io/" target="_blank" rel="noopener">LinearB</a>, <a href="https://www.sleuth.io/" target="_blank" rel="noopener">Sleuth</a>, <a href="https://www.lucerne.com/product/flow" target="_blank" rel="noopener">Lucerne Flow</a>, <a href="https://waydev.co/" target="_blank" rel="noopener">Waydev</a>, or manual extraction from <a href="https://github.com/" target="_blank" rel="noopener">GitHub</a> / <a href="https://about.gitlab.com/" target="_blank" rel="noopener">GitLab</a> APIs.</p>
     </div>
 
     <div class="phase-card">
@@ -425,7 +426,7 @@
       <div class="phase-label">Layer 1 &mdash; Git &amp; CI Pipeline Analytics</div>
       <h3>Delivery Metrics</h3>
       <p>Tracks cycle time, PR size, merge rate, deployment frequency, and change failure rate from your existing <a href="https://github.com/" target="_blank" rel="noopener">GitHub</a> / <a href="https://about.gitlab.com/" target="_blank" rel="noopener">GitLab</a> data and CI pipeline.</p>
-      <p><strong>Tools:</strong> <a href="https://linearb.io/" target="_blank" rel="noopener">LinearB</a>, <a href="https://www.sleuth.io/" target="_blank" rel="noopener">Sleuth</a>, <a href="https://www.pluralsight.com/product/flow" target="_blank" rel="noopener">Pluralsight Flow</a>, <a href="https://waydev.co/" target="_blank" rel="noopener">Waydev</a>, <a href="https://www.faros.ai/" target="_blank" rel="noopener">Faros AI</a>, or the <a href="https://github.com/" target="_blank" rel="noopener">GitHub</a> / <a href="https://about.gitlab.com/" target="_blank" rel="noopener">GitLab</a> APIs directly. You likely already have this data &mdash; the challenge is segmenting it by AI-assisted vs. non-AI-assisted work.</p>
+      <p><strong>Tools:</strong> <a href="https://linearb.io/" target="_blank" rel="noopener">LinearB</a>, <a href="https://www.sleuth.io/" target="_blank" rel="noopener">Sleuth</a>, <a href="https://www.lucerne.com/product/flow" target="_blank" rel="noopener">Lucerne Flow</a>, <a href="https://waydev.co/" target="_blank" rel="noopener">Waydev</a>, <a href="https://www.faros.ai/" target="_blank" rel="noopener">Faros AI</a>, or the <a href="https://github.com/" target="_blank" rel="noopener">GitHub</a> / <a href="https://about.gitlab.com/" target="_blank" rel="noopener">GitLab</a> APIs directly. You likely already have this data &mdash; the challenge is segmenting it by AI-assisted vs. non-AI-assisted work.</p>
     </div>
 
     <div class="phase-card">

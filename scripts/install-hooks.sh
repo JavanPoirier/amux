@@ -98,6 +98,14 @@ install_guard_only() {
   # destroyed. Missing files are installed (and must then be committed in that
   # repo); divergent ones are classified by the guard-features tokens below.
   local hooksdir="$target/.git/hooks" hp tracked_hooks=0
+  # A push runs minutes of pre-push gates before git sends anything, and
+  # GitHub closed the idle SSH connection under them four times on 2026-12-23
+  # ("Connection to ssh.github.com closed by remote host"). A keepalive holds
+  # it open. Set only when the repo has no ssh command of its own.
+  if [ -z "$(git -C "$target" config --get core.sshCommand 2>/dev/null)" ]; then
+    git -C "$target" config core.sshCommand "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=20" \
+      && echo "  ok   $target core.sshCommand keeps a long push alive (verdict=ssh_keepalive_set)"
+  fi
   hp=$(git -C "$target" config core.hooksPath 2>/dev/null || true)
   if [ -n "$hp" ]; then
     case "$hp" in /*) hooksdir="$hp" ;; *) hooksdir="$target/$hp" ;; esac
@@ -326,6 +334,7 @@ install -m 0755 "$ROOT/scripts/git-hooks/prepare-commit-msg" "$HOOKS/prepare-com
 install -m 0755 "$ROOT/scripts/git-hooks/pre-push" "$HOOKS/pre-push"
 install -m 0755 "$ROOT/scripts/git-hooks/append-only-push-guard" "$HOOKS/append-only-push-guard"
 install -m 0755 "$ROOT/scripts/git-hooks/post-commit" "$HOOKS/post-commit"
+install -m 0755 "$ROOT/scripts/git-hooks/post-checkout" "$HOOKS/post-checkout"
 
 # THE FIFTH GUARD, which is not a git hook and had no installer at all (AF-409).
 #
@@ -393,7 +402,7 @@ fi
 # commits printed "Security scan passed" from a scanner that could match none of
 # them.
 fail=0
-for h in pre-commit amux-staged-guard prepare-commit-msg pre-push post-commit append-only-push-guard; do
+for h in pre-commit amux-staged-guard prepare-commit-msg pre-push post-commit post-checkout append-only-push-guard; do
   if cmp -s "$ROOT/scripts/git-hooks/$h" "$HOOKS/$h"; then
     echo "  ok   $HOOKS/$h matches scripts/git-hooks/$h"
   else

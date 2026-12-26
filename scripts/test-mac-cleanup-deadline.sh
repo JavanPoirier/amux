@@ -70,11 +70,14 @@ check "a binding share is said, with its verdict"     yes  "$(has "$out" 'cargo 
 echo "1c. a slow health check still leaves worktrees and the fseventsd census their time (Mac self RCA 20261108-050521)"
 # Replays the 03:01 tick of 2026-11-08: vm cpu caps 21s and health 106s before the
 # first arm, every budgeted arm spending its whole share, the unbudgeted ones their
-# measured seconds. The census was not in the plan, so it got nothing and was skipped.
+# measured seconds. The census ran last then, and was skipped; since
+# 2026-12-25 it runs before all of it, and its share must hold a whole 20 s sample.
 got=$(TICK_PATH="$TICK" bash -c '
   AMUX_CLEANUP_LIB_ONLY=1 . "$TICK_PATH" >/dev/null
-  SECONDS=127; t=127
   spend() { t=$(( t + $1 )); SECONDS=$t; }
+  SECONDS=5; t=5
+  tick_arm "fseventsd churn census" CHURN_BUDGET_S >/dev/null; rc=$?
+  SECONDS=127; t=127
   tick_arm "cargo targets" TARGET_SCAN_S TARGET_BUDGET_S >/dev/null && spend $(( TARGET_SCAN_S + TARGET_BUDGET_S ))
   tick_arm "superseded artifacts" TARGET_SCAN_S TARGET_BUDGET_S >/dev/null && spend $(( TARGET_SCAN_S + TARGET_BUDGET_S ))
   tick_arm "vm images" >/dev/null && spend 4
@@ -84,13 +87,14 @@ got=$(TICK_PATH="$TICK" bash -c '
   tick_arm "lane tmp" LANE_TMP_BUDGET_S >/dev/null && spend "$LANE_TMP_BUDGET_S"
   tick_arm "worktrees" WORKTREE_BUDGET_S >/dev/null && spend "$WORKTREE_BUDGET_S"
   wt=$WORKTREE_BUDGET_S
-  tick_arm "fseventsd churn census" CHURN_BUDGET_S >/dev/null; rc=$?
   printf "%s|%s|%s|%s" "$rc" "${TICK_SKIPPED:-none}" "$wt" "$CHURN_BUDGET_S"')
 IFS='|' read -r rc skipped wt churn <<<"$got"
 check "the census runs"                               0    "$rc"
 check "no arm is skipped"                             none "$skipped"
 check "worktrees keeps a working budget (3-13s)"      yes  "$([ "$wt" -ge 8 ] && echo yes || echo no)"
-check "the census keeps a working budget (3-23s)"     yes  "$([ "$churn" -ge 5 ] && echo yes || echo no)"
+check "the census keeps its whole 20s sample"         yes  "$([ "$churn" -ge 20 ] && echo yes || echo no)"
+
+check "the tick samples before its first slow arm"    yes  "$(awk '/^  if needs_reboot .*then fse_census; fi$/{c=NR} /tick_arm "vm cpu caps" &&|^system_health "\$DRY"$/{if(!a)a=NR} END{print (c && a && c<a) ? "yes" : "no"}' "$TICK")"
 
 echo "1d. no arm runs past its share, and one that does is named (Mac self RCA 20261127-095953)"
 # 2026-11-27: worktrees took 68-70s on a 23-28s share (only its budget was capped,
@@ -131,7 +135,7 @@ LT="$FIX/lt1"; mkdir -p "$LT/root/w/co" "$LT/bin" "$LT/state"
 echo "gitdir: /nonexistent" > "$LT/root/w/co/.git"
 touch -t 202601010000 "$LT/root/w/co/.git" "$LT/root/w/co" "$LT/root/w"
 printf '#!/bin/sh\nexec sleep 30\n' > "$LT/bin/git"; chmod +x "$LT/bin/git"
-sqlite3 "$LT/s.db" "CREATE TABLE schedules(command TEXT, enabled INT, deleted TEXT)"
+sqlite3 "$LT/s.db" "CREATE TABLE schedules(command TEXT, enabled INT, deleted TEXT, when_check TEXT)"
 t0=$(date +%s)
 out=$(TICK_PATH="$TICK" LTR="$LT" bash -c '
   AMUX_CLEANUP_LIB_ONLY=1 . "$TICK_PATH" >/dev/null
@@ -148,7 +152,7 @@ LU="$FIX/lt2"; mkdir -p "$LU/root/w/big" "$LU/bin" "$LU/state"
 for i in $(seq 1 70); do : > "$LU/root/w/big/f$i"; done
 touch -t 202601010000 "$LU/root/w/big"/* "$LU/root/w/big" "$LU/root/w"
 printf '#!/bin/sh\nexit 1\n' > "$LU/bin/du"; chmod +x "$LU/bin/du"
-sqlite3 "$LU/s.db" "CREATE TABLE schedules(command TEXT, enabled INT, deleted TEXT)"
+sqlite3 "$LU/s.db" "CREATE TABLE schedules(command TEXT, enabled INT, deleted TEXT, when_check TEXT)"
 out=$(TICK_PATH="$TICK" LTR="$LU" bash -c '
   AMUX_CLEANUP_LIB_ONLY=1 . "$TICK_PATH" >/dev/null
   PATH="$LTR/bin:$PATH"
@@ -184,7 +188,7 @@ if [ "$(uname)" = Darwin ]; then
         AMUX_CLEANUP_FSEVENTSD_CMD=true AMUX_CLEANUP_STATE_DIR="$FIX/tick" AMUX_CLEANUP_TARGET_ROOTS="$FIX/none" \
         AMUX_CLEANUP_PURGE_CMD=true AMUX_CLEANUP_CLAUDE_TMP_ROOT="$FIX/none" AMUX_CLEANUP_LANE_TMP_ROOT="$FIX/none" \
         AMUX_CLEANUP_USER_TMP=0 AMUX_CLEANUP_WORKTREE_ROOTS="$FIX/none" AMUX_CLEANUP_CHURN_ROOTS="$FIX/none" \
-        AMUX_CLEANUP_VM_LIST_CMD=true AMUX_CLEANUP_VM_IMAGE_PRUNE_CMD=true AMUX_CLEANUP_SESSIONS_CMD=false \
+        AMUX_CLEANUP_DISK_FLOOR_GB=0 AMUX_CLEANUP_VM_LIST_CMD=true AMUX_CLEANUP_VM_IMAGE_PRUNE_CMD=true AMUX_CLEANUP_SESSIONS_CMD=false \
         AMUX_CLEANUP_AGENTS="" AMUX_CLEANUP_REPORT_GB=99999 AMUX_CLEANUP_HISTORY_CMD=true AMUX_CLEANUP_CARD_CMD=true \
         AMUX_CLEANUP_RECLAIM_TRIGGER_CMD="${RECLAIM_TRIGGER_STUB:-echo 204}" AMUX_CLEANUP_DEMOTE_PS_CMD=true AMUX_CLEANUP_ESCALATE_CMD=true "$@" bash "$TICK" --dry-run 2>&1; }
   out=$(run env AMUX_CLEANUP_TICK_BUDGET_S=1 AMUX_CLEANUP_TICK_RESERVE_S=1); rc=$?

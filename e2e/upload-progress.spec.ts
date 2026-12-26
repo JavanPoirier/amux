@@ -1,4 +1,4 @@
-// AMUX-5504 (Ethan, 2026-10-02): a 40 MB video from the iPhone app sat at
+// AMUX-5504 (owner, 2026-10-02): a 40 MB video from the iPhone app sat at
 // "Uploading 0%". upload/start answered three times; no chunk ever reached the
 // server. Each case below is one rule of the fix, driven through the real
 // composer with routed upload endpoints (no real worker is involved).
@@ -14,7 +14,6 @@ async function setup(page: Page) {
   });
   await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({json: [{name: 'up-worker', running: true, status: 'idle', dir: '/tmp/up'}]}));
   await page.route(/\/api\/sessions\/up-worker\/peek\?/, r => r.fulfill({json: {name: 'up-worker', live: 'Worker output', history: ''}}));
-  await page.route(/\/api\/sessions\/up-worker\/subagents$/, r => r.fulfill({json: {session: 'up-worker', subagents: []}}));
   await page.goto('/', {waitUntil: 'domcontentloaded'});
   await page.waitForFunction(() => typeof (window as any).openPeek === 'function');
   await page.evaluate(() => (window as any).openPeek('up-worker'));

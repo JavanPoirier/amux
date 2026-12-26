@@ -1,15 +1,15 @@
 //! Per-message human approval for worker-originated EXTERNAL email
-//! (AMUX-3510 — Ethan's rule, stated twice on 2026-08-22: "we never send an
-//! email to a customer before Ethan gives explicit approval" and "workers can
+//! (AMUX-3510 — the owner's rule, stated twice on 2026-08-22: "we never send an
+//! email to a customer before the owner gives explicit approval" and "workers can
 //! never send emails to people without explicit permissions").
 //!
 //! # The incident this encodes
 //!
-//! At 13:49:52Z the autodesk lane POSTed /api/email/reply and a 4KB message
-//! reached four external Autodesk addresses on a live customer thread. Its
+//! At 13:49:52Z the proseware lane POSTed /api/email/reply and a 4KB message
+//! reached four external Proseware addresses on a live customer thread. Its
 //! authorization was a general "do them all" about a board queue. The lane
 //! had read the outbound-comms rules and had itself flagged the send as
-//! needing Ethan — and still sent. Their own words in the request that led
+//! needing the owner — and still sent. Their own words in the request that led
 //! here: "a rule I can talk myself past is not a control." So the control
 //! lives in the API, not in worker prompts.
 //!
@@ -43,14 +43,14 @@
 //!   external sends skip the gate. DELIBERATELY EMPTY by default: gtm-ticker
 //!   and refresh-house sent 26 external emails in the last 14 days and WILL
 //!   start queueing approvals — that is the mandate as given, and the
-//!   exemption is Ethan's one env line to write, not this code's to assume.
+//!   exemption is the owner's one env line to write, not this code's to assume.
 
 use crate::config::now_f64;
 use crate::integrations::email::OUR_DOMAINS;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// An approval not consumed within this window expires (autodesk's sketch:
+/// An approval not consumed within this window expires (proseware's sketch:
 /// "an hour seems right"). Outbound email is EXEMPT since AMUX-5240: see
 /// [`never_expires`].
 pub const APPROVAL_TTL_S: f64 = 3600.0;
@@ -423,7 +423,7 @@ pub fn internal_domains(home: &Path) -> Vec<String> {
     out
 }
 
-/// Sessions whose external sends skip the gate. Empty unless Ethan sets it.
+/// Sessions whose external sends skip the gate. Empty unless the owner sets it.
 pub fn exempt_sessions(home: &Path) -> Vec<String> {
     env_list(home, "AMUX_EMAIL_EXTERNAL_EXEMPT")
 }
@@ -526,7 +526,7 @@ pub enum Consume {
 /// gate did exactly that: it consumed to learn the creator, then refused, and the
 /// human's draft was gone.
 ///
-/// autodesk bisected it, one probe per fresh approval, checking the pending list
+/// proseware bisected it, one probe per fresh approval, checking the pending list
 /// before and after:
 ///
 /// ```text
@@ -584,6 +584,27 @@ pub fn consume(home: &Path, id: &str) -> Consume {
         Some(now) => Consume::Ready(now),
         None => Consume::Ready(doc),
     }
+}
+
+/// The approver changed the words as they released the draft: the claimed
+/// record's body becomes what goes out, and `owner_edit.draft` keeps what the
+/// worker wrote. A second release of the same draft keeps the first draft.
+pub fn keep_owner_edit(home: &Path, id: &str, draft: &str, sent: &str, by: &str) {
+    if !valid_id(id) {
+        return;
+    }
+    let dir = approvals_dir(home);
+    let path = dir.join(format!("{id}.approved.json"));
+    let Some(mut doc) = std::fs::read_to_string(&path).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()) else {
+        tracing::warn!(approval = %id, measured = false, verdict = "email_owner_edit_unrecorded",
+            "[email] the approver's edit goes out but its record could not be read, so Outbound shows the draft");
+        return;
+    };
+    let first = doc.pointer("/owner_edit/draft").and_then(Value::as_str).unwrap_or(draft).to_string();
+    doc["owner_edit"] = json!({ "draft": first, "by": by, "at": now_f64() });
+    doc["payload"]["body"] = json!(sent);
+    let tmp = dir.join(format!(".{id}.owner-edit.tmp"));
+    fs_logged("keep_owner_edit", id, std::fs::write(&tmp, doc.to_string()).and_then(|_| std::fs::rename(&tmp, &path)));
 }
 
 /// Put a just-consumed draft back to pending, untouched: the release was
@@ -685,7 +706,7 @@ pub fn fate(home: &Path, id: &str) -> String {
                 GET /api/email/log shows who released it and when."
             .into();
     }
-    // NAME THE REJECTER, NEVER INFER ONE (autodesk, third instance of this
+    // NAME THE REJECTER, NEVER INFER ONE (proseware, third instance of this
     // defect in one day). This said "a human rejected it" — while the ledger row
     // for a headerless discard correctly reads `rejected_by: "unidentified"`.
     // So the MESSAGE asserted what the ROW refuses to assert, and pointed the
@@ -745,7 +766,7 @@ pub fn discard(home: &Path, id: &str, by: &str) -> Option<Value> {
     let dir = approvals_dir(home);
     let live = dir.join(format!("{id}.json"));
     let mut doc = serde_json::from_str::<Value>(&std::fs::read_to_string(&live).ok()?).ok()?;
-    // WHO, RECORDED IN THE DOC ITSELF (autodesk, third instance). `fate()` reads
+    // WHO, RECORDED IN THE DOC ITSELF (proseware, third instance). `fate()` reads
     // the directory and nothing else, so without this it could only GUESS who
     // discarded a draft — and it guessed "a human", which is exactly the
     // assertion this endpoint spent the morning learning not to make.
@@ -800,7 +821,7 @@ pub struct Change<'a> {
 }
 
 /// The lane that queued a held email rewrites its body before anyone approves
-/// it (Ethan, 2026-12-02: "the worker responsible for an outbound message can
+/// it (owner, 2026-12-02: "the worker responsible for an outbound message can
 /// edit something before it's approved"). Body only; see [`edit_draft`].
 pub fn edit_body(home: &Path, id: &str, by: &str, new_body: &str) -> Edit {
     edit_draft(home, id, by, Change { body: Some(new_body), ..Change::default() })
@@ -1030,7 +1051,7 @@ pub fn withdraw(home: &Path, id: &str, lane: &str) -> Withdraw {
 pub const SCHEDULE_MAX_AHEAD_S: f64 = 366.0 * 86400.0;
 
 /// Schedule a pending approval to send at `send_at` (unix seconds) instead of
-/// now (Ethan, 2026-11-08: "when i approve outbound email there should be
+/// now (owner, 2026-11-08: "when i approve outbound email there should be
 /// another button to schedule for a date/time").
 ///
 /// The human's decision is recorded on the pending doc as `scheduled`
@@ -1263,7 +1284,8 @@ pub fn list_pending(home: &Path) -> Vec<Value> {
                     sched.insert("edited".into(), json!(edit.is_some()));
                     if let (Some(Value::String(b)), true) = (edit, key == "scheduled") {
                         if let Some(review) = obj.get_mut("review").and_then(Value::as_object_mut) {
-                            review.insert("body".into(), json!(b));
+                            let draft = review.insert("body".into(), json!(b));
+                            review.insert("draft".into(), draft.unwrap_or(Value::Null));
                         }
                     }
                 }
@@ -1375,12 +1397,12 @@ mod tests {
     fn classifier_external_is_external_and_every_internal_shape_is_not() {
         let internal: Vec<String> = internal_domains(Path::new("/nonexistent-home"));
         let connected = vec![
-            "ethan@mixpeek.com".to_string(),
-            "esteininger21@gmail.com".to_string(),
+            "owner@mixpeek.com".to_string(),
+            "personal@example.com".to_string(),
         ];
         // The incident's own recipients: all external.
         let ext = external_recipients(
-            "hilmar.koch@autodesk.com, jonathan.brooks@autodesk.com",
+            "pat.lee@example.com, sam.ortiz@example.com",
             &internal,
             &connected,
         );
@@ -1388,11 +1410,11 @@ mod tests {
         // Internal domain, any case; a connected account's own address
         // (self-send, gmail.com!); empty and junk entries.
         assert!(external_recipients("Ops@Mixpeek.com", &internal, &connected).is_empty());
-        assert!(external_recipients("esteininger21@gmail.com", &internal, &connected).is_empty());
+        assert!(external_recipients("personal@example.com", &internal, &connected).is_empty());
         assert!(external_recipients(" , not-an-address ,", &internal, &connected).is_empty());
         // Mixed list: exactly the external one survives.
         let mixed =
-            external_recipients("ethan@mixpeek.com, ceo@customer.com", &internal, &connected);
+            external_recipients("owner@mixpeek.com, ceo@customer.com", &internal, &connected);
         assert_eq!(mixed, vec!["ceo@customer.com".to_string()]);
         // A DIFFERENT gmail address is NOT internal merely because a
         // connected account is on gmail — the exemption is the exact
@@ -1453,7 +1475,7 @@ mod tests {
         let home = dir.path();
         let id = create_approval(
             home,
-            "autodesk",
+            "proseware",
             "reply",
             json!({"message_id": "<x@y>", "body": "hi"}),
             json!({"to": "a@ext.com"}),
@@ -1570,38 +1592,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let send = |to: &str, cc: &str, subject: &str| {
-            (json!({"from": "ethan@mixpeek.com", "to": to, "cc": cc, "subject": subject, "body": "b"}),
+            (json!({"from": "owner@mixpeek.com", "to": to, "cc": cc, "subject": subject, "body": "b"}),
              json!({"endpoint": "send", "to": to, "cc": cc, "subject": subject, "body": "b"}))
         };
-        let (p, v) = send("Ali <Ali@TryProfound.com>", "ethan@mixpeek.com", "Profound x Mixpeek");
+        let (p, v) = send("Ali <Ali@Examplevendor.com>", "owner@mixpeek.com", "Vendor x Mixpeek");
         let first = parked(request_approval(home, "gtm-campaigns", "send", p, v).unwrap());
         // Same lane, same draft: still reused, never refused.
-        let (p, v) = send("ali@tryprofound.com", "ethan@mixpeek.com", "Re: Profound x Mixpeek");
+        let (p, v) = send("ali@examplevendor.com", "owner@mixpeek.com", "Re: Vendor x Mixpeek");
         let again = parked(request_approval(home, "gtm-campaigns", "send", p, v).unwrap());
         assert!(again.reused && again.id == first.id);
         // Same lane, new subject; another lane; recipient only on cc; a reply.
         for (lane, to, cc, subj) in [
-            ("gtm-campaigns", "ali@tryprofound.com", "", "A better subject"),
-            ("gtm-ticker", "ali@tryprofound.com", "", "Profound x Mixpeek"),
-            ("refresh-house", "bob@else.com", "ALI@tryprofound.com", "Hi"),
+            ("gtm-campaigns", "ali@examplevendor.com", "", "A better subject"),
+            ("gtm-ticker", "ali@examplevendor.com", "", "Vendor x Mixpeek"),
+            ("refresh-house", "bob@else.com", "ALI@examplevendor.com", "Hi"),
         ] {
             let (p, v) = send(to, cc, subj);
             let b = busy(request_approval(home, lane, "send", p, v).unwrap());
             assert_eq!((b.id.as_str(), b.session.as_str(), b.subject.as_str()),
-                (first.id.as_str(), "gtm-campaigns", "Profound x Mixpeek"), "{lane} {to} {cc} {subj}");
-            assert_eq!(b.overlap, vec!["ali@tryprofound.com".to_string()]);
+                (first.id.as_str(), "gtm-campaigns", "Vendor x Mixpeek"), "{lane} {to} {cc} {subj}");
+            assert_eq!(b.overlap, vec!["ali@examplevendor.com".to_string()]);
         }
         let b = busy(request_approval(home, "gtm-ticker", "reply", json!({"message_id": "<m@x>", "body": "r"}),
-            json!({"endpoint": "reply", "to": "ali@tryprofound.com", "subject": "Re: other", "in_reply_to": "<m@x>",
-                   "external_recipients": ["ali@tryprofound.com"]})).unwrap());
+            json!({"endpoint": "reply", "to": "ali@examplevendor.com", "subject": "Re: other", "in_reply_to": "<m@x>",
+                   "external_recipients": ["ali@examplevendor.com"]})).unwrap());
         assert_eq!(b.id, first.id);
         assert_eq!(list_pending(home).len(), 1, "nothing new was parked");
         // An internal address shared by two drafts is not a waiting person.
-        let (p, v) = send("carol@other.com", "ethan@mixpeek.com", "Hello");
+        let (p, v) = send("carol@other.com", "owner@mixpeek.com", "Hello");
         parked(request_approval(home, "gtm-campaigns", "send", p, v).unwrap());
         // A scheduled draft still counts as waiting.
         schedule(home, &first.id, now_f64() + 3600.0, "owner", None, None).unwrap();
-        let (p, v) = send("ali@tryprofound.com", "", "Later");
+        let (p, v) = send("ali@examplevendor.com", "", "Later");
         assert!(busy(request_approval(home, "gtm-ticker", "send", p, v).unwrap()).scheduled);
         // Withdrawn: the recipient is free again.
         let dir2 = tempfile::tempdir().unwrap();

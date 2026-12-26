@@ -1,5 +1,5 @@
 //! Event subscriptions, the parts beside the engine in `signals.rs`
-//! (docs/design/event-subscriptions.md; Ethan, 2026-11-11: "workers can
+//! (docs/design/event-subscriptions.md; the owner, 2026-11-11: "workers can
 //! 'subscribe' to events and there's a list of events across every piece of
 //! activity it can listen to and define its own natural language -> filters
 //! criteria").
@@ -237,6 +237,7 @@ pub(crate) fn board_event(conn: &rusqlite::Connection, row_id: &str, op: &str, o
 /// What each common type means. A type that is emitted and not listed here is
 /// reported `documented: false`, so the catalog itself shows the drift.
 const MEANINGS: &[(&str, &str)] = &[
+    ("worker.deleted", "a worker was deleted: its folder (dir), the repo and branch checked out there, whether that folder is a linked worktree and still exists, and whether amux reclaimed its own worktree. A shell schedule with trigger_on=worker.deleted is the place for the owner's own cleanup (api/worker_deleted.rs)"),
     ("browser.blocked", "a browser route landed on a page it cannot get past by itself: reason captcha or bot_check, with provider, url, profile and worker"),
     ("browser.route.start", "a worker started a browser route (profile, url)"),
     ("browser.route.action", "a worker acted in a browser route (click, type, key) and the page it ended on"),
@@ -443,6 +444,7 @@ pub(crate) fn catalog(conn: &rusqlite::Connection, days: i64) -> rusqlite::Resul
 /// none observed, so without this a subscription to it compiled and was then
 /// refused ("the filter reads fields email.received does not have").
 pub(crate) const DECLARED_FIELDS: &[(&str, &[&str])] = &[
+    ("worker.deleted", super::worker_deleted::FIELDS),
     (
         "email.received",
         &["account", "from", "from_address", "from_domain", "to", "cc", "subject", "snippet", "thread_id", "message_id",

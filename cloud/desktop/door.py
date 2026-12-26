@@ -43,20 +43,28 @@ counts only (sign-ins, connected model providers as booleans, workers, cards, sc
 groups, disk), never content, so cloud.amux.io can tell a customer who is stuck in setup from one
 who is working. Sign-in counts live in ACTIVITY_FILE, written by this process.
 
+Behind an AWS load balancer (/etc/amux-door/alb.json, written by bootstrap.sh AMUX_EDGE=aws-alb) none
+of the above signs anyone in: only the load balancer's signed statement does (verify_alb below).
+
   door.py serve                 listen on 127.0.0.1:8890
   door.py hash <user>           read a password on stdin, print a users line
+  door.py alb-check             is the load balancer config complete, and can this host check a signature
 """
 import base64
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
+import re
 import secrets
 import sys
 import threading
 import time
+import ssl
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -66,7 +74,6 @@ def tls_days_left(host):
     emails the operator when this falls under 14, weeks before customers would see an expired
     certificate (C9)."""
     import socket
-    import ssl
     host = host.split(":")[0].strip().lower()
     if not host or len(host) > 253 or not all(c.isalnum() or c in ".-" for c in host):
         return None
@@ -162,10 +169,12 @@ def check_headers(user, tok):
     """What /_door/check hands Caddy for a signed-in person. A member gets their amux member
     token; the owner (a password account with no member token, whom amux treats as the host
     owner) gets the owner proof, so amux no longer has to infer the owner from an empty cookie."""
-    out = [("X-Door-User", user)]
-    if tok:
-        out.append(("X-Amux-Member", tok))
-    elif user in users():
+    # X-Amux-Member is ALWAYS sent, empty for the owner. Caddy 2.6 (Debian's package, on Modal boxes)
+    # copies a header this answer lacks as its own placeholder text, so amux got the cookie
+    # amux_member={http.reverse_proxy.header.X-Amux-Member}, a member that names nobody, and refused
+    # the owner on every /api call (box import, 2026-12-21).
+    out = [("X-Door-User", user), ("X-Amux-Member", tok or "")]
+    if not tok and user in users():
         proof = owner_proof()
         if proof:
             out.append(("X-Amux-Front-Door-Owner", proof))
@@ -224,7 +233,6 @@ def fleet(path=None):
 
 
 def _amux(method, path, data=None, cookie=None, timeout=5, content_type="application/x-www-form-urlencoded"):
-    import ssl, urllib.request
     ctx = ssl.create_default_context()
     ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE   # loopback, self-signed
     req = urllib.request.Request(AMUX + path, data=data, method=method)
@@ -281,7 +289,21 @@ def verify_entry_token(token, now=None):
         raise ValueError("not a sign-in token")   # a report token must never sign anyone in
     if not claims.get("sub") or "@" not in claims["sub"]:
         raise ValueError("no person in token")
+    # One use per link (security review 2026-12-14 #10: a token was good for its whole 120 s, and the
+    # proxy's access log keeps the query string it rides in). Remembered until it would expire anyway.
+    t = now or time.time()
+    key = hashlib.sha256(token.encode()).hexdigest()
+    with _entry_used_lock:
+        for k in [k for k, exp in _entry_used.items() if exp < t]:
+            _entry_used.pop(k, None)
+        if key in _entry_used:
+            log(event="enter", user=claims["sub"], verdict="door_entry_token_replayed")
+            raise ValueError("this sign-in link was already used")
+        _entry_used[key] = float(claims.get("exp") or t + 300)
     return claims
+
+
+_entry_used, _entry_used_lock = {}, threading.Lock()
 
 
 def verify_report_token(token, now=None):
@@ -455,30 +477,69 @@ def client_ip(headers, peer):
     return (headers.get("X-Forwarded-For") or "").split(",")[0].strip() or peer
 
 
-def throttled(ip, now=None):
-    """Seconds until `ip` may try a password again, or 0."""
+# Three buckets (security review, 2026-12-14): the address, where an IPv6 address counts as its
+# /64 (a host rotating inside its own prefix guessed without limit); the account, so many addresses
+# cannot share one account's guesses; and the whole door, which caps the scrypt work a flood can
+# cost. An address that has signed in before (on the allowlist) is not held by the account or door
+# buckets, so failing on purpose cannot lock the owner out.
+ACCOUNT_FAIL_LIMIT = int(os.environ.get("DOOR_ACCOUNT_FAIL_LIMIT", str(FAIL_LIMIT * 3)))
+DOOR_FAIL_LIMIT = int(os.environ.get("DOOR_GLOBAL_FAIL_LIMIT", "300"))
+
+
+def throttle_key(ip):
+    try:
+        a = ipaddress.ip_address((ip or "").split("%")[0])
+    except ValueError:
+        return ip or "?"
+    if a.version == 6:
+        if a.ipv4_mapped:
+            return str(a.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{a}/64", strict=False))
+    return str(a)
+
+
+def _buckets(ip, user):
+    out = [("addr:" + throttle_key(ip), FAIL_LIMIT)]
+    try:
+        known = bool(ip) and ip_listed(ip, allowlist())
+    except Exception:  # noqa: BLE001 - an unreadable list never widens the limits
+        known = False
+    if not known:
+        if user:
+            out.append(("acct:" + user.strip().lower(), ACCOUNT_FAIL_LIMIT))
+        out.append(("door", DOOR_FAIL_LIMIT))
+    return out
+
+
+def throttled(ip, now=None, user=""):
+    """Seconds until `ip` (and `user`) may try a password again, or 0."""
     now = now or time.time()
+    wait = 0
     with _fails_lock:
-        recent = [t for t in _fails.get(ip, []) if now - t < FAIL_WINDOW_S]
-        _fails[ip] = recent
-        if len(recent) < FAIL_LIMIT:
-            return 0
-        return int(recent[0] + FAIL_WINDOW_S - now) + 1
+        for key, limit in _buckets(ip, user):
+            recent = [t for t in _fails.get(key, []) if now - t < FAIL_WINDOW_S]
+            _fails[key] = recent
+            if len(recent) >= limit:
+                wait = max(wait, int(recent[-limit] + FAIL_WINDOW_S - now) + 1)
+    return wait
 
 
-def note_failure(ip, now=None):
+def note_failure(ip, now=None, user=""):
     now = now or time.time()
+    hit = []
     with _fails_lock:
         if len(_fails) > 10000:   # bounded: forget the quietest addresses first
             for k in sorted(_fails, key=lambda k: _fails[k][-1] if _fails[k] else 0)[:5000]:
                 _fails.pop(k, None)
-        _fails.setdefault(ip, []).append(now)
-        n = len(_fails[ip])
-    if n == FAIL_LIMIT:
-        log(event="throttle", ip=ip, failures=n, window_s=FAIL_WINDOW_S, verdict="door_signin_throttled")
+        for key, limit in _buckets(ip, user):
+            _fails.setdefault(key, []).append(now)
+            if len(_fails[key]) == limit:
+                hit.append(key.split(":", 1)[0])
+    for bucket in hit:
+        log(event="throttle", ip=ip, user=user, bucket=bucket, window_s=FAIL_WINDOW_S, verdict="door_signin_throttled")
 
 
-# ── Address allowlist (Ethan, 2026-10-31: "whitelist only the ips that have previously connected so
+# ── Address allowlist (owner, 2026-10-31: "whitelist only the ips that have previously connected so
 # that any other ips get blocked"; "for the first signup/signin users can whitelist their ip").
 # Off until someone turns it on: the owner at their first sign-in (a checkbox), a signup that asked
 # for it (AMUX_IP_ALLOWLIST, written by bootstrap.sh), the owner's page at /_door/allowlist, or
@@ -657,7 +718,7 @@ def _send_refused_alert(user, ip):
         log(event="allowlist", user=user, ip=ip, verdict="door_allowlist_alert_failed", reason=str(e)[:120])
 
 
-# ── A refused sign-in is a request the owner answers (Ethan, 2026-11-05, after Doron was locked out
+# ── A refused sign-in is a request the owner answers (owner, 2026-11-05, after Doron was locked out
 # by a new address and the alert above reached no channel: "add alerts here so i receive it. should
 # be a needs you"; "it just needs to be more flexible ... but still secure"). Only code past the
 # credential check gets here, so a guess files nothing. The request is kept in the allowlist file
@@ -831,8 +892,20 @@ def secret():
         return f.read().strip()
 
 
+def credential_tag(subject):
+    """A short digest of the subject's current credential (password hash, else member token), so a
+    cookie or form token dies when the password changes (security review 2026-12-14 #10: a 30-day
+    session and a 1-year device cookie outlived a password change). `subject` is a user or
+    `kind:user[:...]` (device cookies, CSRF tokens)."""
+    user = subject.split(":")[1] if ":" in subject else subject
+    # A joined teammate has a door password (joined()) AND a member token: either changing ends
+    # their cookies (review F1: reading the token first missed a joined user's password change).
+    cred = "|".join(x for x in (users().get(user), joined().get(user), members().get(user)) if x)
+    return hashlib.sha256(cred.encode()).hexdigest()[:16] if cred else ""
+
+
 def sign(user, expiry):
-    msg = ("%s.%d" % (user, expiry)).encode()
+    msg = ("%s.%d.%s" % (user, expiry, credential_tag(user))).encode()
     return hmac.new(secret(), msg, hashlib.sha256).hexdigest()
 
 
@@ -940,7 +1013,7 @@ def basic_user(header, ip=None):
         user, _, pw = base64.b64decode(header[6:]).decode().partition(":")
     except Exception:
         return None
-    if ip and throttled(ip):
+    if ip and throttled(ip, user=user):
         return None
     code = ""
     if DOOR_MFA != "off" and ":" in pw and user in totp_load():
@@ -950,16 +1023,16 @@ def basic_user(header, ip=None):
         if ok:
             return user
         if ip:
-            note_failure(ip)
+            note_failure(ip, user=user)
         log(event="basic", user=user, ip=ip, reason=why, verdict="door_basic_second_factor_refused")
         return None
     if ip:
-        note_failure(ip)
+        note_failure(ip, user=user)
         log(event="basic", user=user, ip=ip, verdict="door_basic_refused")
     return None
 
 
-# ── Trusted devices (Ethan, 2026-11-06: "doron is stuck again, maybe we need a better approach?").
+# ── Trusted devices (owner, 2026-11-06: "doron is stuck again, maybe we need a better approach?").
 # Doron was refused three more times overnight, each from a new cellular IPv6 address
 # (2605:59ca:..., 2600:382:...): a phone's address changes with the network, so a list of addresses
 # cannot hold it. A browser or app that signed in where the allowlist let it (a listed address, a
@@ -1024,9 +1097,12 @@ def has_cookie(header, name):
 
 
 def safe_next(n):
-    # Only a same-host path: never an open redirect.
+    # Only a same-host path: never an open redirect. Browsers read a backslash as a slash, so
+    # "/\\evil.com" is "//evil.com" (security review, 2026-12-14); control characters never belong.
     n = n or "/"
-    return n if n.startswith("/") and not n.startswith("//") else "/"
+    if not n.startswith("/") or n.startswith("//") or "\\" in n or any(ord(c) < 32 for c in n):
+        return "/"
+    return n
 
 
 # Where a signed-out person was going (a copied /f/<file> or /w/<worker> link), kept
@@ -1054,59 +1130,105 @@ def next_from_cookie(header):
     return ""
 
 
-PAGE = """<!doctype html><html><head><meta charset="utf-8">
+# The sign-in page is the first thing a customer sees (owner, 2026-12-16: "make the sign in / login
+# screen more presentable"): light, with the server's own name, line, color and logo from Settings >
+# Branding (or the environment YAML's `view:`), and only the fields this person needs.
+PAGE_TOP = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Sign in to amux</title>
+<meta name="theme-color" content="#f4f5f6"><title>%(title)s</title>
 <style>
-body{margin:0;font:16px -apple-system,system-ui,sans-serif;background:#0d1117;color:#e6edf3;display:flex;min-height:100vh;align-items:center;justify-content:center}
-form{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:28px;width:min(340px,90vw)}
-h1{font-size:20px;margin:0 0 4px}p{color:#8b949e;font-size:13px;margin:0 0 18px}
-label{display:block;font-size:13px;color:#8b949e;margin:12px 0 4px}
-input{width:100%%;box-sizing:border-box;min-height:44px;padding:10px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;font-size:16px}
-button{margin-top:18px;width:100%%;min-height:44px;border:0;border-radius:8px;background:#58a6ff;color:#0d1117;font-weight:600;font-size:16px}
-.err{color:#f85149;font-size:13px;margin-top:10px}
-.note{color:#d29922;font-size:13px;margin:12px 0 0}.chk{display:flex;gap:8px;align-items:flex-start;color:#8b949e;font-size:13px;margin-top:14px}
-.chk input{width:auto;min-height:0;margin-top:2px}
-</style></head><body>
-<form method="post" action="/_door/login">
-<h1>amux</h1><p>%(host)s</p>
-<label for="u">Username</label><input id="u" name="username" autocomplete="username" autocapitalize="none" required value="%(user)s">
-<label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
-<label for="c">Code from your authenticator app (if you set one up)</label><input id="c" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9 ]*">
-<input type="hidden" name="next" value="%(next)s">%(allow)s
-<button type="submit">Sign in</button>%(err)s
-</form></body></html>"""
+:root{--c:%(color)s;--on:%(on)s}*{box-sizing:border-box}
+body{margin:0;min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:24px max(20px,env(safe-area-inset-left)) max(24px,env(safe-area-inset-bottom));background:#f4f5f6;color:#1b1f23;font:16px/1.5 "IBM Plex Sans",-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+main{width:min(400px,100%%)}.brand{margin:0 0 24px}.brand img{display:block;max-width:220px;max-height:72px;margin:0 0 18px}
+h1{font-size:30px;line-height:1.15;letter-spacing:-.02em;margin:0;text-wrap:balance}.brand p{margin:6px 0 0;color:#57606a}
+form{background:#fff;border:1px solid #dfe2e6;border-radius:16px;padding:28px}
+label{display:block;font-weight:600;font-size:15px;margin:0 0 6px}.f{margin:0 0 18px}
+input:not([type=checkbox]){width:100%%;min-height:48px;padding:10px 14px;border:1px solid #c4c9cf;border-radius:10px;background:#fff;color:#1b1f23;font:inherit}
+input:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid color-mix(in srgb,var(--c) 45%%,transparent);outline-offset:1px;border-color:var(--c)}
+button[type=submit]{width:100%%;min-height:50px;border:0;border-radius:10px;background:var(--c);color:var(--on);font:inherit;font-weight:600;cursor:pointer}
+button[type=submit]:hover{filter:brightness(.93)}button[type=submit][disabled]{opacity:.7;cursor:progress}
+.pw{position:relative}.pw input{padding-right:74px}.pw button{position:absolute;right:4px;top:4px;height:40px;min-width:60px;border:0;border-radius:8px;background:transparent;color:#57606a;font:inherit;font-size:15px;cursor:pointer}
+.err{margin:0 0 18px;padding:12px 14px;border-radius:10px;background:#fdecea;color:#93261b}.note{margin:0 0 18px;padding:12px 14px;border-radius:10px;background:#fff5dc;color:#6b4e00;font-size:15px}
+.chk{display:flex;gap:10px;align-items:flex-start;font-weight:400;color:#57606a;margin:10px 0 0}.chk input{width:18px;height:18px;margin:3px 0 0;flex:none}
+details{margin:16px 0 0}summary{cursor:pointer;color:#57606a;font-size:15px;min-height:32px;display:flex;align-items:center;border-radius:6px}
+.foot{margin:18px 0 0;color:#57606a;font-size:14px;overflow-wrap:anywhere}
+</style></head><body><main><div class="brand">%(logo)s<h1>%(name)s</h1><p>%(line)s</p></div>
+"""
+PAGE_END = """</main><script>
+var p=document.getElementById('p'),s=document.getElementById('show');
+if(s)s.onclick=function(){var t=p.type==='password';p.type=t?'text':'password';s.textContent=t?'Hide':'Show';s.setAttribute('aria-pressed',t);p.focus()};
+document.querySelector('form').addEventListener('submit',function(){var b=this.querySelector('[type=submit]');setTimeout(function(){b.disabled=true;b.textContent=b.dataset.busy},0);setTimeout(function(){b.disabled=false;b.textContent=b.dataset.idle},12000)});
+</script></body></html>"""
+PASSWORD = """<div class="f"><label for="p">%s</label><div class="pw"><input id="p" name="password" type="password" %s required><button type="button" id="show" aria-pressed="false">Show</button></div></div>
+"""
+PAGE = PAGE_TOP + """<form method="post" action="/_door/login">%(err)s%(note)s
+<div class="f"><label for="u">Username</label><input id="u" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required value="%(user)s"%(focus)s></div>
+""" + PASSWORD % ("Password", 'autocomplete="current-password"') + """%(code)s<input type="hidden" name="next" value="%(next)s">
+<button type="submit" data-idle="Sign in" data-busy="Signing in…">Sign in</button>%(lock)s
+</form><p class="foot">%(host)s</p>
+""" + PAGE_END
+CODE_FIELD = """<div class="f"><label for="c">Code from your authenticator app</label><input id="c" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9 ]*" placeholder="If you set one up"></div>
+"""
+JOIN_PAGE = PAGE_TOP + """<form method="post" action="/_door/join">%(err)s
+<div class="f"><label for="u">Your email</label><input id="u" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required value="%(user)s"></div>
+""" + PASSWORD % ("Choose a password", 'autocomplete="new-password" minlength="10"') + """<div class="f"><label for="p2">Password again</label><input id="p2" name="password2" type="password" autocomplete="new-password" required></div>
+<input type="hidden" name="invite" value="%(next)s">
+<button type="submit" data-idle="Join" data-busy="Joining…">Join</button>
+</form><p class="foot">%(host)s</p>
+""" + PAGE_END
 
-JOIN_PAGE = PAGE.replace('<form method="post" action="/_door/login">', '<form method="post" action="/_door/join">').replace(
-    "<title>Sign in to amux</title>", "<title>Join amux</title>").replace(
-    '<h1>amux</h1><p>%(host)s</p>', '<h1>Join %(host)s</h1><p>You were invited to this amux server. Choose the password you will sign in with.</p>').replace(
-    '<label for="u">Username</label>', '<label for="u">Your email</label>').replace(
-    'autocomplete="current-password" required>', 'autocomplete="new-password" minlength="10" required>').replace(
-    # The join page has no code field; the password confirmation takes its place.
-    '<label for="c">Code from your authenticator app (if you set one up)</label><input id="c" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9 ]*">\n',
-    '<label for="p2">Password again</label><input id="p2" name="password2" type="password" autocomplete="new-password" required>').replace(
-    '<input type="hidden" name="next" value="%(next)s">', '<input type="hidden" name="invite" value="%(next)s">').replace(
-    '<button type="submit">Sign in</button>', '<button type="submit">Join</button>').replace('%(allow)s', '')
+_brand = {"at": 0.0, "v": {}}
 
-# str.replace does nothing when its pattern is missing, so a change to PAGE's
-# markup would quietly drop a join-page field (land review, 2026-11-16).
-for _needle in ('action="/_door/join"', 'name="password2"', 'name="invite"', 'autocomplete="new-password" minlength="10"'):
-    if _needle not in JOIN_PAGE:
-        raise RuntimeError("door: JOIN_PAGE lost " + _needle + "; a PAGE markup change broke its replace chain")
+
+def brand_refresh():
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE   # loopback, amux's own certificate
+        with urllib.request.urlopen(AMUX + "/api/branding", timeout=3, context=ctx) as r:
+            d = json.loads(r.read(65536))
+        _brand["v"] = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        pass   # the last answer stands while amux restarts
+
+
+def brand():
+    """This server's name, line, color and logo, from amux (Settings > Branding). Refreshed off to
+    the side once a minute: a sign-in never waits on it, so it cannot make one answer slower than
+    another either."""
+    if time.time() - _brand["at"] > 60:
+        _brand["at"] = time.time()
+        threading.Thread(target=brand_refresh, daemon=True).start()
+    v = _brand["v"]
+    color = str(v.get("color") or "")
+    if not (len(color) == 7 and color[0] == "#" and all(c in "0123456789abcdefABCDEF" for c in color[1:])):
+        color = "#0f7173"
+    r, g, b = (int(color[n:n + 2], 16) / 255 for n in (1, 3, 5))
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in (r, g, b)]
+    lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    logo = str(v.get("logo_url") or "")
+    return {"name": str(v.get("name") or "")[:80], "line": str(v.get("tagline") or "")[:120], "color": color,
+            "on": "#fff" if lum < 0.4 else "#1b1f23", "logo": logo if logo.startswith("/api/branding/") else ""}
+
+
+def brand_fields(title, name, line):
+    b = brand()
+    e = html.escape
+    return {"title": e(title % (b["name"] or "amux")), "name": e(name % (b["name"] or "amux")), "line": e(line or b["line"] or "Sign in to continue"),
+            "color": b["color"], "on": b["on"], "logo": '<img src="/_door/logo" alt="">' if b["logo"] else ""}
 
 
 ALLOW_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Address allowlist</title>
 <style>
-body{margin:0;font:15px -apple-system,system-ui,sans-serif;background:#0d1117;color:#e6edf3;padding:24px max(16px,env(safe-area-inset-left))}
-main{max-width:760px;margin:0 auto}h1{font-size:20px;margin:0 0 4px}p{color:#8b949e;margin:6px 0}
-table{width:100%%;border-collapse:collapse;margin:16px 0;font-size:14px}td{border-top:1px solid #30363d;padding:8px 6px;vertical-align:middle}
+body{margin:0;font:15px -apple-system,system-ui,sans-serif;background:#f4f5f6;color:#1b1f23;padding:24px max(16px,env(safe-area-inset-left))}
+main{max-width:760px;margin:0 auto}h1{font-size:20px;margin:0 0 4px}p{color:#57606a;margin:6px 0}
+table{width:100%%;border-collapse:collapse;margin:16px 0;font-size:14px}td{border-top:1px solid #dfe2e6;padding:8px 6px;vertical-align:middle}
 .wrap{overflow-x:auto}form.inline{display:inline-flex;gap:8px;flex-wrap:wrap;align-items:center;margin:4px 0}
-input{min-height:44px;padding:8px 10px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;font-size:15px}
-button{min-height:44px;padding:0 14px;border:0;border-radius:8px;background:#58a6ff;color:#0d1117;font-weight:600;font-size:14px}
-button.sec{background:#21262d;color:#e6edf3;border:1px solid #30363d}.err{color:#f85149}.ok{color:#3fb950}
-a{color:#58a6ff}
+input{min-height:44px;padding:8px 10px;border-radius:8px;border:1px solid #c4c9cf;background:#fff;color:#1b1f23;font-size:15px}
+button{min-height:44px;padding:0 14px;border:0;border-radius:8px;background:#0f7173;color:#fff;font-weight:600;font-size:14px}
+button.sec{background:#fff;color:#1b1f23;border:1px solid #c4c9cf}.err{color:#93261b}.ok{color:#1a7f37}
+a{color:#0f7173}
 </style></head><body><main>
 <h1>Address allowlist</h1><p>%(host)s</p>
 %(err)s%(ok)s
@@ -1124,6 +1246,196 @@ then needs a listed address or your Allow again.</p><div>%(forget)s</div>
 <code>sudo python3 /opt/amux-door/door.py allowlist add &lt;address&gt;</code></p>
 <p><a href="/">Back to amux</a></p>
 </main></body></html>"""
+
+
+# ── AWS load balancer mode (docs/ops/identity-sso-mfa-scim.md, "Behind an AWS load balancer") ──
+# The load balancer signs people in with Cognito before a request reaches this host, and adds
+# x-amzn-oidc-data: its own signed statement of who that was. In this mode that statement is the ONLY
+# way in: the password form, Basic, the join page, entry links and this door's cookies are all off.
+# The mode is on when the config file exists, or when the unit says DOOR_MODE=alb: a config that is
+# then missing, unreadable or malformed refuses everyone. It never falls back to the password door.
+ALB_FILE = os.environ.get("DOOR_ALB", "/etc/amux-door/alb.json")
+ALB_REQUIRED = (os.environ.get("DOOR_MODE") or "").strip().lower() == "alb"
+# Where AWS publishes the keys. Nothing configures this: `region` and `kid` are matched whole before
+# they go in, so no setting and no token can point the door at another host.
+ALB_KEYS_URL = "https://public-keys.auth.elb.%(region)s.amazonaws.com/%(kid)s"
+ALB_HEADER = "x-amzn-oidc-data"
+# The address Caddy accepted the connection from, which Caddy always writes itself.
+ALB_PEER_HEADER = "X-Amux-Peer"
+ALB_MAX_TOKEN = 16384
+ALB_KID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+ALB_EMAIL = re.compile(r"[^\s@<>\"'\x00-\x1f\x7f]{1,64}@[^\s@<>\"'\x00-\x1f\x7f]{1,190}")
+ALB_KEY_TTL, ALB_KEYS_MAX = 86400, 16
+ALB_FETCH_TIMEOUT_S, ALB_FETCHES_PER_MIN, ALB_FAIL_TTL_S = 3, 20, 5
+_alb_cfg_cache = {"stamp": None, "cfg": None}
+_alb_keys, _alb_bad, _alb_fetches, _alb_lock = {}, {}, [], threading.Lock()
+
+
+class Refused(Exception):
+    """A statement that does not prove who is asking. The message goes to the log only."""
+
+
+def alb_on():
+    return ALB_REQUIRED or os.path.lexists(ALB_FILE)
+
+
+def alb_config():
+    """The checked settings, or ValueError. Every field is required and shaped, so a half-written
+    file closes the door instead of loosening a check."""
+    st = os.stat(ALB_FILE)
+    stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if _alb_cfg_cache["stamp"] == stamp:
+        return _alb_cfg_cache["cfg"]
+    with open(ALB_FILE) as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError("not an object")
+    need = {"region": r"[a-z]{2}(-[a-z]+)+-\d",
+            "alb_arn": r"arn:aws:elasticloadbalancing:[a-z0-9-]+:\d{12}:loadbalancer/app/[A-Za-z0-9-]+/[0-9a-f]+",
+            "client_id": r"[A-Za-z0-9_-]{8,128}", "issuer": r"https://[A-Za-z0-9./_-]+", "logout_url": r"https://[^\s\"'<>]+"}
+    cfg = {}
+    for k, shape in need.items():
+        v = raw.get(k)
+        if not isinstance(v, str) or not re.fullmatch(shape, v):
+            raise ValueError("%s is missing or malformed" % k)
+        cfg[k] = v
+    if cfg["alb_arn"].split(":")[3] != cfg["region"]:
+        raise ValueError("alb_arn is in another region")
+    owners = raw.get("owners")
+    if not isinstance(owners, list) or not owners or not all(isinstance(o, str) and ALB_EMAIL.fullmatch(o) for o in owners):
+        raise ValueError("owners must list at least one email")
+    cfg["owners"] = {o.lower() for o in owners}
+    # The customer's own identity provider, when Cognito passes people on to it: its name there, and the email domains it may
+    # speak for. Without the list, whoever runs that provider could sign in as anyone, our own staff included.
+    co = raw.get("company")
+    if co is not None:
+        if not isinstance(co, dict) or not isinstance(co.get("name"), str) or not re.fullmatch(r"[A-Za-z0-9]{3,32}", co["name"]) \
+                or not isinstance(co.get("domains"), list) or not co["domains"] \
+                or not all(isinstance(d, str) and re.fullmatch(r"([a-z0-9-]+\.)+[a-z]{2,}", d.lower()) for d in co["domains"]):
+            raise ValueError("company must have a name and the email domains it signs in")
+        cfg["company"] = (co["name"], {d.lower() for d in co["domains"]})
+    nets = raw.get("alb_cidrs")
+    if not isinstance(nets, list) or not nets or not all(isinstance(n, str) for n in nets):
+        raise ValueError("alb_cidrs must list the load balancer's subnets")
+    cfg["alb_cidrs"] = [ipaddress.ip_network(n) for n in nets]
+    if any(n.is_loopback or n.prefixlen < 16 for n in cfg["alb_cidrs"]):
+        raise ValueError("alb_cidrs holds a range that is not a load balancer's subnet")
+    _alb_cfg_cache.update(stamp=stamp, cfg=cfg)
+    return cfg
+
+
+def _alb_b64(part):
+    """base64url with the padding the load balancer adds, or without it."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", part):
+        raise Refused("not base64url")
+    bare = part.rstrip("=")
+    try:
+        return base64.urlsafe_b64decode(bare + "=" * (-len(bare) % 4))
+    except ValueError:
+        raise Refused("not base64url")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _alb_key(kid, region):
+    """AWS's public key for `kid`. Kept for a day. One fetch at a time (a page load asks a hundred
+    times at once), at most ALB_FETCHES_PER_MIN, and a failure is remembered for a few seconds."""
+    if not isinstance(kid, str) or not ALB_KID.fullmatch(kid):
+        raise Refused("key id is not one AWS issues")
+    with _alb_lock:
+        now = time.time()
+        hit = _alb_keys.get(kid)
+        if hit and now - hit[1] < ALB_KEY_TTL:
+            return hit[0]
+        if now - _alb_bad.get(kid, 0) < ALB_FAIL_TTL_S:
+            raise Refused("key fetch failed moments ago")
+        _alb_fetches[:] = [t for t in _alb_fetches if now - t < 60]
+        if len(_alb_fetches) >= ALB_FETCHES_PER_MIN:
+            raise Refused("too many key fetches")
+        _alb_fetches.append(now)
+        try:
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.hazmat.primitives.serialization import load_pem_public_key
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+            with opener.open(ALB_KEYS_URL % {"region": region, "kid": kid}, timeout=ALB_FETCH_TIMEOUT_S) as r:
+                key = load_pem_public_key(r.read(4096))
+            if not isinstance(key, ec.EllipticCurvePublicKey) or key.curve.name != "secp256r1":
+                raise ValueError("not a P-256 key")
+        except Exception as e:
+            if len(_alb_bad) >= 256:
+                _alb_bad.clear()
+            _alb_bad[kid] = now
+            raise Refused("key fetch failed: %s" % str(e)[:80])
+        if len(_alb_keys) >= ALB_KEYS_MAX:
+            _alb_keys.pop(min(_alb_keys, key=lambda k: _alb_keys[k][1]))
+        _alb_keys[kid] = (key, now)
+        return key
+
+
+def verify_alb(token, cfg, now=None):
+    """The email in a load balancer's statement, or Refused. The header's claims are checked before
+    the key is fetched, so a stranger's token costs nothing; nothing is believed until the
+    signature holds."""
+    now = now or time.time()
+    if not token or len(token) > ALB_MAX_TOKEN or token.count(".") != 2:
+        raise Refused("no statement" if not token else "malformed statement")
+    head, body, sig = token.split(".")
+    try:
+        h = json.loads(_alb_b64(head))
+    except ValueError:
+        raise Refused("header is not JSON")
+    if not isinstance(h, dict):
+        raise Refused("header is not an object")
+    if h.get("alg") != "ES256":
+        raise Refused("alg is not ES256")
+    if h.get("signer") != cfg["alb_arn"]:
+        raise Refused("another load balancer signed it")
+    if h.get("client") != cfg["client_id"]:
+        raise Refused("another client")
+    if h.get("iss") != cfg["issuer"]:
+        raise Refused("another issuer")
+    exp = h.get("exp")
+    if type(exp) is not int or exp <= now:   # an int alone: NaN compares false with everything
+        raise Refused("expired")
+    key = _alb_key(h.get("kid"), cfg["region"])
+    raw = _alb_b64(sig)
+    if len(raw) != 64:   # ES256 in a JWT is r || s, 32 bytes each
+        raise Refused("signature is not 64 bytes")
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+    der = encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+    try:
+        # Over the bytes as sent, padding included: that is what the load balancer signed.
+        key.verify(der, ("%s.%s" % (head, body)).encode(), ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        raise Refused("bad signature")
+    try:
+        c = json.loads(_alb_b64(body))
+    except ValueError:
+        raise Refused("claims are not JSON")
+    if not isinstance(c, dict):
+        raise Refused("claims are not an object")
+    if c.get("iss", cfg["issuer"]) != cfg["issuer"]:
+        raise Refused("another issuer in the claims")
+    email = c.get("email")
+    if not isinstance(email, str) or not ALB_EMAIL.fullmatch(email):
+        raise Refused("no email")
+    if c.get("email_verified") is not True and c.get("email_verified") != "true":
+        raise Refused("email is not verified")
+    if cfg.get("company"):
+        # Cognito names a person who came through a provider "<Provider>_<their id there>", and its own people by a random id.
+        name, domains = cfg["company"]
+        user = c.get("username")
+        if not isinstance(user, str) or not user:
+            raise Refused("no username, so not known who signed this person in")
+        if user.lower().startswith(name.lower() + "_") and email.lower().rsplit("@", 1)[1] not in domains:
+            raise Refused("the company's sign-in named an address outside its own domains")
+    return email.lower()
 
 
 class Door(BaseHTTPRequestHandler):
@@ -1145,40 +1457,170 @@ class Door(BaseHTTPRequestHandler):
         host = html.escape(self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "")
         ip = client_ip(self.headers, self.client_address[0])
         al = allowlist()
+        note = lock = ""
         if al.get("enabled") and not ip_listed(ip, al):
-            allow = ('<p class="note">Your address, %s, is not on this server\'s allowlist. If this is your '
+            note = ('<p class="note">Your address, %s, is not on this server\'s allowlist. If this is your '
                      'first sign-in, signing in adds it. Otherwise ask the owner to add it.</p>' % html.escape(ip))
         elif not os.path.exists(ALLOW_FILE):
-            allow = ('<label class="chk"><input type="checkbox" name="lock" value="1"> Owner: only let this '
-                     'address (%s) reach this server. You can add others later.</label>' % html.escape(ip))
-        else:
-            allow = ""
-        body = PAGE % {"host": host, "next": html.escape(safe_next(nxt)), "user": html.escape(user), "allow": allow,
-                       "err": '<div class="err">%s</div>' % html.escape(err) if err else ""}
+            lock = ('<details><summary>Security option for the owner</summary><label class="chk"><input type="checkbox" '
+                    'name="lock" value="1"><span>Only let this address (%s) reach this server. You can add others '
+                    'later.</span></label></details>' % html.escape(ip))
+        # The code field shows once somebody here has set up an authenticator app.
+        body = PAGE % {"host": host, "next": html.escape(safe_next(nxt)), "user": html.escape(user), "note": note, "lock": lock,
+                       "code": CODE_FIELD if totp_load() else "", "focus": "" if user else " autofocus",
+                       "err": '<div class="err" role="alert">%s</div>' % html.escape(err) if err else "",
+                       **brand_fields("Sign in to %s", "%s", "")}
         self.send(401 if err else 200, body.encode(), [("Content-Type", "text/html; charset=utf-8"),
                                                        ("Cache-Control", "no-store")])
+
+    def logo(self):
+        """The server's own logo for the sign-in page: an image amux serves, and nothing else of amux's."""
+        src = brand()["logo"]
+        if not src:   # nothing to fetch: amux's own front page is not a logo
+            return self.send(404)
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+            with urllib.request.urlopen(AMUX + src, timeout=3, context=ctx) as r:
+                kind, data = r.headers.get("Content-Type") or "", r.read(2 * 1024 * 1024 + 1)
+        except (OSError, ValueError):
+            kind, data = "", b""
+        if not kind.startswith("image/") or len(data) > 2 * 1024 * 1024:
+            return self.send(404)
+        self.send(200, data, [("Content-Type", kind), ("Cache-Control", "public, max-age=300"), ("X-Content-Type-Options", "nosniff"),
+                              ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")])
 
     def join_page(self, invite, user="", err=""):
         host = html.escape(self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "")
         body = JOIN_PAGE % {"host": host, "next": html.escape(invite), "user": html.escape(user),
-                            "err": '<div class="err">%s</div>' % html.escape(err) if err else ""}
+                            "err": '<div class="err" role="alert">%s</div>' % html.escape(err) if err else "",
+                            **brand_fields("Join %s", "Join %s", "You were invited. Choose the password you will sign in with.")}
         self.send(400 if err else 200, body.encode(), [("Content-Type", "text/html; charset=utf-8"),
                                                        ("Cache-Control", "no-store")])
 
+    def from_load_balancer(self, cfg):
+        """Did the connection come from the load balancer's subnets? A true statement from anywhere
+        else, this machine included, is somebody replaying one."""
+        given = self.headers.get_all(ALB_PEER_HEADER) or []
+        try:
+            peer = ipaddress.ip_address(given[0].strip()) if len(given) == 1 else None
+        except ValueError:
+            peer = None
+        return peer is not None and any(peer in n for n in cfg["alb_cidrs"])
+
+    # ── behind an AWS load balancer: every route this door has in that mode ──
+    def alb_refuse(self, code, title, text, as_page):
+        """No WWW-Authenticate, so a browser never offers its own password box."""
+        if not as_page:
+            return self.send(code, json.dumps({"error": text}).encode(),
+                             [("Content-Type", "application/json"), ("Cache-Control", "no-store")])
+        body = ("<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+                "<meta name=color-scheme content='dark light'><title>%s</title>"
+                "<body style='font:16px/1.5 system-ui,sans-serif;max-width:36em;margin:18vh auto 0;padding:0 16px'>"
+                "<h1 style='font-size:1.3em'>%s</h1><p>%s</p><p><a href='/_door/logout' target='_top'>Sign out</a></p></html>"
+                % (html.escape(title), html.escape(title), html.escape(text))).encode()
+        return self.send(code, body, [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store")])
+
+    def alb_person(self, as_page):
+        """(email, is_owner, member token) for the signed statement on this request, else None after
+        answering. Fails closed on anything it cannot check."""
+        ip = client_ip(self.headers, self.client_address[0])
+        try:
+            cfg = alb_config()
+        except Exception as e:
+            log(event="check", ip=ip, reason=str(e)[:120], verdict="door_alb_config_invalid")
+            self.alb_refuse(503, "Sign-in is not set up", "This server's sign-in settings are incomplete, so nobody can come in. "
+                                                         "Tell the person who runs it.", as_page)
+            return None
+        if not self.from_load_balancer(cfg):
+            log(event="check", ip=ip, peer=(self.headers.get(ALB_PEER_HEADER) or "")[:64], verdict="door_alb_peer_refused")
+            self.alb_refuse(403, "Not allowed", "This server answers its load balancer only.", as_page)
+            return None
+        try:
+            given = self.headers.get_all(ALB_HEADER) or []
+            if len(given) > 1:
+                raise Refused("more than one statement")
+            email = verify_alb(given[0].strip() if given else "", cfg)
+        except Exception as e:
+            log(event="check", ip=ip, reason=str(e)[:120], verdict="door_alb_statement_refused")
+            self.alb_refuse(401, "Sign in again", "Your sign-in could not be confirmed.", as_page)
+            return None
+        if not ip_allowed(ip):
+            note_blocked(ip, self.headers.get("X-Forwarded-Uri", "/"))
+            self.alb_refuse(403, "Address not allowed", "This address is not on the server's allowlist.", as_page)
+            return None
+        if email in cfg["owners"]:
+            if owner_proof():
+                return email, True, ""
+            log(event="check", user=email, ip=ip, verdict="door_alb_owner_proof_missing")
+            self.alb_refuse(503, "Starting", "The server is still starting. Try again in a minute.", as_page)
+            return None
+        tok = members().get(email)
+        if tok and member_valid(tok):
+            return email, False, tok
+        log(event="check", user=email, ip=ip, verdict="door_alb_not_a_member" if not tok else "door_member_revoked")
+        self.alb_refuse(403, "No access to this server", "You are signed in as %s, which has no access here. "
+                                                         "Ask the owner to add you." % email, as_page)
+        return None
+
+    def alb_get(self, path):
+        if path == "/_door/health":
+            # The load balancer's own check: amux answers behind this door, and the settings are whole.
+            try:
+                alb_config()
+                ok = bool(json.loads(_amux("GET", "/health", timeout=3)[1]).get("commit"))
+            except Exception:
+                ok = False
+            return self.send(200 if ok else 503, b"ok\n" if ok else b"not ready\n", [("Content-Type", "text/plain"), ("Cache-Control", "no-store")])
+        if path == "/_door/logout":
+            # Ending the load balancer's session is the target's job: expire its cookies, then end
+            # Cognito's session too, or the next visit signs straight back in.
+            gone = [("Set-Cookie", "AWSELBAuthSessionCookie-%d=; Path=/; Max-Age=0; HttpOnly; Secure" % i) for i in range(4)]
+            try:
+                to = alb_config()["logout_url"]
+            except Exception:
+                return self.send(200, b"Signed out.\n", [("Content-Type", "text/plain"), ("Cache-Control", "no-store")] + gone)
+            return self.send(302, headers=[("Location", to), ("Cache-Control", "no-store")] + gone)
+        if path not in ("/_door/check", "/_door/ipcheck"):
+            return self.send(404)
+        uri = self.headers.get("X-Forwarded-Uri", "/")
+        method = self.headers.get("X-Forwarded-Method", "GET")
+        as_page = method == "GET" and "text/html" in self.headers.get("Accept", "")
+        if path == "/_door/check" and self.cross_site(uri, method):
+            return self.send(403, b'{"error":"cross-site request refused"}', [("Content-Type", "application/json")])
+        who = self.alb_person(as_page)
+        if not who:
+            return
+        email, is_owner, tok = who
+        # Every name amux or an app could take an identity from is answered here, empty or not, so
+        # Caddy always overwrites what the client sent under it.
+        out = [("X-Door-User", email), ("X-Door-Person", "owner" if is_owner else email)]
+        if path == "/_door/check":
+            note_seen()
+            out += [("X-Amux-Member", tok), ("X-Amux-Front-Door-Owner", owner_proof() if is_owner else "")]
+        return self.send(200, headers=out)
+
+    def cross_site(self, uri, method):
+        """Another site (every amux Cloud server is under amux.io, so a customer's neighbour is the
+        "same site") may not change anything with this person's session. amux refuses the same
+        (api/cross_site.rs); this stops it at the door."""
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        ws = (self.headers.get("Upgrade") or "").lower() == "websocket"
+        if site in ("cross-site", "same-site") and (method not in ("GET", "HEAD", "OPTIONS") or ws) \
+                and not uri.startswith("/pub/"):
+            log(event="check", verdict="door_cross_site_refused", method=method, site=site)
+            return True
+        return False
+
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path)
+        if alb_on():
+            return self.alb_get(path.path)
         if path.path == "/_door/check":
             # forward_auth: the original request's method/URI arrive as headers.
             uri = self.headers.get("X-Forwarded-Uri", "/")
             method = self.headers.get("X-Forwarded-Method", "GET")
-            # Another site (every amux Cloud server is under amux.io, so a customer's
-            # neighbour is the "same site") may not change anything with this cookie.
-            # amux refuses the same (api/cross_site.rs); this stops it at the door.
-            site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-            ws = (self.headers.get("Upgrade") or "").lower() == "websocket"
-            if site in ("cross-site", "same-site") and (method not in ("GET", "HEAD", "OPTIONS") or ws) \
-                    and not uri.startswith("/pub/"):
-                log(event="check", verdict="door_cross_site_refused", method=method, site=site)
+            if self.cross_site(uri, method):
                 return self.send(403, b'{"error":"cross-site request refused"}', [("Content-Type", "application/json")])
             cookies = self.headers.get("Cookie")
             ip = client_ip(self.headers, self.client_address[0])
@@ -1272,11 +1714,14 @@ class Door(BaseHTTPRequestHandler):
             # forward_auth for the apps origin (:8443), which has no sign-in of its own.
             ip = client_ip(self.headers, self.client_address[0])
             if reachable(ip, self.headers.get("Cookie")):
-                return self.send(200)
+                # Nobody is named here: empty, so amux does not compare the app's session with it.
+                return self.send(200, headers=[("X-Door-Person", "")])
             note_blocked(ip, self.headers.get("X-Forwarded-Uri", "/"))
             return self.send(403, b"This address is not on the server's allowlist.\n", [("Content-Type", "text/plain")])
         if path.path == "/_door/allowlist":
             return self.allowlist_page()
+        if path.path == "/_door/logo":
+            return self.logo()
         if path.path == "/_door/login":
             q = urllib.parse.parse_qs(path.query)
             return self.page(q.get("next", ["/"])[0])
@@ -1301,6 +1746,15 @@ class Door(BaseHTTPRequestHandler):
                 st["dashboard"] = False
             st["tls_days_left"] = tls_days_left(self.headers.get("Host", ""))
             st["measured"] = True
+            # Anyone may ask whether the server is up; only someone signed in learns exactly what it
+            # runs (security review 2026-12-14 #10: the public page named the commit, checkout and
+            # image digest, which tells an attacker which known bug to try). The monitor and
+            # `amux box` read only presence and the verdict.
+            if not cookie_user(self.headers.get("Cookie", "")):
+                st = {k: st[k] for k in ("verdict", "detail", "checked_at", "updated_at", "last_failure_at",
+                                         "dashboard", "tls_days_left", "measured") if k in st} | {
+                    "live_commit": "running" if st.get("live_commit") else "", "redacted": True}
+                st["detail"] = re.sub(r"\b[0-9a-f]{7,64}\b", "…", str(st.get("detail") or ""))
             return self.send(200, json.dumps(st).encode(), [("Content-Type", "application/json"),
                                                              ("Cache-Control", "no-store")])
         if path.path == "/_door/report":
@@ -1337,6 +1791,8 @@ class Door(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = urllib.parse.urlsplit(self.path).path
+        if alb_on():
+            return self.send(404)   # no form of ours signs anyone in behind the load balancer
         if route not in ("/_door/login", "/_door/join", "/_door/allowlist"):
             return self.send(404)
         n = int(self.headers.get("Content-Length") or 0)
@@ -1350,7 +1806,7 @@ class Door(BaseHTTPRequestHandler):
         code = (form.get("code") or [""])[0]
         nxt = safe_next((form.get("next") or ["/"])[0])
         ip = client_ip(self.headers, self.client_address[0])
-        wait = throttled(ip)
+        wait = throttled(ip, user=user)
         if wait:
             log(event="signin", user=user, ip=ip, verdict="door_signin_throttled_refused")
             return self.page(nxt, user, "Too many wrong passwords from this address. Try again in %d minutes." % (wait // 60 + 1))
@@ -1369,7 +1825,7 @@ class Door(BaseHTTPRequestHandler):
             if not (ok and first_signin_add(user, ip)):
                 # Same cost whatever the password: a right one must not come back faster, and it
                 # counts toward the throttle too, so this cannot be used to test passwords.
-                note_failure(ip)
+                note_failure(ip, user=user)
                 time.sleep(1.0)
                 log(event="signin", user=user, ip=ip, verdict="door_signin_allowlist_refused")
                 note_signin(False)
@@ -1388,7 +1844,7 @@ class Door(BaseHTTPRequestHandler):
                 why = fa_why
                 log(event="signin", user=user, ip=ip, reason=why, verdict="door_signin_second_factor_refused")
                 note_signin(False)
-                note_failure(ip)
+                note_failure(ip, user=user)
                 time.sleep(1.0)
                 return self.page(nxt, user, "This server requires a second factor for every account; ask the owner to "
                                             "set one up for you." if why == "no_factor" else
@@ -1398,7 +1854,7 @@ class Door(BaseHTTPRequestHandler):
             return self.send(303, headers=[("Location", nxt), ("Cache-Control", "no-store")] + session_cookies(user))
         log(event="signin", user=user, ip=ip, verdict="door_signin_refused")
         note_signin(False)
-        note_failure(ip)
+        note_failure(ip, user=user)
         time.sleep(1.0)  # slows guessing without a lockout a person could trip
         return self.page(nxt, user, "Wrong username or password.")
 
@@ -1563,7 +2019,11 @@ class Door(BaseHTTPRequestHandler):
             return self.join_page(invite, email, "Use at least 10 characters.")
         if pw != pw2:
             return self.join_page(invite, email, "The two passwords differ.")
-        if email in users() or email in joined():
+        # members() too (security review 2026-12-14 #9): a person who joined by token (no door
+        # password) is still that person. An invite not bound to an email updates the existing member
+        # row, so a teammate could join as someone else's email and set their own password on it.
+        if email in users() or email in joined() or email in members():
+            log(event="join", user=email, ip=ip, verdict="door_join_existing_refused")
             return self.join_page(invite, email, "That email already has an account here. Sign in instead.")
         al = allowlist()
         if al.get("enabled") and not ip_listed(ip, al) and not al.get("first_signin", True):
@@ -1631,10 +2091,17 @@ def main():
         # Prints the otpauth link once; add it to an authenticator app.
         print(totp_enroll(sys.argv[2]))
         return
+    if len(sys.argv) >= 2 and sys.argv[1] == "alb-check":
+        # bootstrap.sh and update.sh run this before a door goes live: a build without this mode, a
+        # bad config or a missing crypto library stops there, not at the first visitor.
+        import cryptography
+        cfg = alb_config()
+        print("alb-check ok: region=%s owners=%d cryptography=%s" % (cfg["region"], len(cfg["owners"]), cryptography.__version__))
+        return
     if len(sys.argv) >= 2 and sys.argv[1] == "allowlist":
         return allowlist_cli(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "serve":
-        log(event="start", port=PORT, users=len(users()), backlog=DoorServer.request_queue_size,
+        log(event="start", port=PORT, users=len(users()), mode="alb" if alb_on() else "password", backlog=DoorServer.request_queue_size,
             verdict="door_started")
         DoorServer(("127.0.0.1", PORT), Door).serve_forever()
         return
