@@ -146,7 +146,7 @@ say which option it took, and keep working.
 A worker is an orchestrator when its scoped `AMUX_ORCHESTRATOR` is on (read
 live from `sessions/<worker>.env`, then the process env), or, when that is
 unset, when its name is in `[boundary.modal].orchestrators` (default
-`amux-helper`, `mxp-gs12`, `tubescience-parity`). `AMUX_ORCHESTRATOR=0`
+`amux-helper`, `mxp-gs12`, `tailspin-parity`). `AMUX_ORCHESTRATOR=0`
 releases a listed worker. Isolated workers are covered under
 `apply_to_isolated`. Verdict: `modal_prompt_refused` (WARN, with `tool` and
 `orchestrator_by`). The guard sees these tools only once
@@ -157,7 +157,7 @@ before this change needs `install.sh` rerun.
 
 Owner ask, 2026-10-27: before any lane scales, patches, restarts or load-tests
 a live tenant workload, it reads what scales it and records a gate. That day a
-worker scaled `deploy/api` in `ephemeral-r40255478404` to zero and paused its
+worker scaled `deploy/api` in an ephemeral tenant namespace to zero and paused its
 ScaledObject without reading the namespace; a second ScaledObject,
 `mvs-primary-scale-to-zero`, deactivates the mvs-primary shard when no
 `app=api` pods exist, so the shard died mid index rebuild. The same day a

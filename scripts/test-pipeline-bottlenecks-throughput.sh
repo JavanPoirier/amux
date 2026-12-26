@@ -23,15 +23,15 @@ lanes=[{"session":"gs12-a","card":None,"reason":"blocker-recovery-unchanged","el
        {"session":"gs12-e","card":None,"reason":"held","eligible_todos":2},
        {"session":"other","card":None,"reason":"no-eligible","eligible_todos":0}]
 json.dump({"last":{"lanes":lanes}},open(f"{T}/drive.json","w"))
-ny=[{"id":f"A-{i}","status":"needsyou","ask_actor":"Ethan","session":"gs12-a","entered_state_at":now-5*3600} for i in range(3)]
-ny+=[{"id":"A-9","status":"needsyou","ask_actor":"Ethan","session":"gs12-a","entered_state_at":now-600},
+ny=[{"id":f"A-{i}","status":"needsyou","ask_actor":"Owner","session":"gs12-a","entered_state_at":now-5*3600} for i in range(3)]
+ny+=[{"id":"A-9","status":"needsyou","ask_actor":"Owner","session":"gs12-a","entered_state_at":now-600},
      {"id":"B-1","status":"needsyou","ask_actor":"someone","session":"gs12-a","entered_state_at":now-9*3600}]
 json.dump(ny,open(f"{T}/ny.json","w"))
 PY
 run() { python3 "$ROOT/scripts/pipeline-bottlenecks.py" --dry-run --throughput-only "$@" 2>&1 | grep '"throughput' | tail -1; }
 fail=0
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected '$2', got '$3'"; fail=1; fi; }
-out=$(run --deploy-repo o/r --deploy-workflow w.yml --runs-file "$T/runs_bad.json" --lane-prefix gs12- --drive-file "$T/drive.json" --owner ethan --needsyou-file "$T/ny.json")
+out=$(run --deploy-repo o/r --deploy-workflow w.yml --runs-file "$T/runs_bad.json" --lane-prefix gs12- --drive-file "$T/drive.json" --owner owner --needsyou-file "$T/ny.json")
 v() { printf '%s' "$out" | python3 -c "import json,sys;d=json.loads(sys.stdin.read());print($1)"; }
 check "a mostly failing deploy workflow is a bottleneck" "throughput_bottleneck" "$(v 'd["verdict"]')"
 check "it counts 1 of 6 concluded" "1 6" "$(v 'str(d["deploy"]["succeeded"])+" "+str(d["deploy"]["concluded"])')"
@@ -42,7 +42,7 @@ out=$(run --deploy-repo o/r --deploy-workflow w.yml --runs-file "$T/runs_bad.jso
 check "the deploy check alone flags a mostly failing workflow" "throughput_bottleneck" "$(v 'd["verdict"]')"
 out=$(run --lane-prefix gs12- --drive-file "$T/drive.json")
 check "the idle check alone flags two idle lanes" "throughput_bottleneck" "$(v 'd["verdict"]')"
-out=$(run --owner ethan --needsyou-file "$T/ny.json")
+out=$(run --owner owner --needsyou-file "$T/ny.json")
 check "the owner-ask check alone flags three aged asks" "throughput_bottleneck" "$(v 'd["verdict"]')"
 out=$(run --deploy-repo o/r --deploy-workflow w.yml --runs-file "$T/runs_good.json")
 check "a green deploy workflow is ok" "throughput_ok" "$(v 'd["verdict"]')"

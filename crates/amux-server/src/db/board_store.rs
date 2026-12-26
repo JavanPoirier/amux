@@ -224,7 +224,7 @@ pub fn core_item_type(raw: &str) -> ItemType {
 /// This is the FLOOR of the precedence ladder — the scoped tiers
 /// (card > worker > group > global column) live in
 /// [`effective_gate_scoped`] and land here only when nothing above matched.
-/// The one GLOBAL `done` constraint (Ethan, 2026-08-17): a card cannot be
+/// The one GLOBAL `done` constraint (owner, 2026-08-17): a card cannot be
 /// marked done without pointing at the artifact it produced. It sits ALONGSIDE
 /// the type/scope gate ladder, not inside it — the type-derived criteria are
 /// satisfied by an honest ack, but this one is MACHINE-VALIDATED in the board
@@ -434,6 +434,12 @@ pub fn needsyou_ask_required(session: Option<&str>) -> bool {
 /// the owner selects a global/group/worker policy; no worker can silently infer
 /// a budget grant from the absence of a typed question.
 pub fn approval_types(session: Option<&str>) -> Vec<String> {
+    // AMUX_NEEDS_YOU=0 (owner, 2026-12-14: "there should be no needs:you ... an amux-wide,
+    // group-wide, and worker-wide configuration"): no category is open, so every park in this
+    // scope is refused with "proceed", by the same gate that enforces AMUX_APPROVAL_TYPES.
+    if needs_you_off(session) {
+        return Vec::new();
+    }
     let configured = crate::environment::resolve(crate::environment::Scope::Lane(session.unwrap_or("")), "AMUX_APPROVAL_TYPES")
         .unwrap_or_else(|| "*".into());
     configured
@@ -442,6 +448,12 @@ pub fn approval_types(session: Option<&str>) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .collect()
 }
+/// Is needs-you switched off for `session` (AMUX_NEEDS_YOU=0 at its worker, a group or global)?
+pub fn needs_you_off(session: Option<&str>) -> bool {
+    crate::environment::resolve(crate::environment::Scope::Lane(session.unwrap_or("")), "AMUX_NEEDS_YOU")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
 pub fn approval_type_allowed(session: Option<&str>, kind: &str) -> bool {
     let allowed = approval_types(session);
     allowed
@@ -654,7 +666,7 @@ pub enum AskVerdict {
 }
 
 /// A sentence, not a shrug. Three words is the floor at which someone has had
-/// to think about the reader; "n/a", "blocked", "ask Ethan" all fall under it,
+/// to think about the reader; "n/a", "blocked", "ask the owner" all fall under it,
 /// and all three are real specimens from the 445.
 fn is_a_sentence(s: &str) -> bool {
     s.split_whitespace().count() >= 3
@@ -879,9 +891,9 @@ pub const TODO_WIP_LIMIT_KEY: &str = "AMUX_TODO_WIP_LIMIT";
 /// THE JUSTIFICATION IS NARROWER THAN AF-317 CLAIMED, corrected here after the
 /// first version shipped. That card's "358 todo cards, median age 28.8 days"
 /// counted ARCHIVED rows; live it is 88 cards at a median of 0.8 days, so the
-/// queue is not old. What survives is depth on a few lanes and Ethan's own
+/// queue is not old. What survives is depth on a few lanes and the owner's own
 /// report: measured 2026-08-30, 22 lanes hold a live todo and 4 are over 5
-/// (11, 9, 8, 6). Ethan, 2026-08-29: "some workers have an infinite # of
+/// (11, 9, 8, 6). The owner, 2026-08-29: "some workers have an infinite # of
 /// growing backlogs and todo then they go idle."
 ///
 /// The limit is a CEILING ON QUEUEING, not on working: `backlog` is unbounded on
@@ -922,9 +934,9 @@ pub fn todo_wip_limit(session: Option<&str>) -> i64 {
 /// enforce a ceiling derived from a statistic that turned out to be an artifact,
 /// is a cost with nothing on the other side of it.
 ///
-/// 20 is above every lane's live depth today (max 11, ETHAN) so it does not
+/// 20 is above every lane's live depth today (max 11, OWNER) so it does not
 /// interfere with normal work, and it still catches the pathology the card was
-/// actually filed about — Ethan, 2026-08-29: "some workers have an infinite #
+/// actually filed about — the owner, 2026-08-29: "some workers have an infinite #
 /// of growing backlogs and todo then they go idle." A ceiling is supposed to be
 /// unhit in normal operation; `the_todo_wip_limit_refuses_the_next_card_and_
 /// names_what_to_close` pins that it still fires, by setting the env override.
@@ -1025,7 +1037,7 @@ pub const NEEDSYOU_REVISIT_DAYS_KEY: &str = "AMUX_NEEDSYOU_REVISIT_DAYS";
 /// 963 of the 1029 open cards (94%) sat in the two statuses nothing drains,
 /// against 64 the drive loop can dispatch — and one lane held 219 backlog
 /// cards, 147 of them untouched for over two weeks, while reporting idle.
-/// That is the state Ethan named: "some workers have an infinite # of growing
+/// That is the state the owner named: "some workers have an infinite # of growing
 /// backlogs and todo then they go idle". The drive loop is not at fault and
 /// its own trace says so correctly ("its queue is real and its workable queue
 /// is empty"); the defect is one level up, in a board that lets a card enter a
@@ -1045,7 +1057,7 @@ pub const NEEDSYOU_REVISIT_DAYS_KEY: &str = "AMUX_NEEDSYOU_REVISIT_DAYS";
 /// The date is the OWNER'S to change and the card carries the stamp in its own
 /// log, so a wrong default is visible and one PATCH away from corrected. It
 /// never deletes, archives or discards anything — the sweep that would is
-/// rule 8's territory and stays Ethan's call (AMUX-2499).
+/// rule 8's territory and stays the owner's call (AMUX-2499).
 pub fn default_revisit_days(target: TaskStatus, session: Option<&str>) -> Option<i64> {
     let (key, fallback) = match target {
         TaskStatus::Backlog => (BACKLOG_REVISIT_DAYS_KEY, 14),
@@ -1322,7 +1334,7 @@ pub fn default_gates_for(item_type_raw: &str, target: TaskStatus) -> Vec<String>
         // `doing` deliberately does NOT ask for an owner in the code sense. The
         // owner of a decision is the person who will answer, not the lane holding
         // the card, and requiring "has an owner" of a lane that is waiting on
-        // Ethan asks it to assert something false.
+        // The owner asks it to assert something false.
         (ItemType::Decision, TaskStatus::Doing) => &[
             "The choice is stated as a question with its options",
             "Named the person whose call this is",
@@ -1376,7 +1388,7 @@ pub fn effective_gate_configured(
 /// exercise every tier hermetically (lane_groups reads env files under
 /// AMUX_HOME, which parallel tests cannot safely fake).
 ///
-/// Most specific first (RR-0051, Ethan 2026-08-11: "worker takes priority
+/// Most specific first (RR-0051, the owner 2026-08-11: "worker takes priority
 /// over all, followed by group, then global"):
 ///   1. the card's own `gate` override — one card, deliberately special;
 ///   2. WORKER: `session_gates` row for the card's session — this table was
@@ -1409,7 +1421,7 @@ pub fn effective_gate_scoped(
 /// type — set its type", and that is true only when the TYPE DEFAULT is what
 /// refused. For a card in a scope with a custom gate, retyping changes nothing
 /// and the operator gets a retyped card and the same refusal. AF-168's reporter
-/// retyped TUBES-2053 code -> research, watched the done gate not re-derive, and
+/// retyped TSPIN-2053 code -> research, watched the done gate not re-derive, and
 /// concluded the override was pinned per-card; the hint is what sent them there.
 ///
 /// The precedence walk already knows which tier won — it returns the moment one
@@ -1419,7 +1431,7 @@ pub fn effective_gate_scoped(
 /// `KNOWN_TYPES` comment warns about one type over.
 ///
 /// It varies by TRANSITION, not just by scope: measured 2026-08-23,
-/// `group:amux` pins only `verified`, `tubescience` only `done`, `amux-cloud`
+/// `group:amux` pins only `verified`, `tailspin` only `done`, `amux-cloud`
 /// both `review` and `verified`. So the same card can have a type-derived gate
 /// at one transition and a scope-derived one at the next, and a hint keyed on
 /// "does this scope have an override" would be wrong half the time.
@@ -1923,7 +1935,7 @@ fn date_separator(line: &str) -> Option<&str> {
 /// to be INFERRED from where the clock visibly wraps backwards (measured on
 /// TG-3239's 74 entries) rather than read. Every option that stamped every
 /// line paid a per-line width cost this view's own mobile rules (375px)
-/// don't have room for; Ethan's call (2026-09-18) was a date only where the
+/// don't have room for; the owner's call (2026-09-18) was a date only where the
 /// day actually changes: `` `YYYY-MM-DD` `` as its own line, inserted the
 /// first time an entry lands on a day the log hasn't seen a separator for
 /// yet. A log with no separator at all (every entry written before this
@@ -1954,8 +1966,8 @@ pub fn append_log(existing: Option<&str>, hhmm: &str, line: &str) -> String {
 /// waits in `needsyou`. The rest of the log summarises desc edits as `desc +N
 /// chars`; these notes are copied because an answer to the ask must carry them.
 ///
-/// MG-2017, 2026-10-10: Ethan's condition ("3eed662 must never delete
-/// TubeScience") sat in the card's desc, written by the Chat tab, and the
+/// MG-2017, 2026-10-10: the owner's condition ("3eed662 must never delete
+/// Tailspin") sat in the card's desc, written by the Chat tab, and the
 /// approval clicked later reached the worker as a bare "Approved (MG-2017):
 /// ... Proceed." The worker landed the DSAR executor without the exclusion
 /// (274a2ec1e96). The desc could not say which lines were the owner's, so
@@ -2414,7 +2426,7 @@ impl IssueRow {
                 "prompt": self.callback_prompt,
                 "trigger": "dependency_resolution",
                 // AF-681: this used to be called `resolution_status`, which reads
-                // as "how did THIS card resolve" -- primis reported it reading
+                // as "how did THIS card resolve" -- wingtip reported it reading
                 // "verified" on a card that was actually `discarded`. It never
                 // answered that question: it is `verified_is_meaningful(item_type)`,
                 // a constant for the TYPE, computed the same way whether this card
@@ -2948,7 +2960,7 @@ pub fn planning_tasks(
 /// EXACT in one direction specifically: missing a spelling here would silently
 /// drop rows the Rust filter would have kept, which is why every alias in the
 /// table has a cell.
-fn raw_spellings_for(wanted: &str) -> Vec<String> {
+pub(crate) fn raw_spellings_for(wanted: &str) -> Vec<String> {
     let want = wanted.trim().to_lowercase();
     let Some(target) = parse_status(&want) else {
         return vec![want];
@@ -4193,7 +4205,7 @@ fn execution_details_sql() -> String {
 /// a delegation, so it is a request rather than a shell (AMUX-4677).
 ///
 /// Reported by mixpeek-finances with a receipt. MG-1786's prompt begins
-/// `ASK (Ethan, resumed you for this): pick up MF-1165`, mixpeek-general picked
+/// `ASK (owner, resumed you for this): pick up MF-1165`, mixpeek-general picked
 /// MF-1165 up and discarded the duplicate envelope, and the terminal callback
 /// told the sender "Nothing was requested of this lane and nothing is owed".
 /// [`terminal_summary`] asserts that sentence for every discarded shell and has
@@ -4343,6 +4355,31 @@ pub const FOLD_INFERRED_MARKER: &str = "[inferred]";
 /// actually addresses the capture. Absence of the marker reads as declared,
 /// which is the safe direction for the entries written before AF-616: they
 /// predate the distinction and most of them were peer folds.
+/// The log line a decline writes (board PATCH `declined`), and its reader.
+pub const DECLINED_MARKER: &str = "request declined: ";
+
+/// The reason a lane gave for declining a request it received, if it did.
+/// Like [`folded_into_detail`], only a line that BEGINS with the marker
+/// counts (after the `HH:MM` stamp and a `session: ` prefix), so prose that
+/// quotes the marker cannot read as a decline. The last decline wins.
+pub fn declined_detail(log: Option<&str>) -> Option<String> {
+    log.unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let body = line.trim();
+            let body = match body.strip_prefix('`').and_then(|r| r.split_once('`')) {
+                Some((_stamp, rest)) => rest.trim_start(),
+                None => body,
+            };
+            let body = match body.split_once(": ") {
+                Some((head, rest)) if !head.contains(' ') && rest.starts_with(DECLINED_MARKER) => rest,
+                _ => body,
+            };
+            body.strip_prefix(DECLINED_MARKER).map(|r| r.trim().to_string()).filter(|r| !r.is_empty())
+        })
+        .next_back()
+}
+
 pub fn folded_into_detail(log: Option<&str>) -> Option<(String, bool)> {
     let marker = "capture folded into ";
     log.unwrap_or_default()
@@ -4489,6 +4526,18 @@ fn terminal_summary(
     // "Linked assets: none recorded" describe a dropped task and a tidied
     // message equally well. For a message they are true and say nothing, and the
     // reader is its SENDER, who reads them as a report about work.
+    if row.status == "discarded" {
+        if let Some(why) = declined_detail(row.log.as_deref()) {
+            return Ok((
+                format!(
+                    "Final outcome: declined (from {from}): {}. The request went back \
+                     to its sender to own or route.",
+                    compact_terminal_text(&why, 600)
+                ),
+                assets.len(),
+            ));
+        }
+    }
     if is_capture_shell(row) && row.status == "discarded" {
         let tail = if assets.is_empty() {
             String::new()
@@ -5351,8 +5400,8 @@ mod tests {
         assert!(!has_asset_link("finished in 42.7s"));
         assert!(!has_asset_link("processed 1.93M rows"));
         assert_eq!(
-            asset_refs("customers/tubescience/.env"),
-            vec!["customers/tubescience/.env"],
+            asset_refs("customers/tailspin/.env"),
+            vec!["customers/tailspin/.env"],
             "a hidden dotfile is still a produced file"
         );
         assert_eq!(
@@ -6583,7 +6632,7 @@ mod tests {
         assert!(stored.callback_message_id.is_none());
     }
 
-    /// AF-681, reported by primis: `resolution_status` (now
+    /// AF-681, reported by wingtip: `resolution_status` (now
     /// `completion_label_for_type`) read "verified" on a card that had
     /// actually DISCARDED, which looks like a false claim about the outcome.
     /// It is not an outcome at all -- it is `verified_is_meaningful(item_type)`,
@@ -6693,7 +6742,7 @@ mod tests {
         NewIssue {
             acceptance_criteria: None,
             next_action: None,
-            title: "Ask Ethan about pricing".into(),
+            title: "Ask the owner about pricing".into(),
             desc: String::new(),
             status: status.into(),
             session: Some("lane".into()),
@@ -7333,12 +7382,12 @@ mod tests {
         let mut log = append_log(None, "08:00", &ask_note_log_line("old@chat", "stale condition"));
         log = append_log(Some(&log), "08:05", "mxp-gs12: todo -> needsyou");
         log = append_log(Some(&log), "08:10", "mxp-gs12: desc +40 chars");
-        log = append_log(Some(&log), "08:20", &ask_note_log_line("mxp-gs12@chat", "approved only if\nit never deletes TubeScience"));
+        log = append_log(Some(&log), "08:20", &ask_note_log_line("mxp-gs12@chat", "approved only if\nit never deletes Tailspin"));
         log = append_log(Some(&log), "08:30", &ask_note_log_line("api-anonymous", "also: card moved -> needsyou is fine"));
         assert_eq!(
             owner_notes_since_ask(&log),
             [
-                "mxp-gs12@chat: approved only if it never deletes TubeScience",
+                "mxp-gs12@chat: approved only if it never deletes Tailspin",
                 "api-anonymous: also: card moved -> needsyou is fine",
             ]
         );
@@ -7460,7 +7509,7 @@ mod tests {
         // and drops the claim it had quietly acquired, that decision cards
         // BELONG at that bar. Five live cards did, and none of their owners
         // could close one honestly, because "Implemented and merged" is not a
-        // sentence anyone can say truthfully about a choice Ethan made.
+        // sentence anyone can say truthfully about a choice the owner made.
         assert_eq!(
             default_gates_for("task", TaskStatus::Done),
             default_gates_for("code", TaskStatus::Done)
@@ -7735,11 +7784,11 @@ mod configured_gate_tests {
     #[test]
     fn an_operator_authored_gate_is_honoured() {
         let c = conn_with(
-            Some(r#"["Signed off by Ethan","Screenshot attached"]"#),
+            Some(r#"["Signed off by the owner","Screenshot attached"]"#),
             Some(1),
         );
         let got = effective_gate_configured(&c, &row("code", None), TaskStatus::Done);
-        assert_eq!(got, vec!["Signed off by Ethan", "Screenshot attached"]);
+        assert_eq!(got, vec!["Signed off by the owner", "Screenshot attached"]);
     }
 
     /// A card's own override is MORE specific than a column default and keeps
@@ -7793,7 +7842,7 @@ mod configured_gate_tests {
     /// won, nothing ever asked the worker layer, so "a worker gate existed and
     /// was overridden" and "no worker gate exists" were the same silence. A
     /// trail that only names the winner answers "what applied" and cannot
-    /// answer "why was this allowed", which is the question Ethan's directive
+    /// answer "why was this allowed", which is the question the owner's directive
     /// actually asks.
     ///
     /// One fixture, every verdict, because the claim is that the four are TOLD
@@ -7949,7 +7998,7 @@ column=silent type:code=outranked(2)"
     /// nothing would go red.
     ///
     /// That matters because the WRONG answer here is the incident: AF-168's
-    /// reporter retyped TUBES-2053 on a worker-scoped gate, watched it not
+    /// reporter retyped TSPIN-2053 on a worker-scoped gate, watched it not
     /// re-derive, and concluded the override was pinned per-card. Worker and
     /// Group are exactly the rungs that were never asserted.
     ///
@@ -8134,7 +8183,7 @@ column=silent type:code=outranked(2)"
     /// told nothing was asked of the lane.
     ///
     /// Reported by mixpeek-finances with MG-1786, whose prompt opens
-    /// `ASK (Ethan, resumed you for this): pick up MF-1165`. mixpeek-general
+    /// `ASK (owner, resumed you for this): pick up MF-1165`. mixpeek-general
     /// picked MF-1165 up and discarded the duplicate envelope, and the terminal
     /// callback still told the sender "Nothing was requested of this lane and
     /// nothing is owed". AF-634 added that sentence for tidied chatter, and the
@@ -8148,8 +8197,8 @@ column=silent type:code=outranked(2)"
     #[test]
     fn a_first_line_ask_naming_a_card_is_a_request_not_a_shell() {
         // The receipt, through its first newline.
-        const RECEIPT: &str = "**Prompt:** ASK (Ethan, resumed you for this): pick up MF-1165 on \
-the finances board, WS5 of epic MF-1168.\nThe bar Ethan set 2026-09-15: ONE COMMAND deploys \
+        const RECEIPT: &str = "**Prompt:** ASK (owner, resumed you for this): pick up MF-1165 on \
+the finances board, WS5 of epic MF-1168.\nThe bar the owner set 2026-09-15: ONE COMMAND deploys \
 everything to a clean machine.";
         assert!(
             capture_is_delegated_ask(RECEIPT),
@@ -8158,7 +8207,7 @@ everything to a clean machine.";
 
         for (desc, why) in [
             (
-                "**Prompt:** ask (ethan): pick up MF-1165",
+                "**Prompt:** ask (owner): pick up MF-1165",
                 "lower-case ask is prose, not a marker",
             ),
             (
@@ -8331,7 +8380,7 @@ everything to a clean machine.";
             (
                 "C-A1",
                 "amux",
-                "**Prompt:** ASK (Ethan, resumed you for this): pick up MF-1165 now\nmore",
+                "**Prompt:** ASK (owner, resumed you for this): pick up MF-1165 now\nmore",
             ),
             ("C-A2", "amux", "**Prompt:** ask me about MF-1165"),
             ("C-A3", "amux", "**Prompt:** ASK below\nthe card is MF-1165"),
@@ -8567,7 +8616,7 @@ everything to a clean machine.";
         );
 
         // WORKER — beats the group, and names the worker so the reader can go
-        // look. This is TUBES-2053's shape exactly.
+        // look. This is TSPIN-2053's shape exactly.
         scope_gate(&c, "backend", "done", r#"["Worker rule"]"#);
         let (g, src) = effective_gate_with_source(
             &c,
@@ -9021,5 +9070,57 @@ mod fix_needs_test_tests {
         ] {
             assert!(!names_test_file(no), "{no}");
         }
+    }
+}
+
+#[cfg(test)]
+mod needs_you_switch_tests {
+    use super::*;
+
+    /// AMUX_NEEDS_YOU=0 (owner, 2026-12-14) closes every approval category in its scope: at the
+    /// worker, at a group (via CC_TAGS) or globally, and a worker without it keeps its policy.
+    #[test]
+    fn needs_you_off_closes_every_category_at_worker_group_and_global_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::api::settings::test_env::set_home(home.path());
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        std::fs::create_dir_all(home.path().join("env")).unwrap();
+        std::fs::write(home.path().join("sessions/solo.env"), "AMUX_NEEDS_YOU=0\n").unwrap();
+        std::fs::write(home.path().join("sessions/member.env"), "CC_TAGS=\"boxes\"\n").unwrap();
+        std::fs::write(home.path().join("sessions/other.env"), "CC_TAGS=\"gtm\"\n").unwrap();
+        std::fs::write(home.path().join("env/boxes.env"), "AMUX_NEEDS_YOU=off\n").unwrap();
+        for lane in ["solo", "member"] {
+            assert!(needs_you_off(Some(lane)), "{lane}");
+            assert!(approval_types(Some(lane)).is_empty(), "{lane}");
+            for kind in ["decision", "budget", "credential"] {
+                assert!(!approval_type_allowed(Some(lane), kind), "{lane} {kind}");
+            }
+        }
+        assert!(!needs_you_off(Some("other")), "another group keeps needs-you");
+        assert!(approval_type_allowed(Some("other"), "decision"));
+        std::fs::write(home.path().join("amux.env"), "AMUX_NEEDS_YOU=0\n").unwrap();
+        assert!(needs_you_off(Some("other")), "global turns it off for everyone");
+        std::fs::write(home.path().join("sessions/other.env"), "CC_TAGS=\"gtm\"\nAMUX_NEEDS_YOU=1\n").unwrap();
+        assert!(!needs_you_off(Some("other")), "a worker's own setting wins over global");
+    }
+}
+
+#[cfg(test)]
+mod declined_detail_tests {
+    use super::*;
+
+    #[test]
+    fn a_decline_line_is_read_with_or_without_stamp_and_session() {
+        assert_eq!(declined_detail(Some("request declined: not mine")).as_deref(), Some("not mine"));
+        assert_eq!(declined_detail(Some("`09:20` worker-b: request declined: infra owns it")).as_deref(), Some("infra owns it"));
+        assert_eq!(declined_detail(Some("a\n`09:20` request declined: first\n`09:30` request declined: second")).as_deref(),
+            Some("second"), "the last decline wins");
+    }
+
+    #[test]
+    fn prose_quoting_the_marker_is_not_a_decline() {
+        assert_eq!(declined_detail(Some("`09:20` STATUS (board): we never wrote request declined: x here")), None);
+        assert_eq!(declined_detail(Some("request declined:   ")), None, "a decline with no reason is not one");
+        assert_eq!(declined_detail(None), None);
     }
 }

@@ -15,7 +15,6 @@ async function setup(page: Page) {
   await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
   await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({json:[{name:'large-mobile',running:true,status:'idle',dir:'/tmp'}]}));
   await page.route(/\/api\/sessions\/large-mobile\/peek\?/, r => r.fulfill({json:{name:'large-mobile',live:'Verify the uploaded artifact',history:''}}));
-  await page.route('**/api/sessions/large-mobile/subagents', r => r.fulfill({json:{session:'large-mobile',subagents:[]}}));
   await page.goto('/');
   await page.evaluate(() => (window as any).openPeek('large-mobile'));
   await expect(page.locator('#peek-overlay')).toHaveCSS('opacity','1');
@@ -64,7 +63,7 @@ test('large mobile file survives interrupted upload and reload with bounded stor
     await expect(chip).toContainText('large-evidence.bin');
     offline = false;
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-    await expect(chip).toContainText('✓',{timeout:120000});
+    await expect(chip.locator('svg[data-ic="check"]').first()).toBeVisible({timeout:120000});
     await expect.poll(() => !!uploaded).toBe(true);
     expect((await stat(uploaded.path)).size).toBe(size);
     expect(await hashFile(uploaded.path)).toBe(expected);

@@ -10,7 +10,7 @@ Every feature either compounds with model capability or fights it. Run these
 checks before you build and again before you call it done. Full incident history
 and worked examples: `docs/ethos-incidents.md`.
 
-## The 9 rules
+## The 10 rules
 
 **1. Does capability reach the model, or only exist?**
 Who receives this by default, without opting in? Prefer opt-out over opt-in.
@@ -91,9 +91,29 @@ needed the owner, and mxp-decomp 56, because one status check per reply counted
 as progress and the stall check never ran on isolated lanes. The usage report's
 "Deliveries" table (`/api/usage/report.md`) counts what each producer sent.
 
+**10. Is amux the thing in the way?**
+When work is stuck, suspect the harness before the worker. Five tests (owner,
+2026-12-22: "Amux should be getting out of the way"):
+- **Does amux invent a wait on the owner?** Nothing turns a worker's words into a
+  question for the owner. Only his boundary reaches him: money, anyone outside
+  the company, customer or production data, what cannot be undone beyond a
+  worker's own lane, and the approvals the server enforces. The worker decides
+  the rest and records why.
+- **Does finished work ship first?** The path from a green commit to live goes
+  ahead of every build, test and check that has not finished. Landed is not live.
+- **Does anything wait without a cause it can name?** A queue place, a date or a
+  hold says what it waits for. When that clears, or was never there, the work
+  starts by itself.
+- **Does amux spread one request over several workers?** The worker the owner
+  asked does the whole request, with its own subagents for more hands. No text,
+  router or default tells it to hand part of it to a peer.
+- **Does a list come from its source?** Models, tools and accounts are read live
+  and offered only when they work for this account. A new model needs no amux
+  change to appear beside its own family.
+
 ## Applying this
 
-Before building: 1, 2, 3, 5, 9. Before claiming done: 4, 6, 7. Before touching
+Before building: 1, 2, 3, 5, 9, 10. Before claiming done: 4, 6, 7. Before touching
 anything you did not create: 8.
 
 **The compounding question:** when the next model is meaningfully better than
@@ -104,7 +124,7 @@ this one, does this feature get better with it, or does it become the ceiling?
 | ID | Issue | Status | Exit |
 |---|---|---|---|
 | D1 | Terminal-scraping as control plane | Mitigated. Report endpoint outranks scrape; scrape is fallback for hookless/crashed lanes | Every consumer reads reported state; scrapers demoted to liveness only |
-| D2 | amux answering prompts on model's behalf | Mitigated. Policy set once via prefs (`rate_limit_action`, `resume_mode_action`). Only these two prompts, per Ethan | Claude Code exposes rate-limit state via hook/JSON; delete pattern table |
+| D2 | amux answering prompts on model's behalf | Mitigated. Policy set once via prefs (`rate_limit_action`, `resume_mode_action`, `account_switch_action`). Only these three prompts, per the owner. The third (owner request 2026-12-09, AF-1747): amux's own login rotator switches the machine-wide Claude login, and Claude Code then parks every older session behind an Exit-default account dialog, so the harness answers what the harness caused. Navigation reads the rendered options, never a key count | Claude Code exposes rate-limit state via hook/JSON; delete pattern table |
 | D3 | Hardcoded weak-model helpers | Fixed. `AMUX_HELPER_MODEL` in server.env | Exit met |
 | D4 | Caps on what model may see | Fixed. `AMUX_OBS_EVAL_CAP`/`AMUX_OBS_STATE_CAP` in server.env | Revisit defaults as windows grow |
 | D5 | Auto-compact at hardcoded 50% | Mitigated. Pref `auto_compact_threshold` (0 disables) | Models manage own context |

@@ -35,12 +35,12 @@ pub(crate) struct CodexTurn {
 
 /// `~/.codex/sessions`, from the OS home. Codex writes here, NOT into amux's
 /// own home; `codex_rollout_files` records what pointing at the wrong one cost.
-fn codex_sessions_dir() -> PathBuf {
+pub(crate) fn codex_sessions_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".codex/sessions")
 }
 
 /// Every `rollout-*.jsonl` under `root`, depth-bounded like the transcript walk.
-fn rollout_files(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn rollout_files(root: &Path) -> Vec<PathBuf> {
     fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if depth > 3 {
             return;
@@ -87,7 +87,7 @@ pub(crate) fn conversation_key(path: &Path) -> String {
 }
 
 /// The `cwd` a rollout file was opened in, from its `session_meta` first line.
-fn rollout_identity(path: &Path) -> Option<serde_json::Value> {
+pub(crate) fn rollout_identity(path: &Path) -> Option<serde_json::Value> {
     let f = std::fs::File::open(path).ok()?;
     let mut first = String::new();
     BufReader::new(f).read_line(&mut first).ok()?;
@@ -254,6 +254,40 @@ pub(crate) fn workspace_workdirs(
 type OwnerPairs = (i64, std::collections::BTreeSet<(String, String)>);
 static NATIVE_OWNER_CACHE: std::sync::Mutex<Option<(String, OwnerPairs)>> = std::sync::Mutex::new(None);
 
+/// The cache above, kept beside the database so a restart resumes it
+/// (2026-12-09). The builder restarts the server on every main commit, and each
+/// new process scanned all 389k native_status rows from id 0: 371-374 s of
+/// random reads in a 22 GB database every half hour, the largest share of the
+/// server's disk reads in a profile, for zero codex rows found. A missing or
+/// unreadable file only means one full scan, as before.
+fn owner_pairs_path(db: &str) -> Option<PathBuf> {
+    (!db.is_empty()).then(|| PathBuf::from(format!("{db}-codex-owners.json")))
+}
+
+fn load_owner_pairs(db: &str, max_id: i64) -> Option<OwnerPairs> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(owner_pairs_path(db)?).ok()?).ok()?;
+    let since = v["since"].as_i64()?;
+    if since > max_id {
+        return None;
+    }
+    let pairs = v["pairs"].as_array()?.iter()
+        .filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string())))
+        .collect();
+    tracing::info!(target: "codex_ledger", verdict = "native_owners_resumed", rows_from = since,
+        measured = true, n_considered = max_id - since, "native owner scan resumes from its saved position");
+    Some((since, pairs))
+}
+
+fn save_owner_pairs(db: &str, since: i64, pairs: &std::collections::BTreeSet<(String, String)>) {
+    let Some(path) = owner_pairs_path(db) else { return };
+    let body = serde_json::json!({"since": since, "pairs": pairs.iter().map(|(w, id)| [w, id]).collect::<Vec<_>>()});
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = std::fs::write(&tmp, body.to_string()).and_then(|_| std::fs::rename(&tmp, &path)) {
+        tracing::warn!(target: "codex_ledger", verdict = "native_owners_save_failed", error = %e, path = %path.display(),
+            "native owner position not saved; the next restart scans from the start");
+    }
+}
+
 fn native_owners(c: &rusqlite::Connection) -> rusqlite::Result<HashMap<String, Option<String>>> {
     let db = c.path().unwrap_or("").to_string();
     let max_id: i64 = c.query_row("SELECT coalesce(max(id),0) FROM session_events", [], |r| r.get(0))?;
@@ -261,9 +295,10 @@ fn native_owners(c: &rusqlite::Connection) -> rusqlite::Result<HashMap<String, O
         let g = NATIVE_OWNER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         match g.as_ref() {
             Some((path, (seen, p))) if !db.is_empty() && *path == db && *seen <= max_id => (*seen, p.clone()),
-            _ => (0, Default::default()),
+            _ => load_owner_pairs(&db, max_id).unwrap_or((0, Default::default())),
         }
     };
+    let loaded_from = since;
     let started = std::time::Instant::now();
     let mut q = c.prepare("SELECT DISTINCT session,json_extract(data,'$.session_id') FROM session_events WHERE id > ?1 AND id <= ?2 AND type='session.native_status' AND json_valid(data) AND json_extract(data,'$.provider')='codex' AND json_extract(data,'$.event')='SessionStart' AND json_extract(data,'$.session_id')<>''")?;
     let rows = q.query_map([since, max_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -276,6 +311,9 @@ fn native_owners(c: &rusqlite::Connection) -> rusqlite::Result<HashMap<String, O
             measured = true, n_considered = pairs.len(), "native owner scan was slow");
     }
     since = max_id;
+    if since != loaded_from {
+        save_owner_pairs(&db, since, &pairs);
+    }
     *NATIVE_OWNER_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((db, (since, pairs.clone())));
     let mut owners = HashMap::<String, Option<String>>::new();
     for (worker, id) in pairs {
@@ -560,7 +598,7 @@ mod tests {
             token_count(2, "2026-09-15T10:00:02.000Z", 58880, 57344, 0, 390),
             token_count(3, "2026-09-15T10:00:03.000Z", 0, 0, 0, 0),
         );
-        let p = rollout(dir.path(), "/Users/ethan/Dev/amux", &body);
+        let p = rollout(dir.path(), "/Users/owner/Dev/amux", &body);
 
         let (off, turns) = parse_codex_from(&p, 0);
         assert_eq!(
@@ -595,17 +633,17 @@ mod tests {
     #[test]
     fn a_shared_working_directory_is_left_unattributed() {
         let mut dirs = BTreeMap::new();
-        dirs.insert("alpha".to_string(), "/Users/ethan/Dev/amux".to_string());
-        dirs.insert("beta".to_string(), "/Users/ethan/Dev/amux/".to_string()); // same dir, trailing slash
-        dirs.insert("solo".to_string(), "/Users/ethan/Dev/solo".to_string());
+        dirs.insert("alpha".to_string(), "/Users/owner/Dev/amux".to_string());
+        dirs.insert("beta".to_string(), "/Users/owner/Dev/amux/".to_string()); // same dir, trailing slash
+        dirs.insert("solo".to_string(), "/Users/owner/Dev/solo".to_string());
         dirs.insert("nowhere".to_string(), String::new());
         let owners = unambiguous_owners(&dirs);
         assert_eq!(
-            owners.get("/Users/ethan/Dev/solo"),
+            owners.get("/Users/owner/Dev/solo"),
             Some(&"solo".to_string())
         );
         assert!(
-            !owners.contains_key("/Users/ethan/Dev/amux"),
+            !owners.contains_key("/Users/owner/Dev/amux"),
             "two lanes, no owner: {owners:?}"
         );
         assert!(!owners.contains_key(""), "an empty workdir owns nothing");
@@ -623,11 +661,11 @@ mod tests {
             token_count(2, "2026-09-15T10:00:02.000Z", 1000, 400, 0, 50),
             token_count(4, "2026-09-15T10:00:04.000Z", 2000, 0, 0, 70),
         );
-        rollout(sessions.path(), "/Users/ethan/Dev/amux", &body);
+        rollout(sessions.path(), "/Users/owner/Dev/amux", &body);
         let mut workdirs = BTreeMap::new();
         workdirs.insert(
             "amux-research".to_string(),
-            "/Users/ethan/Dev/amux".to_string(),
+            "/Users/owner/Dev/amux".to_string(),
         );
 
         let st = store();
@@ -732,6 +770,13 @@ mod tests {
         assert_eq!(o.get("s2"), Some(&Some("b".to_string())), "new claim is read");
         add("c", "s1");
         assert_eq!(native_owners(&c).unwrap().get("s1"), Some(&None), "a contradiction still reads as unowned");
+        // A restart loses the in-memory cache; the saved position brings the
+        // claims back without rereading old rows. Row 2 is gone, so only the
+        // saved file can still name s2's owner.
+        *NATIVE_OWNER_CACHE.lock().unwrap() = None;
+        c.execute("DELETE FROM session_events WHERE id = 2", []).unwrap();
+        let o = native_owners(&c).unwrap();
+        assert_eq!(o.get("s2"), Some(&Some("b".to_string())), "the saved position survives a restart");
     }
     #[tokio::test]
     async fn shared_checkout_usage_uses_native_identity_and_recovers_unowned_rows() {

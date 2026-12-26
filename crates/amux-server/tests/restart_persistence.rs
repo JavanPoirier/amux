@@ -283,6 +283,29 @@ impl Rig {
         (code, r.json().await.unwrap_or(Value::Null))
     }
 
+    /// The owner's own write: the same request with no worker named on it.
+    async fn owner_put(&self, path: &str, body: Value) -> (u16, Value) {
+        let r = self.client.put(self.url(path)).json(&body).send().await.expect("owner PUT");
+        let code = r.status().as_u16();
+        (code, r.json().await.unwrap_or(Value::Null))
+    }
+
+    /// The owner's own DELETE: no worker named on it. Removing a connector is
+    /// the owner's alone (d116e6ea7), so a worker-named delete is refused.
+    async fn owner_delete(&self, path: &str) -> (u16, Value) {
+        let r = self.client.delete(self.url(path)).send().await.expect("owner DELETE");
+        let code = r.status().as_u16();
+        (code, r.json().await.unwrap_or(Value::Null))
+    }
+
+    /// The owner's own POST: no worker named on it. Connector credentials are
+    /// the owner's to set (ef3cb3ea7), so a worker-named post is refused.
+    async fn owner_post(&self, path: &str, body: Value) -> (u16, Value) {
+        let r = self.client.post(self.url(path)).json(&body).send().await.expect("owner POST");
+        let code = r.status().as_u16();
+        (code, r.json().await.unwrap_or(Value::Null))
+    }
+
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         self.send(reqwest::Method::POST, path, body).await
     }
@@ -810,10 +833,21 @@ async fn the_rig_can_tell_a_dead_server_from_a_live_one() {
 /// Recovery is more than retaining table rows: pending observations are replayed,
 /// uncertain side effects stay uncertain, finished reviewers are adopted, and
 /// their full evidence remains after disposable checkout cleanup.
+///
+/// One test per case. Each has its own server, home and database, and in one
+/// test the three ran one after another for 30 s.
 #[tokio::test]
-async fn interrupted_harness_work_recovers_without_duplicate_effects_or_false_passes() {
+async fn interrupted_harness_work_recovers_a_finished_failing_review() {
     recover_completed_review("0", "fail", false).await;
+}
+
+#[tokio::test]
+async fn interrupted_harness_work_does_not_pass_a_review_whose_process_failed() {
     recover_completed_review("37", "pass", false).await;
+}
+
+#[tokio::test]
+async fn interrupted_harness_work_recovers_a_review_that_outlived_the_server() {
     recover_completed_review("0", "fail", true).await;
 }
 
@@ -1037,7 +1071,7 @@ async fn acknowledged_connector_state_survives_sigkill_without_lost_concurrent_u
         }
     });
     futures::future::join_all(writes).await;
-    assert_eq!(rig.post("/api/connectors/google-drive/credentials", json!({"GOOGLE_OAUTH_CLIENT_ID":"fixture-client", "GOOGLE_OAUTH_CLIENT_SECRET":"fixture-secret"})).await.0, 200);
+    assert_eq!(rig.owner_post("/api/connectors/google-drive/credentials", json!({"GOOGLE_OAUTH_CLIENT_ID":"fixture-client", "GOOGLE_OAUTH_CLIENT_SECRET":"fixture-secret"})).await.0, 200);
     rig.restart().await; // SIGKILL, not graceful flush.
     let (status, list) = rig.get("/api/connectors").await; assert_eq!(status, 200);
     let rows = list["connectors"].as_array().unwrap();
@@ -1256,7 +1290,7 @@ async fn declared_oauth_connector_lifecycle_survives_sigkill() {
         200
     );
     assert_eq!(
-        rig.post(
+        rig.owner_post(
             "/api/connectors/fixture-oauth/credentials",
             json!({"FIXTURE_CLIENT_ID":"fixture-client","FIXTURE_CLIENT_SECRET":"fixture-secret"})
         )
@@ -1264,6 +1298,15 @@ async fn declared_oauth_connector_lifecycle_survives_sigkill() {
         .0,
         200
     );
+    // A worker declared it, so no key leaves until the owner agrees to the address.
+    let (_, held) = rig.post("/api/connectors/fixture-oauth/auth?account=alice", json!({})).await;
+    assert_eq!(held["status"], "needs_owner_approval", "{held}");
+    let agree = json!({"sends": held["sends"]});
+    let approve = "/api/connectors/fixture-oauth/approve-send";
+    assert_eq!(rig.post(approve, agree.clone()).await.0, 403, "a worker cannot agree for the owner");
+    let agreed = rig.client.post(rig.url(approve)).json(&agree).send().await.unwrap();
+    assert_eq!(agreed.status(), 200, "{}", agreed.text().await.unwrap());
+    assert_eq!(shared.lock().unwrap().exchanges, 0);
     for account in ["alice", "beth"] {
         let (status, auth) = rig
             .post(
@@ -1307,7 +1350,7 @@ async fn declared_oauth_connector_lifecycle_survives_sigkill() {
     assert_eq!(accounts["accounts"][0]["families"]["fixture-oauth"], "ok");
 
     // Scope values are written through the production API, not a guessed file.
-    let response=rig.send(reqwest::Method::PUT,"/api/scope",json!({"level":"worker","name":"rr0150-suite","capability":"connectors","value":{"fixture-oauth":{"enabled":true,"account":"beth"}}})).await;
+    let response=rig.owner_put("/api/scope",json!({"level":"worker","name":"rr0150-suite","capability":"connectors","value":{"fixture-oauth":{"enabled":true,"account":"beth"}}})).await;
     assert_eq!(response.0, 200, "{}", response.1);
     let (status, minted) = rig
         .post("/api/connectors/fixture-oauth/token", json!({}))
@@ -1416,16 +1459,13 @@ async fn declared_oauth_connector_lifecycle_survives_sigkill() {
     assert_eq!(row["accounts"], json!(["alice"]));
     // Forgetting and re-declaring cannot silently resurrect a saved grant.
     assert_eq!(
-        rig.send(
-            reqwest::Method::DELETE,
-            "/api/connectors/fixture-oauth",
-            json!({})
-        )
-        .await
-        .0,
+        rig.owner_delete("/api/connectors/fixture-oauth").await.0,
         200
     );
-    assert_eq!(rig.post("/api/connectors", declaration).await.0, 200);
+    // Its keys outlive it, so a worker cannot pick them up under a new declaration.
+    assert_eq!(rig.post("/api/connectors", declaration.clone()).await.0, 409);
+    let again = rig.client.post(rig.url("/api/connectors")).json(&declaration).send().await.unwrap();
+    assert_eq!(again.status(), 200, "{}", again.text().await.unwrap());
     let (_, inventory) = rig.get("/api/connectors").await;
     let row = inventory["connectors"]
         .as_array()
@@ -1449,9 +1489,7 @@ async fn connector_scope_patches_survive_concurrency_and_sigkill() {
     let scoped = "rr0150-suite";
     let value = json!({"slack":{"enabled":true,"account":"beth","mcp":"fixture-mcp"},"fixture-oauth":{"enabled":true,"account":"beth"}});
     assert_eq!(
-        rig.send(
-            reqwest::Method::PUT,
-            "/api/scope",
+        rig.owner_put("/api/scope",
             json!({"level":"worker","name":scoped,"capability":"connectors","value":value})
         )
         .await
@@ -1466,7 +1504,7 @@ async fn connector_scope_patches_survive_concurrency_and_sigkill() {
         }
     });
     futures::future::join_all(writes).await;
-    assert_eq!(rig.send(reqwest::Method::PUT,"/api/scope",json!({"level":"worker","name":scoped,"capability":"connectors","value":{"connectors":{"slack":{"enabled":false}},"merge":true}})).await.0,200);
+    assert_eq!(rig.owner_put("/api/scope",json!({"level":"worker","name":scoped,"capability":"connectors","value":{"connectors":{"slack":{"enabled":false}},"merge":true}})).await.0,200);
     rig.restart().await;
     let (_, scope) = rig
         .get(&format!("/api/scope?level=worker&name={scoped}"))
@@ -1489,7 +1527,7 @@ async fn connector_scope_patches_survive_concurrency_and_sigkill() {
     assert_eq!(cfg["fixture-oauth"]["account"], "beth");
     let bad = json!({"level":"worker","name":scoped,"capability":"connectors","value":{"connectors":{"slack":{"enabled":true}},"merge":"yes"}});
     assert_eq!(
-        rig.send(reqwest::Method::PUT, "/api/scope", bad).await.0,
+        rig.owner_put("/api/scope", bad).await.0,
         400
     );
     // Storage corruption is retained; a partial toggle must not erase it.
@@ -1499,7 +1537,7 @@ async fn connector_scope_patches_survive_concurrency_and_sigkill() {
     );
     let patch = json!({"level":"worker","name":scoped,"capability":"connectors","value":{"connectors":{"slack":{"enabled":true}},"merge":true}});
     assert_eq!(
-        rig.send(reqwest::Method::PUT, "/api/scope", patch).await.0,
+        rig.owner_put("/api/scope", patch).await.0,
         500
     );
     rig.restart().await;

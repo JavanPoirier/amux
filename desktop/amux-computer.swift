@@ -230,7 +230,16 @@ final class MacComputer {
                 self.pollFailures = 0
                 self.lastPollOK = Date()
                 self.restoreEndpointIfMissing()
-                if let job = obj["job"] as? [String: Any], let id = job["id"] as? String, let tool = job["tool"] as? String {
+                if let job = obj["job"] as? [String: Any], let id = job["id"] as? String, let tool = job["tool"] as? String,
+                   AgentWatch.shared.takenOver, job["acts"] as? Bool ?? true {
+                    // A job queued just before Take Over: the owner has the Mac, so a call that acts is
+                    // answered, never run. A read still runs, as at the server's gate. A server that does
+                    // not say (`acts` missing) is treated as acting.
+                    dlog("verdict=computer_use_job_refused_taken_over tool=\(tool)")
+                    self.send(base: base, path: "/api/computer/mac/broker/result", token: token,
+                              body: ["id": id, "error": "owner_took_over: the owner took over this Mac; nothing was done. Wait for the owner to hand it back."],
+                              timeout: 20) { _, _ in }
+                } else if let job = obj["job"] as? [String: Any], let id = job["id"] as? String, let tool = job["tool"] as? String {
                     let args = job["args"] as? [String: Any] ?? [:]
                     d.request("tools/call", ["name": tool, "arguments": args]) { result, err in
                         var answer: [String: Any] = ["id": id]
@@ -261,11 +270,12 @@ final class MacComputer {
         req.httpMethod = body == nil ? "GET" : "POST"
         req.timeoutInterval = timeout
         req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        req.addWebCookies()
         if let b = body, let data = try? JSONSerialization.data(withJSONObject: b) {
             req.httpBody = data
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let session = URLSession(configuration: .ephemeral, delegate: InsecureDelegate(), delegateQueue: nil)
+        let session = URLSession(configuration: .ephemeral, delegate: ServerTrustDelegate(), delegateQueue: nil)
         session.dataTask(with: req) { data, resp, _ in
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
@@ -275,7 +285,7 @@ final class MacComputer {
                 done(status, obj)
             }
             session.finishTasksAndInvalidate()
-        }.resume()
+        }.resumeSameHost()
     }
 
     /// Removes endpoint.json only when it names this app's own driver. Any

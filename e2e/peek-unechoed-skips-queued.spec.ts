@@ -1,6 +1,6 @@
 import {test, expect} from './fixtures';
 
-// Ethan, 2026-10-21, two screenshots of amux-homepage: "put the demos link in
+// The owner, 2026-10-21, two screenshots of amux-homepage: "put the demos link in
 // the header and footer too" sat in Steering as "1 queued" while the peek's
 // footer said "Delivered while the worker was busy. Claude Code took it into
 // the running turn". A queued send writes its history row when it is queued,
@@ -24,7 +24,6 @@ test('a message still in the queue is not shown as delivered while busy', async 
     name: 'busyw', history: '',
     live: '❯ update the homepage CTAs\n\n⏺ Working on the hero buttons\n\n✻ Tempering… (6m 8s)\n',
   }}));
-  await page.route('**/api/sessions/busyw/subagents', r => r.fulfill({json: {session: 'busyw', subagents: []}}));
 
   await page.goto('/');
   await page.evaluate(() => (window as any).openPeek('busyw'));
@@ -34,7 +33,7 @@ test('a message still in the queue is not shown as delivered while busy', async 
   await expect(banner).not.toContainText(queued);
 });
 
-// Ethan, 2026-10-22 11:47 (mixpeek-ops-server): the terminal printed the prompt
+// The owner, 2026-10-22 11:47 (mixpeek-ops-server): the terminal printed the prompt
 // "[11:46 AM] can you tell @mixpeek-cicd" while the recorded text wrapped the
 // mention in backticks. The match on raw characters missed it, and a message
 // that was printed was listed as taken without a prompt.
@@ -54,7 +53,6 @@ test('a printed prompt whose record differs only in markup is not listed as unpr
     name: 'opsw', history: '',
     live: '❯ check the ops server health\n\n⏺ Done.\n\n❯ [11:46 AM] can you tell @mixpeek-cicd\n\n  [amux: @-mentions above are amux workers, NOT files. Reach them via HTTP API, never tmux directly]\n\n· Moseying… (29s)\n',
   }}));
-  await page.route('**/api/sessions/opsw/subagents', r => r.fulfill({json: {session: 'opsw', subagents: []}}));
   await page.goto('/');
   await page.evaluate(() => (window as any).openPeek('opsw'));
   const banner = page.locator('.peek-unechoed');
@@ -63,7 +61,7 @@ test('a printed prompt whose record differs only in markup is not listed as unpr
   await expect(banner).not.toContainText('can you tell');
 });
 
-// Ethan, 2026-10-22 16:41, "this weirdness is still happening": the block sat
+// The owner, 2026-10-22 16:41, "this weirdness is still happening": the block sat
 // under the input box and the status line, so a delivered message read as an
 // unsent draft, and it kept listing a message from an earlier turn under a
 // newer printed prompt. It is drawn as a ❯ prompt above the input box, and
@@ -86,7 +84,6 @@ test('a message taken mid-turn is drawn above the input box, for the current tur
     name: 'midw', history: '',
     live: `❯ start the split panes\n\n⏺ Done.\n\n❯ now fix the header grip\n\n⏺ Working on it\n\n✻ Booping… (1m 39s)\n\n${rule}\n❯ \n${rule}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n`,
   }}));
-  await page.route('**/api/sessions/midw/subagents', r => r.fulfill({json: {session: 'midw', subagents: []}}));
   await page.goto('/');
   await page.evaluate(() => (window as any).openPeek('midw'));
   const block = page.locator('#peek-body .peek-unechoed');
@@ -101,7 +98,7 @@ test('a message taken mid-turn is drawn above the input box, for the current tur
   expect(order).toBe(true);
 });
 
-// Ethan, 2026-10-25, "this is still stuck": tubescience-parity's 6:21 PM
+// The owner, 2026-10-25, "this is still stuck": tailspin-parity's 6:21 PM
 // message stayed above the input box as "taken mid-turn" under a turn that
 // printed "done 7:33 PM", because no newer printed prompt came from the ledger.
 // A message sent before the newest finished turn went to a turn that is over.
@@ -122,7 +119,6 @@ test('a message taken by a turn that has since finished is no longer listed', as
     name: 'donew', history: '',
     live: `❯ run the parity plane\n\n⏺ Started.\n\n✻ Cogitated for 8s · done ${fmt(now - 5 * 60_000)}\n\n⏺ Next pass running\n\n✻ Booping… (12s)\n`,
   }}));
-  await page.route('**/api/sessions/donew/subagents', r => r.fulfill({json: {session: 'donew', subagents: []}}));
   await page.goto('/');
   await page.evaluate(() => (window as any).openPeek('donew'));
   const block = page.locator('#peek-body .peek-unechoed');

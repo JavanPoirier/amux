@@ -1,4 +1,4 @@
-// File-list multi-select (Ethan, 2026-10-15): Finder/Drive gestures in the
+// File-list multi-select (owner, 2026-10-15): Finder/Drive gestures in the
 // shared row builder, a bar of commands, and Delete acting on exactly the
 // selection. Real files in a temp dir; the Files tab drives it.
 import { test, expect } from './fixtures';
@@ -34,6 +34,14 @@ test('click, Cmd-click, Shift-click and Cmd+A select; Delete removes exactly the
     await expect(bar.locator('.fsel-count')).toHaveText('2 selected');
     await row('e.txt').click({ modifiers: ['Shift'] });
     expect(await sel()).toEqual(['c.txt', 'd.txt', 'e.txt']);
+    // The click on a.txt showed it in the preview drawer (any file shows there
+    // since files-preview-text): Esc closes the preview first and keeps the
+    // selection, as over the full viewer (files-preview-drawer.spec.ts); the
+    // next Esc clears the selection.
+    await expect(page.locator('#fe-drawer')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#fe-drawer')).toBeHidden();
+    expect(await sel()).toEqual(['c.txt', 'd.txt', 'e.txt']);
     await page.keyboard.press('Escape');
     expect(await sel()).toEqual([]);
     await row('a.txt').click();
@@ -53,7 +61,7 @@ test('click, Cmd-click, Shift-click and Cmd+A select; Delete removes exactly the
   }
 });
 
-// The standard checkbox/select-all affordance (Ethan, 2026-10-17: "add a
+// The standard checkbox/select-all affordance (owner, 2026-10-17: "add a
 // checkbox/select all standard thing to the datatable ... re-usable for all
 // file list views"). Runs on every project — a checkbox is the one gesture
 // that must work on touch as well as pointer.
@@ -94,7 +102,7 @@ test('a row checkbox selects it and the header checkbox selects all', async ({ p
   }
 });
 
-// The SAME component drives the Scratchpad note list (Ethan, 2026-10-17: "use
+// The SAME component drives the Scratchpad note list (owner, 2026-10-17: "use
 // the same component for both ... and scratchpad list"). Desktop only: the
 // three projects share the one real ~/Vault/Scratchpad, so this scopes to its
 // own uniquely named note and never select-alls across a co-tenant's notes.

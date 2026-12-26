@@ -998,7 +998,7 @@ fn last_exit_path(home: &Path) -> PathBuf {
 /// unrelated and usually minutes later: this box rebuilds and swaps the server on
 /// every commit, so the explanation evaporates long before anyone asks.
 ///
-/// Reported by tubescience 2026-08-31: two browsers on two ports, each dying
+/// Reported by tailspin 2026-08-31: two browsers on two ports, each dying
 /// within minutes, and all they saw was ConnectionRefusedError on the CDP socket
 /// mid-suite. `status()` would have explained it; a process watching a socket does
 /// not call `status()`, and by the time it did the record was gone.
@@ -1350,7 +1350,7 @@ async fn adopt_one(home: &Path, v: &serde_json::Value) -> bool {
             // a browser launched two hours before a deploy read as idle for two
             // hours the moment the new server adopted it, and the activity
             // reaper released it on its next tick unless a keepalive happened
-            // to land first: tubescience-parity's browser was reaped three
+            // to land first: tailspin-parity's browser was reaped three
             // times on 2026-10-16 ("since_verb_s=7215" six minutes after a
             // deploy) while its drivers sent /keepalive every 60s. The previous
             // process's last verb is unknown, and an unknown is not idleness,
@@ -1383,7 +1383,7 @@ async fn adopt_one(home: &Path, v: &serde_json::Value) -> bool {
 /// later ones show the user "Something went wrong when opening your profile.
 /// Some features may be unavailable."
 ///
-/// Measured 2026-08-24 from Ethan's report: FIVE live Chromes on
+/// Measured 2026-08-24 from the owner's report: FIVE live Chromes on
 /// `playwright-auth/profile`, ports 58242, 63713, 53913, 53402 and 60005, plus
 /// a sixth on `profiles/netsuite`. The state file named one of them.
 ///
@@ -1425,7 +1425,7 @@ pub fn route_chrome_root(home: &Path) -> PathBuf {
 /// that is worse than a leak: the headless process still checks in with
 /// LaunchServices as `com.google.Chrome`, so while the human's own Chrome is
 /// closed every link clicked in any app opens in it. Measured 2026-10-13: one
-/// left idle for 9 hours took Ethan's link clicks into a blank window.
+/// left idle for 9 hours took the owner's link clicks into a blank window.
 ///
 /// Scoped like `live_chromes_on_dir`: only a dir under the routing root,
 /// matched by the exact flag, so the user's own Chrome is never a candidate.
@@ -1606,7 +1606,7 @@ async fn reconcile_orphan_before_launch(home: &Path, target_dir: &Path) {
     }
 }
 
-/// EVERY RUNNING BROWSER, KEYED BY PROFILE (AMUX-3828; Ethan: "multiple
+/// EVERY RUNNING BROWSER, KEYED BY PROFILE (AMUX-3828; the owner: "multiple
 /// browsers shouldnt be an issue").
 ///
 /// One slot per PROFILE, not per machine and not per session, because the
@@ -1866,6 +1866,50 @@ const CHROME_BAD_FLAGS: [&str; 2] = [
     "--ignore-certificate-errors-spki-list",
 ];
 
+/// Cookie rows each profile held when its browser launched, and whether that
+/// launch was headless, by user-data-dir (#568). Compared on stop.
+static COOKIES_AT_LAUNCH: LazyLock<Mutex<std::collections::HashMap<PathBuf, (i64, bool)>>> =
+    LazyLock::new(Default::default);
+
+/// Cookie rows in a profile's jar, read from a copy so a live jar is never
+/// opened in place. `Some(0)` for a profile never opened; `None` unreadable.
+fn cookie_rows(dir: &Path) -> Option<i64> {
+    let db = dir.join("Default").join("Cookies");
+    if !db.is_file() {
+        return Some(0);
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("amux-cookie-count-{}-{nanos}.sqlite", std::process::id()));
+    std::fs::copy(&db, &tmp).ok()?;
+    let n = rusqlite::Connection::open(&tmp)
+        .and_then(|c| c.query_row("SELECT COUNT(*) FROM cookies", [], |r| r.get::<_, i64>(0)))
+        .ok();
+    let _ = std::fs::remove_file(&tmp);
+    n
+}
+
+fn note_cookies_at_launch(dir: &Path, headless: bool) {
+    if let Some(n) = cookie_rows(dir) {
+        COOKIES_AT_LAUNCH.lock().unwrap_or_else(|p| p.into_inner()).insert(dir.to_path_buf(), (n, headless));
+    }
+}
+
+/// On stop: how many cookie rows the profile lost across this launch, logged
+/// as `browser_profile_cookies_fell` when it lost any. A headless start of a
+/// Chrome-synced profile on macOS deleted every copied login this way and
+/// nothing said so (#568). `None` when there is no launch count to compare.
+pub(crate) fn cookies_lost_since_launch(profile: &str, dir: &Path) -> Option<i64> {
+    let (before, headless) = COOKIES_AT_LAUNCH.lock().unwrap_or_else(|p| p.into_inner()).remove(dir)?;
+    let after = cookie_rows(dir)?;
+    let lost = before - after;
+    if lost > 0 {
+        tracing::warn!(profile, before, after, lost, headless, measured = true, n_considered = before,
+            verdict = "browser_profile_cookies_fell",
+            "browser stop: the profile holds fewer cookies than when it launched; a login may be gone");
+    }
+    Some(lost)
+}
+
 /// Every flag Chrome is launched with, in order, as ONE list. Pure in its
 /// inputs so the invariants between flags can be tested without spawning a
 /// Chrome (`launch_args_tests`); `start()` feeds it straight to the Command.
@@ -1883,7 +1927,7 @@ fn chrome_launch_args(
         "--no-default-browser-check".to_string(),
         // --test-type: the SPKI pin below is on Chrome's kBadFlags list, so every
         // launch opened with the "unsupported command-line flag" infobar across
-        // the window (Ethan's screenshot, 2026-08-24, MR-38). Chrome skips ALL of
+        // the window (The owner's screenshot, 2026-08-24, MR-38). Chrome skips ALL of
         // its startup infobars for a launch that declares itself a test harness:
         // chrome/browser/ui/startup/infobar_utils.cc returns before
         // ShowBadFlagsPrompt when `kTestType || IsAutomationEnabled()`.
@@ -2001,7 +2045,7 @@ impl Drop for StartingRecord<'_> {
 /// cloud VM) usually has no X or Wayland display. A headed launch there dies
 /// in ~250ms with "Missing X server or $DISPLAY", so `profile/create`, whose
 /// whole purpose is a human signing in, failed outright on the first such
-/// host it met (wexus.amux.io, 2026-10-06). macOS and Windows always have a
+/// host it met (contoso.amux.io, 2026-10-06). macOS and Windows always have a
 /// window server for a logged-in user, so only Linux is checked.
 pub fn headed_unavailable_reason() -> Option<&'static str> {
     if !cfg!(target_os = "linux") {
@@ -2012,6 +2056,27 @@ pub fn headed_unavailable_reason() -> Option<&'static str> {
         None
     } else {
         Some("no X/Wayland display on this host (DISPLAY and WAYLAND_DISPLAY are unset)")
+    }
+}
+
+/// A headless Chrome on macOS cannot read logins copied from the owner's Chrome
+/// and deletes them on load, so a profile holding them never starts headless,
+/// whoever asks. The API refused it, but the login check starts here: on
+/// 2026-12-24 it dropped 598 and then 620 of `ethan`'s cookies while checking
+/// whether they worked.
+fn keep_synced_logins(home: &Path, profile: &str, headless: bool) -> anyhow::Result<bool> {
+    use crate::api::browser::{keychain_launch, KeychainLaunch};
+    let synced = crate::integrations::browser_login_sync::synced_from_chrome(&registry_load(home), profile);
+    let how = keychain_launch(headless, synced, cfg!(target_os = "macos"), start_minimized_by_default(), headed_unavailable_reason().is_some());
+    if how != KeychainLaunch::AsAsked {
+        tracing::info!(profile, measured = true, n_considered = 1, verdict = "browser_synced_profile_not_headless", how = ?how,
+            "a headless start would delete this profile's copied logins");
+    }
+    match how {
+        KeychainLaunch::AsAsked => Ok(headless),
+        KeychainLaunch::HeadedMinimized => Ok(false),
+        KeychainLaunch::Refuse => anyhow::bail!(
+            "'{profile}' holds logins copied from the owner's Chrome; a headless Chrome on this host deletes them, and minimized starts are off"),
     }
 }
 
@@ -2042,6 +2107,7 @@ pub async fn start(
         }
         _ => headless,
     };
+    let headless = keep_synced_logins(home, profile, headless)?;
     // A Chrome from a PREVIOUS server process may still hold this profile. The
     // RUNNING registry is in-memory and does not survive the builder's constant
     // re-exec, so start() used to be blind to that orphan: it checked only
@@ -2094,7 +2160,7 @@ pub async fn start(
     // across every profile in that Chrome process. If the human Chrome is
     // running, spawning another `Google Chrome` does not fail harmlessly: it
     // hands the URL to the existing, non-debuggable process and exits 0. A
-    // retry loop therefore opens one real tab per retry (MO-3146: tubescience
+    // retry loop therefore opens one real tab per retry (MO-3146: tailspin
     // opened dozens before the user noticed).
     //
     // Fail BEFORE spawn. We neither stop the human's process nor remove its
@@ -2184,6 +2250,7 @@ pub async fn start(
     #[cfg(unix)]
     cmd.process_group(0);
     let spki = amux_cert_spki_b64(home);
+    note_cookies_at_launch(&target.user_data_dir, headless);
     cmd.args(chrome_launch_args(
         port,
         &target,
@@ -2721,6 +2788,7 @@ pub async fn stop_profile_as_reason(
         "retired only the stopped profile's restart record");
 
     let clean_exit = locks_present(&running.user_data_dir).is_empty();
+    cookies_lost_since_launch(&running.profile, &running.user_data_dir);
     let locks_cleaned = if !clean_exit && is_amux_owned(home, &running.user_data_dir) {
         // The child is reaped; remaining locks are stale by definition.
         clean_locks(&running.user_data_dir)
@@ -3055,6 +3123,88 @@ pub struct CdpClient {
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     next_id: u64,
+    /// Iframe sessions attached so far, (sessionId, url). Chrome reports a
+    /// frame's attachedToTarget once, on the first Target.setAutoAttach, so a
+    /// second attach_frames on the same connection saw nothing and amux
+    /// order's submit step found no payment frame after the fill (AF-1617).
+    frames: Vec<(String, String)>,
+    /// The URL this client connected to, so a caller can open a fresh
+    /// connection to the same page (`reopen`).
+    ws_url: String,
+}
+
+/// Fold this attach's events into the frames already attached on the
+/// connection and return all of them: new iframes are added, detached ones
+/// dropped, so a later caller sees every live frame (AF-1617).
+fn merge_attached_frames(known: &mut Vec<(String, String)>, events: &[Value]) -> Vec<(String, String)> {
+    for e in events {
+        match e["method"].as_str() {
+            Some("Target.attachedToTarget")
+                if e.pointer("/params/targetInfo/type").and_then(Value::as_str) == Some("iframe") =>
+            {
+                if let Some(sid) = e.pointer("/params/sessionId").and_then(Value::as_str) {
+                    let url = e.pointer("/params/targetInfo/url").and_then(Value::as_str).unwrap_or("").to_string();
+                    known.retain(|(k, _)| k != sid);
+                    known.push((sid.to_string(), url));
+                }
+            }
+            Some("Target.detachedFromTarget") => {
+                if let Some(sid) = e.pointer("/params/sessionId").and_then(Value::as_str) {
+                    known.retain(|(k, _)| k != sid);
+                }
+            }
+            _ => {}
+        }
+    }
+    known.clone()
+}
+
+#[cfg(test)]
+mod cookies_across_launch_tests {
+    use super::*;
+
+    /// #568: a launch that leaves the profile with fewer cookies than it
+    /// started with is counted on stop; one that keeps them reports 0.
+    #[test]
+    fn a_stop_counts_the_cookies_a_launch_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("p568");
+        std::fs::create_dir_all(profile.join("Default")).unwrap();
+        let conn = rusqlite::Connection::open(profile.join("Default").join("Cookies")).unwrap();
+        conn.execute_batch("CREATE TABLE cookies (host_key TEXT, name TEXT);").unwrap();
+        for i in 0..5 {
+            conn.execute("INSERT INTO cookies VALUES ('.example.com', ?1)", [format!("c{i}")]).unwrap();
+        }
+        note_cookies_at_launch(&profile, true);
+        conn.execute("DELETE FROM cookies WHERE name IN ('c0','c1','c2')", []).unwrap();
+        assert_eq!(cookies_lost_since_launch("p568", &profile), Some(3));
+        assert_eq!(cookies_lost_since_launch("p568", &profile), None, "one comparison per launch");
+        note_cookies_at_launch(&profile, false);
+        assert_eq!(cookies_lost_since_launch("p568", &profile), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod attached_frames_tests {
+    use super::*;
+
+    /// AF-1617: the second attach on one connection gets no attachedToTarget
+    /// for frames attached by the first, and must still return them.
+    #[test]
+    fn a_second_attach_still_returns_the_frames_the_first_attached() {
+        let mut known = Vec::new();
+        let first = vec![
+            json!({"method": "Target.attachedToTarget", "params": {"sessionId": "S1",
+                "targetInfo": {"type": "iframe", "url": "https://js.stripe.com/v3/elements-inner"}}}),
+            json!({"method": "Target.attachedToTarget", "params": {"sessionId": "P1",
+                "targetInfo": {"type": "page", "url": "https://x"}}}),
+        ];
+        assert_eq!(merge_attached_frames(&mut known, &first).len(), 1);
+        let again = merge_attached_frames(&mut known, &[]);
+        assert_eq!(again, vec![("S1".to_string(), "https://js.stripe.com/v3/elements-inner".to_string())]);
+        let gone = vec![json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "S1"}})];
+        assert!(merge_attached_frames(&mut known, &gone).is_empty(), "a detached frame is dropped");
+    }
 }
 
 /// What to do with a CDP frame that will not parse (AMUX-4824).
@@ -3075,6 +3225,14 @@ impl CdpClient {
     /// endpoints — the Chrome this process spawned advertises exactly those —
     /// and refuses anything else, so no code path can quietly grow a remote
     /// browser dependency.
+    /// A new connection to the same page. Its first Target.setAutoAttach
+    /// reports every iframe as it is NOW, including one the page rebuilt after
+    /// this client attached (Stripe re-mounts its card frame when the billing
+    /// country is set; amux order's submit then saw no Subscribe, AF-1617).
+    pub async fn reopen(&self) -> anyhow::Result<Self> {
+        Self::connect(&self.ws_url).await
+    }
+
     pub async fn connect(ws_url: &str) -> anyhow::Result<Self> {
         let host_ok = ws_url
             .strip_prefix("ws://")
@@ -3093,7 +3251,7 @@ impl CdpClient {
         let (ws, _) = tokio_tungstenite::connect_async(ws_url)
             .await
             .map_err(|e| anyhow::anyhow!("CDP websocket connect {ws_url}: {e}"))?;
-        Ok(Self { ws, next_id: 0 })
+        Ok(Self { ws, next_id: 0, frames: Vec::new(), ws_url: ws_url.to_string() })
     }
 
     /// Recover a CDP frame's `id` from text that does NOT parse as JSON (AMUX-4824).
@@ -3162,6 +3320,11 @@ impl CdpClient {
         timeout: std::time::Duration,
         mut events: Option<&mut Vec<Value>>,
     ) -> anyhow::Result<Value> {
+        // A pop-up stops the page: nothing sent now would be answered.
+        if let Some(dialog) = super::browser_keeper::dialog(&self.ws_url) {
+            return Err(anyhow::Error::new(super::browser_keeper::DialogOpen { dialog, during: false }));
+        }
+        let ws_url = self.ws_url.clone();
         self.next_id += 1;
         let id = self.next_id;
         let mut msg = json!({ "id": id, "method": method, "params": params });
@@ -3260,6 +3423,16 @@ impl CdpClient {
                 }
             }
         };
+        // One opening while this waits ends the wait: the answer never comes.
+        // The answer is looked at first, so a call that did finish says so.
+        let fut = async {
+            tokio::select! {
+                biased;
+                r = fut => r,
+                dialog = super::browser_keeper::opened(&ws_url) =>
+                    Err(anyhow::Error::new(super::browser_keeper::DialogOpen { dialog, during: true })),
+            }
+        };
         match tokio::time::timeout(timeout, fut).await {
             Ok(r) => r,
             // TYPED, not just a message (AMUX-3672). The API boundary maps a
@@ -3315,17 +3488,7 @@ impl CdpClient {
                 Err(_) => break,
             }
         }
-        Ok(events
-            .iter()
-            .filter(|e| e["method"] == "Target.attachedToTarget")
-            .filter(|e| e.pointer("/params/targetInfo/type").and_then(Value::as_str) == Some("iframe"))
-            .filter_map(|e| {
-                Some((
-                    e.pointer("/params/sessionId")?.as_str()?.to_string(),
-                    e.pointer("/params/targetInfo/url").and_then(Value::as_str).unwrap_or("").to_string(),
-                ))
-            })
-            .collect())
+        Ok(merge_attached_frames(&mut self.frames, &events))
     }
 
     /// Runtime.evaluate with by-value results. A page exception is an ERROR
@@ -4334,7 +4497,7 @@ pub(crate) fn choose_target(
         // The first fix taught the REBIND to prefer a real page, which stops the
         // drift happening — and does nothing for a session ALREADY stuck on a
         // blank tab, because a blank tab is listed and this arm kept it forever.
-        // tubescience was right to walk back the fix: their binding was already
+        // tailspin was right to walk back the fix: their binding was already
         // stuck, so preventing future drift could not help them, and I confirmed
         // it here — screenshot and eval BOTH returned about:blank on this
         // machine, agreeing with each other and both wrong.
@@ -4346,7 +4509,7 @@ pub(crate) fn choose_target(
             return (TargetChoice::KeepBound(tid.to_string()), false);
         }
     }
-    // PREFER A REAL PAGE OVER A BLANK ONE (AMUX-3834, tubescience).
+    // PREFER A REAL PAGE OVER A BLANK ONE (AMUX-3834, tailspin).
     //
     // This used to take the FIRST listed page, and `/json/list` order is
     // Chrome's, not ours. So when a bound tab died while a fresh `about:blank`
@@ -4359,7 +4522,7 @@ pub(crate) fn choose_target(
     // verb shared one drifted binding.
     //
     // The cost of the old behaviour was not a blank screenshot. It was a
-    // screenshot that LOOKS like evidence: tubescience cross-checked with eval
+    // screenshot that LOOKS like evidence: tailspin cross-checked with eval
     // and caught it, and someone who did not would have concluded their UI
     // change did not render.
     //
@@ -4554,7 +4717,7 @@ pub async fn leave_joined(session: &str) -> Option<(String, Option<String>)> {
 /// 4. Otherwise None. With several browsers and no claim on any of them, a
 ///    guess would drive somebody else's page; the caller must name a profile.
 ///
-/// Ethan's requirement is BOTH shapes: workers on DIFFERENT browsers are served
+/// The owner's requirement is BOTH shapes: workers on DIFFERENT browsers are served
 /// by (1), and workers SHARING one are served by (2) — the second worker did
 /// not start it, exactly one is up, so it drives the same browser rather than
 /// being refused.
@@ -4570,6 +4733,15 @@ pub fn port_for_session(session: &str) -> Option<u16> {
         return g.values().next().map(|r| r.cdp_port);
     }
     None
+}
+
+/// The browser `session` started or joined, and nothing else: no fallback to
+/// the only running browser. A card fill drives this (AF-1831): on 12-12 a
+/// session with no browser of its own reached another session's live Stripe
+/// checkout through that fallback, five seconds after that session's submit.
+pub fn owned_port_for_session(session: &str) -> Option<u16> {
+    let g = RUNNING.lock().expect("browser registry poisoned");
+    latest_started_by(&g, session).map(|r| r.cdp_port).or_else(|| joined_port(&g, session).map(|(p, _)| p))
 }
 
 /// The PROFILE of the browser `port_for_session` would pick, by the same two
@@ -4603,7 +4775,7 @@ pub fn all_ports() -> Vec<u16> {
 mod multi_browser_tests {
     use super::*;
 
-    /// ETHAN'S ACCEPTANCE CRITERION, 2026-08-28 12:50: "make sure multiple
+    /// OWNER'S ACCEPTANCE CRITERION, 2026-08-28 12:50: "make sure multiple
     /// workers can use same and different browsers in amux that should be a
     /// test verified criteria."
     ///
@@ -4638,6 +4810,21 @@ mod multi_browser_tests {
     /// profile's Console page). Pid is set against the expected answer so a
     /// pid-only tie-break cannot pass, and both insertion orders are tried
     /// so HashMap order cannot pass it either.
+    /// AF-1831: a card fill must never reach a browser it did not start or
+    /// join. The general lookup's single-browser fallback hands a session with
+    /// none the only running one; the owned lookup does not.
+    #[test]
+    fn the_owned_lookup_never_falls_back_to_another_sessions_browser() {
+        let _reg = TEST_REGISTRY.blocking_lock();
+        test_clear_running();
+        test_seed_running_port("default", "funnel", 77, 9201);
+        assert_eq!(port_for_session("videos"), Some(9201), "the general lookup still shares the only browser");
+        assert_eq!(owned_port_for_session("videos"), None, "an order run must not use the funnel's browser");
+        assert_eq!(owned_port_for_session("funnel"), Some(9201));
+        assert_eq!(owned_port_for_session(""), None);
+        test_clear_running();
+    }
+
     #[test]
     fn a_lane_with_two_browsers_drives_the_one_it_started_last() {
         let _reg = TEST_REGISTRY.blocking_lock();
@@ -4808,6 +4995,87 @@ pub async fn session_bindings() -> Vec<(String, String, bool)> {
     out
 }
 
+/// One open page and the session it belongs to: a tab in the dashboard's Browser tab.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct OpenPage {
+    pub session: String,
+    pub profile: String,
+    pub title: String,
+    pub url: String,
+}
+
+/// Name every session's page from what Chrome lists. `browsers` is
+/// (profile, started_by, its `/json/list`). A browser whose starter has driven
+/// nothing yet still gets a row, so a page that is open is never missing.
+fn name_pages(
+    browsers: &[(String, String, serde_json::Value)],
+    bound: &std::collections::HashMap<String, String>,
+) -> Vec<OpenPage> {
+    let text = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let mut out: Vec<OpenPage> = Vec::new();
+    for (profile, _, list) in browsers {
+        for t in list.as_array().into_iter().flatten() {
+            let id = text(t, "id");
+            for (session, _) in bound.iter().filter(|(_, tid)| **tid == id) {
+                out.push(OpenPage { session: session.clone(), profile: profile.clone(), title: text(t, "title"), url: text(t, "url") });
+            }
+        }
+    }
+    for (profile, by, _) in browsers {
+        if !by.is_empty() && !out.iter().any(|o| &o.session == by) {
+            out.push(OpenPage { session: by.clone(), profile: profile.clone(), title: String::new(), url: String::new() });
+        }
+    }
+    out.sort_by(|a, b| a.session.cmp(&b.session));
+    out.dedup_by(|a, b| a.session == b.session);
+    out
+}
+
+/// Every open page, by session.
+pub async fn open_pages() -> Vec<OpenPage> {
+    let running: Vec<(String, String, u16)> = RUNNING
+        .lock()
+        .expect("browser registry poisoned")
+        .values()
+        .map(|r| (r.profile.clone(), r.started_by.clone(), r.cdp_port))
+        .collect();
+    let lists = futures::future::join_all(running.iter().map(|r| cdp_list(r.2))).await;
+    let browsers: Vec<_> = running.into_iter().zip(lists)
+        .map(|((profile, by, _), l)| (profile, by, l.unwrap_or(Value::Null))).collect();
+    let bound = NATIVE_TARGETS.lock().expect("native targets poisoned").clone();
+    name_pages(&browsers, &bound)
+}
+
+#[cfg(test)]
+mod open_page_tests {
+    use super::*;
+
+    #[test]
+    fn a_step_ends_when_the_page_has_reacted_and_gone_quiet() {
+        let pre = json!({"url": "u", "title": "t", "gen": "g", "mc": 1});
+        let post = |mc: i64, ready: &str| json!({"url": "u", "title": "t", "gen": "g", "mc": mc, "ready": ready});
+        assert!(came_to_rest(&pre, &post(4, "complete"), EFFECT_QUIET_MS));
+        assert!(!came_to_rest(&pre, &post(4, "complete"), EFFECT_QUIET_MS - 1), "still changing");
+        assert!(!came_to_rest(&pre, &post(4, "loading"), 500), "still loading");
+        assert!(!came_to_rest(&pre, &post(1, "complete"), 500), "nothing yet: it waits out the budget");
+    }
+
+    #[test]
+    fn every_open_page_is_named_once_by_its_session() {
+        let list = json!([
+            {"id": "T1", "type": "page", "title": "Orders", "url": "https://shop.test/orders"},
+            {"id": "T2", "type": "page", "title": "Docs", "url": "https://docs.test/"},
+            {"id": "T9", "type": "page", "title": "nobody's", "url": "about:blank"},
+        ]);
+        let browsers = vec![("work".to_string(), "seller".to_string(), list), ("home".into(), "idle".into(), Value::Null)];
+        let bound = [("seller", "T1"), ("owner-tab-2", "T2"), ("gone", "T7")].iter()
+            .map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let got = name_pages(&browsers, &bound);
+        assert_eq!(got.iter().map(|o| (o.session.as_str(), o.profile.as_str(), o.title.as_str())).collect::<Vec<_>>(),
+            [("idle", "home", ""), ("owner-tab-2", "work", "Docs"), ("seller", "work", "Orders")]);
+    }
+}
+
 // ---- observation caps (Python `_obs_cap`, D4: policy lives in env) --------
 
 pub fn obs_eval_cap() -> usize {
@@ -4947,6 +5215,28 @@ pub fn inspect_js(limit: usize, clear: bool) -> String {
         .replace("__CLEAR__", if clear { "true" } else { "false" })
 }
 
+/// Whether a field holds a secret, as page script: `amuxSecret(e)`. Every read
+/// of a field's value goes through it. `state` used to put the value of an
+/// unlabelled password field in its `label`, and one-time codes and API keys in
+/// `label` and `value` (2026-12-23), so any worker looking at a sign-in page
+/// had them in its transcript. A field that was ever seen as a password stays
+/// one after a "show password" toggle. The names match the watcher's
+/// (api/browser_watch.rs), except that a zip or promo code is no secret.
+pub(crate) const SECRET_FIELD_JS: &str = r#"function amuxSecret(e) {
+    try {
+      if (!e || !('value' in e) || /^(button|submit|reset|image|checkbox|radio|range|color)$/.test(e.type || '')) return false;
+      if (e.type === 'password') e.__amuxWasSecret = true;
+      if (e.__amuxWasSecret === true) return true;
+      var l = (e.labels && e.labels[0] && e.labels[0].innerText) || '';
+      var n = [e.name, e.id, e.autocomplete, e.placeholder, e.getAttribute('aria-label'), e.getAttribute('title'), l].join(' ')
+        .replace(/(zip|postal|post|promo|coupon|discount|country|area|region|dial|currency|language|source)[ _-]?code/gi, ' ');
+      if (/pass(?!eng|port|age|ion|ive)|pwd|secret|token|otp|one.?time|(^|[^a-z])(code|pin|mfa|2fa|totp)([^a-z]|$)|api.?key|access.?key|private.?key|credential|verif|cvc|cvv|card.?num|cc-?(num|csc|exp)|ssn|security.?code/i.test(n)) return true;
+      var v = String(e.value || '').trim();
+      return (/^[A-Za-z0-9_\-.~+\/=%]{20,}$/.test(v) && /[0-9]/.test(v) && /[A-Za-z]/.test(v))
+        || (/^[0-9][0-9 -]{11,22}$/.test(v) && v.replace(/\D/g, '').length >= 12);
+    } catch (_) { return true; }
+  }"#;
+
 /// Structured perception (the Python state surface's `elements`/`viewport`):
 /// enumerate visible interactive elements, keep the live element list on
 /// `window.__amux_els` so click-by-index addresses EXACTLY what /state
@@ -5019,6 +5309,9 @@ const STATE_JS: &str = r#"
     if (e.isContentEditable) return 'textbox';
     return 'generic';
   }
+  __SECRET_FN__
+  // A field's own text, or nothing when it is a secret.
+  function openValue(e) { return typeof e.value === 'string' && !amuxSecret(e) ? e.value : ''; }
   function nameOf(e) {
     var n = e.getAttribute('aria-label');
     if (!n && e.getAttribute('aria-labelledby')) {
@@ -5028,12 +5321,12 @@ const STATE_JS: &str = r#"
     }
     if (!n && e.labels && e.labels.length) n = e.labels[0].innerText;
     n = n || e.getAttribute('alt') || e.innerText || e.getAttribute('title')
-        || (e.type !== 'password' ? e.value : '') || e.placeholder || e.getAttribute('name') || e.id || '';
+        || openValue(e) || e.placeholder || e.getAttribute('name') || e.id || '';
     return String(n).replace(/\s+/g, ' ').trim().slice(0, 80);
   }
   var vw = window.innerWidth, vh = window.innerHeight;
   var els = seen.slice(0, __EL_LIMIT__).map(function(e, i){
-    var label = e.getAttribute('aria-label') || e.innerText || e.value || e.placeholder || e.name || e.id || '';
+    var label = e.getAttribute('aria-label') || e.innerText || openValue(e) || e.placeholder || e.name || e.id || '';
     label = String(label).replace(/\s+/g, ' ').trim().slice(0, 80);
     var r = e.getBoundingClientRect(), o = frameOffset(e);
     var x = Math.round(r.left + o[0]), y = Math.round(r.top + o[1]);
@@ -5046,8 +5339,11 @@ const STATE_JS: &str = r#"
     if (e.type === 'checkbox' || e.type === 'radio') out.checked = !!e.checked;
     else if (e.getAttribute('aria-checked')) out.checked = e.getAttribute('aria-checked') === 'true';
     if (e.getAttribute('aria-expanded')) out.expanded = e.getAttribute('aria-expanded') === 'true';
-    if ((out.role === 'textbox' || out.role === 'searchbox' || out.role === 'combobox') && e.type !== 'password' && typeof e.value === 'string')
-      out.value = e.value.slice(0, 80);
+    if ((out.role === 'textbox' || out.role === 'searchbox' || out.role === 'combobox') && typeof e.value === 'string') {
+      // A secret says that it is filled, and never with what.
+      if (amuxSecret(e)) { out.value_hidden = true; out.filled = e.value.length > 0; }
+      else out.value = e.value.slice(0, 80);
+    }
     return out;
   });
   return { url: location.href, title: document.title,
@@ -5084,6 +5380,7 @@ pub const STATE_EL_LIMIT: usize = 120;
 
 pub fn state_js() -> String {
     STATE_JS
+        .replace("__SECRET_FN__", SECRET_FIELD_JS)
         .replace("__EL_LIMIT__", &STATE_EL_LIMIT.to_string())
         .replace("__TEXT_CAP__", &(obs_state_cap() + 1).to_string())
 }
@@ -5116,7 +5413,16 @@ pub(crate) fn query_js(selector: &str) -> String {
     format!("document.querySelector({})", json!(t))
 }
 
-/// Python `_bu_click_selector`'s resolve-then-click, verbatim in behavior:
+/// Moves focus to `e` as pressing the mouse on it does: to it, or to its nearest
+/// focusable ancestor. `element.click()` moves none, so a worker that clicked a
+/// field and then typed lost the text while both steps said ok (measured in
+/// Chrome 2026-12-24: activeElement stayed the body).
+const FOCUS_AS_A_PRESS_JS: &str = "(function(){var r=e.getRootNode(),f=e;\
+     if(r.activeElement&&e.contains(r.activeElement))return;\
+     for(;f&&f!==e.ownerDocument.body;f=f.parentElement){\
+     if(f.focus){f.focus({preventScroll:true});if(r.activeElement===f)return;}}})();";
+
+/// Python `_bu_click_selector`'s resolve-then-click, plus the focus a press moves:
 /// distinguishes no-match from hidden from clicked, because a click that
 /// silently hits nothing is indistinguishable from one that worked.
 fn selector_click_js(selector: &str) -> String {
@@ -5126,6 +5432,7 @@ fn selector_click_js(selector: &str) -> String {
          e.scrollIntoView({{block:'center'}});\
          var r=e.getBoundingClientRect();\
          if(r.width===0&&r.height===0)return 'NOTVISIBLE';\
+         {FOCUS_AS_A_PRESS_JS}\
          e.click();\
          return 'OK|'+(e.tagName||'')+'|'+((e.textContent||'').trim().slice(0,60));}})()",
         sel = query_js(selector)
@@ -5143,61 +5450,14 @@ fn index_click_js(index: usize) -> String {
          e.scrollIntoView({{block:'center'}});\
          var r=e.getBoundingClientRect();\
          if(!r.width&&!r.height)return 'NOTVISIBLE';\
+         {FOCUS_AS_A_PRESS_JS}\
          e.click();\
-         return 'OK|'+(e.tagName||'')+'|'+((e.textContent||e.value||'').trim().slice(0,60));}})()"
+         {SECRET_FIELD_JS}\
+         return 'OK|'+(e.tagName||'')+'|'+((e.textContent||(amuxSecret(e)?'':e.value)||'').trim().slice(0,60));}})()"
     )
 }
 
 // ---- driver verb mechanics -------------------------------------------------
-
-/// Python `_CDP_KEYS`: key name → (windowsVirtualKeyCode, char text). The
-/// API layer validates against this table so an unsupported key is a 400
-/// naming the supported set, not a CDP failure.
-pub const CDP_KEYS: &[(&str, i64, &str)] = &[
-    ("Enter", 13, "\r"),
-    ("Tab", 9, "\t"),
-    ("Escape", 27, ""),
-    ("Backspace", 8, ""),
-    ("ArrowDown", 40, ""),
-    ("ArrowUp", 38, ""),
-    ("ArrowLeft", 37, ""),
-    ("ArrowRight", 39, ""),
-    ("PageDown", 34, ""),
-    ("PageUp", 33, ""),
-];
-
-/// Python `_live_key`: rawKeyDown → optional char → keyUp.
-pub async fn dispatch_key(c: &mut CdpClient, key: &str) -> anyhow::Result<()> {
-    let (name, vk, text) = CDP_KEYS
-        .iter()
-        .find(|(k, ..)| *k == key)
-        .map(|(k, v, t)| (*k, *v, *t))
-        .ok_or_else(|| anyhow::anyhow!("unsupported key {key:?}"))?;
-    let t = std::time::Duration::from_secs(10);
-    c.call(
-        "Input.dispatchKeyEvent",
-        json!({ "type": "rawKeyDown", "key": name, "code": name,
-                "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk }),
-        t,
-    )
-    .await?;
-    if !text.is_empty() {
-        c.call(
-            "Input.dispatchKeyEvent",
-            json!({ "type": "char", "text": text, "key": name }),
-            t,
-        )
-        .await?;
-    }
-    c.call(
-        "Input.dispatchKeyEvent",
-        json!({ "type": "keyUp", "key": name, "code": name,
-                "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk }),
-        t,
-    )
-    .await?;
-    Ok(())
-}
 
 /// Coordinate click: move → press → release, like a pointer would.
 pub async fn click_xy(c: &mut CdpClient, x: f64, y: f64) -> anyhow::Result<()> {
@@ -5243,7 +5503,7 @@ pub fn click_outcome(raw: &Value, what: &str, hint: &str) -> Value {
 }
 
 /// Click by CSS selector (Python `_bu_click_selector`).
-/// Attach local files to an `<input type=file>` (TUBES-2343).
+/// Attach local files to an `<input type=file>` (TSPIN-2343).
 ///
 /// # Why this is not an `eval`
 ///
@@ -5473,6 +5733,7 @@ pub fn ground_js(index: usize, observation_id: Option<&str>) -> String {
   var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
   var doc = e.ownerDocument || document, root = e.getRootNode ? e.getRootNode() : doc;
   var hit = root.elementFromPoint ? root.elementFromPoint(cx, cy) : doc.elementFromPoint(cx, cy);
+  {SECRET_FIELD_JS}
   function inside(h) {{ while (h) {{ if (h === e) return true; h = h.parentNode || h.host || null; }} return false; }}
   var obscured = null;
   if (hit && !inside(hit)) {{
@@ -5486,7 +5747,7 @@ pub fn ground_js(index: usize, observation_id: Option<&str>) -> String {
     x += fr.left + w.frameElement.clientLeft; y += fr.top + w.frameElement.clientTop; w = w.parent;
   }}
   return {{code:'OK', x: cx + x, y: cy + y, tag: (e.tagName || '').toLowerCase(),
-          name: String(e.getAttribute('aria-label') || e.innerText || e.value || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+          name: String(e.getAttribute('aria-label') || e.innerText || (amuxSecret(e) ? '' : e.value) || '').replace(/\s+/g, ' ').trim().slice(0, 60),
           obscured_by: obscured, stable: stable >= 2}};
 }})()"#
     )
@@ -5597,9 +5858,23 @@ pub fn observed_effect(pre: &Value, post: Option<&Value>) -> Value {
            "title_changed": title_changed, "dom_mutations": mutations, "none_observed": none})
 }
 
+/// How often the page is read after an action, and how long it must have been
+/// still for the step to be over.
+const EFFECT_POLL_MS: u64 = 40;
+const EFFECT_QUIET_MS: u64 = 120;
+
+/// Has the page reacted and come to rest? `quiet_ms` is how long two reads have
+/// agreed. A page that has shown nothing yet is not at rest: it may be about to.
+fn came_to_rest(pre: &Value, post: &Value, quiet_ms: u64) -> bool {
+    quiet_ms >= EFFECT_QUIET_MS
+        && post["ready"] == "complete"
+        && observed_effect(pre, Some(post))["none_observed"] == json!(false)
+}
+
 /// Read the post-action state until `expect` holds or the time runs out. With
-/// no expectation it settles briefly and reads once, so `observed_effect` is
-/// still reported. Evals that fail (a navigation tears the context down) are
+/// no expectation it returns once the page has reacted and gone quiet, and
+/// never later than 600 ms (it used to sleep all 600 on every click), so
+/// `observed_effect` is still reported. Evals that fail (a navigation tears the context down) are
 /// retried, never read as success.
 pub async fn verify_effect(
     c: &mut CdpClient,
@@ -5618,19 +5893,24 @@ pub async fn verify_effect(
     let js = effect_post_js(exp, index);
     let mut post: Option<Value> = None;
     let mut results = serde_json::Map::new();
+    let mut still_since = started;
     loop {
-        tokio::time::sleep(std::time::Duration::from_millis(if expect.is_some() { 150 } else { budget_ms })).await;
+        tokio::time::sleep(std::time::Duration::from_millis(EFFECT_POLL_MS)).await;
         if let Ok(v) = c.eval(&js, 5).await {
             if v.is_object() {
                 results = expect_results(exp, pre, &v);
+                if post.as_ref() != Some(&v) {
+                    still_since = std::time::Instant::now();
+                }
                 post = Some(v);
             }
         }
-        let all_met = expect.is_some() && !results.is_empty() && results.values().all(|b| b == &json!(true));
-        if expect.is_none() && post.is_some() {
-            break;
-        }
-        if all_met || started.elapsed().as_millis() as u64 >= budget_ms {
+        let done = if expect.is_some() {
+            !results.is_empty() && results.values().all(|b| b == &json!(true))
+        } else {
+            post.as_ref().is_some_and(|p| came_to_rest(pre, p, still_since.elapsed().as_millis() as u64))
+        };
+        if done || started.elapsed().as_millis() as u64 >= budget_ms {
             break;
         }
     }
@@ -5884,7 +6164,7 @@ pub async fn window_state(c: &mut CdpClient) -> Option<(u64, String)> {
     Some((id, state))
 }
 
-/// AMUX-4357 (Ethan, 2026-09-10: "when using amux browser, the browser keeps
+/// AMUX-4357 (owner, 2026-09-10: "when using amux browser, the browser keeps
 /// overriding the screen on my macbook — make it minimized by default").
 /// Chrome activates its window on launch, and a fleet that starts browsers
 /// all day keeps taking the human's screen. Minimising over CDP needs no
@@ -5907,6 +6187,61 @@ pub async fn minimize_window(c: &mut CdpClient) -> anyhow::Result<u64> {
     )
     .await?;
     Ok(id)
+}
+
+/// How long a page stays awake after the last amux action on it. Shorter than the
+/// reaper's idle window, which reads a held page as one somebody is driving.
+const AWAKE_S: u64 = 120;
+
+/// Pages being kept awake, by socket, and until when.
+static AWAKE: Mutex<std::collections::BTreeMap<String, std::time::Instant>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Keep the page an action is about to drive awake while its window is minimized.
+///
+/// Chrome calls such a page hidden and stops drawing it, so anything waiting for a
+/// frame waits forever: from 319c0c933, which minimized every Chrome-synced
+/// profile, LinkedIn's editor held each video and never moved on (measured
+/// 2026-12-24: hidden, 0 frames a second; held, visible, 51). The emulation ends
+/// with the connection that asked for it, so one is held open.
+pub fn keep_awake(ws_url: &str) {
+    let until = std::time::Instant::now() + Duration::from_secs(AWAKE_S);
+    if AWAKE.lock().unwrap_or_else(|e| e.into_inner()).insert(ws_url.to_string(), until).is_some() {
+        return;
+    }
+    let ws = ws_url.to_string();
+    tokio::spawn(async move {
+        if let Err(e) = hold_awake(&ws, Duration::from_secs(1)).await {
+            // The page closed, or its window cannot be asked about. The next action
+            // on it starts over. On a normal end the hold removed its own entry.
+            tracing::debug!(error = %e, "browser: a page is no longer kept awake");
+            AWAKE.lock().unwrap_or_else(|e| e.into_inner()).remove(&ws);
+        }
+    });
+}
+
+/// Hold the page on `ws` awake while its window is minimized, until its time in
+/// [`AWAKE`] runs out or it closes. A window somebody opens is left alone.
+async fn hold_awake(ws: &str, poll: Duration) -> anyhow::Result<()> {
+    let mut c = CdpClient::connect(ws).await?;
+    let mut held = false;
+    loop {
+        let (_, state) = window_state(&mut c).await.ok_or_else(|| anyhow::anyhow!("the page closed or has no window"))?;
+        let want = state == "minimized";
+        if want != held {
+            c.call("Emulation.setFocusEmulationEnabled", json!({ "enabled": want }), Duration::from_secs(5)).await?;
+            held = want;
+            if held {
+                tracing::info!(target: "amux::browser", verdict = "browser_page_kept_awake", measured = true, n_considered = 1,
+                    "a page in a minimized window is kept drawing while it is driven");
+            }
+        }
+        tokio::time::sleep(poll).await;
+        let mut leases = AWAKE.lock().unwrap_or_else(|e| e.into_inner());
+        if leases.get(ws).is_none_or(|until| std::time::Instant::now() >= *until) {
+            leases.remove(ws);
+            return Ok(());
+        }
+    }
 }
 
 /// Default ON. `AMUX_BROWSER_START_MINIMIZED=0` (or `false`) in server.env
@@ -6127,7 +6462,7 @@ pub fn delete_profile(home: &Path, name: &str) -> Result<Value, (u16, Value)> {
 //
 // AF-496. amux launches Chrome into its OWN --user-data-dir, so the window it
 // opens is a second, visually identical Chrome beside the human's. Nothing in
-// it says so. Measured in a live onboarding session (Doron + Ethan, 2026-09-04):
+// it says so. Measured in a live onboarding session (Doron + the owner, 2026-09-04):
 // the user signed into HubSpot in the WRONG window, was corrected three times
 // ("that browser was already open", "go into the browser window that was
 // CREATED when it's trying to configure the profile"), and asked the question
@@ -6340,7 +6675,7 @@ mod identify_tests {
     /// The banner has to say the thing that DISCRIMINATES, not just "amux".
     /// A bar reading "amux browser" on one window still leaves the human
     /// wondering what the other window is; the sentence about an unlabelled
-    /// window is what closes it, and it is the sentence Ethan had to say out
+    /// window is what closes it, and it is the sentence the owner had to say out
     /// loud three times.
     #[test]
     fn the_banner_names_the_profile_and_says_what_an_unlabelled_window_means() {
@@ -6568,7 +6903,7 @@ mod tests {
     /// FOUR CELLS, and the last two are the ones that keep this honest. Without
     /// the no-avoid cell, dropping every binding unconditionally would pass. Without
     /// the peer cell, avoiding a target by hijacking a peer's tab would pass.
-    /// AMUX-3834 (tubescience): a rebind must not land on a blank tab while a
+    /// AMUX-3834 (tailspin): a rebind must not land on a blank tab while a
     /// real page is available, because a blank binding is PERMANENT.
     ///
     /// THE TRAP IS THE `KeepBound` ARM. Once the session is bound to an
@@ -6582,6 +6917,25 @@ mod tests {
     /// `navigate` escaped, because it passes a URL and re-targets. The reporter
     /// read that asymmetry as "screenshot resolves differently from action";
     /// their own follow-up disproved it when eval hit the blank origin too.
+    #[test]
+    fn a_profile_holding_copied_logins_never_starts_headless() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("playwright-auth");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("profiles.json"),
+            r#"{"copied":{"sync":{"from":"chrome","sites":["linkedin.com"],"every_hours":1}},"plain":{}}"#).unwrap();
+        let synced = crate::integrations::browser_login_sync::synced_from_chrome(&registry_load(home.path()), "copied");
+        assert!(synced, "the fixture is a synced profile");
+        assert!(keep_synced_logins(home.path(), "plain", true).unwrap(), "others start as asked");
+        assert!(!keep_synced_logins(home.path(), "copied", false).unwrap());
+        let r = keep_synced_logins(home.path(), "copied", true);
+        if cfg!(target_os = "macos") {
+            assert!(!matches!(r, Ok(true)), "never headless on a Mac: {r:?}");
+        } else {
+            assert!(r.unwrap(), "a headless Chrome reads them elsewhere");
+        }
+    }
+
     #[test]
     fn a_rebind_prefers_a_real_page_over_a_blank_one() {
         let t = |id: &str, url: &str| {
@@ -6629,7 +6983,7 @@ mod tests {
         // THE SECOND PASS (AMUX-3834). Preventing bad rebinds does nothing for
         // a session ALREADY bound to a blank tab: that tab is listed, so the
         // KeepBound arm held it forever and only an explicit navigate escaped.
-        // tubescience walked back the first fix on exactly this, correctly — I
+        // tailspin walked back the first fix on exactly this, correctly — I
         // then reproduced it here, with screenshot and eval BOTH returning
         // about:blank, agreeing with each other and both wrong.
         let stuck = vec![
@@ -6875,7 +7229,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// AMUX-3674, from Ethan's report and the live `ps` output that explained
+    /// AMUX-3674, from the owner's report and the live `ps` output that explained
     /// it. Five Chromes were sharing one `--user-data-dir`, which is
     /// single-instance in Chrome, so all but the lock holder showed
     /// "Something went wrong when opening your profile."
@@ -7003,7 +7357,7 @@ mod tests {
     fn chrome_profile_import_is_atomic_isolated_and_cache_free() {
         let home = fake_home();
         let chrome = home.path().join("fake-chrome-udd");
-        let source = chrome.join("ethan-tubescience");
+        let source = chrome.join("owner-tailspin");
         std::fs::create_dir_all(source.join("Network")).unwrap();
         std::fs::create_dir_all(source.join("Cache")).unwrap();
         std::fs::write(source.join("Network/Cookies"), b"logged-in").unwrap();
@@ -7012,16 +7366,16 @@ mod tests {
         std::fs::write(source.join("LOCK"), b"held").unwrap();
         std::fs::write(
             chrome.join("Local State"),
-            r#"{"os_crypt":{"encrypted_key":"keep-me"},"profile":{"last_used":"ethan-tubescience","last_active_profiles":["ethan-tubescience"],"info_cache":{"ethan-tubescience":{"name":"TubeScience"},"Other":{"name":"Other"}}}}"#,
+            r#"{"os_crypt":{"encrypted_key":"keep-me"},"profile":{"last_used":"owner-tailspin","last_active_profiles":["owner-tailspin"],"info_cache":{"owner-tailspin":{"name":"Tailspin"},"Other":{"name":"Other"}}}}"#,
         )
         .unwrap();
 
-        let imported = import_chrome_profile(home.path(), &chrome, "ethan-tubescience")
+        let imported = import_chrome_profile(home.path(), &chrome, "owner-tailspin")
             .unwrap()
             .expect("first use imports the Chrome profile");
         let dest = home
             .path()
-            .join("playwright-auth/profiles/ethan-tubescience");
+            .join("playwright-auth/profiles/owner-tailspin");
         assert_eq!(imported.source, source);
         assert_eq!(imported.destination, dest);
         assert_eq!(
@@ -7048,11 +7402,11 @@ mod tests {
         assert_eq!(state["profile"]["last_active_profiles"], json!(["Default"]));
         assert_eq!(
             state["profile"]["info_cache"]["Default"]["name"],
-            "TubeScience"
+            "Tailspin"
         );
         assert!(state["profile"]["info_cache"].get("Other").is_none());
 
-        let target = launch_target(home.path(), &chrome, "ethan-tubescience");
+        let target = launch_target(home.path(), &chrome, "owner-tailspin");
         assert_eq!(target.user_data_dir, dest);
         assert!(is_amux_owned(home.path(), &target.user_data_dir));
         assert_eq!(target.profile_directory, None);
@@ -7060,11 +7414,11 @@ mod tests {
         assert!(
             inventory
                 .iter()
-                .any(|p| p.name == "ethan-tubescience" && p.registered),
+                .any(|p| p.name == "owner-tailspin" && p.registered),
             "imported login state must be exempt from scratch-profile TTL cleanup"
         );
         assert!(
-            import_chrome_profile(home.path(), &chrome, "ethan-tubescience")
+            import_chrome_profile(home.path(), &chrome, "owner-tailspin")
                 .unwrap()
                 .is_none(),
             "later starts reuse the durable isolated copy"
@@ -7214,10 +7568,10 @@ mod tests {
         let lock = human_chrome.join("SingletonLock");
 
         // SPECIMEN: the real lock on the incident machine was
-        // `ethan-m1-4.local-97230`; dashes in the hostname must not confuse
+        // `owner-m1-4.local-97230`; dashes in the hostname must not confuse
         // the pid parser.
         let me = std::process::id();
-        std::os::unix::fs::symlink(format!("ethan-m1-4.local-{me}"), &lock).unwrap();
+        std::os::unix::fs::symlink(format!("owner-m1-4.local-{me}"), &lock).unwrap();
         assert_eq!(singleton_lock_owner_pid(&human_chrome), Some(me));
         assert_eq!(
             unmanaged_live_lock_owner(home.path(), &human_chrome),
@@ -7641,6 +7995,10 @@ mod tests {
         // Selector JSON-encodes through format!: quotes must survive.
         let js = selector_click_js("a[href=\"x\"]");
         assert!(js.contains("querySelector(\"a[href=\\\"x\\\"]\")"), "{js}");
+        for js in [js, index_click_js(3)] {
+            let focus = js.find("f.focus(").expect("a click moves focus, or typing after it goes nowhere");
+            assert!(focus < js.find("e.click()").unwrap(), "{js}");
+        }
     }
 
     #[test]
@@ -8065,7 +8423,7 @@ mod last_exit_persistence_tests {
     /// process, so the record does survive the restart that caused the death.
     /// What erases it is the NEXT restart, unrelated and usually minutes later,
     /// because this box swaps the server binary on every commit. Reported live by
-    /// tubescience: two browsers dying minutes apart, and all they saw was
+    /// tailspin: two browsers dying minutes apart, and all they saw was
     /// ConnectionRefusedError on the CDP socket, with `last_exit: null` by the
     /// time anyone looked.
     /// The CALL SITE, not just the record shape (AF-161's rule).
@@ -8478,5 +8836,76 @@ mod running_file_ownership_tests {
         assert_eq!(after.len(), 1, "single-profile retirements changed their peer population");
         assert_eq!(after["keep"]["pid"], 9001);
         assert_eq!(after["keep"]["started_by"], "peer");
+    }
+}
+
+#[cfg(test)]
+mod keep_awake_tests {
+    use super::*;
+
+    /// A page whose window goes through `states`, one per look, and the
+    /// emulation calls it gets.
+    async fn page(states: &'static [&'static str]) -> (String, std::sync::Arc<Mutex<Vec<bool>>>) {
+        use tokio_tungstenite::tungstenite::Message;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = format!("ws://127.0.0.1:{}/devtools/page/P", l.local_addr().unwrap().port());
+        let calls = std::sync::Arc::new(Mutex::new(vec![]));
+        let seen = calls.clone();
+        tokio::spawn(async move {
+            let mut sock = tokio_tungstenite::accept_async(l.accept().await.unwrap().0).await.unwrap();
+            let mut look = 0;
+            while let Some(Ok(Message::Text(t))) = sock.next().await {
+                let m: Value = serde_json::from_str(&t).unwrap();
+                let result = match m["method"].as_str().unwrap() {
+                    "Browser.getWindowForTarget" => json!({"windowId": 1}),
+                    "Browser.getWindowBounds" => {
+                        look += 1;
+                        json!({"bounds": {"windowState": states[(look - 1).min(states.len() - 1)]}})
+                    }
+                    "Emulation.setFocusEmulationEnabled" => {
+                        seen.lock().unwrap().push(m["params"]["enabled"] == json!(true));
+                        json!({})
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                sock.send(Message::Text(json!({"id": m["id"], "result": result}).to_string())).await.unwrap();
+            }
+        });
+        (ws, calls)
+    }
+
+    fn lease(ws: &str, ms: u64) {
+        AWAKE.lock().unwrap().insert(ws.into(), std::time::Instant::now() + Duration::from_millis(ms));
+    }
+
+    /// 2026-12-24: LinkedIn's editor never took a video in a minimized window.
+    #[tokio::test]
+    async fn a_minimized_page_is_held_awake_and_let_go_when_its_window_opens() {
+        let (ws, calls) = page(&["normal", "minimized", "minimized", "normal"]).await;
+        lease(&ws, 600);
+        hold_awake(&ws, Duration::from_millis(40)).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), [true, false], "held once while minimized, released when shown");
+        assert!(!AWAKE.lock().unwrap().contains_key(&ws), "the hold ends with its time, so an idle browser can close");
+    }
+
+    #[tokio::test]
+    async fn a_window_on_screen_is_left_alone_and_the_next_action_renews_the_hold() {
+        let (ws, calls) = page(&["normal"]).await;
+        keep_awake(&ws);
+        let first = AWAKE.lock().unwrap()[&ws];
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        keep_awake(&ws);
+        assert!(AWAKE.lock().unwrap()[&ws] > first, "a second action extends it");
+        assert!(calls.lock().unwrap().is_empty());
+        // A page that cannot be reached leaves nothing behind.
+        let gone = "ws://127.0.0.1:9/devtools/page/gone";
+        keep_awake(gone);
+        for _ in 0..50 {
+            if !AWAKE.lock().unwrap().contains_key(gone) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the unreachable page is still listed");
     }
 }

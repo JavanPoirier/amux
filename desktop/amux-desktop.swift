@@ -29,7 +29,7 @@ struct Connection: Codable {
     var url: String
 }
 
-/// Which server a page is on, as a color for its tab (Ethan, 2026-10-25: "put
+/// Which server a page is on, as a color for its tab (owner, 2026-10-25: "put
 /// a color code based on the location/connection (so if its localhost/desktop
 /// vs sandbox, etc.) in the tabs"). This Mac is green, and every other server has
 /// a color of its own (amux-tabcolors.swift), saved so it never changes between
@@ -227,21 +227,35 @@ func saveConfig(_ config: Config) {
     }
 }
 
+/// `url` with its scheme and host lowercased; the path keeps its case.
+func lowercasedHost(_ url: String) -> String {
+    guard var c = URLComponents(string: url) else { return url }
+    c.scheme = c.scheme?.lowercased()
+    c.host = c.host?.lowercased()
+    return c.string ?? url
+}
+
 func normalized(_ url: String) -> String {
     url.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
 }
 
-/// Self-signed certificates are trusted for local and private-network hosts,
-/// which is where an amux server lives.
-func isLocalHost(_ host: String) -> Bool {
-    host == "localhost" || host == "127.0.0.1" || host.hasSuffix(".local")
-        || host.hasPrefix("10.") || host.hasPrefix("192.168.")
-        || (host.hasPrefix("172.") && (Int(host.split(separator: ".").dropFirst().first ?? "") ?? 0) / 16 == 1)
-}
+// isLocalHost(_:) and the native calls' ServerTrustDelegate live in
+// scripts/amux-menubar.swift, which both this app and the menu bar compile.
 
 
 // ── Connect page HTML ──
-func connectPageHTML(_ config: Config) -> String {
+/// The one-line installer the site shows (site/install.sh).
+let installCommand = "curl -fsSL https://amux.io/install.sh | bash"
+
+/// `waitingFor`: the server a window could not open. The page then says so and how to get
+/// one; the window opens it by itself once it answers (`waitForServer`).
+func connectPageHTML(_ config: Config, waitingFor: URL? = nil) -> String {
+    let local = waitingFor?.host.map(isLocalHost) ?? true
+    let status = waitingFor == nil ? "" : """
+      <div class="status" id="status"><span class="dot"></span>
+        <span>\(local ? "No amux server is running on this Mac yet." : "\(waitingFor?.host ?? "The server") is not answering.")
+        This window opens it as soon as it answers.</span></div>
+    """
     let connsJson = (try? JSONEncoder().encode(config.connections))
         .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
     return """
@@ -253,50 +267,68 @@ func connectPageHTML(_ config: Config) -> String {
       * { box-sizing: border-box; margin: 0; padding: 0; }
       body {
         font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-        background: #0d1117; color: #e6edf3;
+        background: #2a2d32; color: #dfe3ec;
         display: flex; align-items: center; justify-content: center;
         min-height: 100vh;
       }
-      .container { width: 380px; }
+      .container { width: 420px; max-width: calc(100vw - 32px); }
       h1 { font-size: 1.6rem; font-weight: 700; margin-bottom: 6px; letter-spacing: -0.02em; }
-      .subtitle { color: #8b949e; font-size: 0.85rem; margin-bottom: 28px; }
+      .subtitle { color: #a9acb2; font-size: 0.85rem; margin-bottom: 28px; }
       .input-row { display: flex; gap: 8px; margin-bottom: 20px; }
-      input[type="text"] {
+      input[type="url"] {
         flex: 1; padding: 10px 14px; border-radius: 8px;
-        border: 1px solid #30363d; background: #161b22; color: #e6edf3;
+        border: 1px solid #43464c; background: #2f3237; color: #dfe3ec;
         font-size: 0.9rem; outline: none;
       }
-      input[type="text"]:focus { border-color: #58a6ff; }
+      input[type="url"]:focus { border-color: #436ee5; }
+      .status { display: flex; gap: 10px; align-items: baseline; font-size: 0.85rem; line-height: 1.45;
+        background: #2f3237; border: 1px solid #43464c; border-radius: 8px; padding: 10px 12px; margin-bottom: 16px; }
+      .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #f5a524; }
+      .get { font-size: 0.85rem; line-height: 1.5; color: #a9acb2; margin-bottom: 20px; }
+      .get b { color: #dfe3ec; font-weight: 600; }
+      .get a { color: #8fb0ff; }
+      .cmd { display: flex; gap: 8px; align-items: center; margin: 8px 0; padding: 6px 6px 6px 12px;
+        background: #1f2226; border: 1px solid #43464c; border-radius: 8px; }
+      .cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; color: #dfe3ec;
+        font: 0.75rem ui-monospace, Menlo, monospace; user-select: all; -webkit-user-select: all; }
+      .cmd .btn { padding: 6px 12px; font-size: 0.8rem; }
       .btn {
         padding: 10px 20px; border-radius: 8px; border: none;
-        background: #238636; color: #fff; font-size: 0.9rem; font-weight: 600; cursor: pointer;
+        background: #436ee5; color: #ffffff; font-size: 0.9rem; font-weight: 600; cursor: pointer;
       }
-      .btn:hover { background: #2ea043; }
-      .divider { height: 1px; background: #21262d; margin: 4px 0 16px; }
-      .label { font-size: 0.75rem; color: #8b949e; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 10px; }
+      .btn:hover { background: #547ce8; }
+      .divider { height: 1px; background: #43464c; margin: 4px 0 16px; }
+      .label { font-size: 0.75rem; color: #a9acb2; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 10px; }
       .conn-item {
         display: flex; align-items: center; gap: 10px; padding: 10px 12px;
         border-radius: 8px; cursor: pointer; border: 1px solid transparent;
       }
-      .conn-item:hover { background: #161b22; border-color: #30363d; }
+      .conn-item:hover { background: #2f3237; border-color: #43464c; }
       .conn-info { flex: 1; min-width: 0; }
       .conn-name { font-size: 0.9rem; font-weight: 600; }
-      .conn-url { font-size: 0.78rem; color: #8b949e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .conn-last { font-size: 0.7rem; color: #3fb950; }
-      .conn-remove { background: none; border: none; color: #8b949e; cursor: pointer; font-size: 0.85rem; padding: 4px; }
-      .conn-remove:hover { color: #f85149; }
-      .empty { color: #8b949e; font-size: 0.85rem; }
+      .conn-url { font-size: 0.78rem; color: #a9acb2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .conn-last { font-size: 0.7rem; color: #21c45d; }
+      .conn-remove { background: none; border: none; color: #a9acb2; cursor: pointer; font-size: 0.85rem; padding: 4px; }
+      .conn-remove:hover { color: #ef4343; }
+      .empty { color: #a9acb2; font-size: 0.85rem; }
     </style>
     </head>
     <body>
     <div class="container">
       <h1>amux</h1>
       <div class="subtitle">Connect to an amux server</div>
+      \(status)
       <div class="input-row">
-        <input type="text" id="url" placeholder="https://localhost:8824"
+        <input type="url" id="url" placeholder="https://localhost:8824"
+          autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"
           value="\(config.lastUrl)" autofocus
           onkeydown="if(event.key==='Enter')doConnect()">
         <button class="btn" onclick="doConnect()">Connect</button>
+      </div>
+      <div class="get">
+        <b>No server yet?</b> Paste this in Terminal to run amux on this Mac:
+        <div class="cmd"><code>\(installCommand)</code><button class="btn" onclick="copyInstall(this)">Copy</button></div>
+        Or let <a href="https://amux.io/start/">amux Cloud</a> run it for you, then enter its address above.
       </div>
       <div class="divider"></div>
       <div class="label">Recent connections</div>
@@ -325,6 +357,11 @@ func connectPageHTML(_ config: Config) -> String {
         go(url);
       }
       function go(url) { window.location = 'amux-connect://' + btoa(url); }
+      // This page has no web origin, so the app does the copying.
+      function copyInstall(b) {
+        window.location = 'amux-copy-install://1';
+        b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1500);
+      }
       function rm(i) {
         conns.splice(i, 1);
         window.location = 'amux-remove://' + i;
@@ -512,7 +549,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
             cfg.websiteDataStore = .default()
             cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
             cfg.mediaTypesRequiringUserActionForPlayback = []
-            // The word suggestions macOS shows as you type (Ethan, 2026-11-07:
+            // The word suggestions macOS shows as you type (owner, 2026-11-07:
             // "add spellcheck/autocorrect/ suggestions into the inputs").
             if #available(macOS 14.0, *) { cfg.allowsInlinePredictions = true }
         }
@@ -526,7 +563,10 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // its CSS-zoom path, and at 110% the spreadsheet editor selected the
         // wrong cell (2026-10-26; the page's zoom-mode beacon read apple_webkit:false).
         cfg.applicationNameForUserAgent = "Amux-Desktop/2.0"
-        webView = WKWebView(frame: .zero, configuration: cfg)
+        // Right-click on an amux link opens it in a tab, window or split (amux-linkmenu.swift).
+        LinkMenuHandler.install(cfg)
+        let linkWeb = LinkMenuWebView(frame: .zero, configuration: cfg)
+        webView = linkWeb
         QuietTestCopy.keepRendering(webView)
         webView.allowsMagnification = true
         webView.allowsBackForwardNavigationGestures = true
@@ -541,7 +581,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // title bar's height (32 pt) on every launch.
         if let frame = frame { window.setFrame(frame, display: false) }
         window.title = "amux"
-        window.backgroundColor = NSColor(red: 13/255, green: 17/255, blue: 23/255, alpha: 1)
+        window.backgroundColor = NSColor(red: 33/255, green: 33/255, blue: 33/255, alpha: 1)   // amux graphite #212121
         window.minSize = NSSize(width: 480, height: 400)
         window.tabbingIdentifier = "amux"
         // The title bar takes the dashboard's own colour: the page sets
@@ -555,6 +595,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         window.contentView = webView
         super.init(window: window)
         window.delegate = self
+        linkWeb.owner = self
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxWindowLabel")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxWindowLabel")
         // The page's Split button (app.js _nativeSplit): this page again in a
@@ -587,9 +628,19 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // Dictation on device (amux-dictation.swift, app.js _dictNativeStart).
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxDictation")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxDictation")
+        // Dictation runs on the bar in amux too (amux-dictbar.swift pageMessage).
+        // Offered only where the bar runs, so the page keeps its own otherwise.
+        cfg.userContentController.removeScriptMessageHandler(forName: "amuxDictBar")
+        if GlobalDictation.shared.available { cfg.userContentController.add(WeakScriptHandler(self), name: "amuxDictBar") }
+        // The Bluetooth tab (BluetoothBridge.swift, shared with the iPhone app).
+        cfg.userContentController.removeScriptMessageHandler(forName: "amuxBluetooth")
+        cfg.userContentController.add(WeakScriptHandler(self), name: "amuxBluetooth")
         // Settings > This Mac (app.js _macSettings*, amux-settings.swift settingsAction).
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxSettings")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxSettings")
+        // Open a file in a native Mac app (file opener routing, api/file_openers.rs).
+        cfg.userContentController.removeScriptMessageHandler(forName: "amuxFileOpen")
+        cfg.userContentController.add(WeakScriptHandler(self), name: "amuxFileOpen")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         themeObservation = webView.observe(\.themeColor, options: [.initial, .new]) { [weak self] wv, _ in
@@ -603,6 +654,20 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     required init?(coder: NSCoder) { fatalError("not used") }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        // A window opened by window.open is handed its opener's configuration,
+        // so both share ONE content controller, and each init re-points its
+        // handlers at the newest window. A message from the older page then
+        // arrived here as `self`, and its answers (dictation's started, levels,
+        // done) went to the wrong page while its pill recorded forever (AF-1783).
+        // Answer as the page that actually sent it.
+        if let wv = message.webView, wv !== webView {
+            if let owner = app?.controllers.first(where: { $0.webView === wv }) {
+                dlog("verdict=script_message_rerouted name=\(message.name) to=\(owner.viewHash) via=\(viewHash)")
+                owner.userContentController(c, didReceive: message)
+                return
+            }
+            dlog("verdict=script_message_sender_unknown name=\(message.name) via=\(viewHash)")
+        }
         if message.name == "amuxPrint" {
             if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any], let w = window {
                 FilePrint.run(d, in: w)
@@ -610,8 +675,39 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
             return
         }
         if message.name == "amuxDictation" {
-            if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any] {
+            guard let d = message.body as? [String: Any] else { return }
+            if webView.url.map({ app?.isSavedServer($0) ?? false }) ?? false {
                 NativeDictation.shared.message(d, from: self)
+            } else {
+                // Said, never dropped: a page that hears nothing shows a recording with nothing behind it.
+                dlog("verdict=dictation_page_not_saved_server host=\(webView.url?.host ?? "-")")
+                let take = (d["take"] as? String ?? "").filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+                webView.evaluateJavaScript("typeof window._dictNativeEvent === 'function' && window._dictNativeEvent({type:'unavailable', take:'\(take)', why:'this address is not one of the servers saved in the Mac app'})", completionHandler: nil)
+            }
+            return
+        }
+        if message.name == "amuxDictBar" {
+            if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any] {
+                GlobalDictation.shared.pageMessage(d, from: self)
+            }
+            return
+        }
+        if message.name == "amuxBluetooth" {
+            if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any] {
+                BluetoothBridge.shared.handle(d, from: webView)
+            }
+            return
+        }
+        if message.name == "amuxFileOpen" {
+            if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any],
+               let path = d["path"] as? String, !path.isEmpty {
+                let fileURL = URL(fileURLWithPath: path)
+                if let bundleId = d["bundleId"] as? String, !bundleId.isEmpty,
+                   let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+                    NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+                } else {
+                    NSWorkspace.shared.open(fileURL)
+                }
             }
             return
         }
@@ -665,6 +761,10 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
                 webView.evaluateJavaScript("typeof _cmdkFocusAck === 'function' && _cmdkFocusAck('\(t)', \(found))", completionHandler: nil)
                 return
             }
+            if (d?["op"] as? String) == "bringToFront" {
+                if let w = self.window { w.makeKeyAndOrderFront(nil) }
+                return
+            }
             // ⌘K asks which places the other tabs and panes show, to mark
             // those rows Open (owner, 2026-11-07).
             if (d?["op"] as? String) == "places", let token = d?["token"] as? String {
@@ -672,6 +772,15 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
                 let t = token.filter { $0.isLetter || $0.isNumber }
                 let json = (try? JSONSerialization.data(withJSONObject: places)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
                 webView.evaluateJavaScript("typeof _cmdkPlacesAck === 'function' && _cmdkPlacesAck('\(t)', \(json))", completionHandler: nil)
+                return
+            }
+            // Cmd-click on a worker, a view, a file or a link opens it in a new
+            // tab beside this one, on this tab's server (owner, 2026-12-16:
+            // "Cmd click should open a new tab"). Only an amux page address
+            // (a '#' hash) is accepted.
+            if (d?["op"] as? String) == "tab", let hash = d?["hash"] as? String, hash.hasPrefix("#"), hash.count < 2048 {
+                dlog("verdict=cmd_click_new_tab to=\(hash.prefix(while: { $0 != "=" }))")
+                app?.newTab(nextTo: self, hash: hash)
                 return
             }
             guard (d?["op"] as? String) == "split" else { return }
@@ -695,7 +804,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     }
 
     /// The page's own name ("mixpeek-general", "Board").
-    /// A name the owner gave this tab (Ethan, 2026-10-25: "right click a tab
+    /// A name the owner gave this tab (owner, 2026-10-25: "right click a tab
     /// and name it"). It wins over the page's own name until cleared, and is
     /// saved with the window and its workspace.
     var customName: String?
@@ -809,13 +918,53 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
                       width: width, height: height)
     }
 
+    /// What this window was asked to show, kept while its server is not answering yet.
+    private(set) var wantedURL: URL?
+    /// The connect page is up only because that server does not answer.
+    private(set) var waitingForServer = false
+    /// A page from a server has been up here, so a failed load has something to leave in place.
+    private(set) var shownPage = false
+
     func load(_ url: URL) {
+        wantedURL = url
+        waitingForServer = false
         webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 15))
     }
 
     func showConnectPage() {
+        waitingForServer = false
         webView.loadHTMLString(connectPageHTML(loadConfig()), baseURL: nil)
     }
+
+    /// Nothing has loaded in this window and its server is not there: say so now, and open
+    /// the page the moment the server answers. A new person has no server at all, and used to
+    /// look at an empty window for the full minute of `loadFailed`'s retries.
+    func waitForServer(_ target: URL) {
+        let wanted = wantedURL ?? target
+        webView.loadHTMLString(connectPageHTML(loadConfig(), waitingFor: target), baseURL: nil)
+        waitingForServer = true
+        dlog("verdict=server_awaited host=\(target.host ?? "-")")
+        probe(target, wanted)
+    }
+
+    private func probe(_ target: URL, _ wanted: URL) {
+        guard waitingForServer, let url = URL(string: normalized(target.absoluteString) + "/health") else { return }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        req.httpMethod = "GET"
+        Self.probeSession.dataTask(with: req) { [weak self] _, response, _ in
+            let up = (response as? HTTPURLResponse).map { $0.statusCode < 500 } ?? false
+            DispatchQueue.main.asyncAfter(deadline: .now() + (up ? 0 : 2)) {
+                guard let self = self, self.waitingForServer else { return }
+                if up {
+                    dlog("verdict=server_arrived host=\(target.host ?? "-")")
+                    self.load(wanted)
+                } else {
+                    self.probe(target, wanted)
+                }
+            }
+        }.resume()
+    }
+    private static let probeSession = URLSession(configuration: .ephemeral, delegate: ServerTrustDelegate(), delegateQueue: nil)
 
     // ── NSWindowDelegate ──
     /// ⌘W in a window split into panes closes the focused pane's tab
@@ -866,8 +1015,13 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         memoryKillPending = false
         // Any amux server this tab shows, not only the default connection: a tab on
         // sandbox.amux.io must remember sandbox, or its new tabs and its saved place
-        // fall back to the default server (Ethan, 2026-10-26).
-        if let u = webView.url, u.scheme == "https" || u.scheme == "http" { lastServerURL = u }
+        // fall back to the default server (owner, 2026-10-26).
+        // A sign-in proxy's login, or the provider it hands to, is not an amux
+        // server: remembering it made the window save and reopen the login page.
+        if let u = webView.url, u.scheme == "https" || u.scheme == "http" {
+            shownPage = true
+            if !inSignin { lastServerURL = u }
+        }
         app?.loadNextDeferred(after: self)
         applyFreeze()
         // The first dashboard page carries the token the server's copy of the
@@ -886,6 +1040,16 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     /// callback for it, or the new page finishing its load, clears it, so a
     /// later crash of the replacement process still recovers.
     var memoryKillPending = false
+
+    /// True from the moment this page goes to a sign-in proxy's login until it
+    /// is back on the server. Every link in between stays in this window: the
+    /// login offers other ways in (Cloudflare Access's "Cloudflare" button goes
+    /// to dash.cloudflare.com), and one that opened in the default browser
+    /// signed the browser in and left the app signed out (owner, 2026-12-16).
+    var inSignin = false
+    /// The main frame's current hop: where its load started, then each server
+    /// redirect. A redirect from the server off it names the sign-in host.
+    var hopURL: URL?
 
     // A page's web process ended: macOS did (memory pressure) or it crashed.
     // A blank tab is left behind, so load the page again in a new process, on
@@ -909,13 +1073,11 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     func webView(_ webView: WKWebView,
                  didReceive challenge: URLAuthenticationChallenge,
                  completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let host = challenge.protectionSpace.host
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           isLocalHost(host) || host == app?.serverURL?.host,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
+        // Any certificate only from a local host; the configured server's
+        // name is not enough, since a spoofed name is exactly the attack and
+        // these windows carry the owner's session cookies.
+        answerServerTrust(challenge, surface: "webkit") { d, c in
+            DispatchQueue.main.async { completionHandler(d, c) }
         }
     }
 
@@ -931,6 +1093,13 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
                let serverUrl = String(data: data, encoding: .utf8) {
                 app?.connect(to: serverUrl, in: self)
             }
+            decisionHandler(.cancel)
+            return
+        }
+        if url.scheme == "amux-copy-install" {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(installCommand, forType: .string)
+            dlog("verdict=install_command_copied")
             decisionHandler(.cancel)
             return
         }
@@ -955,7 +1124,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // data: URL, as the file viewer's Download does) is not a link to
         // another site. Checked after the link rule, a blob: URL is not a server
         // URL, so it went to macOS, which offered to find an app for
-        // "blob:https://..." (Ethan, 2026-10-26 screenshot).
+        // "blob:https://..." (owner, 2026-10-26 screenshot).
         if navigationAction.shouldPerformDownload {
             dlog("verdict=download_started url_scheme=\(url.scheme ?? "-")")
             decisionHandler(.download)
@@ -963,8 +1132,30 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         }
         // Links off the amux server open in the default browser. blob: and
         // data: belong to this page, never to another app.
+        // A sign-in proxy's login, and every hop it takes until the server
+        // again, stays here too (SigninSite, inSignin).
+        if navigationAction.targetFrame?.isMainFrame ?? true, url.scheme == "https" || url.scheme == "http" {
+            hopURL = url
+            if app?.isServerURL(url) ?? false {
+                if inSignin { dlog("verdict=signin_returned host=\(url.host ?? "-")") }
+                inSignin = false
+            } else if app?.isSigninURL(url) ?? false, !inSignin {
+                // Sign in through the person's browser first (amux-handoff.swift):
+                // its password manager and sign-ins are there. The login runs in
+                // this window only when that was cancelled or failed.
+                if let app = app, app.browserSigninWanted() {
+                    decisionHandler(.cancel)
+                    app.signinWithBrowser(from: self)
+                    return
+                }
+                inSignin = true
+                dlog("verdict=signin_started host=\(url.host ?? "-")")
+            }
+        }
         if navigationAction.navigationType == .linkActivated, !(app?.isServerURL(url) ?? true),
+           !inSignin, !(app?.isSigninURL(url) ?? false),
            url.scheme != "blob", url.scheme != "data" {
+            dlog("verdict=link_opened_in_browser host=\(url.host ?? "-")")
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
@@ -975,6 +1166,22 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        // A server redirect to a sign-in proxy's login never reaches
+        // decidePolicyFor navigationAction (WebKit follows it inside the load),
+        // so the login page's response is where it is caught (owner, 2026-12-16
+        // 08:37: the app opened Access's login in its window, and the log held
+        // no signin_started).
+        if navigationResponse.isForMainFrame, let url = navigationResponse.response.url,
+           let app = app, app.isSigninURL(url), !inSignin {
+            if app.browserSigninWanted() {
+                dlog("verdict=signin_caught_at=response host=\(url.host ?? "-")")
+                decisionHandler(.cancel)
+                app.signinWithBrowser(from: self)
+                return
+            }
+            inSignin = true
+            dlog("verdict=signin_started host=\(url.host ?? "-") caught_at=response")
+        }
         let disposition = (navigationResponse.response as? HTTPURLResponse)?
             .value(forHTTPHeaderField: "Content-Disposition") ?? ""
         if !navigationResponse.canShowMIMEType || disposition.lowercased().hasPrefix("attachment") {
@@ -990,6 +1197,20 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         download.delegate = self
+    }
+
+    /// The server redirecting this window's load to another https host is a
+    /// sign-in proxy sending it to its login: that host, and only a host learned
+    /// this way or from a native call's redirect, counts as a sign-in site
+    /// (SigninSite).
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        guard let to = webView.url, let app = app else { return }
+        if let from = hopURL, app.isServerURL(from), !app.isServerURL(to), to.scheme?.lowercased() == "https",
+           let h = to.host?.lowercased(), !app.signinHosts.contains(h) {
+            app.signinHosts.insert(h)
+            dlog("verdict=signin_host_learned host=\(h) via=window_redirect")
+        }
+        hopURL = to
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -1032,7 +1253,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url, let app = app {
-            if app.isServerURL(url) {
+            if app.isServerURL(url) || app.isBoxWindowURL(url) {
                 if app.frozen("page_new_window") { return nil }
                 dlog("verdict=page_opened_window url=\(url.absoluteString) from=\(webView.url?.absoluteString ?? "-")")
                 let c = app.openWindow(url: nil, frame: nil, configuration: configuration)
@@ -1040,9 +1261,23 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
             }
             // A blob: or data: URL opened in a new window (target=_blank) is a
             // file this page made: save it, rather than asking macOS for an app.
+            // A sign-in proxy's login opened as a new window: run it in this
+            // one, so its cookie lands in WebKit and the page returns here.
+            if app.isSigninURL(url) || inSignin {
+                dlog("verdict=signin_kept_in_app host=\(url.host ?? "-") via=new_window")
+                webView.load(navigationAction.request)
+                return nil
+            }
             if url.scheme == "blob" || url.scheme == "data" {
                 dlog("verdict=download_started url_scheme=\(url.scheme ?? "-") via=new_window")
                 webView.startDownload(using: navigationAction.request) { $0.delegate = self }
+                return nil
+            }
+            // A blank window (window.open('') before its address is known) is not something macOS
+            // can open: handed to NSWorkspace it showed "The application can't be opened. -50"
+            // (Apps Open, 2026-12-15). Say so in the log and open nothing.
+            if url.scheme == "about" || url.absoluteString.isEmpty {
+                dlog("verdict=blank_window_refused url=\(url.absoluteString) from=\(webView.url?.absoluteString ?? "-")")
                 return nil
             }
             NSWorkspace.shared.open(url)
@@ -1096,7 +1331,8 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        guard origin.host == app?.serverURL?.host else { decisionHandler(.prompt); return }
+        let from = URL(string: "\(origin.protocol)://\(origin.host)" + (origin.port > 0 ? ":\(origin.port)" : ""))
+        guard from.map({ app?.isSavedServer($0) ?? false }) ?? false else { decisionHandler(.prompt); return }
         guard type == .microphone || type == .cameraAndMicrophone else { decisionHandler(.grant); return }
         // Dictation sat on "Starting mic…" (owner, 2026-10-29): WebKit was told
         // yes while macOS had not decided, and its own prompt never came to the
@@ -1141,7 +1377,7 @@ func registerHotKey() {
         var hk = EventHotKeyID()
         GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                           MemoryLayout<EventHotKeyID>.size, nil, &hk)
-        DispatchQueue.main.async { if hk.id == 2 { recordHotKeyHandler?() } else if hk.id == 3 { stopComputerUseHotKey() } else if hk.id == 4 { QuickAsk.shared.toggle() } else { hotKeyHandler?() } }
+        DispatchQueue.main.async { if hk.id == 2 { recordHotKeyHandler?() } else if hk.id == 3 { stopComputerUseHotKey() } else if hk.id == 4 { QuickAsk.shared.toggle() } else if hk.id == 5 { GlobalDictation.shared.cancel() } else if hk.id == 6 { GlobalDictation.shared.pasteLast() } else { hotKeyHandler?() } }
         return noErr
     }, 1, &spec, nil, nil)
 }
@@ -1152,6 +1388,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     var controllers: [DashboardWindowController] = []
     var overlays: [OverlayController] = []
     var menuBar: AppStatusMenu?
+    var workerMenu: WorkerMenu?
     var pins: [[String: Any]] = []
     var pinsMenu = NSMenu(title: "Pins")
     var needsKeys: Set<String>? = nil
@@ -1162,6 +1399,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     var lastNeedsItems: [[String: Any]] = []
     var settings: SettingsWindowController?
     let layoutsMenu = NSMenu(title: "Workspaces")
+    var layoutsMenuSignature = ""
+    // Window > Connection and the Dock's copy (amux-settings.swift, amux-switchmenu.swift).
+    let connectionsMenu = NSMenu(title: "Connection")
+    weak var dockConnectionsMenu: NSMenu?
+    var connectionUnreachable: [String: String] = [:]
+    var connectionsProbedAt = Date.distantPast
+    var connectionsProbing = false
     // amux-workspace.swift
     var restoring = false
     var screenGrace = Date.distantPast
@@ -1208,7 +1452,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
 
     func isServerURL(_ url: URL) -> Bool {
         guard let s = serverURL else { return false }
-        return url.host == s.host && (url.port ?? (url.scheme == "https" ? 443 : 80)) == (s.port ?? (s.scheme == "https" ? 443 : 80))
+        // Hosts compare without case: a saved "Amux.example.com" is the
+        // "amux.example.com" WebKit reports (owner's config, 2026-12-16).
+        return url.host?.lowercased() == s.host?.lowercased() && (url.port ?? (url.scheme == "https" ? 443 : 80)) == (s.port ?? (s.scheme == "https" ? 443 : 80))
+    }
+
+    /// Any server saved in this app, not only the one it opens first. A tab on
+    /// another saved server (sandbox.amux.io) dictates like the first (2026-12-24).
+    func isSavedServer(_ url: URL) -> Bool { isServerURL(url) || knownConnection(url) != nil }
+
+    /// A box's own amux, opened from the Boxes tab's "Open in window": this server's host on a
+    /// port of its own, with a one-time handoff (api/box_ui.rs). It opens as another amux
+    /// window rather than in the browser.
+    func isBoxWindowURL(_ url: URL) -> Bool {
+        guard let s = serverURL, url.scheme == "https", url.host == s.host else { return false }
+        return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains { $0.name == "amux_t" } ?? false
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -1223,6 +1481,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         routeStderrToLogFile()
         QuietTestCopy.start()
         registerTextCheckingDefaults()
+        WebCookies.shared.start()   // native calls carry a sign-in proxy's cookie
         NSWindow.allowsAutomaticWindowTabbing = true
         buildMenuBar(self)
         NotificationCenter.default.addObserver(forName: .amuxOverlayClosed, object: nil, queue: .main) { [weak self] n in
@@ -1240,11 +1499,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         startWorkspaceTracking()
         startTabDragTracking()
         startGlobeKey()
+        GlobalDictation.shared.start()
         applyOpenAtLogin()
         hotKeyHandler = { [weak self] in self?.toggleVisible() }
         registerHotKey()
         setUpRecorder()
         MicWatch.shared.start()
+        BluetoothBridge.shared.setUp(host: self)
         startMenuBarItem()
         startComputerUse()
         AgentWatch.shared.start(self)
@@ -1309,10 +1570,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         return key.frame.offsetBy(dx: 28, dy: -28)
     }
 
-    /// A new tab opens on the worker list (Ethan, 2026-10-22). The bare server
+    /// A new tab opens on the worker list (owner, 2026-10-22). The bare server
     /// address restores the page's last view, which is usually the worker the
     /// tab beside it already shows.
-    /// A new tab opens on the server of the tab it was opened from (Ethan,
+    /// A new tab opens on the server of the tab it was opened from (owner,
     /// 2026-10-26: "if i open a new tab from an active one that has a certain
     /// connection (like sandbox) it should open the tab in that"); only a tab on
     /// no server falls back to the default connection.
@@ -1413,8 +1674,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
 
     // ── Connecting ──
     func connect(to urlString: String, in c: DashboardWindowController) {
-        var url = normalized(urlString)
-        if !url.hasPrefix("http") { url = "https://" + url }
+        var url = normalized(urlString.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !url.lowercased().hasPrefix("http") { url = "https://" + url }
+        // A host is case-blind; save it lowercased, as WebKit reports it (the
+        // field capitalized "Amux.javanpoirier.com", owner 2026-12-16).
+        url = lowercasedHost(url)
         config = loadConfig()
         config.lastUrl = url
         if !config.connections.contains(where: { normalized($0.url) == url }) {
@@ -1438,6 +1702,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             retries[key] = 0
             NSLog("amux-desktop: verdict=server_unreachable error=%@", error.localizedDescription)
             c.showConnectPage()
+            return
+        }
+        // A page that is already up stays while its server restarts. An empty window does not
+        // wait out the retries: the second refusal, two seconds in, shows the connect page.
+        if n >= 1, !c.shownPage {
+            retries[key] = 0
+            NSLog("amux-desktop: verdict=server_unreachable first_load=1 error=%@", error.localizedDescription)
+            c.waitForServer(target)
             return
         }
         retries[key] = n + 1
@@ -1500,13 +1772,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
                 "next-display": #selector(arrangeNextDisplay(_:)),
             ]
             if let sel = actions[arg] { perform(sel, with: nil) }
+        case "open-native":
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if let path = items.first(where: { $0.name == "path" })?.value, !path.isEmpty {
+                let fileURL = URL(fileURLWithPath: path)
+                if let bid = items.first(where: { $0.name == "app" })?.value, !bid.isEmpty,
+                   let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+                    NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+                } else {
+                    NSWorkspace.shared.open(fileURL)
+                }
+            }
         case "quit": NSApp.terminate(nil)
         case "settings": showSettings(nil)
         default: openWindow(url: nil, frame: nil)
         }
     }
 
-    // ── Resource report (Ethan, 2026-10-23: "macos app is still so much slower
+    // ── Resource report (owner, 2026-10-23: "macos app is still so much slower
     // than browser") ──
     // Every native tab is its own WebKit process running the whole dashboard,
     // and the page cannot see its own memory in WebKit. So the app measures
@@ -1543,7 +1826,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             && (c.paneHost == nil || c.webView.window != nil)
     }
 
-    // ── Memory guard (Ethan, 2026-10-25: "reduce footprint ... with zero
+    // ── Memory guard (owner, 2026-10-25: "reduce footprint ... with zero
     // degradation of capability") ──
     // A page normally settles at 150-500 MB, but the desktop-resources reports
     // show single tabs at 1.8, 3.2 and 6.3 GB. A page that has been out of
@@ -1780,6 +2063,61 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     // a minute from one laptop, so pins and the badge never loaded).
     var apiToken: String?
     var unauthorized = UnauthorizedBackoff()
+    /// Login hosts a sign-in proxy redirected a native call to (SigninSite).
+    var signinHosts = Set<String>()
+
+    // ── Sign-in through the browser (amux-handoff.swift) ──
+    let browserSignin = BrowserSignin()
+    /// When the browser sign-in last started, and whether the person turned it
+    /// down. A second login page within a minute of one means the hand-off did
+    /// not take (say, Access refused the cookie): the window shows the login
+    /// instead of looping through the browser.
+    var browserSigninAt: Date?
+    var browserSigninDeclined = false
+
+    func browserSigninWanted() -> Bool {
+        if browserSigninDeclined || browserSignin.busy { return false }
+        if let t = browserSigninAt, Date().timeIntervalSince(t) < 60 {
+            dlog("verdict=browser_signin_loop seconds=\(Int(Date().timeIntervalSince(t)))")
+            return false
+        }
+        return true
+    }
+
+    func signinWithBrowser(from c: DashboardWindowController) {
+        guard let server = serverURL else { return }
+        browserSigninAt = Date()
+        dlog("verdict=browser_signin_started server=\(server.host ?? "-")")
+        // A quiet test copy never puts a sheet in front of the owner
+        // (desktop/CLAUDE.md); it stops at the line above, which the test reads.
+        if desktopTestMode {
+            dlog("verdict=browser_signin_skipped why=test_copy")
+            return
+        }
+        browserSignin.start(server: server, window: c.window, shown: { [weak c] code in
+            // The window says what the browser's page must show, so a hand-off
+            // another program started (another code) is told apart.
+            c?.webView.loadHTMLString("""
+                <!doctype html><meta charset=utf-8><body style="font:15px -apple-system;color:#888;display:flex;
+                align-items:center;justify-content:center;height:90vh;text-align:center;background:transparent">
+                <div><div style="font-size:17px;color:#444">Signing in through your browser…</div>
+                <p>Continue only if the browser's page shows the code</p>
+                <div style="font:600 28px ui-monospace,monospace;color:#222;letter-spacing:2px">\(code)</div></div>
+                """, baseURL: nil)
+        }) { [weak self, weak c] ok, why in
+            guard let self = self else { return }
+            dlog("verdict=\(ok ? "browser_signin_returned" : "browser_signin_failed") why=\(why)")
+            if ok {
+                self.apiToken = nil
+                self.unauthorized.reset()
+            } else {
+                self.browserSigninDeclined = true
+            }
+            // Signed in, the server answers; declined, the login shows in the window.
+            c?.webView.load(URLRequest(url: server))
+        }
+    }
+    func isSigninURL(_ url: URL) -> Bool { SigninSite.matches(url, learned: signinHosts) }
     enum WorkspacesSync { case never, running, reached }
     var workspacesSync = WorkspacesSync.never
     // One sync at a time: a second waits, so two never read the same server
@@ -1802,7 +2140,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         }
     }
 
-    func api(_ path: String, method: String = "GET", body: Any? = nil, _ done: @escaping (Any?) -> Void) {
+    func api(_ path: String, method: String = "GET", body: Any? = nil, timeout: TimeInterval = 8, _ done: @escaping (Any?) -> Void) {
         guard let s = serverURL, let url = URL(string: normalized(s.absoluteString) + path) else { done(nil); return }
         withAPIToken { [weak self] token in
             // A poll that would repeat a refused call waits out the backoff;
@@ -1810,17 +2148,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             if method == "GET", self?.unauthorized.holds(token) ?? false { done(nil); return }
             var req = URLRequest(url: url)
             req.httpMethod = method
-            req.timeoutInterval = 8
+            req.timeoutInterval = timeout
             if let token = token { req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+            req.addWebCookies()   // a sign-in proxy's cookie (amux-webcookies.swift)
             if let b = body, let data = try? JSONSerialization.data(withJSONObject: b) {
                 req.httpBody = data
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             }
             let session = URLSession(configuration: .ephemeral, delegate: InsecureDelegate(), delegateQueue: nil)
+            let hadCookie = req.value(forHTTPHeaderField: "Cookie") != nil
             session.dataTask(with: req) { data, resp, _ in
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                // A sign-in proxy (Cloudflare Access) answers a call without its
+                // cookie with a redirect to its login site. The redirect is not
+                // followed (SameHostRedirects: the credentials stay on this
+                // host); it is read as a refusal, so it backs off and says so.
+                let loginURL = (resp as? HTTPURLResponse)?.redirectTarget.flatMap { SameHostRedirects.allowed(from: url, to: $0) ? nil : $0 }
+                let proxyLogin = loginURL != nil
+                let status = proxyLogin ? 401 : (resp as? HTTPURLResponse)?.statusCode ?? 0
                 let obj = status == 401 ? nil : data.flatMap { try? JSONSerialization.jsonObject(with: $0) }
                 DispatchQueue.main.async {
+                    if proxyLogin {
+                        if let h = loginURL?.host?.lowercased(), loginURL?.scheme?.lowercased() == "https" { self?.signinHosts.insert(h) }
+                        NSLog("amux-desktop: native_api_proxy_login verdict=native_api_signin_needed path=%@ login_host=%@ had_cookie=%d",
+                              path, loginURL?.host ?? "-", hadCookie ? 1 : 0)
+                    }
                     // A refused token is stale (the owner rotated it): drop it so
                     // the next call reads the dashboard's current one.
                     if status == 401 {
@@ -1833,7 +2184,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
                     done(obj)
                 }
                 session.finishTasksAndInvalidate()
-            }.resume()
+            }.resumeSameHost()
         }
     }
 
@@ -1887,6 +2238,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === pinsMenu { refreshPins() }
+        if menu === layoutsMenu, layoutsMenuSignature != workspacesMenuSignature(loadConfig()) { rebuildLayoutsMenu() }
+        if menu === connectionsMenu { fillConnectionsMenu(menu, source: "window_menu") }
+    }
+
+    /// Opening a Connection menu probes the saved servers, and the open menu
+    /// redraws when the answers arrive.
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === connectionsMenu || menu === dockConnectionsMenu else { return }
+        let source = menu === connectionsMenu ? "window_menu" : "dock"
+        probeConnections { [weak self, weak menu] in
+            guard let self = self, let menu = menu else { return }
+            self.fillConnectionsMenu(menu, source: source)
+        }
     }
 
     @objc func pinMenuItem(_ sender: NSMenuItem) { openPin(id: sender.tag) }
@@ -1951,7 +2315,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         guard config.menuBar ?? true else { dlog("verdict=status_menu_off"); return }
         menuBar = AppStatusMenu(app: self)
         menuBar?.setNeeds(count: lastNeedsCount, items: lastNeedsItems)
+        workerMenu = WorkerMenu(app: self)
         pollComputers()
+    }
+
+    /// The next calendar events for the menu bar (amux-statusmenu.swift).
+    /// Every 5 minutes: the server reads Google live for each account. The
+    /// label beside the icon is recomputed on every needs poll in between.
+    var lastCalendarPoll = Date.distantPast
+    /// amux://test/status-menu set fake needs or events: the polls leave the
+    /// menu alone until then.
+    var testMenuPinnedUntil = Date.distantPast
+    var testMenuPinned: Bool { Date() < testMenuPinnedUntil }
+    func pollCalendar(force: Bool = false) {
+        guard let mb = menuBar else { return }
+        mb.applyTitle()
+        guard !testMenuPinned else { return }
+        guard force || Date().timeIntervalSince(lastCalendarPoll) >= 300 else { return }
+        lastCalendarPoll = Date()
+        api("/api/cal-events/upcoming?hours=36&limit=12") { [weak self] obj in
+            let d = obj as? [String: Any]
+            self?.menuBar?.setCalendar(d)
+            dlog("verdict=status_menu_calendar_polled events=\(((d?["events"] as? [Any]) ?? []).count) ok=\(d == nil ? 0 : 1)")
+        }
     }
 
     func pollComputers() {
@@ -1982,6 +2368,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         api("/api/needs-input") { [weak self] obj in
             guard let self = self else { return }
             self.pollComputers()
+            self.pollCalendar()
             guard let d = obj as? [String: Any] else {
                 NSApp.dockTile.badgeLabel = nil
                 // Forget them too: a menu bar item made later must not show workers from before the outage.
@@ -1994,7 +2381,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             self.applyBadge()
             let items = (d["items"] as? [[String: Any]]) ?? []
             self.lastNeedsItems = items
-            self.menuBar?.setNeeds(count: self.lastNeedsCount, items: items)
+            if !self.testMenuPinned { self.menuBar?.setNeeds(count: self.lastNeedsCount, items: items) }
             let keys = Set(items.compactMap { $0["key"] as? String })
             // The first poll only learns what is already waiting.
             if let before = self.needsKeys, self.config.notifications ?? true {
@@ -2099,13 +2486,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         let f = fragment.hasPrefix("#") ? String(fragment.dropFirst()) : fragment
         return String(f.split(separator: "&").first ?? "")
     }
+    /// The place a tab shows, by address: its page, or the page it will load
+    /// when shown. A tab unloaded to free memory (discardHiddenTabs) or
+    /// restored and not yet loaded sits on about:blank with its page in
+    /// deferredURL; reading only webView.url left it out, so ⌘K opened a
+    /// second copy of a worker whose tab was open (owner, 2026-12-08 18:13:
+    /// mixpeek-legal's tab, unloaded 35528s, read as palette_focus_none).
+    static func placeOf(_ c: DashboardWindowController) -> String {
+        placeKey((c.deferredURL ?? c.webView.url)?.fragment ?? "")
+    }
     /// The places ("peek=<worker>", "view=<tab>") every tab and pane other
     /// than `asker` shows, once each.
     func openPlaces(except asker: DashboardWindowController) -> [String] {
         var seen = Set<String>()
         return controllers.compactMap { c -> String? in
             guard c !== asker else { return nil }
-            let k = AppDelegate.placeKey(c.webView.url?.fragment ?? "")
+            let k = AppDelegate.placeOf(c)
             guard k.hasPrefix("peek=") || k.hasPrefix("view="), seen.insert(k).inserted else { return nil }
             return k
         }
@@ -2116,7 +2512,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     func focusOpenPage(hash: String, asker: DashboardWindowController) -> Bool {
         let want = AppDelegate.placeKey(hash)
         guard want.hasPrefix("peek=") || want.hasPrefix("view=") else { return false }
-        guard let c = controllers.first(where: { $0 !== asker && AppDelegate.placeKey($0.webView.url?.fragment ?? "") == want }) else {
+        guard let c = controllers.first(where: { $0 !== asker && AppDelegate.placeOf($0) == want }) else {
             dlog("verdict=palette_focus_none place=\(want)")
             return false
         }
@@ -2129,8 +2525,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             if w.isMiniaturized { w.deminiaturize(nil) }
             w.tabGroup?.selectedWindow = w
             w.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { w.makeKeyAndOrderFront(nil) }
         }
-        dlog("verdict=palette_focus_existing place=\(want) pane=\(c.paneHost != nil ? 1 : 0)")
+        dlog("verdict=palette_focus_existing place=\(want) pane=\(c.paneHost != nil ? 1 : 0) unloaded=\(c.deferredURL != nil ? 1 : 0)")
         return true
     }
 
@@ -2146,6 +2543,50 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             }
         } else {
             openWindow(url: url(withHash: hash), frame: nil)
+        }
+    }
+
+    /// New Worker ▸ Home Work (one task)… | Permanent Worker…, the same two kinds
+    /// the dashboard plans (badges "Home Work" and "Worker"). In File, the Dock
+    /// menu and the menu bar item; each opens the dashboard's own flow
+    /// (app.js `#new=work|worker`) in the window in front.
+    static let newWorkerKinds = [("Home Work (one task)…", "work"), ("Permanent Worker…", "worker")]
+    func newWorkerItem(source: String) -> NSMenuItem {
+        let item = NSMenuItem(title: "New Worker", action: nil, keyEquivalent: "")
+        let sub = NSMenu(title: "New Worker")
+        for (title, kind) in AppDelegate.newWorkerKinds {
+            let it = sub.addItem(withTitle: title, action: #selector(newWorkerChosen(_:)), keyEquivalent: "")
+            it.target = self
+            // tag and identifier carry the pick: the menu bar item reads representedObject as a label.
+            it.tag = kind == "worker" ? 1 : 0
+            it.identifier = NSUserInterfaceItemIdentifier("new_worker." + source)
+            it.toolTip = kind == "work" ? "One task with an end, under Home > Work" : "A named worker that stays, with its own board, schedules and groups"
+        }
+        item.submenu = sub
+        return item
+    }
+
+    @objc func newWorkerChosen(_ sender: NSMenuItem) {
+        let source = sender.identifier?.rawValue.replacingOccurrences(of: "new_worker.", with: "") ?? "menu"
+        openNewWorker(sender.tag == 1 ? "worker" : "work", source: source)
+    }
+
+    func openNewWorker(_ kind: String, source: String) {
+        let hash = "#new=" + kind
+        NSApp.unhide(nil)
+        activateApp()
+        guard let c = keyPage, let w = c.rootHost.window, w.isVisible || w.isMiniaturized else {
+            dlog("verdict=new_worker_opened kind=\(kind) source=\(source) where=new_window")
+            openWindow(url: url(withHash: hash), frame: nil)
+            return
+        }
+        if w.isMiniaturized { w.deminiaturize(nil) }
+        w.makeKeyAndOrderFront(nil)
+        // Called, not set as the hash: a second pick of the same kind is no hashchange.
+        let js = "typeof _handleDeeplink === 'function' ? (_handleDeeplink('\(hash)'), 'deeplink') : (location.hash = '\(hash)', 'hash')"
+        c.webView.evaluateJavaScript(js) { [weak self] r, err in
+            dlog("verdict=new_worker_opened kind=\(kind) source=\(source) where=window via=\(r ?? "-") error=\(err.map { "\($0)" } ?? "-")")
+            if err != nil { self?.openWindow(url: self?.url(withHash: hash), frame: nil) }
         }
     }
 
@@ -2234,16 +2675,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     // Zoom goes through the dashboard's own zoom (root font size on WebKit).
     // WKWebView.pageZoom shrank the page's CSS viewport without the dashboard
     // re-measuring it, so the file viewer kept its old height and its bottom
-    // ran off the window at 130% (Ethan, 2026-10-19: "cant scroll to the
+    // ran off the window at 130% (owner, 2026-10-19: "cant scroll to the
     // bottom without zooming out"). pageZoom is only the fallback for a page
     // without the dashboard's zoom, such as the connect page.
     //
     // With View > Zoom All Windows on, every other window, tab and pane takes
-    // the new level too (Ethan, 2026-10-28). The page's own zoom controls
+    // the new level too (owner, 2026-10-28). The page's own zoom controls
     // report theirs through amuxZoom (app.js _zoomShare).
     //
     // Actual Size resets every window and tab whatever that switch says; with it
-    // off, Zoom In and Zoom Out change only the tab you are in (Ethan, 2026-11-28:
+    // off, Zoom In and Zoom Out change only the tab you are in (owner, 2026-11-28:
     // "zoom -> reset should do so for all windows/tabs. But I can optionally zoom
     // in/out a particular tab/window").
     func zoom(_ fn: String, fallback: @escaping (WKWebView) -> Void) {
@@ -2298,19 +2739,87 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         guard zoomAllWindows || all else { return }
         let lv = min(300, max(25, level))
         let others = allPages.filter { $0 !== src }
-        var dashboard = 0, fallback = 0, pending = others.count
-        func done() {
-            pending -= 1
-            if pending == 0 { dlog("verdict=zoom_all level=\(lv) pages=\(others.count) dashboard=\(dashboard) page_zoom=\(fallback) reset=\(all ? 1 : 0)") }
-        }
         if others.isEmpty { dlog("verdict=zoom_all level=\(lv) pages=0 reset=\(all ? 1 : 0)"); return }
-        for p in others {
+        setZoom(others, level: lv) { dashboard, fallback, waiting in
+            dlog("verdict=zoom_all level=\(lv) pages=\(others.count) dashboard=\(dashboard) page_zoom=\(fallback) waiting=\(waiting) reset=\(all ? 1 : 0)")
+        }
+    }
+
+    /// Puts each of `pages` at `lv` percent and reports how many took the
+    /// dashboard's zoom, how many pageZoom, and how many have no page yet. A
+    /// tab still waiting to load (or unloaded to free memory) is left alone: its
+    /// page reads the level from the shared web storage when it loads, and a
+    /// pageZoom set on its blank stand-in would zoom the dashboard twice.
+    func setZoom(_ pages: [DashboardWindowController], level lv: Int, done: @escaping (Int, Int, Int) -> Void) {
+        var dashboard = 0, fallback = 0, waiting = 0, pending = pages.count
+        func one() { pending -= 1; if pending == 0 { done(dashboard, fallback, waiting) } }
+        if pages.isEmpty { done(0, 0, 0); return }
+        for p in pages {
+            if p.deferredURL != nil || p.discarded { waiting += 1; one(); continue }
             p.webView.evaluateJavaScript("typeof _applyZoom === 'function' ? (_zoomLevel = \(lv), _applyZoom(), 'dashboard') : 'none'") { r, _ in
                 if (r as? String) == "dashboard" { dashboard += 1 } else { p.webView.pageZoom = CGFloat(lv) / 100; fallback += 1 }
-                done()
+                one()
             }
         }
     }
+
+    /// Every page in `w`'s window: each of its tabs and the panes inside them.
+    func windowPages(of w: NSWindow) -> [DashboardWindowController] {
+        var seen = Set<ObjectIdentifier>()
+        var out: [DashboardWindowController] = []
+        for tw in w.tabbedWindows ?? [w] {
+            for c in controllers where c.window === tw {
+                for p in pages(under: c) where seen.insert(ObjectIdentifier(p)).inserted { out.append(p) }
+            }
+        }
+        return out
+    }
+
+    /// A zoom from the Settings window (its + and −, or Reset; app.js _zoomShare).
+    /// Settings belongs to the amux window you were in, the one Arrange acts on:
+    /// every tab and pane of that window takes the level whatever View > Zoom All
+    /// Windows says (owner, 2026-12-09: "when I change zoom/reset it should change
+    /// it for all tabs for that window"). Other windows follow as a zoom from a
+    /// tab does: Reset always, + and − with Zoom All Windows on.
+    func zoomFromSettings(level: Int, reset: Bool) {
+        let lv = min(300, max(25, level))
+        guard let w = arrangeTarget else {
+            dlog("verdict=settings_zoom_window level=\(lv) reset=\(reset ? 1 : 0) measured=0 n_considered=0 why_unmeasured=no_amux_window")
+            return
+        }
+        let mine = windowPages(of: w)
+        let tabs = (w.tabbedWindows ?? [w]).count
+        let wide = zoomAllWindows || reset
+        setZoom(mine, level: lv) { dashboard, fallback, waiting in
+            dlog("verdict=settings_zoom_window level=\(lv) reset=\(reset ? 1 : 0) measured=1 n_considered=\(mine.count) tabs=\(tabs) reached=\(dashboard + fallback) dashboard=\(dashboard) page_zoom=\(fallback) waiting=\(waiting) other_windows=\(wide ? 1 : 0)")
+        }
+        guard wide else { return }
+        let ids = Set(mine.map { ObjectIdentifier($0) })
+        let others = allPages.filter { !ids.contains(ObjectIdentifier($0)) }
+        setZoom(others, level: lv) { dashboard, fallback, waiting in
+            dlog("verdict=zoom_all level=\(lv) pages=\(others.count) dashboard=\(dashboard) page_zoom=\(fallback) waiting=\(waiting) reset=\(reset ? 1 : 0) source=settings")
+        }
+    }
+
+    /// The level of the tab shown in the window Settings belongs to, so the
+    /// Settings window's + and − start from what that window shows.
+    func settingsZoomSync(_ settingsPage: WKWebView) {
+        guard let w = arrangeTarget, let c = controllers.first(where: { $0.window === w }) else {
+            dlog("verdict=settings_zoom_synced measured=0 why_unmeasured=no_amux_window")
+            return
+        }
+        c.webView.evaluateJavaScript("typeof _zoomLevel === 'number' ? _zoomLevel : 0") { r, _ in
+            let n = (r as? NSNumber)?.intValue ?? 0
+            guard n > 0 else { dlog("verdict=settings_zoom_synced measured=0 why_unmeasured=window_page_has_no_zoom"); return }
+            settingsPage.evaluateJavaScript("typeof _applyZoom !== 'function' ? -1 : _zoomLevel === \(n) ? 0 : (_zoomLevel = \(n), _applyZoom(), 1)") { r, _ in
+                // -1 or nothing: the page is still loading; didFinish syncs it again.
+                let ch = (r as? NSNumber)?.intValue ?? -1
+                if ch < 0 { dlog("verdict=settings_zoom_synced measured=0 why_unmeasured=settings_page_not_ready level=\(n)"); return }
+                dlog("verdict=settings_zoom_synced measured=1 level=\(n) changed=\(ch) view=\(c.viewHash)")
+            }
+        }
+    }
+
     @objc func zoomIn(_ sender: Any?) { zoom("zoomIn") { $0.pageZoom = min(3, $0.pageZoom + 0.1) } }
     @objc func zoomOut(_ sender: Any?) { zoom("zoomOut") { $0.pageZoom = max(0.5, $0.pageZoom - 0.1) } }
     @objc func zoomReset(_ sender: Any?) { zoom("resetZoom") { $0.pageZoom = 1 } }
@@ -2335,6 +2844,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         let m = NSMenu()
         m.addItem(withTitle: "New Window", action: #selector(newWindow(_:)), keyEquivalent: "").target = self
         m.addItem(withTitle: "New Tab", action: #selector(newTabAction(_:)), keyEquivalent: "").target = self
+        if let wm = workerMenu {
+            let t = NSMenuItem(title: "New Worker", action: nil, keyEquivalent: "")
+            t.isEnabled = true
+            t.submenu = wm.buildSubmenu(source: "dock")
+            m.addItem(t)
+        }
         let p = NSMenuItem(title: "Pins", action: nil, keyEquivalent: "")
         let copy = NSMenu(title: "Pins")
         for it in pinsMenu.items { copy.addItem(it.copy() as! NSMenuItem) }
@@ -2342,9 +2857,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         m.addItem(p)
         let l = NSMenuItem(title: "Workspaces", action: nil, keyEquivalent: "")
         let lcopy = NSMenu(title: "Workspaces")
-        for it in layoutsMenu.items { lcopy.addItem(it.copy() as! NSMenuItem) }
+        fillLayoutsMenu(lcopy, source: "dock")
         l.submenu = lcopy
         m.addItem(l)
+        let cn = NSMenuItem(title: "Connection", action: nil, keyEquivalent: "")
+        let ccopy = NSMenu(title: "Connection")
+        fillConnectionsMenu(ccopy, source: "dock")
+        ccopy.delegate = self
+        dockConnectionsMenu = ccopy
+        cn.submenu = ccopy
+        m.addItem(cn)
         m.addItem(.separator())
         m.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: "").target = self
         return m
@@ -2360,7 +2882,7 @@ extension Config {
 }
 
 // ── Standard menu bar ──
-/// Spelling in every text box (Ethan, 2026-11-07: "add spellcheck/autocorrect/
+/// Spelling in every text box (owner, 2026-11-07: "add spellcheck/autocorrect/
 /// suggestions into the inputs"). The page asks for it (spellcheck="true",
 /// autocorrect="on"), but in a WKWebView the app decides: WebKit reads these
 /// keys from the app's defaults, and none were set, so nothing was checked or
@@ -2415,6 +2937,12 @@ func buildMenuBar(_ d: AppDelegate) {
     add(file, "New Window", #selector(AppDelegate.newWindow(_:)), "n", target: d)
     add(file, "New Tab", #selector(AppDelegate.newTabAction(_:)), "t", target: d)
     add(file, "Open Current View in New Window", #selector(AppDelegate.openCurrentInNewWindow(_:)), "n", [.command, .shift], target: d)
+    if let wm = d.workerMenu {
+        let ti = NSMenuItem(title: "New Worker", action: nil, keyEquivalent: "")
+        ti.isEnabled = true
+        ti.submenu = wm.buildSubmenu(source: "file_menu")
+        file.addItem(ti)
+    }
     file.addItem(.separator())
     add(file, "Connect to Server…", #selector(AppDelegate.showConnect(_:)), "k", [.command, .shift], target: d)
     file.addItem(.separator())
@@ -2514,8 +3042,14 @@ func buildMenuBar(_ d: AppDelegate) {
     window.addItem(panesItem)
     let layoutsItem = NSMenuItem(title: "Workspaces", action: nil, keyEquivalent: "")
     d.rebuildLayoutsMenu()
+    d.layoutsMenu.delegate = d
     layoutsItem.submenu = d.layoutsMenu
     window.addItem(layoutsItem)
+    let connectionItem = NSMenuItem(title: "Connection", action: nil, keyEquivalent: "")
+    d.fillConnectionsMenu(d.connectionsMenu, source: "window_menu")
+    d.connectionsMenu.delegate = d
+    connectionItem.submenu = d.connectionsMenu
+    window.addItem(connectionItem)
     windowItem.submenu = window
     mainMenu.addItem(windowItem)
 

@@ -101,6 +101,7 @@ use Precedence::{ProcessFirst as PF, ProcessOnly as PO, ScopeFirst as SF, ScopeO
 /// Every key read through this module. Sorted by key; `registry_is_sorted_and_unique`
 /// pins that so a duplicate cannot carry two precedences.
 pub const REGISTRY: &[KeySpec] = &[
+    k("AMUX_ACCOUNT_SWITCH_ACTION", PO, "answer to the account-switch prompt (continue, copy, off)"),
     k("AMUX_ALLOW_AGENT_SESSION_DELETE", PO, "let an agent caller delete a worker"),
     k("AMUX_APPROVAL_TYPES", PF, "approval types a worker may file needs-you asks for"),
     k("AMUX_AUTO_RESUME", PF, "retry a turn that ended on a transient API error"),
@@ -115,6 +116,21 @@ pub const REGISTRY: &[KeySpec] = &[
     k("AMUX_BOARD_FORCE_ADHERENCE", SF, "the board steers this worker"),
     k("AMUX_BOARD_GROOM", SF, "offer this worker board-grooming turns"),
     k("AMUX_BOARD_STEERS", SF, "board steering notes"),
+    k("AMUX_BOX_ACCOUNT", PF, "gcloud account amux box creates machines with"),
+    k("AMUX_BOX_CAP_CHECK", PF, "command that refuses a box when its owner is over a spending cap"),
+    k("AMUX_BOX_DISK_GB", PF, "boot disk size of a box, in GB"),
+    k("AMUX_BOX_IDLE_MIN", PF, "minutes idle before a box powers itself off"),
+    k("AMUX_BOX_IMAGE", PF, "boot image for a box"),
+    k("AMUX_BOX_LABELS", PF, "extra labels on every box, k=v,k=v"),
+    k("AMUX_BOX_NETWORK", PF, "VPC network boxes join"),
+    k("AMUX_BOX_PLACE", PF, "where boxes run, by name (amux box places). On a worker or a group it is a rule; for everyone it is the default"),
+    k("AMUX_BOX_PROJECT", PF, "GCP project amux box creates machines in"),
+    k("AMUX_BOX_REAP_EVERY", PF, "how often a box's reaper runs"),
+    k("AMUX_BOX_SNAPSHOT", PF, "disk snapshot a box boots from"),
+    k("AMUX_BOX_SUBNET", PF, "subnet boxes join"),
+    k("AMUX_BOX_TAG", PF, "network tag on every box, for the IAP firewall rule"),
+    k("AMUX_BOX_TAILSCALE_TAG", PF, "Tailscale tag on a box's one-time key"),
+    k("AMUX_BOX_ZONE", PF, "zone boxes run in"),
     k("AMUX_BROWSER_DEFAULT_PROFILE", PF, "browser profile for a worker that names none"),
     k("AMUX_CAPTURE_DEDUP_WINDOW_S", PO, "window for prompt-capture dedupe"),
     k("AMUX_CAPTURE_RECONCILE", SF, "reconcile captured prompts against the board"),
@@ -126,6 +142,9 @@ pub const REGISTRY: &[KeySpec] = &[
     k("AMUX_COMPUTER_COLIMA_AUTOSTART", PF, "start Colima for computer use on demand"),
     k("AMUX_CONTEXT_WINDOW", PO, "context window size override"),
     k("AMUX_CONTINUATION_REQUIRED", PF, "a done card must name its continuation"),
+    k("AMUX_CONVERSE_REALTIME_MODEL", SF, "OpenAI model a Converse call talks with"),
+    k("AMUX_CONVERSE_REALTIME_VOICE", SF, "default voice of a Converse call"),
+    k("AMUX_CONVERSE_TRANSCRIBE_MODEL", SF, "model that writes down what is said in a Converse call"),
     k("AMUX_CONV_CLAIM_STALE_S", PO, "seconds before a conversation claim is stale"),
     k("AMUX_DB", PO, "path to amux.db"),
     k("AMUX_DEPLOY_WAKE", PF, "wake a worker when its commit deploys"),
@@ -144,6 +163,9 @@ pub const REGISTRY: &[KeySpec] = &[
     k("AMUX_GOAL_LOOP_GUARD", PF, "stop a /goal that loops without progress"),
     k("AMUX_GOAL_STALL_H", PF, "hours before a goal counts as stalled"),
     k("AMUX_HOME", PO, "amux state directory"),
+    k("AMUX_IDLE_STOP_MEM_PCT", PO, "percent of memory the kernel cannot free at which idle workers are stopped early (90; 0 off; only workers with AMUX_IDLE_STOP_MIN on)"),
+    k("AMUX_IDLE_STOP_MIN", SF, "minutes idle before a worker is stopped, conversation kept (0, the default: never)"),
+    k("AMUX_IDLE_STOP_PRESSURE_MIN", PO, "minutes idle before a worker may be stopped early for memory (5)"),
     k("AMUX_INTAKE_CALLS_PER_HOUR", SF, "board intake model calls per hour"),
     k("AMUX_INTAKE_CANDIDATES", SF, "cards board intake compares against"),
     k("AMUX_INTAKE_MODEL", SF, "model board intake uses"),
@@ -162,7 +184,9 @@ pub const REGISTRY: &[KeySpec] = &[
     k("AMUX_NATIVE_ARCH", PO, "run the native-arch build"),
     k("AMUX_NEEDSYOU_ASK_REQUIRED", PF, "a needs-you card must carry its question"),
     k("AMUX_NEEDSYOU_REVISIT_DAYS", PF, "default revisit days for a needs-you card"),
+    k("AMUX_NEEDS_YOU", PF, "0 turns needs-you off: no worker in this scope parks an ask for the owner"),
     k("AMUX_NEW_CONVERSATION_PER_TASK", SO, "fresh conversation per board task"),
+    k("AMUX_ORCHESTRATOR", SO, "this worker is an orchestrator: no modal prompts, never stopped when idle"),
     k("AMUX_OWNER_ASK_STEER", PF, "turn-end reminder for an unanswered owner ask"),
     k("AMUX_PANE_PROMPT_HISTORY", PF, "record pane prompts"),
     k("AMUX_PICKUP_DELEGATED_ONLY", SO, "pick up only delegated cards"),
@@ -174,14 +198,31 @@ pub const REGISTRY: &[KeySpec] = &[
     k("AMUX_RATE_LIMIT_SWEEP_S", PO, "rate-limit sweep interval"),
     k("AMUX_REPEAT_ASK_NOTE", PF, "note a repeated owner ask"),
     k("AMUX_RESUME_MODE_ACTION", PO, "answer to the resume-mode prompt"),
+    k("AMUX_RETIRE_IDLE_HOURS", SF, "hours a finished Intent worker sits idle before it is archived (unset or 0, the default: never; opt-in)"),
+    k("AMUX_RMUX_MOVE_IDLE", PO, "1 moves idle workers out of the old tmux server, one at a time (they restart and resume)"),
     k("AMUX_RS_LEGACY_PORT", PO, "legacy port compatibility bind"),
     k("AMUX_RS_ORCH", PO, "1 runs the retiring orchestrator tick loop (off by default)"),
     k("AMUX_SEND_QUEUE_FOR_PAUSED", PF, "queue sends to a paused worker"),
     k("AMUX_SEND_RESERVATION_EXPIRE_S", PO, "send reservation expiry"),
     k("AMUX_SIGNAL_WAKE", PF, "wake a worker on a signal"),
+    k("AMUX_SIGNATURES_SECS", PO, "0 stops the signatures job"),
+    k("AMUX_SIGN_FROM", PO, "address Signatures sends email from"),
+    k("AMUX_SIGN_ORG", PO, "organization name shown to signers and on the seal"),
+    k("AMUX_SIGN_SEAL_CERT", PO, "PEM file with your own document-signing certificate and its issuers"),
+    k("AMUX_SIGN_SEAL_KEY", PO, "PEM file with that certificate's private key"),
+    k("AMUX_SIGN_SENDER", PO, "name Signatures sends documents under"),
+    k("AMUX_SIGN_TIMESTAMP_URL", PO, "RFC 3161 timestamp service for the seal, or off"),
+    k("AMUX_SIGN_URL", PO, "web address signers open, when it is not the dashboard's"),
+    k("AMUX_SMTP_FROM", PO, "address mail sent through SMTP comes from"),
+    k("AMUX_SMTP_HOST", PO, "mail server for hosts with no connected Gmail"),
+    k("AMUX_SMTP_PASSWORD", PO, "mail server password"),
+    k("AMUX_SMTP_PORT", PO, "mail server port (587; 465 for TLS from the start)"),
+    k("AMUX_SMTP_USER", PO, "mail server user name"),
+    k("AMUX_SPAWN_GUARD", PO, "0 starts processes directly on the calling thread"),
     k("AMUX_SPAWN_INHERIT_GROUPS", SO, "a worker's new worker starts in its groups (0 turns it off)"),
     k("AMUX_STAGE_OWNER_COMMANDS", SF, "stage owner commands before delivery"),
     k("AMUX_STANDING_APPROVALS", PF, "standing approvals apply"),
+    k("AMUX_START_MEM_GATE", PO, "refuse to start a worker when the host is out of memory (1; 0 off)"),
     k("AMUX_STEER_DEAD_LETTER_S", PO, "seconds before a steer is dead-lettered"),
     k("AMUX_STEER_MAX_AGE_S", PO, "max age of a queued steer"),
     k("AMUX_STEER_NO_SIGNAL_MAX_AGE_S", PO, "max age of a steer with no signal"),
@@ -190,12 +231,21 @@ pub const REGISTRY: &[KeySpec] = &[
     k("AMUX_TMUX_COLS", PO, "tmux pane columns"),
     k("AMUX_TMUX_ROWS", PO, "tmux pane rows"),
     k("AMUX_TODO_WIP_LIMIT", PF, "todo cards a worker may hold"),
+    k("AMUX_TOOLS", PF, "install and update the Craft apps on this machine (off by default; global)"),
     k("AMUX_TRANSCRIPT_EVIDENCE_TTL_S", PO, "transcript evidence cache TTL"),
+    k("AMUX_VERSIONS_KEEP_ALL_DAYS", SF, "days every kept version of a file is retained"),
+    k("AMUX_VERSIONS_KEEP_DAILY_DAYS", SF, "days one kept version per day is retained, before one per month"),
+    k("AMUX_VERSIONS_ORPHAN_GRACE_S", PO, "seconds an unnamed version blob is kept before the sweep deletes it"),
     k("AMUX_WORKER_CPUS", SO, "CPUs this worker may use"),
     k("AMUX_WORKER_DISK_GB", SO, "disk this worker may use"),
     k("AMUX_WORKER_GIT_CREDENTIALS", PO, "give workers git credentials"),
     k("AMUX_WORKER_MEM_GB", SO, "memory this worker may use"),
+    k("AMUX_WORKER_MEM_LIMIT_GB", SO, "stop this worker's largest command when its commands hold more memory than this (macOS)"),
+    k("AMUX_WORKER_OWN_GROUP", SO, "this worker's commands get a CPU group of their own (macOS; 0 turns it off)"),
+    k("AMUX_WORKER_PRIORITY", SO, "this worker's share of the CPU and its place in the build and land lines (high, normal, low, background)"),
+    k("AMUX_WORKER_PRIORITY_UNTIL", SO, "epoch second after which the AMUX_WORKER_PRIORITY beside it stops applying"),
     k("AMUX_WORKSPACE_ISOLATION", SO, "own git worktree and TMPDIR for this worker"),
+    k("AMUX_WORK_IDLE_MINUTES", SF, "minutes a Home Work terminal sits idle before it shuts down (unset or 0, the default: never; opt-in)"),
     k("CC_AUTO_CONTINUE", SO, "legacy board continue switch"),
     k("CC_AUTO_PICKUP", SO, "pick up todo cards"),
     k("CC_BOARD_CONTINUE", SO, "continue to the next board card"),
@@ -337,6 +387,21 @@ fn lane_layers(home: &Path, lane: &str, key: &str) -> Option<Resolved> {
         }
     }
     None
+}
+
+/// The files a lane's scope is read from, first to win first: worker, its
+/// groups, global. For a setting whose value depends on another key in the SAME
+/// layer; a single key goes through [`resolve_in`].
+pub(crate) fn lane_files_in(home: &Path, lane: &str) -> Vec<(Layer, EnvFile)> {
+    let worker = EnvFile::load(&home.join("sessions").join(format!("{lane}.env")));
+    let groups = lane_groups(&worker);
+    let mut out = vec![(Layer::Worker, worker)];
+    out.extend(groups.into_iter().map(|g| {
+        let file = EnvFile::load(&home.join("env").join(format!("{g}.env")));
+        (Layer::Group(g), file)
+    }));
+    out.push((Layer::Global, EnvFile::load(&home.join("amux.env"))));
+    out
 }
 
 /// Worker > group > global (`amux.env`) scope files. The body of the old

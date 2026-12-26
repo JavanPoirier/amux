@@ -956,6 +956,62 @@ pub fn deploy_red_hold_threshold_s() -> i64 {
         .unwrap_or(3_600)
 }
 
+/// GitHub #548: is the process that starts every worker (the tmux server) on
+/// macOS's Developer Tools list? Without it Gatekeeper scans each fresh test
+/// binary on its first run and shows a "Verifying" panel over the owner's work.
+/// `rows` is TCC's own (client, auth_value) list for that permission; `Err` is
+/// why it or the launcher could not be read, which is unknown, never a pass.
+pub fn worker_launcher_is_developer_tool(read: Result<(String, Vec<(String, i64)>), String>) -> Vec<InvariantResult> {
+    const ID: &str = "host.worker_launcher_is_developer_tool";
+    let (launcher, rows) = match read {
+        Ok(r) => r,
+        Err(why) => return vec![InvariantResult::unknown(ID, why)],
+    };
+    let allowed = rows.iter().any(|(c, auth)| *c == launcher && *auth == 2);
+    let evidence = json!({"launcher": launcher, "measured": true, "n_considered": rows.len()});
+    if allowed {
+        return vec![InvariantResult::pass(ID).evidence(evidence)];
+    }
+    vec![InvariantResult::fail(
+        ID,
+        format!("{launcher} is allowed under Developer Tools, so macOS does not scan each new test binary"),
+        format!("{launcher} is not allowed there, so builds show \"Verifying\" panels. To stop them: System Settings > \
+            Privacy & Security > Developer Tools, press +, press Cmd-Shift-G, paste {launcher}, add it and turn it on. \
+            An upgrade of tmux changes this path and needs it added again."),
+    )
+    .evidence(evidence)]
+}
+
+/// Does every version row that says its content is kept still have its blob?
+/// (docs/design/universal-versioning.md, recovery.) A row whose blob is gone
+/// lists in History and then fails to restore: the loss is silent until the
+/// day someone needs that version. `read` is `(blobs checked, stored blobs,
+/// missing (id, asset, sha))`; `Err` is why the store could not be read,
+/// which is unknown, never a pass. Saving the same bytes again heals a row
+/// (`version_blob_healed`).
+pub fn versions_rows_have_blobs(read: Result<crate::api::versions::MissingBlobs, String>) -> Vec<InvariantResult> {
+    const ID: &str = "versions.rows_have_blobs";
+    let (checked, total, missing) = match read {
+        Ok(r) => r,
+        Err(why) => return vec![InvariantResult::unknown(ID, why)],
+    };
+    let evidence = json!({
+        "measured": true, "n_considered": checked, "stored_blobs": total,
+        "capped": checked < total, "missing": missing.len(),
+        "examples": missing.iter().take(10).map(|(id, asset, sha)| json!({"id": id, "asset": asset, "sha256": sha})).collect::<Vec<_>>(),
+    });
+    if missing.is_empty() {
+        return vec![InvariantResult::pass(ID).evidence(evidence)];
+    }
+    vec![InvariantResult::fail(
+        ID,
+        "every stored version's blob is on disk under ~/.amux/objects",
+        format!("{} of {checked} stored blobs are missing; those versions list in History and cannot be restored", missing.len()),
+    )
+    .evidence(evidence)
+    .magnitude(missing.len() as i64)]
+}
+
 /// DOES THE SERVED COMMIT ADVANCE WHEN origin/main MOVES? (AMUX-4957)
 ///
 /// The check that would have caught AMUX-4947 on day one and did not exist.
@@ -1233,6 +1289,36 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // off the migrations. 44 numeric timestamp columns; 5 are milliseconds and
     // they are the whole trap.
     ("_amux_invariant_incident", "resolved_at", false),
+    // 20261224193000: Scheduling (api/bookings/), epoch seconds.
+    ("bk_types", "updated_at", false),
+    ("bk_schedules", "updated_at", false),
+    ("bk_bookings", "starts", false),
+    ("bk_bookings", "ends", false),
+    ("bk_bookings", "updated_at", false),
+    ("bk_links", "created_at", false),
+    ("bk_polls", "updated_at", false),
+    // 20261225170000: App repositories and releases (api/app_release.rs now()), epoch seconds.
+    ("app_repos", "linked_at", false),
+    ("app_release_workers", "allowed_at", false),
+    ("app_releases", "created_at", false),
+    ("app_lands", "created_at", false),
+    ("app_lands", "finished_at", false),
+    ("app_releases", "finished_at", false),
+    // 20261224180000: signatures (api/signatures/store.rs now()), epoch seconds.
+    ("sig_docs", "updated_at", false),
+    ("sig_codes", "at", false),
+    ("sig_sessions", "expires", false),
+    ("sig_mail", "next_at", false),
+    ("sig_mail", "at", false),
+    ("sig_templates", "updated_at", false),
+    // 20261224110021: document edits (api/doc_edits.rs), epoch seconds.
+    ("doc_edits", "started_at", false),
+    ("doc_edits", "ts", false),
+    ("doc_authorship", "ts", false),
+    // 0204: one row per signed-in device (api/owner_sessions.rs), epoch seconds.
+    ("owner_sessions", "created_at", false),
+    ("owner_sessions", "expires_at", false),
+    ("owner_sessions", "revoked_at", false),
     // 0169: the CRM (api/crm.rs, api/crm_accounts.rs) writes epoch seconds.
     ("crm_contacts", "icp_scored_at", false),
     // 0190: the owner approved a person's own copy (api/crm_outbound.rs approve_copy), epoch seconds.
@@ -1254,7 +1340,18 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("crm_touches", "approved_at", false),
     ("crm_touches", "done_at", false),
     ("crm_touches", "due_announced_at", false),
+    // 0198 (AMUX-557): api/crm_seq_approval.rs writes now_secs(), epoch seconds.
+    ("crm_sequences", "approved_at", false),
+    ("crm_sequences", "paused_at", false),
+    ("crm_touches", "window_opened_at", false),
     // 0175: api/outbound.rs writes now_f64() as i64, epoch seconds.
+    // 20261223205731: the decision record (api/decision_record.rs), epoch seconds.
+    ("turn_captures", "started_at", false),
+    ("turn_captures", "ended_at", false),
+    ("turn_captures", "world_at", false),
+    ("turn_captures", "end_world_at", false),
+    ("decision_records", "proposed_at", false),
+    ("decision_records", "decided_at", false),
     ("outbound_requests", "created_at", false),
     ("outbound_requests", "decided_at", false),
     ("outbound_requests", "window_until", false),
@@ -1292,6 +1389,7 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("org_invites", "mfa_at", false),
     ("mfa_factors", "created_at", false),
     ("mfa_factors", "confirmed_at", false),
+    ("mfa_factors", "locked_until", false),
     ("mfa_recovery_codes", "created_at", false),
     ("mfa_recovery_codes", "used_at", false),
     ("scim_tokens", "created_at", false),
@@ -1321,6 +1419,22 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // Channel settings (0139): conversations.rs writes the channel columns
     // with Utc::now().timestamp() and membership rows with now_ms().
     ("conversation_members", "ts", true),
+    // 0210 and 0211: api/conversations/reminders.rs and collab.rs write now_ms().
+    ("conversation_reminders", "due_at", true),
+    ("conversation_reminders", "created_at", true),
+    ("conversation_reminders", "fired_at", true),
+    ("conversation_prefs", "updated_at", true),
+    ("conversation_saved", "remind_at", true),
+    ("conversation_saved", "reminded_at", true),
+    ("conversation_saved", "created_at", true),
+    ("conversation_drafts", "updated_at", true),
+    ("conversation_scheduled", "send_at", true),
+    ("conversation_scheduled", "created_at", true),
+    ("conversation_status", "updated_at", true),
+    ("conversation_status", "until", true),
+    ("conversation_status", "dnd_until", true),
+    ("conversation_usergroups", "updated_at", true),
+    ("conversation_reaction_log", "ts", true),
     ("group_config", "channel_created_at", false),
     ("group_config", "channel_archived_at", false),
     ("link_previews", "fetched_at", true),
@@ -1332,6 +1446,8 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // Social posts (0134): api/social.rs now() is chrono timestamp(), epoch seconds.
     ("social_posts", "posted_at", false),
     ("social_post_metrics", "fetched_at", false),
+    // Account snapshots (0195): social_account.rs stores social::now(), epoch seconds.
+    ("social_account_metrics", "taken_at", false),
     // The posting queue (0138): social_publish.rs uses the same social::now().
     ("social_queue", "scheduled_at", false),
     ("social_queue", "next_attempt_at", false),
@@ -1440,6 +1556,13 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("board_change_log", "changed_at", false),
     ("chatgpt_oauth_requests", "decided_at", false), // chatgpt_app.rs, REAL epoch seconds
     ("chatgpt_oauth_tokens", "revoked_at", false), // chatgpt_app.rs, REAL epoch seconds
+    ("bluetooth_samples", "received", false), // bluetooth.rs, epoch seconds
+    ("bluetooth_samples", "ts", false),       // reading time, epoch seconds
+    // 0202: Apple Health samples from the iPhone app (api/healthkit.rs), epoch seconds.
+    ("health_samples", "start", false),
+    ("health_samples", "end", false),
+    ("health_samples", "received", false),
+    ("health_deleted", "deleted", false),
     ("location_points", "received", false), // location.rs, epoch seconds
     ("location_points", "ts", false),       // phone fix time, epoch seconds
     ("location_visits", "arrival", false),
@@ -1454,6 +1577,8 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("cmd_history", "queued_at", true),
     ("cmd_history", "ts", true),
     ("dictation_history", "ts", true),
+    // 0197: api/dictation_events.rs writes epoch seconds (now_f64() as i64).
+    ("dictation_events", "ts", false),
     ("guard_verdicts", "outcome_ts", false),
     ("guard_verdicts", "ts", false),
     // 28cdee7b added the table; `record` stamps chrono::Utc::now().timestamp(), which is seconds.
@@ -1942,7 +2067,7 @@ mod git_index_lock_tests {
     /// destructive direction.
     #[test]
     fn a_held_lock_passes_no_matter_how_old() {
-        let r = one(true, 99_999, 4096, LockHolder::Held("git 123 ethan".into()));
+        let r = one(true, 99_999, 4096, LockHolder::Held("git 123 owner".into()));
         assert_eq!(r.status, Status::Pass);
         assert!(r.observed.contains("held by a live writer"), "{r:?}");
     }
@@ -2509,7 +2634,7 @@ pub fn status_agrees_with_pane(lanes: &[LaneTruth]) -> Vec<InvariantResult> {
 /// "mid-turn with nothing painting": it is amux OVERRIDING the authoritative
 /// self-report, the exact inversion of the D1 rule that a fresh report wins.
 ///
-/// INCIDENT (AMUX-3047, 2026-08-13, Ethan "says working but it appears done"):
+/// INCIDENT (AMUX-3047, 2026-08-13, the owner "says working but it appears done"):
 /// the subagent contradiction in `derive_status` flipped idle->active off a 240s
 /// subagent-mtime window with NO report-age gate, so a lane whose stop-hook had
 /// posted `idle` ~30s earlier read WORKING for up to four minutes. The root fix
@@ -3885,7 +4010,7 @@ pub struct RepeatOfferPair {
 ///
 /// It REPORTS and does not throttle. Whether a repeat should trigger backoff, a
 /// defer marker, or a re-park refresh is an open decision (AF-514) that belongs
-/// to Ethan; publishing the number does not presuppose any of them, and it is
+/// to the owner; publishing the number does not presuppose any of them, and it is
 /// the number all three would need.
 ///
 /// SPLITS RESOLVED FROM LIVE, because the raw count is dominated by history and
@@ -4121,6 +4246,118 @@ pub fn host_memory_not_critical(
         )
         .evidence(ev)],
     }
+}
+
+/// AF-1683 (#505): macOS's fseventsd held a 74 GB footprint (65 GB of it
+/// compressed or swapped) for four days while swap sat at 97%, and nothing in
+/// amux named it. One failing result per non-worker process that has held at
+/// least `hog_share` of RAM by footprint for `hog_secs`, keyed by name and
+/// pid; an explicit pass for each one that cleared, so its incident heals
+/// when the process exits or shrinks instead of waiting out the absent-entity
+/// hour. A worker is never a hog here: shedding a worker's load is the
+/// resources boundary's job. Unknown until a footprint sample exists.
+/// One program a `com.amux.*` launchd job runs, compared with origin/main.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LaunchdProgram {
+    pub job: String,
+    pub path: String,
+    /// `matches`, `stale` (differs, and its checkout has been behind main for
+    /// over an hour), `catching_up` (differs, checkout behind for under an
+    /// hour), `outside_repo` or `unreadable`.
+    pub verdict: String,
+    pub behind_s: Option<i64>,
+}
+
+/// AF-1826: a launchd job runs a script from a checkout, and a checkout that
+/// is not origin/main runs old code forever. Measured 12-12:
+/// com.amux.amuxhelper-poll ran the shared checkout's amuxhelper-poll.sh (1891
+/// commits behind), which pulled the whole board every 5 minutes, ~73 GB a day,
+/// six weeks after main's copy stopped (5f2fa607b).
+pub fn host_launchd_jobs_run_main(programs: Option<&[LaunchdProgram]>) -> Vec<InvariantResult> {
+    const ID: &str = "host.launchd_jobs_run_main";
+    let Some(programs) = programs else {
+        return vec![InvariantResult::unknown(ID, "no LaunchAgents directory on this host")
+            .evidence(json!({"measured": false, "n_considered": 0, "why_unmeasured": "no ~/Library/LaunchAgents"}))];
+    };
+    let stale: Vec<&LaunchdProgram> = programs.iter().filter(|p| p.verdict == "stale").collect();
+    if stale.is_empty() {
+        return vec![InvariantResult::pass(ID)
+            .evidence(json!({"measured": true, "n_considered": programs.len(), "programs": programs}))];
+    }
+    stale
+        .iter()
+        .map(|p| {
+            InvariantResult::fail(
+                ID,
+                "every com.amux.* launchd job runs the bytes on origin/main",
+                format!(
+                    "{} runs {}, which differs from origin/main and whose checkout has been behind main for {} min; \
+                     point the job at ~/.amux/activation-source (the builder keeps it on main)",
+                    p.job, p.path, p.behind_s.unwrap_or(0) / 60
+                ),
+            )
+            .entity(format!("{} {}", p.job, p.path))
+            .evidence(json!({"measured": true, "n_considered": programs.len(), "program": p}))
+        })
+        .collect()
+}
+
+pub fn host_no_process_hoards_memory(m: Option<&crate::runtime_jobs::host_guard::MemoryHolders>) -> Vec<InvariantResult> {
+    const ID: &str = "host.no_process_hoards_memory";
+    let Some(m) = m else {
+        return vec![InvariantResult::unknown(ID, "the host guard has not sampled process footprints yet")];
+    };
+    if !m.measured {
+        return vec![InvariantResult::unknown(
+            ID,
+            m.why_unmeasured.clone().unwrap_or_else(|| "process footprints were not measured".into()),
+        )
+        .evidence(json!({"measured": false, "n_considered": m.n_considered}))];
+    }
+    if m.ram_total_mb.is_none() {
+        // Footprints were read; only the RAM total that turns them into a
+        // share was not, so the share test is what went unmeasured.
+        return vec![InvariantResult::unknown(ID, "the host's RAM total was not read, so no footprint can be judged as a share of it")
+            .evidence(json!({"measured": true, "n_considered": m.n_considered, "ram_total_mb": null,
+                             "why_unmeasured": "RAM total unread"}))];
+    }
+    let mut out: Vec<InvariantResult> = m
+        .hogs
+        .iter()
+        .map(|h| {
+            let remedy = if h.kind == "system" {
+                "a macOS daemon: a restart of that process or a reboot frees it, and that is the owner's call"
+            } else {
+                "not a worker: whoever owns it decides whether it restarts"
+            };
+            InvariantResult::fail(
+                ID,
+                format!("no non-worker process holds {:.0}% or more of RAM by footprint for {}s", 100.0 * m.hog_share, m.hog_secs),
+                format!(
+                    "{} ({}) has held a {:.1} GB footprint ({:.0}% of RAM, {:.1} GB resident) for {}s; {}",
+                    h.name,
+                    crate::runtime_jobs::host_guard::kind_phrase(&h.kind, h.worker.as_deref()),
+                    h.footprint_mb / 1024.0,
+                    100.0 * h.share_of_ram,
+                    h.resident_mb / 1024.0,
+                    h.held_over_share_s.unwrap_or(0),
+                    remedy,
+                ),
+            )
+            .entity(crate::runtime_jobs::host_guard::holder_key(h))
+            .evidence(json!({"holder": h, "measured": true, "n_considered": m.n_considered, "sampled_at": m.sampled_at}))
+        })
+        .collect();
+    out.extend(m.cleared.iter().map(|c| {
+        InvariantResult::pass(ID).entity(c.key.clone()).evidence(json!({"cleared_at": c.cleared_at}))
+    }));
+    if m.hogs.is_empty() {
+        out.push(InvariantResult::pass(ID).evidence(json!({
+            "measured": true, "n_considered": m.n_considered, "largest": m.largest,
+            "hog_share": m.hog_share, "hog_secs": m.hog_secs,
+        })));
+    }
+    out
 }
 
 /// The after-the-fact half of AMUX-3397: a fresh `.panic` artifact in the
@@ -4445,12 +4682,12 @@ mod guard_reach_tests {
     #[test]
     fn the_af410_specimen_names_mixpeek_two_versions_behind() {
         let out = guard_reaches_every_checkout(&[
-            co("/Users/ethan/Dev/mixpeek", 9, 689, 31),
-            co("/Users/ethan/Dev/amux", 11, 165, 8),
+            co("/Users/owner/Dev/mixpeek", 9, 689, 31),
+            co("/Users/owner/Dev/amux", 11, 165, 8),
         ]);
         assert_eq!(out.len(), 1, "one incident, for the one lagging checkout");
         assert_eq!(out[0].status, Status::Fail);
-        assert_eq!(out[0].entity_key, "/Users/ethan/Dev/mixpeek");
+        assert_eq!(out[0].entity_key, "/Users/owner/Dev/mixpeek");
         assert_eq!(ev(&out[0])["versions_behind"], json!(2));
         assert_eq!(ev(&out[0])["runs"], json!(689));
         assert_eq!(ev(&out[0])["lanes"], json!(31));
@@ -4465,17 +4702,17 @@ mod guard_reach_tests {
     #[test]
     fn each_lagging_checkout_is_its_own_incident() {
         let out = guard_reaches_every_checkout(&[
-            co("/Users/ethan/Dev/mixpeek", 9, 689, 31),
-            co("/Users/ethan/Dev/amux-GTM", 10, 1, 1),
-            co("/Users/ethan/Dev/amux", 11, 165, 8),
+            co("/Users/owner/Dev/mixpeek", 9, 689, 31),
+            co("/Users/owner/Dev/amux-GTM", 10, 1, 1),
+            co("/Users/owner/Dev/amux", 11, 165, 8),
         ]);
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|r| r.status == Status::Fail));
         let keys: Vec<&str> = out.iter().map(|r| r.entity_key.as_str()).collect();
-        assert!(keys.contains(&"/Users/ethan/Dev/mixpeek"));
-        assert!(keys.contains(&"/Users/ethan/Dev/amux-GTM"));
+        assert!(keys.contains(&"/Users/owner/Dev/mixpeek"));
+        assert!(keys.contains(&"/Users/owner/Dev/amux-GTM"));
         // Busiest first: the checkout serving 689 firings outranks the one serving 1.
-        assert_eq!(out[0].entity_key, "/Users/ethan/Dev/mixpeek");
+        assert_eq!(out[0].entity_key, "/Users/owner/Dev/mixpeek");
     }
 
     /// The floor must MOVE. This is the property that stops this check rotting
@@ -5149,7 +5386,7 @@ pub fn decomposed_tasks_have_comprehensive_details(
             // CLAUDE.md INSTRUCTS every lane to use the second: "Register every
             // file, URL, commit, PR, screenshot or test asset". Reading only the
             // field reported cards as evidence-free that had done exactly what
-            // they were told. Measured: TUBES-2484 and TUBES-2493, each with an
+            // they were told. Measured: TSPIN-2484 and TSPIN-2493, each with an
             // implementation artifact naming a path and a commit.
             let no_field = row.evidence.as_deref().is_none_or(|v| v.trim().is_empty());
             if no_field && row.artifact_count == 0 {
@@ -5302,8 +5539,8 @@ mod decomposition_detail_tests {
     /// instructs lanes to use the second: "Register every file, URL, commit,
     /// PR, screenshot or test asset with `amux board artifact <ID> <ref>`".
     /// Reading only the `evidence` field reported cards as evidence-free that
-    /// had done exactly what they were told. Measured: TUBES-2484 and
-    /// TUBES-2493, each carrying an implementation artifact naming a path and a
+    /// had done exactly what they were told. Measured: TSPIN-2484 and
+    /// TSPIN-2493, each carrying an implementation artifact naming a path and a
     /// commit, both reported as missing terminal evidence.
     #[test]
     fn a_registered_artifact_satisfies_terminal_evidence() {
@@ -5992,11 +6229,42 @@ pub fn frustration_cards_are_reachable(
     local_prefixes: &BTreeSet<String>,
     source: &str,
 ) -> Vec<InvariantResult> {
+    frustration_cards_are_reachable_bounded(
+        rows,
+        cardless_lines,
+        local_prefixes,
+        &std::collections::BTreeMap::new(),
+        source,
+    )
+}
+
+/// The numeric part of a card id (`AMUX-4685` -> 4685).
+fn card_number(id: &str) -> Option<u64> {
+    id.rsplit_once('-').and_then(|(_, n)| n.parse().ok())
+}
+
+/// AMUX-441. Same check, plus `local_max`: the highest number this board has
+/// ever minted per prefix. An id whose prefix we mint but whose number is
+/// ABOVE that maximum was never a card here, so it cannot be a dangling handle
+/// on this board: it came from another install that shares the prefix (the
+/// shared ledger cites 26 such ids). It is context, like a foreign prefix.
+/// A prefix missing from `local_max` keeps the old rule.
+pub fn frustration_cards_are_reachable_bounded(
+    rows: &[LedgerRow],
+    cardless_lines: &[(usize, String)],
+    local_prefixes: &BTreeSet<String>,
+    local_max: &std::collections::BTreeMap<String, u64>,
+    source: &str,
+) -> Vec<InvariantResult> {
     const ID: &str = "frustrations.cards_are_reachable";
     let mut dangling: Vec<&LedgerRow> = Vec::new();
     let mut foreign: Vec<&LedgerRow> = Vec::new();
     for r in rows.iter().filter(|r| r.card_status.is_none()) {
-        if local_prefixes.contains(card_prefix(&r.card)) {
+        let beyond = match (local_max.get(card_prefix(&r.card)), card_number(&r.card)) {
+            (Some(max), Some(n)) => n > *max,
+            _ => false,
+        };
+        if local_prefixes.contains(card_prefix(&r.card)) && !beyond {
             dangling.push(r);
         } else {
             foreign.push(r);
@@ -6316,6 +6584,20 @@ pub fn frustration_retired_entries_stay_retired(
 #[cfg(test)]
 mod negative_controls {
     use super::*;
+
+    /// AF-1826: com.amux.amuxhelper-poll ran a 6-week-old copy of its script.
+    #[test]
+    fn a_launchd_job_on_a_stale_checkout_fails_and_one_catching_up_does_not() {
+        let p = |job: &str, verdict: &str, behind: Option<i64>| LaunchdProgram {
+            job: job.into(), path: format!("/x/{job}.sh"), verdict: verdict.into(), behind_s: behind };
+        let r = host_launchd_jobs_run_main(Some(&[p("com.amux.a", "matches", None), p("com.amux.b", "catching_up", Some(300))]));
+        assert_eq!((r.len(), r[0].status), (1, Status::Pass), "{r:?}");
+        let r = host_launchd_jobs_run_main(Some(&[p("com.amux.a", "matches", None), p("com.amux.amuxhelper-poll", "stale", Some(3_600_000))]));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].status, Status::Fail);
+        assert!(r[0].observed.contains("com.amux.amuxhelper-poll") && r[0].observed.contains("activation-source"), "{}", r[0].observed);
+        assert_eq!(host_launchd_jobs_run_main(None)[0].status, Status::Unknown);
+    }
     use crate::invariants::Status;
 
     // -- AF-191: the frustrations ledger vs the board -----------------------
@@ -6494,6 +6776,23 @@ mod negative_controls {
         assert!(!r3[0].observed.contains("ARCHIVED"), "{}", r3[0].observed);
     }
 
+    /// AMUX-441: a local prefix with a number above anything this board ever
+    /// minted is another install's id, context rather than a dangling handle.
+    #[test]
+    fn a_local_prefix_id_beyond_the_boards_maximum_is_context() {
+        let local: BTreeSet<String> = ["AMUX"].iter().map(|s| s.to_string()).collect();
+        let max: std::collections::BTreeMap<String, u64> =
+            [("AMUX".to_string(), 600u64)].into_iter().collect();
+        let other = vec![lrow(2983, "AMUX-4685", "open", None)];
+        let r = frustration_cards_are_reachable_bounded(&other, &[], &local, &max, "worktree");
+        assert_eq!(r[0].status, Status::Pass, "{:?}", r[0].observed);
+        assert_eq!(r[0].evidence["foreign_prefix"].as_array().map(Vec::len), Some(1));
+        // At or below the maximum and absent: still a dangling handle.
+        let gone = vec![lrow(10, "AMUX-40", "fixed", None)];
+        let r = frustration_cards_are_reachable_bounded(&gone, &[], &local, &max, "worktree");
+        assert_eq!(r[0].status, Status::Fail);
+    }
+
     /// AF-191, in the shape amux's hand classification produced: an id whose
     /// prefix THIS instance mints and which is absent is a dangling reference
     /// and must go RED (`AMUX-40` reads local and resolvable and is neither —
@@ -6656,10 +6955,44 @@ mod negative_controls {
             "parsed only {} entries from the real file",
             es.len()
         );
+        // A lane whose board is off (or an isolated one) has no card to link and
+        // says so: `CARD: none (<why>)`. That is an accounted-for entry, so the
+        // 90% bound counts it; 52 such entries took ids alone to 441 of 495 and
+        // reddened rust on main (2026-12-20). The id floor below still fails a
+        // format change that stops ids being extracted.
+        let with_ids = es.iter().filter(|e| !e.4.is_empty()).count();
+        let declared_none = {
+            let mut n = 0usize;
+            let (mut started, mut in_entry, mut seen_card) = (false, false, false);
+            for line in MD.lines() {
+                if !started {
+                    started = line.trim() == "---";
+                    continue;
+                }
+                if line.starts_with("## ") {
+                    (in_entry, seen_card) = (true, false);
+                } else if in_entry && !seen_card {
+                    if let Some(v) = line.strip_prefix("CARD:") {
+                        seen_card = true;
+                        if extract_card_ids(v).is_empty()
+                            && v.trim_start().to_ascii_lowercase().starts_with("none")
+                        {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            n
+        };
         assert!(
-            es.iter().filter(|e| !e.4.is_empty()).count() * 10 >= es.len() * 9,
-            "at least 90% of entries must yield a card id; got {} of {}",
-            es.iter().filter(|e| !e.4.is_empty()).count(),
+            (with_ids + declared_none) * 10 >= es.len() * 9,
+            "at least 90% of entries must name a card id or declare `CARD: none (<why>)`; \
+             got {with_ids} with ids and {declared_none} declared none of {}",
+            es.len()
+        );
+        assert!(
+            with_ids * 2 >= es.len(),
+            "card-id extraction must still find ids in most entries; got {with_ids} of {}",
             es.len()
         );
         assert!(
@@ -7057,7 +7390,7 @@ mod negative_controls {
             },
             // one card is enough to prove the pipeline works for the lane.
             SessionPromptStats {
-                session: "tubescience".into(),
+                session: "tailspin".into(),
                 cardable: 6,
                 carded: 2,
                 distinct_cardable: 6,
@@ -7625,7 +7958,7 @@ mod negative_controls {
     fn the_check_shares_the_reaper_and_outage_predicates() {
         let mk = |reason: &str, queued_at: f64| QueuedItem {
             queue: "steering".into(),
-            target: "ETHAN".into(),
+            target: "OWNER".into(),
             queued_at,
             target_idle: false,
             block_reason: Some(reason.into()),
@@ -8106,7 +8439,7 @@ mod negative_controls {
     // -- session.self_reports_landing (the 2026-08-13 reporting outage) --------
 
     /// THE INCIDENT'S OWN ARTIFACT: the 2026-08-13 fleet, freshest report from
-    /// `primis` at 7379s and everything else 40h+. The check must FAIL and name
+    /// `wingtip` at 7379s and everything else 40h+. The check must FAIL and name
     /// the freshest lane and its age — the fleet MINIMUM is what discriminates a
     /// dead control plane from a legitimately quiet lane.
     #[test]
@@ -8121,7 +8454,7 @@ mod negative_controls {
             })
             .collect();
         lanes.push(LaneReport {
-            name: "primis".into(),
+            name: "wingtip".into(),
             report_age_s: Some(7_379.0),
             last_state: "active".into(),
         });
@@ -8134,7 +8467,7 @@ mod negative_controls {
         );
         // Names the freshest lane and age, so the reader does not re-derive it.
         assert!(
-            rs[0].observed.contains("primis"),
+            rs[0].observed.contains("wingtip"),
             "must name freshest lane: {}",
             rs[0].observed
         );
@@ -9385,6 +9718,35 @@ mod negative_controls {
         );
     }
 
+    /// AF-1683 (#505): the fseventsd specimen fails by name with its remedy,
+    /// a cleared holder heals by name, and no sample is unknown, never a pass.
+    #[test]
+    fn a_system_daemon_hoarding_ram_fails_by_name_and_clears_by_name() {
+        use crate::runtime_jobs::host_guard::{ClearedHolder, MemoryHolder, MemoryHolders};
+        let hog = MemoryHolder {
+            pid: 412, name: "fseventsd".into(), command: "/usr/sbin/fseventsd".into(), kind: "system".into(), worker: None,
+            footprint_mb: 75776.0, resident_mb: 9728.0, compressed_mb: 66560.0, share_of_ram: 0.771, held_over_share_s: Some(3700),
+        };
+        let mut m = MemoryHolders {
+            measured: true, why_unmeasured: None, n_considered: 20, source: "top".into(), ram_total_mb: Some(98304.0),
+            holders: vec![hog.clone()], largest: None, hogs: vec![hog], cleared: vec![], hog_share: 0.25, hog_secs: 3600,
+            sample_ms: 900, sampled_at: 1,
+        };
+        let r = host_no_process_hoards_memory(Some(&m));
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!((r[0].status, r[0].entity_key.as_str()), (Status::Fail, "fseventsd:412"));
+        assert!(r[0].observed.contains("fseventsd (the system, not a worker) has held a 74.0 GB footprint")
+            && r[0].observed.contains("reboot") && r[0].observed.contains("owner"), "{}", r[0].observed);
+        m.hogs.clear();
+        m.cleared = vec![ClearedHolder { key: "fseventsd:412".into(), cleared_at: 2 }];
+        let r = host_no_process_hoards_memory(Some(&m));
+        assert!(r.iter().any(|x| x.status == Status::Pass && x.entity_key == "fseventsd:412"), "{r:?}");
+        assert!(r.iter().all(|x| x.status == Status::Pass));
+        assert_eq!(host_no_process_hoards_memory(None)[0].status, Status::Unknown);
+        m.measured = false;
+        assert_eq!(host_no_process_hoards_memory(Some(&m))[0].status, Status::Unknown);
+    }
+
     /// The pressure check carries the kernel's verdict: only critical fails,
     /// warn stays a pass (this box visits warn under normal load), and an
     /// unmeasurable platform is unknown, NOT a pass.
@@ -10130,6 +10492,8 @@ pub struct ScheduleFiringScope {
     pub total_enabled: i64,
     /// `sched_type='once'`: no cadence by design, nothing to be late against.
     pub one_shot: i64,
+    /// `sched_type='event'` with no expression: fires on events only.
+    pub event_only: i64,
     /// `not_before` still in the future: not due to have fired yet.
     pub not_started: i64,
     /// Seconds since this server process started.
@@ -10214,6 +10578,7 @@ pub fn enabled_schedules_are_firing(
             .map(|r| json!({"schedule_id": r.schedule_id, "expr": r.expr}))
             .collect::<Vec<_>>(),
         "one_shot": scope.one_shot,
+        "event_only": scope.event_only,
         "not_started": scope.not_started,
         "within_startup_grace": grace.len(),
         "uptime_s": uptime_s,
@@ -11182,7 +11547,7 @@ mod disposition_tests {
         let mut dep = row("B-1", "blocked", None);
         dep.has_dependency = true;
         let mut wait = row("B-2", "blocked", None);
-        wait.waiting_on = Some("Ethan's answer to MG-1369".into());
+        wait.waiting_on = Some("The owner's answer to MG-1369".into());
         let mut fires = row("W-1", "armed", None);
         fires.callback_session = Some("ts-gke".into());
         let queued = row("T-1", "todo", None);
@@ -11203,7 +11568,7 @@ mod disposition_tests {
         let mut doing = row("D-1", "doing", None);
         doing.reviewer = Some("amux-testing".into());
         let mut asks_nothing = row("N-2", "needsyou", None);
-        asks_nothing.waiting_on = Some("Ethan".into());
+        asks_nothing.waiting_on = Some("Owner".into());
         let bare_review = row("R-2", "review", None);
         let bare_armed = row("W-2", "armed", None);
         let out = nonterminal_has_disposition(&[doing, asks_nothing, bare_review, bare_armed]);
@@ -11590,12 +11955,38 @@ mod served_commit_tests {
     /// served commit, so the newer commits are still in CI. Not a builder stall;
     /// with no target named at all, the age rule still fails.
     #[test]
+    fn the_worker_launcher_must_be_an_allowed_developer_tool() {
+        let tmux = "/usr/local/Cellar/tmux/3.6a/bin/tmux".to_string();
+        let run = |rows: &[(&str, i64)]| worker_launcher_is_developer_tool(Ok((tmux.clone(),
+            rows.iter().map(|(c, a)| (c.to_string(), *a)).collect())))[0].clone();
+        assert_eq!(run(&[(&tmux, 2)]).status, Status::Pass);
+        assert_eq!(run(&[(&tmux, 0)]).status, Status::Fail, "listed but turned off");
+        let old = run(&[("/usr/local/Cellar/tmux/3.5/bin/tmux", 2)]);
+        assert_eq!(old.status, Status::Fail, "the previous tmux version's entry does not cover this one");
+        assert!(old.observed.contains("Developer Tools") && old.observed.contains(&tmux), "{}", old.observed);
+        assert_eq!(worker_launcher_is_developer_tool(Err("TCC.db is not readable".into()))[0].status, Status::Unknown);
+    }
+
+    #[test]
     fn lag_while_the_served_commit_is_the_green_target_is_ci_not_a_stall() {
         let mut ci = lag(1, 1811);
         ci.target_is_served = true;
         assert_eq!(served_commit_is_current(Some(&ci), "", 1800)[0].status, Status::Pass);
         assert_eq!(served_commit_is_current(Some(&lag(1, 1811)), "", 1800)[0].status, Status::Fail,
             "no target named: the age rule still applies");
+    }
+
+    #[test]
+    fn a_version_row_without_its_blob_fails_and_an_unread_store_is_unknown() {
+        let ok = versions_rows_have_blobs(Ok((3, 3, vec![])));
+        assert_eq!(ok[0].status, Status::Pass);
+        assert_eq!(ok[0].evidence["n_considered"], 3);
+        let gone = versions_rows_have_blobs(Ok((3, 5, vec![(9, "file:/x.md".into(), "ab".into())])));
+        assert_eq!(gone[0].status, Status::Fail);
+        assert_eq!(gone[0].evidence["missing"], 1);
+        assert_eq!(gone[0].evidence["capped"], true);
+        assert_eq!(gone[0].evidence["examples"][0]["asset"], "file:/x.md");
+        assert_eq!(versions_rows_have_blobs(Err("locked".into()))[0].status, Status::Unknown);
     }
 
     /// AF-1582: a red main holding deploys passes as CI in progress for an

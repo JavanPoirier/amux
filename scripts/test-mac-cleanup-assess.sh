@@ -9,6 +9,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TICK="$HERE/mac-cleanup-tick.sh"
 FIX=$(mktemp -d)                      # never a fixed name: /tmp is shared by every lane
 export AMUX_CLEANUP_FSEVENTSD_CMD=true   # the live fseventsd must not decide a test (DESKT-81)
+. "$(dirname "$0")/mac-cleanup-test-env.sh"
 export AMUX_CLEANUP_SQLITE_PS_CMD=true   # the live process table must not decide a test (DESKT-94)
 export AMUX_CLEANUP_HEALTH_PROBES=off    # the health probes must not stop or read live processes in a test
 export AMUX_CLEANUP_CLAUDE_TMP_ROOT="$FIX/no-claude-tmp"   # never the live session temp tree (DESKT-77)
@@ -121,8 +122,14 @@ check "the niced share is summed from nice >= 10 only"  "1100" "$(niced_cpu_pct)
 check "load 29.4 on 28 less 11 niced cores is not over"  "no"  "$(cpu_over_after_niced 29.4 28 1100 && echo yes || echo no)"
 check "control: the same load with nothing niced is over" "yes" "$(cpu_over_after_niced 29.4 28 0 && echo yes || echo no)"
 check "an unmeasured niced share leaves the verdict"      "yes" "$(cpu_over_after_niced 29.4 28 -1 && echo yes || echo no)"
+echo "2b. queued niced work over the cores is not contention while normal work has room (cpu RCA 20261212-101111)"
+check "the normal share is summed from nice < 10 only"   "300" "$(normal_cpu_pct)"
+check "load 36.5 less 9 niced cores, normal 11 of 28 cores: not over" "no" "$(cpu_over_after_niced 36.5 28 900 1100 && echo yes || echo no)"
+check "control: the same load with normal at 24 of 28 cores is over"  "yes" "$(cpu_over_after_niced 36.5 28 900 2400 && echo yes || echo no)"
+check "an unmeasured normal share keeps the verdict"     "yes" "$(cpu_over_after_niced 36.5 28 900 -1 && echo yes || echo no)"
 NICED_PS_CMD=false
 check "a failed ps reads unmeasured, never zero"          "-1"  "$(niced_cpu_pct)"
+check "a failed ps reads the normal share unmeasured"    "-1"  "$(normal_cpu_pct)"
 NICED_PS_CMD="ps -axo nice=,%cpu="
 
 echo "2b. swap_total=0 means no swapfile was ever created, not exhaustion (MO-3629/MO-3638, 3 escalations in one day: swap_free=0.00MB, pressure=1/normal, >=90% memory free every time)"
@@ -289,7 +296,7 @@ if [ "$(uname)" = Darwin ]; then
   echo MO-9999 > "${msg%.msg}.card"
   state_put "$FIX/tick/state" "esc_disk=$(( $(date +%s) - 7*3600 ))"
   out=$(tick 999999 "$REC")
-  check "after the cooldown a recurrence escalates"     "yes" "$(has "$out" 'recurrence, previous 7.0h ago, card MO-9999')"
+  check "after the cooldown a recurrence escalates"     "yes" "$(grep -qE 'recurrence, previous 7\.[0-9]h ago, card MO-9999' <<< "$out" && echo yes || echo no)"   # .N: a tick on a loaded Mac takes minutes
   msg2=$(sed -n 's/.*file=//p' "$FIX/sent.log" | grep '\.disk\.msg$' | tail -1)
   check "and the prompt quotes the previous card"       "yes" "$(grep -q 'card: MO-9999; measured then: disk=' "$msg2" && echo yes || echo no)"
   # A lane with no board writes its card as a sentence; it is quoted readable.

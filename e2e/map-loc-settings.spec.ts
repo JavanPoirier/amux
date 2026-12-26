@@ -1,4 +1,4 @@
-// Ethan, 2026-10-03: "be more conservative with real estate, accordion in the
+// The owner, 2026-10-03: "be more conservative with real estate, accordion in the
 // settings at the bottom; also remove the settings from device settings, it
 // should be here". The recorder controls and export sit in a collapsed
 // Settings section at the bottom of Map > Location history; its summary keeps
@@ -41,6 +41,6 @@ test('recorder controls live in a collapsed Settings section at the bottom of Lo
 test('Settings > Device no longer carries a location row', async ({ page }) => {
   await boot(page);
   await page.locator('#settings-btn').click();
-  await page.locator('#settings-menu .settings-tab-btn[data-stab="device"]').click();
+  await page.evaluate(() => (window as any)._settingsTab('device'));
   await expect(page.locator('#settings-loc-native')).toHaveCount(0);
 });

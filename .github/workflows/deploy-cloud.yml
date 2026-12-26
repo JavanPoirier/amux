@@ -17,7 +17,7 @@ name: Deploy to cloud.amux.io
 # push's (ethos rule 8).
 
 # AUTO-DEPLOY ON GREEN CI — but ONLY the half that cannot take a customer down.
-# Ethan's call, 2026-08-12 ("cloud automatically gets every update as it passes
+# The owner's call, 2026-08-12 ("cloud automatically gets every update as it passes
 # CI"), reversing the manual-only stance below for the SAFE path and keeping it
 # for the dangerous one. Both halves of that reversal matter, so both are here.
 #
@@ -42,8 +42,9 @@ name: Deploy to cloud.amux.io
 # unreviewed, un-CI'd commit could deploy, and a hand-deployed gateway fix was at
 # risk of silent revert by the next unrelated push. This trigger fires only after
 # CI is GREEN on main, on the exact commit CI passed (`head_sha`, pinned in every
-# checkout + the image tag below), never on a PR (`branches: [main]`), never on a
-# red run (the guard job's `if`). "A deploy nobody chose" is now "a deploy CI
+# checkout + the image tag below), never on a PR and never on a red run (both
+# enforced by the guard job's `if`; `branches: [main]` alone does not keep a
+# fork PR out, because a fork PR opened from the fork's own `main` passes it). "A deploy nobody chose" is now "a deploy CI
 # chose", which is the gate the old shape lacked.
 #
 # Caveat, stated so it is not a surprise: a commit that does NOT trigger `rust`
@@ -64,8 +65,9 @@ on:
         type: choice
         options: ['no', 'yes']
   # Auto-deploy after CI passes on main. Fires on EVERY completion of `rust`
-  # (including failures and PR runs); the guard job's `if` keeps only
-  # success-on-main, and `branches` pre-filters PR branches out.
+  # (including failures and PR runs); the guard job's `if` keeps only a
+  # successful push run of this repository's main. `branches` only
+  # pre-filters: a fork PR from the fork's own `main` passes it.
   workflow_run:
     workflows: ['rust']
     types: [completed]
@@ -100,9 +102,19 @@ jobs:
     # this one `if` is the auto-deploy gate: run on a manual dispatch, or on a
     # `rust` CI run that SUCCEEDED. A failed or PR CI run leaves this skipped,
     # which skips build+deploy too (a skipped need does not satisfy `needs`).
+    # ONLY A PUSH TO THIS REPO'S main (security report, agentsink, 12-10):
+    # `branches: [main]` above filters on the head branch NAME, so a fork pull
+    # request whose head branch is called main, once its `rust` run succeeded,
+    # passed this gate, and build/deploy then checked out its head_sha: outsider
+    # code pushed to ghcr.io/mixpeek/amux and deployed to the gateway. The run
+    # must be a push, from this repository, on main.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     steps:
       # Pin to the exact commit CI passed, not branch-latest: on a workflow_run
@@ -188,6 +200,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write   # Sigstore keyless signing of the pushed image
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
@@ -224,6 +237,17 @@ jobs:
             AMUX_SOURCE_COMMIT=${{ github.event.workflow_run.head_sha || github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Sign the pushed image with this workflow's GitHub identity (Sigstore keyless), so a server
+      # can tell a CI-built image from anything else at that tag (security review 2026-12-14 #5).
+      # cloud/desktop/update.sh checks it before installing.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the image
+        # Stage one: a signing failure is reported by every server (update.sh), not a red image job.
+        continue-on-error: true
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${{ env.IMAGE }}@${DIGEST}"
 
   # ── 3. Host: gateway + compose template + pull ─────────────────────────────
   deploy:

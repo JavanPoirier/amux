@@ -1,5 +1,5 @@
 // The Outbound tab (api/outbound_feed.rs): every message a worker wants to send
-// outside, on every channel, waiting for the owner (Ethan, 2026-11-26: "Make a
+// outside, on every channel, waiting for the owner (owner, 2026-11-26: "Make a
 // dedicated tab in amux for outbound comms approval flow. It should rely on the
 // connectors too. Some can be executed via browser if there is no direct api").
 //
@@ -56,7 +56,7 @@ test('Outbound tab: list every channel, approve one, discard one, edit and sched
       if (!released) {
         real.items.unshift({
           ref: emailRef, kind: 'email', id: emailId, channel: 'email', state: 'needs', worker, created: Date.now() / 1000 - 3 * 86400,
-          text: 'Max, the metadata of all 96 files is below.', action: 'reply all', account: 'ethan@example.com',
+          text: 'Max, the metadata of all 96 files is below.', action: 'reply all', account: 'owner@example.com',
           to: 'max@example.org, denise@example.org', subject: 'Re: where each asset is live', reason: 'Max asked before the call',
           parent: { author: 'Max', text: 'Where is each asset live?' }, via: 'api', connector: 'google-gmail', connector_label: 'Gmail',
           decidable: true, editable: true, attachments: [], crm: null, card: null,
@@ -88,13 +88,13 @@ test('Outbound tab: list every channel, approve one, discard one, edit and sched
     expect(feed.measured).toBe(true);
     // All counts every message on record (the feed's n_considered), not the
     // capped list. Read from the page's own feed: other runs file meanwhile.
-    const shown = await page.evaluate(`({ n: _obData.n_considered, all: document.querySelector('.ob-view[data-v="all"] .ob-count').textContent })`) as { n: number; all: string };
+    const shown = await page.evaluate(`({ n: _ob.main.data.n_considered, all: document.querySelector('.ob-view[data-v="all"] .ob-count').textContent })`) as { n: number; all: string };
     expect(Number(shown.all)).toBe(shown.n);
     expect(Number(await page.locator('.ob-view[data-v="needs"] .ob-count').textContent())).toBeGreaterThanOrEqual(3);
     await page.locator('#ob-worker').selectOption(worker);
     await expect(page.locator('#ob-list .ob-row')).toHaveCount(3);
     await expect(page.locator('#ob-list-head .ob-list-n')).toHaveText(phone ? /.*/ : '3 to review');
-    await expect(page.locator('#tab-outbound .ob-tab-count')).toBeVisible();
+    await expect(page.locator('#tab-outbound'), 'no counts on the global tabs').not.toContainText(/\d/);
     // Channels name how each goes out: X and LinkedIn through the browser.
     await expect(page.locator('#ob-channels .ob-chip[data-c="x"] .ob-dot-browser')).toHaveCount(1);
     await expect(page.locator('#ob-channels .ob-chip[data-c="linkedin"]')).toBeVisible();
@@ -133,9 +133,10 @@ test('Outbound tab: list every channel, approve one, discard one, edit and sched
     await expect(detail).toContainText('When does MVS ship?');
     await expect(page.locator('#ob-side')).toContainText('in the amux browser');
     await page.screenshot({ path: testInfo.outputPath('outbound-detail.png') });
-    // A browser item has no email-only controls.
+    // A browser item takes the owner's edit (AF-1661: the worker posts
+    // exactly what is in the box) but no time: it posts in its window.
     await expect(detail.locator('.ob-schedule')).toHaveCount(0);
-    await expect(detail.locator('.ob-edit-btn')).toHaveCount(0);
+    await expect(detail.locator('.ob-edit-btn')).toHaveCount(1);
 
     // Approve it, double-clicked: one decision, no error.
     const approve = detail.locator('.ob-approve');
@@ -225,7 +226,7 @@ test('the approvals banner links to the Outbound tab and hides on it', async ({ 
     preview: { endpoint: 'send', from: 'info@example.com', to: 'buyer@example.org', subject: 'Pricing follow-up' },
     review: { body: 'Hello from the banner test.', body_complete: true, attachment_count: 0, complete: true },
   };
-  await page.addInitScript(() => { localStorage.setItem('amux_walkthrough_done', '1'); localStorage.removeItem('amuxApprCollapsed'); });
+  await page.addInitScript(() => { localStorage.setItem('amux_walkthrough_done', '1'); localStorage.setItem('amuxApprCollapsed', '0'); });
   await page.route(/\/api\/email\/approvals(?:\?.*)?$/, (r) => r.fulfill({ json: { pending: [held], scheduled: [] } }));
   await page.route(/\/api\/grants(?:\?.*)?$/, (r) => r.fulfill({ json: { pending: [] } }));
   await page.goto('/');
@@ -243,4 +244,172 @@ test('the approvals banner links to the Outbound tab and hides on it', async ({ 
   // Leaving the tab brings the banner back.
   await page.evaluate("switchView('board')");
   await expect(banner).toBeVisible();
+});
+
+// A large history and slow replies are simulated here. Keep every decision
+// inside the browser. The real approval paths are exercised above.
+test.describe('Outbound responsiveness', () => {
+  test.use({ serviceWorkers: 'block' });
+  const drafts = Array.from({ length: 3 }, (_, i) => ({
+    ref: 'email:test-' + i, kind: 'email', id: 'test-' + i, channel: 'email', worker: 'review',
+    state: 'needs', created: Date.now() / 1000, text: 'Draft ' + i, subject: 'Follow-up ' + i,
+    to: 'team@example.org', via: 'api', connector: 'google-gmail', decidable: true,
+  }));
+  const history = Array.from({ length: 720 }, (_, i) => ({
+    ...drafts[0], ref: 'email:sent-' + i, id: 'sent-' + i, state: 'sent', decidable: false,
+    text: 'Sent message ' + i, subject: 'Project notes ' + i,
+  }));
+  const feed = (items: typeof drafts, needs = drafts.length) => ({
+    items, counts: { needs, sent: history.length }, channels: { email: { total: history.length + needs, needs, via: 'api', connector: 'google-gmail' } },
+    n_considered: history.length + needs,
+  });
+
+  test('opening a row or going back keeps the queue, selection and scroll position', async ({ page }, info) => {
+    if (info.project.name === 'ios-safari') await page.addInitScript(() => localStorage.setItem('amux_theme', 'amux-dark'));
+    await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
+    await page.route(/\/api\/outbound\/feed(?:\?.*)?$/, route => route.fulfill({ json: feed(
+      new URL(route.request().url()).searchParams.get('state') === 'needs' ? drafts : [...drafts, ...history]) }));
+    await page.goto('/');
+    await page.waitForFunction("typeof _obEnter === 'function'");
+    await page.evaluate("switchView('outbound')");
+    const rows = page.locator('#ob-list .ob-row');
+    await expect(rows).toHaveCount(drafts.length);
+    await page.locator('#ob-views [data-v="all"]').click();
+    await expect(rows).toHaveCount(drafts.length + history.length);
+    const phone = page.viewportSize()!.width <= 600;
+    const first = await rows.first().elementHandle();
+    if (!phone) {
+      await rows.first().locator('.ob-check').check();
+      await expect(page.locator('#ob-list-head')).toContainText('Approve 1');
+    }
+    const target = page.locator('#ob-list [data-ref="email:sent-600"]');
+    await target.scrollIntoViewIfNeeded();
+    const before = await page.locator('#ob-list').evaluate(e => e.scrollTop);
+    expect(before).toBeGreaterThan(0);
+    const start = await target.elementHandle();
+    const ms = await target.evaluate((el: HTMLElement) => {
+      const t = performance.now();
+      el.click();
+      // Include the layout needed to show the new detail.
+      document.querySelector('#ob-detail')!.getBoundingClientRect();
+      return Math.round((performance.now() - t) * 10) / 10;
+    });
+    console.log('Outbound open and layout, 723 rows (ms)', ms);
+    info.annotations.push({ type: 'latency', description: 'open to layout ' + ms + ' ms' });
+    await expect(page.locator('#ob-detail .ob-body')).toHaveText('Sent message 600');
+    await page.screenshot({ path: info.outputPath('outbound-large.png'), scale: 'css' });
+    if (phone) await page.getByRole('button', { name: 'Back to the list' }).click();
+    await expect(target).toBeInViewport();
+    expect(await first.evaluate(e => e.isConnected), 'unchanged queue stays mounted').toBe(true);
+    expect(await start.evaluate(e => e.isConnected), 'the clicked row stays mounted').toBe(true);
+    expect(await page.locator('#ob-list').evaluate(e => e.scrollTop)).toBe(before);
+    if (!phone) {
+      await expect(rows.first().locator('.ob-check')).toBeChecked();
+      await expect(target).toHaveClass(/open/);
+    }
+  });
+
+  test('review starts before connector status and advances on confirmation without waiting for a refresh', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
+    let releaseStatus!: () => void, releaseFeed!: () => void, confirm!: () => void;
+    const status = new Promise<void>(r => releaseStatus = r);
+    const refresh = new Promise<void>(r => releaseFeed = r);
+    const approval = new Promise<void>(r => confirm = r);
+    const states: (string | null)[] = [];
+    let decisions = 0;
+    await page.route('**/api/connectors', async route => {
+      await status;
+      await route.fulfill({ json: { connectors: [{ id: 'google-gmail', status: 'connected', label: 'Gmail' }] } });
+    });
+    await page.route(/\/api\/outbound\/feed(?:\?.*)?$/, async route => {
+      states.push(new URL(route.request().url()).searchParams.get('state'));
+      if (decisions) await refresh;
+      const items = decisions ? drafts.slice(1) : drafts;
+      await route.fulfill({ json: feed(items, items.length) });
+    });
+    await page.route('**/api/email/approve/*', async route => {
+      decisions++;
+      await approval;
+      await route.fulfill({ json: { ok: true } });
+    });
+    try {
+      await page.goto('/');
+      await page.waitForFunction("typeof _obEnter === 'function'");
+      await page.evaluate("switchView('outbound')");
+      const rows = page.locator('#ob-list .ob-row');
+      const detail = page.locator('#ob-detail');
+      await expect(rows).toHaveCount(3);
+      expect(states[0]).toBe('needs');
+      await rows.first().click();
+      await expect(detail.locator('.ob-body')).toHaveText('Draft 0');
+      releaseStatus();
+      await expect(page.locator('#ob-side')).toContainText('Gmail');
+      await detail.locator('.ob-approve').click();
+      await expect(detail.locator('.ob-approve')).toBeDisabled();
+      await expect(detail.locator('.ob-approve')).toHaveText('Approving…');
+      await expect(detail.locator('.ob-body')).toHaveText('Draft 0');
+      confirm();
+      await expect(detail.locator('.ob-body')).toHaveText('Draft 1');
+      await expect(rows).toHaveCount(2);
+      await expect(detail.locator('.ob-edit-btn')).toBeEnabled();
+      await detail.locator('.ob-edit-btn').click();
+      const editor = page.locator('#ob-edit-box');
+      await editor.fill('My edit');
+      const original = await editor.elementHandle();
+      await editor.evaluate((e: HTMLTextAreaElement) => e.setSelectionRange(1, 4));
+      // The double-tap lock expires while the owner is editing draft 1.
+      await expect(detail.locator('.ob-approve')).toBeEnabled();
+      expect(await original.evaluate((e: HTMLTextAreaElement) =>
+        [e.isConnected, e.selectionStart, e.selectionEnd])).toEqual([true, 1, 4]);
+      releaseFeed();
+      await page.evaluate('_obLoad(true)');
+      await expect(page.locator('#ob-edit-box')).toHaveValue('My edit');
+      expect(decisions).toBe(1);
+    } finally {
+      releaseStatus(); confirm(); releaseFeed();
+    }
+  });
+
+  test('a late history response and a refused approval keep the current draft and edit', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
+    let release!: () => void;
+    const slow = new Promise<void>(r => release = r);
+    await page.route(/\/api\/outbound\/feed(?:\?.*)?$/, async route => {
+      const sent = new URL(route.request().url()).searchParams.get('state') === 'sent';
+      if (sent) await slow;
+      await route.fulfill({ json: feed(sent ? history : drafts) });
+    });
+    await page.route('**/api/email/approve/*', route =>
+      route.fulfill({ status: 409, json: { error: 'Please check the draft again' } }));
+    try {
+      await page.goto('/');
+      await page.waitForFunction("typeof _obEnter === 'function'");
+      await page.evaluate("switchView('outbound')");
+      const row = page.locator('#ob-list .ob-row[data-ref="email:test-2"]');
+      await expect(row).toBeVisible();
+      const pending = page.waitForRequest(/\/api\/outbound\/feed\?state=sent/);
+      await page.locator('#ob-views [data-v="sent"]').click();
+      await pending;
+      await expect(page.locator('#ob-list')).toHaveAttribute('aria-busy', 'true');
+      await page.locator('#ob-views [data-v="needs"]').click();
+      await expect(row).toBeVisible();
+      await row.press('Enter');
+      await expect(page.locator('#ob-detail .ob-body')).toHaveText('Draft 2');
+      const received = page.waitForResponse(/\/api\/outbound\/feed\?state=sent/);
+      release();
+      await (await received).finished();
+      await page.locator('#ob-detail .ob-edit-btn').click();
+      const edit = page.locator('#ob-edit-box');
+      await edit.fill('My corrected draft');
+      const approve = page.locator('#ob-detail .ob-approve');
+      await approve.click();
+      await expect(page.locator('#toast, .toast').filter({ hasText: /Please check the draft again/ }).first()).toBeVisible();
+      await expect(approve).toBeEnabled();
+      await expect(approve).toHaveText('Approve edited');
+      await expect(edit).toHaveValue('My corrected draft');
+      await expect(row).toHaveAttribute('aria-current', 'true');
+    } finally {
+      release();
+    }
+  });
 });

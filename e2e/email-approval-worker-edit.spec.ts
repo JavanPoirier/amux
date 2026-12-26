@@ -1,5 +1,5 @@
 // The worker that queued a held email can edit it before it is approved
-// (Ethan, 2026-12-02). The banner says the worker edited the draft, and Approve
+// (owner, 2026-12-02). The banner says the worker edited the draft, and Approve
 // sends back the revision it is showing, so a draft edited after the banner
 // painted is refused (409) rather than sent unseen, and the banner repaints
 // with the new words.
@@ -11,7 +11,7 @@ test('a worker-edited draft says so, and Approve carries the revision on screen'
   let rev = 1;
   let body = 'Friday works.';
   const posts: any[] = [];
-  await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
+  await page.addInitScript(() => { localStorage.setItem('amux_walkthrough_done', '1'); localStorage.setItem('amuxApprCollapsed', '0'); });
   await page.route(/\/api\/email\/approvals(?:\?.*)?$/, (r: any) => r.fulfill({ json: { pending: [{
     id: ID, session: 'gtm-engine', age_s: 120, expires: false, expires_in_s: null, requests: 1, rev,
     edits: Array.from({ length: rev }, (_, i) => ({ at: Date.now() / 1000 - 300, by: 'gtm-engine', rev: i + 1 })),

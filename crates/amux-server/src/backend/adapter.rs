@@ -245,7 +245,7 @@ lazy_re!(RE_READING_FILES, r"^Reading \d+ file"); // py 18512
 // This is a working lane that looks exactly like an idle one to every other
 // signal: Claude Code draws the empty composer, and the status bar loses
 // "esc to interrupt" because the main loop is not generating — it is waiting.
-// Ethan, 2026-08-15: gtm-playbooks showed IDLE while its pane read "Waiting for
+// The owner, 2026-08-15: gtm-playbooks showed IDLE while its pane read "Waiting for
 // 9 background agents to finish" with nine subagents at 6-8 minutes each.
 //
 // Matched on the PANE text rather than the status bar's "N agents · ↓ to
@@ -782,7 +782,7 @@ fn claude_tui_state(clean: &str) -> TuiState {
     // because every downstream signal says idle: the composer is empty, the
     // prompt is drawn, and the status bar has dropped "esc to interrupt" since
     // the main loop is not generating. Without this, a lane orchestrating nine
-    // subagents for ten minutes reports IDLE (Ethan, 2026-08-15, gtm-playbooks).
+    // subagents for ten minutes reports IDLE (owner, 2026-08-15, gtm-playbooks).
     //
     // Checked BEFORE the interrupted/permission branches only in the sense of
     // being early — those return states this must not override, so the window is
@@ -1152,6 +1152,10 @@ pub(crate) fn provider_picker_reason(clean: &str, provider: &str) -> Option<&'st
         && !tail.contains("press enter to confirm")
         && !tail.contains("enter to select")
         && !tail.contains("esc to cancel")
+        // Codex 0.178's full-screen questions (which folder to resume in, a
+        // model that retires soon) end in these instead.
+        && !tail.contains("enter continue \u{b7} esc")
+        && !tail.contains("enter/esc confirm")
     {
         return None;
     }
@@ -1182,6 +1186,18 @@ fn codex_picker_option(line: &str) -> bool {
 fn scan_gemini(clean: &str, provider: &ProviderId) -> Vec<WorkerEvent> {
     let mut events = Vec::new();
     let tail30 = last_n_raw_lines(clean, 30);
+    // A refused key sits above an ordinary empty box, so the worker read idle
+    // while every message to it failed (2026-12-17). The last reply decides:
+    // after the key is fixed, the next answer replaces it.
+    if let Some(at) = tail30.rfind("[API Error:") {
+        let after = &tail30[at..];
+        if !after.contains('\u{2726}') && ["API key not valid", "UNAUTHENTICATED", "Unauthorized"].iter().any(|k| after.contains(k)) {
+            events.push(WorkerEvent::Failed(Failure {
+                reason: "provider authentication required: Gemini refused the API key (401)".into(),
+                retryable: false,
+            }));
+        }
+    }
     // Quota banners (py 6303-6306). "daily quota" is the one place the
     // Python's tables name a daily window, so it maps to Daily; the generic
     // "Quota exceeded" form does not say which window -> Unknown.
@@ -1253,7 +1269,19 @@ fn codex_model_bar(line: &str) -> bool {
 /// view`. Anchored at the start of the row so prose that merely mentions
 /// shortcuts does not qualify.
 fn codex_footer_hint_row(line: &str) -> bool {
-    let low = line.trim().to_ascii_lowercase();
+    let mut low = line.trim().to_ascii_lowercase();
+    // Codex 0.177 puts `← for agents ·` before it (live box frame, 2026-12-15): unrecognised, the
+    // whole pane stopped reading as Codex, its braille logo read as a spinner, and a new worker's
+    // first message waited for a boundary that never came.
+    if let Some(rest) = low.strip_prefix("\u{2190} for agents") {
+        low = rest.trim_start().trim_start_matches('\u{b7}').trim_start().to_string();
+    }
+    // With text in the box Codex 0.178 hides the shortcuts and leaves only the
+    // warnings notice: unrecognised, the pane read as busy and the typed message
+    // was never submitted (2026-12-17, a worker just switched to Codex).
+    if low.starts_with('\u{26a0}') && low.contains("f2 to view") {
+        return true;
+    }
     if !low.starts_with("? for shortcuts") {
         return false;
     }
@@ -1346,8 +1374,14 @@ fn codex_structured_active_line_clean(clean: &str) -> Option<Option<&str>> {
     // recognised hint row may follow the bar; anything else still refuses, so
     // a pasted Codex frame above another provider's footer stays foreign.
     let last = tail.len().checked_sub(1)?;
+    // In a narrow pane the bar's own last part (`· <session title>`) wraps onto
+    // the next row: a phone-width worker read as "not Codex" and its messages
+    // were held (2026-12-17). Only a bar that reached its title can wrap there.
+    let wraps = |i: usize| codex_model_bar(tail[i]) && tail[i].matches('\u{b7}').count() >= 2;
     let model_i = if codex_model_bar(tail[last]) {
         last
+    } else if last > 1 && codex_footer_hint_row(tail[last]) && !codex_model_bar(tail[last - 1]) && wraps(last - 2) {
+        last - 2
     } else if last > 0 && codex_model_bar(tail[last - 1]) {
         if !codex_footer_hint_row(tail[last]) {
             codex_footer_drift(tail[last]);
@@ -2018,6 +2052,19 @@ gemini-2.5-pro";
     }
 
     #[test]
+    fn gemini_with_a_refused_key_is_failed_until_it_answers_again() {
+        let box_ = "\n >   Type your message or @path/to/file\n";
+        let refused = format!(" > hello\n\u{2715} [API Error: {{\"error\":{{\"message\":\"API key not valid.\",\"status\":\"UNAUTHENTICATED\"}}}}]{box_}");
+        let ev = adapter("gemini").scan(&refused);
+        assert_eq!(failures(&ev).len(), 1, "{ev:?}");
+        assert!(waiting_reasons(&ev).is_empty(), "not idle: {ev:?}");
+        let fixed = format!("{}\n > hello\n\u{2726} Hi there.{box_}", refused.trim_end());
+        assert!(failures(&adapter("gemini").scan(&fixed)).is_empty());
+        let other = format!("\u{2715} [API Error: overloaded]{box_}");
+        assert!(failures(&adapter("gemini").scan(&other)).is_empty());
+    }
+
+    #[test]
     fn gemini_idle_and_active() {
         let idle = adapter("gemini").scan(FX_GEMINI_IDLE);
         assert_eq!(waiting_reasons(&idle), vec!["idle_prompt"], "{idle:?}");
@@ -2077,6 +2124,26 @@ gemini-2.5-pro";
     fn codex_idle_prompt() {
         let ev = adapter("codex").scan(FX_CODEX_IDLE);
         assert_eq!(waiting_reasons(&ev), vec!["idle_prompt"], "{ev:?}");
+    }
+
+    /// The frame of a worker just switched to Codex (0.178, 2026-12-17) with a
+    /// message typed and not sent: idle, so the message may be submitted.
+    #[test]
+    fn codex_with_text_in_the_box_and_only_a_warnings_row_is_idle() {
+        let frame = "  \u{2809}\u{281b}\u{283f}\u{28ff}\u{28ff}\u{280b}\n\
+            \u{2500}\u{2500}\u{2500}\u{2500}\n\u{203a} What was the last codeword I gave you?\n\u{2500}\u{2500}\u{2500}\u{2500}\n\
+            \u{20} GPT-6.1-Sol xhigh \u{b7} ~/work/beta\n                                        \u{26a0} 1 warning \u{b7} f2 to view\n";
+        assert_eq!(codex_pane_generation_state(frame), Some(false));
+        assert!(!codex_footer_hint_row("\u{26a0} the build failed"), "prose with a warning sign is not the footer");
+        for question in [
+            "GPT-5.6 Terra retires on December 23, 2026.\n\u{203a} 1. Try new model\n  2. Use existing model\n  enter/esc confirm \u{b7} \u{2303}c quit",
+            "Working directory \u{b7} resume\n\u{203a} 1. Use session directory (/a)\n  2. Use current directory (/b)\n  enter continue \u{b7} esc use session \u{b7} \u{2303}c quit",
+        ] {
+            assert_eq!(provider_picker_reason(question, "codex"), Some("user_input"), "{question}");
+        }
+        let wrapped = "\u{203a} Ask Codex to do anything\n  GPT-6.2-Astra xhigh \u{b7} ~/Dev/videos \u{b7} Audit and\n  toggle channel schedules\n\
+            \u{20} \u{2190} for agents \u{b7} ? for shortcuts      \u{26a0} 4 warnings \u{b7} f2 to view\n";
+        assert_eq!(codex_pane_generation_state(wrapped), Some(false), "the title wrapped onto its own row");
     }
 
     #[test]
@@ -2140,7 +2207,7 @@ Running 1 shell command · 5s…
 
     #[test]
     fn blocked_on_background_subagents_is_active_not_idle() {
-        // Ethan, 2026-08-15: gtm-playbooks showed IDLE while orchestrating nine
+        // The owner, 2026-08-15: gtm-playbooks showed IDLE while orchestrating nine
         // subagents. Frame transcribed from his screenshot — note what it does
         // NOT contain: no spinner, no "esc to interrupt", and a bare composer.
         // Every existing Active signal is absent, which is why it fell through
@@ -2170,7 +2237,7 @@ Running 1 shell command · 5s…
 
     #[test]
     fn a_completed_turn_after_a_background_wait_is_idle() {
-        // ATE-45, Primis at 15:40. tmux keeps the provider-owned waiting row
+        // ATE-45, Wingtip at 15:40. tmux keeps the provider-owned waiting row
         // in scrollback after the child and parent have both completed. The
         // later completed-turn row is the ordered terminal edge; counting the
         // older row by presence pinned this exact frame WORKING for minutes.
@@ -2308,7 +2375,7 @@ CLAUDE-POSTFIX-COMPLETE
         // codex shows this at startup before the composer; message delivery
         // must see it as a block (AMUX-3159) so the session isn't marked idle.
         let frame = "Welcome to Codex, OpenAI's command-line coding agent\n\n\
-                     > You are in /Users/ethan\n\n\
+                     > You are in /Users/owner\n\n\
                      Do you trust the contents of this directory? Working with untrusted\n\
                      contents comes with higher risk of prompt injection.\n\n\
                      \u{203a} 1. Yes, continue\n\

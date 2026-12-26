@@ -17,6 +17,7 @@ const api = (page: Page, method: string, path: string, body?: any, worker?: stri
 }, [method, path, body, worker || ''] as const);
 
 async function crmView(page: Page, label: string) {
+  if (!(await page.locator('#crm-view').isVisible())) await page.locator('#tab-crm').click();
   const item = page.locator('#crm-nav .crm-nav-item:visible, #crm-chips .crm-vchip:visible').filter({ hasText: label }).first();
   await item.click();
   await expect(item).toHaveClass(/\bon\b/);
@@ -45,28 +46,30 @@ test('people loaded with their own copy are approved once for every step, and a 
   expect(en.body.people_made).toBe(1);
   const max = en.body.enrolled[0].contact_id;
 
-  // The owner reads all three emails on the review before approving.
+  // The owner approves the sequence once, for every step (186005a81). The CRM's
+  // Outbound entry is the Outbound tab filtered to CRM items.
   await page.locator('#tab-crm').click();
-  await crmView(page, 'Outbound');
-  await page.locator('#crm-q').fill(R);
-  const row = page.locator('#crm-list .crm-row', { hasText: 'Max Ray ' + R });
+  await page.locator('#crm-nav .crm-nav-item:visible, #crm-chips .crm-vchip:visible').filter({ hasText: 'Outbound' }).first().click();
+  await expect(page.locator('#ob-kind .ob-kind-chip')).toBeVisible();
+  await page.evaluate('_obLoad(true)');
+  await page.locator('.ob-search').fill(R);
+  const row = page.locator('#ob-list .ob-row[data-ref="crm:' + seq + '"]');
   await expect(row).toHaveCount(1);
   await row.click();
-  const review = page.locator('#crm-drawer .crm-touch-detail');
-  await expect(review.locator('.crm-msg').first()).toContainText(email1);
-  const later = review.locator('.crm-later');
-  await expect(later.locator('.crm-card-h')).toHaveText('Approving this also approves 2 later steps, as written');
-  await expect(later).toContainText(email2);
-  await expect(later).toContainText(email3);
-  await page.screenshot({ path: info.outputPath('review-with-later-steps.png') });
-  await review.locator('.crm-approve').click();
+  const ap = page.locator('#ob-detail .seq-ap');
+  await expect(ap.locator('.seq-ap-step')).toHaveCount(3);
+  await expect(ap.locator('.seq-ap-total')).toContainText('3 messages to 1 person');
+  await page.screenshot({ path: info.outputPath('sequence-approval.png') });
+  await ap.locator('.seq-approve').click();
 
   // Step 1 approved; recorded sent, step 2 is planned approved and waits its 7 days.
   await expect.poll(async () => (await api(page, 'GET', '/touches?contact_id=' + max)).body.find((t: any) => t.step === 1)?.status).toBe('approved');
   const s1 = (await api(page, 'GET', '/touches?contact_id=' + max)).body.find((t: any) => t.step === 1);
   expect((await api(page, 'POST', '/touches/' + s1.id + '/done', { result: 'sent' }, W)).status).toBe(200);
   const s2 = (await api(page, 'GET', '/touches?contact_id=' + max)).body.find((t: any) => t.step === 2);
-  expect(s2.status).toBe('approved');
+  // Covered by the sequence's approval: it waits for its day and asks nobody.
+  expect(s2.status).toBe('drafted');
+  expect(s2.covered_by?.sequence).toBe(seq);
   expect(s2.body).toBe(email2);
   const in7 = await page.evaluate(() => { const d = new Date(Date.now() + 7 * 86400_000); const z = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`; });
   expect(s2.due_date).toBe(in7);
@@ -108,7 +111,9 @@ test('people loaded with their own copy are approved once for every step, and a 
   await page.locator('#crm-list .crm-row', { hasText: 'Assets ' + R }).click();
   const mbox = rec.locator('.crm-mbox[data-address="' + inbox + '"]');
   await expect(mbox).toBeVisible();
-  const asked = page.waitForRequest((r) => r.url().includes('/api/gmail/auth?account=' + encodeURIComponent(inbox)));
+  // Connect goes through the connector broker, the same grant the Connectors tab starts (MSG-165372).
+  await page.route(/\/api\/connectors\/google\/auth\?/, (r) => r.fulfill({ json: { ok: false, error: 'stubbed in e2e' } }));
+  const asked = page.waitForRequest((r) => r.url().includes('/api/connectors/google/auth?account=' + encodeURIComponent(inbox)));
   await page.evaluate(() => { (window as any).open = () => null; });
   await mbox.locator('button', { hasText: 'Connect' }).click();
   await asked;

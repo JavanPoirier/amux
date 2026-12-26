@@ -52,7 +52,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.amux/rust-build-target}"
 _scrubbed=""
 for _k in ${!AMUX_@}; do
   case "$_k" in
-    AMUX_HOME|AMUX_RS_PORT|AMUX_RS_NO_LOOPBACK_BYPASS|AMUX_NO_SELF_ADOPT|AMUX_VAULT_KEYSTORE|AMUX_DASHBOARD_DIR|AMUX_GEMINI_BASE|AMUX_APP_PORTS|AMUX_HOME_DEFAULT|AMUX_CRM_MX_CHECK|AMUX_E2E_*) ;;
+    AMUX_HOME|AMUX_RS_PORT|AMUX_RS_NO_LOOPBACK_BYPASS|AMUX_NO_SELF_ADOPT|AMUX_VAULT_KEYSTORE|AMUX_DASHBOARD_DIR|AMUX_GEMINI_BASE|AMUX_OPENAI_BASE|AMUX_ELEVENLABS_BASE|AMUX_APP_PORTS|AMUX_HOME_DEFAULT|AMUX_CRM_MX_CHECK|AMUX_CHAT_CLAUDE_BIN|AMUX_START_MEM_GATE|AMUX_E2E_*) ;;
     *) unset "$_k"; _scrubbed="$_scrubbed $_k" ;;
   esac
 done
@@ -141,16 +141,43 @@ unset TMUX TMUX_PANE
 export TMUX_TMPDIR="$AMUX_HOME/tmux"
 mkdir -p "$TMUX_TMPDIR"
 echo "[e2e] tmux: a private server under $TMUX_TMPDIR, so the fleet's panes are not read or written (verdict=e2e_tmux_private)."
+# A spec that needs a live pane (sidecars, real worker starts) asks for spawns with
+# AMUX_E2E_TMUX_SPAWN=1. They land on the private server above, never the fleet's, which is the
+# isolation the throwaway-home refusal (backend/tmux_health.rs SPAWN_OVERRIDE) exists to demand.
+if [ "${AMUX_E2E_TMUX_SPAWN:-}" = 1 ]; then
+  export AMUX_ALLOW_TMUX_SPAWN_FROM_TEST_HOME=1
+  echo "[e2e] tmux: spawns allowed on the private server (AMUX_E2E_TMUX_SPAWN=1, verdict=e2e_tmux_spawn_allowed)."
+fi
 
 dirty="$(git -C "$REPO" status --porcelain -- crates/ Cargo.toml Cargo.lock 2>/dev/null || true)"
 
 # CI builds the server ONCE per run (rust.yml `server-bin`) and hands every
 # e2e shard the binary. Each shard used to compile it itself, about 6 of a
 # shard's ~20 minutes, seven times over.
+# THE SERVER'S HOME IS A THROWAWAY TOO. With the developer's own, each test server
+# read their Claude history (20,792 conversations, up to 14 s, and the first worker
+# list waits for it) and each test worker loaded their shell setup (up to 57 s), so
+# worker specs timed out on a fleet Mac and never in CI (2026-12-19). Only the
+# server gets it: cargo and the build cache above still use the real one. Beside
+# AMUX_HOME, since amux never publishes a file inside its own folder.
+serve() {
+  mkdir -p "$AMUX_HOME-user"
+  # CI's checkout belongs to another user and git trusts it only through the real home's
+  # safe.directory, so with this home git refused it and every repository read as "not a
+  # repository" (create-worktree-optout, red on main from 5523597af to edba20a4d).
+  # Two runs can share this home, so a failed write (the config is locked) warns
+  # instead of stopping the server.
+  HOME="$AMUX_HOME-user" git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$REPO" \
+    || HOME="$AMUX_HOME-user" git config --global --add safe.directory "$REPO" \
+    || echo "[e2e] could not mark $REPO safe for git in $AMUX_HOME-user (verdict=e2e_safe_directory_unset)" >&2
+  echo "[e2e] HOME: $AMUX_HOME-user for the server and its workers (verdict=e2e_home_private)."
+  HOME="$AMUX_HOME-user" exec "$1"
+}
+
 if [ -n "${AMUX_E2E_SERVER_BIN:-}" ]; then
   [ -x "$AMUX_E2E_SERVER_BIN" ] || { echo "[e2e] AMUX_E2E_SERVER_BIN is not an executable: $AMUX_E2E_SERVER_BIN" >&2; exit 1; }
   echo "[e2e] SOURCE: prebuilt server $AMUX_E2E_SERVER_BIN (built once for this CI run)."
-  exec "$AMUX_E2E_SERVER_BIN"
+  serve "$AMUX_E2E_SERVER_BIN"
 fi
 if [ "${AMUX_E2E_WORKING_TREE:-0}" = "1" ]; then
   echo "[e2e] SOURCE: the WORKING TREE at $REPO — NOT committed HEAD (AMUX_E2E_WORKING_TREE=1)."
@@ -298,7 +325,7 @@ if build_head; then
   # The server reads its working directory (self_update, fs), and it always ran
   # from the worktree.
   cd "$WT" 2>/dev/null || cd "$REPO"
-  exec "$BIN"
+  serve "$BIN"
 fi
 echo "[e2e] WARNING: could not prepare a HEAD worktree at $WT — falling back to the WORKING TREE."
 echo "[e2e] On CI the tree is HEAD so this is exact; on a shared checkout a peer mid-edit can fail this run."

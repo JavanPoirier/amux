@@ -1,13 +1,13 @@
-// One transcription setting for Dictate and Recordings (Ethan, 2026-10-25: "this
+// One transcription setting for Dictate and Recordings (owner, 2026-10-25: "this
 // should be the same as dictate whatever is used there. we should have a
 // centralized transcription setting/config"). Settings > Connect > Transcription
 // picks the engine; a recording that failed is transcribed again through the same
 // engine Dictate uses. Gemini is a local stub (playwright.config.ts points every
 // e2e server's AMUX_GEMINI_BASE at its own stub port), so nothing is billed.
 import { test, expect, Page } from './fixtures';
+import { useRecordingsDir } from './recordings-dir';
 import * as fs from 'fs';
 import * as http from 'http';
-import * as os from 'os';
 import * as path from 'path';
 import { geminiStubPort } from './test-env';
 import { cleanup } from './teardown';
@@ -38,7 +38,7 @@ function startStub(port: number): Promise<{ seen: string[]; close: () => Promise
     let body = '';
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
-      seen.push(`${req.url} ${body.slice(0, 2000)}`);
+      seen.push(`${req.url} key=${req.headers['x-goog-api-key'] || ''} ${body.slice(0, 2000)}`);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: STUB_TEXT }] } }] }));
     });
@@ -80,7 +80,7 @@ test('Settings > Connect > Transcription is the one engine setting', async ({ pa
   await sel.selectOption('gemini');
   await expect(page.getByText('Transcription engine saved')).toBeVisible();
   // No key on this test server: the status says why, in the setting's own words.
-  await expect(page.locator('#transcription-status')).toContainText('Gemini only');
+  await expect(page.locator('#transcription-status')).toContainText('set to Gemini, and');
   expect((await api(page, tok, 'GET', '/api/transcription')).engine).toBe('gemini');
   // The Recordings tab reads the same setting and links to it.
   const cfg = await api(page, tok, 'GET', '/api/recordings/config');
@@ -94,8 +94,7 @@ test('Settings > Connect > Transcription is the one engine setting', async ({ pa
 
 test('a recording that failed is transcribed again through the engine Dictate uses', async ({ page }, info) => {
   tok = await token(page);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amux-e2e-recordings-'));
-  await api(page, tok, 'POST', '/api/recordings/config', { dir });
+  const { dir } = await useRecordingsDir(page);
   await api(page, tok, 'POST', '/api/transcription', { engine: 'gemini' });
   await api(page, tok, 'POST', '/api/dictation/config', { key: 'e2e-not-a-real-gemini-key' });
   const port = geminiStubPort(Number(new URL(String(info.project.use.baseURL)).port));
@@ -113,7 +112,9 @@ test('a recording that failed is transcribed again through the engine Dictate us
     await page.evaluate(() => switchView('record'));
     const row = page.locator(`.recorder-item[data-rec-id="${id}"]`);
     await expect(row).toContainText('Transcription failed');
-    await row.getByRole('button', { name: 'Transcribe again' }).click();
+    // In the card's ⋯ menu since 3e67bdaab.
+    await row.locator('[data-rec-more]').click();
+    await page.locator('.explore-menu-popup').getByText('Transcribe again', { exact: true }).click();
     await expect(page.getByText('Transcription queued')).toBeVisible();
     await expect.poll(async () => (await api(page, tok, 'GET', `/api/recordings/${id}`)).transcript?.status, { timeout: 60_000 }).toBe('done');
     const rec = await api(page, tok, 'GET', `/api/recordings/${id}`);

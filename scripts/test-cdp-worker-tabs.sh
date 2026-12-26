@@ -23,7 +23,7 @@ PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); pr
 # --no-sandbox: Ubuntu's CI runners refuse Chromium's user-namespace sandbox,
 # and Chromium then exits before it opens the port (checks red 11-30). This
 # drives a local test page only, never the owner's Chrome.
-"$CHROME" --headless --no-sandbox --remote-debugging-port="$PORT" --user-data-dir="$TMP/profile" about:blank >"$TMP/chrome.log" 2>&1 &
+"$CHROME" --headless --no-sandbox --disable-popup-blocking --remote-debugging-port="$PORT" --user-data-dir="$TMP/profile" about:blank >"$TMP/chrome.log" 2>&1 &
 CH_PID=$!
 # Cleanup must never change the verdict. The run's own status is kept and
 # re-raised: under set -e any failing command in an EXIT trap becomes the
@@ -60,8 +60,14 @@ cat > "$TMP/srv.mjs" <<'JS'
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
 const page = readFileSync(process.argv[2], 'utf8');
+let asked = 0, images = 0;
 const srv = http.createServer((req, res) => {
-  if (req.url === '/img') return setTimeout(() => { res.writeHead(200, {'content-type': 'image/gif'}); res.end(); }, 1500);
+  // amux's outbound hold (cdp.mjs asks it before eval and type): these pages
+  // are not a messaging site, so it lets every write through, and counts them.
+  if (req.method === 'POST' && req.url === '/api/outbound/check') { asked++; res.writeHead(200, {'content-type': 'application/json'}); return res.end('{"ok":true}'); }
+  if (req.url === '/asked') { res.writeHead(200); return res.end(String(asked)); }
+  if (req.url === '/img') return setTimeout(() => { images++; res.writeHead(200, {'content-type': 'image/gif'}); res.end(); }, 1500);
+  if (req.url === '/images') { res.writeHead(200); return res.end(String(images)); }
   if (req.url === '/hang') { res.writeHead(200, {'content-type': 'text/html'}); return res.end(`<img src="http://127.0.0.1:${srv.address().port}/never">`); }
   if (req.url === '/never') return; // accepted, never answered
   res.writeHead(200, {'content-type': 'text/html'}); res.end(page.replace('PORT2', String(srv.address().port)));
@@ -73,13 +79,21 @@ WEB_PID=$!
 # The cleanup trap set above also stops this server (it reads WEB_PID).
 for _ in $(seq 1 50); do [ -s "$TMP/web.port" ] && break; sleep 0.1; done
 WEB="http://127.0.0.1:$(head -1 "$TMP/web.port")/"
+# cdp.mjs finds amux with `amux url`, which on a Mac with amux installed is the
+# live server. A stand-in amux on PATH sends it to this server instead, the
+# same on every machine and in CI.
+mkdir -p "$TMP/bin"
+printf '#!/bin/sh\n[ "$1" = url ] && echo "%s"\n' "${WEB%/}" > "$TMP/bin/amux"; chmod +x "$TMP/bin/amux"
 
-cdp() { XDG_RUNTIME_DIR="$TMP/run" CDP_PORT="$PORT" CDP_NO_RELAY=1 AMUX_URL=http://127.0.0.1:9 AMUX_SESSION="$1" node skills/chrome-cdp/scripts/cdp.mjs "${@:2}"; }
+cdp() { PATH="$TMP/bin:$PATH" XDG_RUNTIME_DIR="$TMP/run" CDP_PORT="$PORT" CDP_NO_RELAY=1 AMUX_URL="${WEB%/}" AMUX_SESSION="$1" node skills/chrome-cdp/scripts/cdp.mjs "${@:2}"; }
 check() { if [ "$2" = 0 ]; then PASS=$((PASS+1)); echo "  ok    $1"; else FAIL=$((FAIL+1)); echo "  FAIL  $1  ($3)"; fi; }
 
 out=$(cdp w1 open "$WEB" 2>"$TMP/err1") || true; t1=$(echo "$out" | awk '{print $4}')
-ms=$(echo "$out" | sed -n 's/.*loaded in \([0-9]*\) ms.*/\1/p')
-[ -n "$ms" ] && [ "$ms" -ge 1000 ] && r=0 || r=1; check "open returns after the load event, not before" $r "$out"
+# The page's load event waits for an image this server holds back, so ask the
+# server. The tool's own "loaded in" starts after the tab exists: a slow runner
+# was 1.2 s into the load by then, and 316 ms read as "returned early".
+images=$(curl -s --max-time 5 "${WEB}images")
+echo "$out" | grep -q "loaded in" && [ "$images" = 1 ] && r=0 || r=1; check "open returns after the load event, not before" $r "$out"
 state=$(cdp w1 eval "$t1" 'document.readyState' 2>&1) || true
 [ "$state" = complete ] && r=0 || r=1; check "the page is loaded when open returns" $r "$state"
 start=$(date +%s)
@@ -98,6 +112,19 @@ grep -q "verdict=cdp_tabs_closed worker=w1 closed=3" "$TMP/err3" && r=0 || r=1; 
 cdp w2 eval "$t3" '1' >/dev/null 2>&1 && r=0 || r=1; check "another worker's tab stays open" $r "w2 tab closed"
 gone=$(cdp w1 eval "$t1" '1' 2>&1) || true
 echo "$gone" | grep -q "is not open in Chrome any more" && r=0 || r=1; check "a closed tab is named as gone" $r "$gone"
+asked=$(curl -s "${WEB}asked"); [ "${asked:-0}" -gt 0 ] && r=0 || r=1; check "the writes asked this test's outbound hold, not a live amux" $r "asked=$asked"
+
+# AF-1947: a sign-in popup the worker's tab opened is a target it never
+# recorded; close-mine used to leave it open, where it looked like the owner's.
+t4=$(cdp w3 open "$WEB" 2>/dev/null | awk '{print $4}') || true
+cdp w3 eval "$t4" "window.open('${WEB}?popup', 'login', 'popup'); 1" >/dev/null 2>&1 || true
+sleep 1
+popups=$(curl -s "http://127.0.0.1:$PORT/json/list" | python3 -c 'import json,sys; print(sum(1 for t in json.load(sys.stdin) if t["type"]=="page" and "popup" in t["url"]))')
+closed=$(cdp w3 close-mine 2>"$TMP/err4") || true
+after=$(curl -s "http://127.0.0.1:$PORT/json/list" | python3 -c 'import json,sys; print(sum(1 for t in json.load(sys.stdin) if t["type"]=="page" and "popup" in t["url"]))')
+[ "$popups" = 1 ] && [ "$after" = 0 ] && echo "$closed" | grep -q "Closed 2 tab" && r=0 || r=1
+check "close-mine also closes a popup the worker's tab opened" $r "popups before=$popups after=$after: $closed $(cat "$TMP/err4")"
+cdp w2 eval "$t3" '1' >/dev/null 2>&1 && r=0 || r=1; check "and still leaves another worker's tab" $r "w2 tab closed"
 
 echo "cdp worker tabs: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

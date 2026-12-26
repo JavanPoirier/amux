@@ -1,10 +1,10 @@
 //! A worker's direct message with one person, and a person's notes to
-//! themselves (Ethan, 2026-11-06: "can you make it so workers can DM people
+//! themselves (owner, 2026-11-06: "can you make it so workers can DM people
 //! directly it should show up in a 1:1 conversation. i shoudl also be able to
 //! open my own").
 //!
 //! Through the real router, real invite cookies, a temp store and a temp amux
-//! home holding one worker (`ed`, group `wexus`). Never ~/.amux.
+//! home holding one worker (`ed`, group `contoso`). Never ~/.amux.
 
 use amux_server::api::{router, AppState};
 use amux_server::db::Store;
@@ -18,7 +18,7 @@ fn pin_home() {
     let home = HOME.get_or_init(|| {
         let h = tempfile::tempdir().unwrap().keep();
         std::fs::create_dir_all(h.join("sessions")).unwrap();
-        std::fs::write(h.join("sessions/ed.env"), "CC_TAGS=\"wexus\"\n").unwrap();
+        std::fs::write(h.join("sessions/ed.env"), "CC_TAGS=\"contoso\"\n").unwrap();
         h
     });
     std::env::set_var("AMUX_HOME", home);

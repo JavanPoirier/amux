@@ -1,4 +1,4 @@
-// An attachment previews before it is sent (Ethan, 2026-10-29: "when i attach
+// An attachment previews before it is sent (owner, 2026-10-29: "when i attach
 // a file i want to be able to click the icon and it shows a preview of it (in
 // a modal thats closable)"). The chip's icon opens the shared dialog with the
 // device's own copy; Escape and the Close button both close it. Upload
@@ -12,7 +12,6 @@ async function setup(page: Page, diag: any[]) {
   await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
   await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({json: [{name: 'pv-worker', running: true, status: 'idle', dir: '/tmp/pv'}]}));
   await page.route(/\/api\/sessions\/pv-worker\/peek\?/, r => r.fulfill({json: {name: 'pv-worker', live: 'Worker output', history: ''}}));
-  await page.route(/\/api\/sessions\/pv-worker\/subagents$/, r => r.fulfill({json: {session: 'pv-worker', subagents: []}}));
   await page.route('**/api/client-debug', r => { try { diag.push(JSON.parse(r.request().postData() || '{}')); } catch {} return r.fulfill({json: {ok: true}}); });
   await page.route(/\/api\/upload\//, async r => {
     const url = r.request().url();

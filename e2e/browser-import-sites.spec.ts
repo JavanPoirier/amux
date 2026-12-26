@@ -20,9 +20,8 @@ async function openImport(page: any, sent: any[]) {
   });
   await page.goto('/#view=browser');
   await page.waitForFunction(() => typeof (window as any)._bwImportProfile === 'function');
-  const btn = page.locator('button[onclick="_bwImportProfile()"]');
-  await btn.scrollIntoViewIfNeeded();
-  await btn.click();
+  await page.locator('#bw-more').click();
+  await page.locator('#file-ctx-menu [data-act="import"]').click();
   await expect(page.locator('#bwi-sites')).toBeVisible();
 }
 
@@ -31,7 +30,7 @@ test('sites typed in the Import dialog go to the import, and the result names th
   await openImport(page, sent);
   await page.locator('#bwi-dest').fill('google-only');
   await page.locator('#bwi-sites').fill('google.com, https://github.com/login');
-  await page.locator('button.btn.primary', { hasText: /^Import$/ }).click();
+  await page.locator('.modal-overlay, .edit-overlay, .amux-dialog-viewport').locator('button.btn.primary', { hasText: /^Import$/ }).first().click();
   await expect.poll(() => sent.length).toBe(1);
   expect(sent[0]).toMatchObject({ browser_id: 'firefox', profile_name: 'e2e.default', destination: 'google-only',
     sites: ['google.com', 'https://github.com/login'] });
@@ -43,7 +42,7 @@ test('an empty sites field imports every cookie', async ({ page }) => {
   const sent: any[] = [];
   await openImport(page, sent);
   await page.locator('#bwi-dest').fill('everything');
-  await page.locator('button.btn.primary', { hasText: /^Import$/ }).click();
+  await page.locator('.modal-overlay, .edit-overlay, .amux-dialog-viewport').locator('button.btn.primary', { hasText: /^Import$/ }).first().click();
   await expect.poll(() => sent.length).toBe(1);
   expect(sent[0].sites).toEqual([]);
   await expect(page.locator('#bw-status')).toContainText('Imported 5 cookies into profile');

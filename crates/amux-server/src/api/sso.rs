@@ -36,17 +36,18 @@
 
 use super::AppState;
 use axum::{
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
-    Json, Router,
+    Extension, Json, Router,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,11 @@ pub const REQUIRED_ENV: &str = "AMUX_SSO_REQUIRED";
 const PENDING_TTL: Duration = Duration::from_secs(600);
 const PENDING_MAX: usize = 2000;
 const CACHE_TTL: Duration = Duration::from_secs(600);
+/// Binds a sign-in to the browser that started it: /sso/login sets it to the
+/// `state`, and /sso/callback refuses a `state` this browser did not start.
+const STATE_COOKIE: &str = "__Host-amux-sso-state";
+/// Sign-in starts and callbacks per address per minute.
+const RATE_PER_MIN: u32 = 30;
 /// `amr` values (RFC 8176) that mean more than a password was shown.
 const MFA_AMR: &[&str] = &["mfa", "otp", "hwk", "swk", "sc", "fido", "fpt", "face", "iris", "retina", "vbm"];
 
@@ -63,6 +69,7 @@ pub(crate) mod counters {
     use std::sync::atomic::{AtomicU64, Ordering};
     pub static STARTED: AtomicU64 = AtomicU64::new(0);
     pub static SIGNED_IN: AtomicU64 = AtomicU64::new(0);
+    pub static RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
     pub static PROVISIONED: AtomicU64 = AtomicU64::new(0);
     pub static REFUSED: AtomicU64 = AtomicU64::new(0);
     pub static MFA_FROM_IDP: AtomicU64 = AtomicU64::new(0);
@@ -77,7 +84,8 @@ pub(crate) mod counters {
 }
 
 fn env(k: &str) -> Option<String> {
-    std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    // Saved settings first, so a change in Settings applies without a restart.
+    super::settings::effective_env(&super::settings::amux_home(), k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 /// What the owner configured.
@@ -115,18 +123,21 @@ pub fn configured() -> bool {
 }
 
 pub fn required_mode() -> Mode {
-    Mode::parse(std::env::var(REQUIRED_ENV).ok().as_deref())
+    Mode::parse(env(REQUIRED_ENV).as_deref())
 }
 
 /// https anywhere; plain http only to this machine (a test issuer).
 pub fn issuer_allowed(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
+    // Parsed, so `http://localhost@evil.example` is the host evil.example.
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
     }
-    let Some(rest) = url.strip_prefix("http://") else { return false };
-    let host = rest.split(['/', '?']).next().unwrap_or("");
-    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+    match u.scheme() {
+        "https" => u.host_str().is_some(),
+        "http" => matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
+    }
 }
 
 // ── PKCE, state, nonce ──────────────────────────────────────────────────────
@@ -179,7 +190,9 @@ fn take_pending(state: &str) -> Option<Pending> {
 /// A same-site path to land on after sign-in, never another origin.
 pub fn safe_next(next: Option<&str>) -> String {
     match next {
-        Some(n) if n.starts_with('/') && !n.starts_with("//") && !n.starts_with("/\\") && !n.contains(['\r', '\n']) => n.to_string(),
+        // Browsers drop tabs and newlines and read `\\` as `/`, so any of
+        // them can turn a path into another origin (`/\t/evil.example`).
+        Some(n) if n.starts_with('/') && !n.starts_with("//") && !n.chars().any(|c| c.is_control() || c == '\\') => n.to_string(),
         _ => "/".into(),
     }
 }
@@ -380,13 +393,56 @@ pub fn sign_in(conn: &Connection, cfg: &Config, who: &Identity, at: i64) -> rusq
 
 /// Outside auth: the provider's redirect carries no amux credential; the
 /// single-use `state` and PKCE are the guard.
+type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+/// Per address and route: when its minute began, and the requests since.
+type RateBuckets = Mutex<HashMap<(Option<IpAddr>, &'static str), (Instant, u32)>>;
+
+/// At most RATE_PER_MIN sign-in requests a minute from one address. A
+/// request with no known peer shares one bucket.
+fn rate_ok(peer: &Peer, route: &str) -> bool {
+    static B: OnceLock<RateBuckets> = OnceLock::new();
+    let key = (peer.as_ref().map(|Extension(ConnectInfo(a))| a.ip()), if route == "login" { "login" } else { "callback" });
+    let mut m = B.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(60));
+    let e = m.entry(key).or_insert((Instant::now(), 0));
+    e.1 += 1;
+    if e.1 > RATE_PER_MIN {
+        counters::bump(&counters::RATE_LIMITED);
+        tracing::warn!(verdict = "sso_rate_limited", route, peer = ?key.0, "too many sign-in requests from one address");
+        return false;
+    }
+    true
+}
+
+fn too_many() -> Response {
+    page(StatusCode::TOO_MANY_REQUESTS, "Too many sign-in attempts", "Wait a minute and try again.")
+}
+
+fn state_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|c| c.split(';'))
+        .find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            (k == STATE_COOKIE && !v.is_empty()).then_some(v)
+        })
+}
+
+/// Whether this browser holds the cookie /sso/login set for `state`.
+fn started_here(headers: &HeaderMap, state: Option<&str>) -> bool {
+    state.is_some_and(|s| state_cookie(headers) == Some(s))
+}
+
 pub fn public_routes() -> Router<AppState> {
     Router::new().route("/sso/login", get(login)).route("/sso/callback", get(callback))
 }
 
 /// Owner and admin view of the configuration (protected).
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/sso/status", get(status))
+    Router::new().route("/api/sso/status", get(status)).route("/api/sso/config", axum::routing::put(put_config))
 }
 
 fn page(status: StatusCode, title: &str, body: &str) -> Response {
@@ -422,7 +478,10 @@ pub struct LoginQuery {
     next: Option<String>,
 }
 
-async fn login(headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
+async fn login(headers: HeaderMap, peer: Peer, Query(q): Query<LoginQuery>) -> Response {
+    if !rate_ok(&peer, "login") {
+        return too_many();
+    }
     let Some(cfg) = config() else {
         return page(StatusCode::NOT_FOUND, "Single sign-on is not set up", "Ask the owner for an invite link.");
     };
@@ -454,7 +513,8 @@ async fn login(headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
     );
     put_pending(&state, Pending { verifier, nonce, next: safe_next(q.next.as_deref()), redirect_uri: redirect, at: Instant::now() });
     counters::bump(&counters::STARTED);
-    (StatusCode::SEE_OTHER, [(header::LOCATION, url), (header::CACHE_CONTROL, "no-store".to_string())]).into_response()
+    let bind = format!("{STATE_COOKIE}={state}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Lax", PENDING_TTL.as_secs());
+    (StatusCode::SEE_OTHER, [(header::LOCATION, url), (header::SET_COOKIE, bind), (header::CACHE_CONTROL, "no-store".to_string())]).into_response()
 }
 
 fn enc(s: &str) -> String {
@@ -489,12 +549,20 @@ async fn refused(state: &AppState, who: &str, reason: &str, detail: &str) -> Res
     page(StatusCode::FORBIDDEN, "Sign-in refused", body)
 }
 
-async fn callback(State(state): State<AppState>, Query(q): Query<CallbackQuery>) -> Response {
+async fn callback(State(state): State<AppState>, headers: HeaderMap, peer: Peer, Query(q): Query<CallbackQuery>) -> Response {
+    if !rate_ok(&peer, "callback") {
+        return too_many();
+    }
     let Some(cfg) = config() else {
         return page(StatusCode::NOT_FOUND, "Single sign-on is not set up", "Ask the owner for an invite link.");
     };
     if let Some(e) = q.error {
         return refused(&state, "unknown", "provider_error", &format!("{e}: {}", q.error_description.unwrap_or_default())).await;
+    }
+    // A state this browser did not start is someone else's sign-in, sent here
+    // to log this browser in as them. Checked before the state is spent.
+    if !started_here(&headers, q.state.as_deref()) {
+        return refused(&state, "unknown", "state_not_this_browser", "This sign-in was started in another browser. Start again here.").await;
     }
     let Some(p) = q.state.as_deref().and_then(take_pending) else {
         return refused(&state, "unknown", "state_unknown", "This sign-in link expired or was already used. Start again.").await;
@@ -579,8 +647,12 @@ async fn callback(State(state): State<AppState>, Query(q): Query<CallbackQuery>)
             }
             tracing::info!(verdict = "sso_signed_in", member = %who.email, mfa = who.mfa, "a member signed in through the identity provider");
             let cookie = super::org::member_cookie_header(v["token"].as_str().unwrap_or(""), cfg.session_hours * 3600);
-            (StatusCode::SEE_OTHER, [(header::LOCATION, p.next), (header::SET_COOKIE, cookie), (header::CACHE_CONTROL, "no-store".into())])
-                .into_response()
+            let mut r = (StatusCode::SEE_OTHER, [(header::LOCATION, p.next), (header::SET_COOKIE, cookie), (header::CACHE_CONTROL, "no-store".into())])
+                .into_response();
+            if let Ok(clear) = header::HeaderValue::from_str(&format!("{STATE_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax")) {
+                r.headers_mut().append(header::SET_COOKIE, clear);
+            }
+            r
         }
         Ok(v) => {
             let reason = v["reason"].as_str().unwrap_or("refused").to_string();
@@ -598,6 +670,72 @@ async fn status(headers: HeaderMap) -> Response {
     Json(report()).into_response()
 }
 
+#[derive(Deserialize)]
+struct ConfigBody {
+    #[serde(default)]
+    issuer: String,
+    #[serde(default)]
+    client_id: String,
+    /// Left out: keep the saved one.
+    client_secret: Option<String>,
+    #[serde(default)]
+    jit_domains: String,
+    /// `report`, `enforce` or `off`; left out: unchanged.
+    required: Option<String>,
+}
+
+/// PUT /api/sso/config: the owner connects an identity provider, or clears it
+/// with an empty issuer. The provider is read before anything is saved, so a
+/// wrong issuer is refused here and not at someone's sign-in.
+async fn put_config(headers: HeaderMap, Json(b): Json<ConfigBody>) -> Response {
+    let bad = |code: StatusCode, msg: String| (code, Json(json!({"ok": false, "error": msg}))).into_response();
+    // Proven, not merely "not a worker": whoever names the provider decides who
+    // every member is, so a member with global access must not reach this.
+    if !matches!(super::human_proof::proven(&headers), Some(super::human_proof::Proven::Owner)) {
+        tracing::warn!(measured = true, n_considered = 1, verdict = "sso_config_refused", "single sign-on settings asked for without the owner's proof");
+        return bad(StatusCode::FORBIDDEN, "single sign-on is the owner's to set up; with no owner sign-in on this server, set it in server.env".into());
+    }
+    let issuer = b.issuer.trim().trim_end_matches('/').to_string();
+    let values = [&issuer, &b.client_id, &b.jit_domains, b.client_secret.as_ref().unwrap_or(&issuer)];
+    if values.iter().any(|v| v.chars().any(char::is_control)) {
+        return bad(StatusCode::BAD_REQUEST, "a value holds a line break".into());
+    }
+    if b.required.as_deref().is_some_and(|r| !["report", "enforce", "off"].contains(&r)) {
+        return bad(StatusCode::BAD_REQUEST, "required is report, enforce or off".into());
+    }
+    if !issuer.is_empty() {
+        if b.client_id.trim().is_empty() {
+            return bad(StatusCode::BAD_REQUEST, "the client ID is missing".into());
+        }
+        if !issuer_allowed(&issuer) {
+            return bad(StatusCode::BAD_REQUEST, "the issuer must be an https address".into());
+        }
+        if let Err(e) = discover(&issuer).await {
+            return bad(StatusCode::BAD_GATEWAY, format!("the provider could not be read, so nothing was saved: {e}"));
+        }
+    }
+    let on = !issuer.is_empty();
+    let mut set = vec![
+        ("AMUX_OIDC_ISSUER", issuer.as_str()),
+        ("AMUX_OIDC_CLIENT_ID", if on { b.client_id.trim() } else { "" }),
+        ("AMUX_OIDC_JIT_DOMAINS", if on { b.jit_domains.trim() } else { "" }),
+    ];
+    match &b.client_secret {
+        _ if !on => set.push(("AMUX_OIDC_CLIENT_SECRET", "")),
+        Some(s) => set.push(("AMUX_OIDC_CLIENT_SECRET", s.trim())),
+        None => {}
+    }
+    if let Some(r) = b.required.as_deref() {
+        set.push((REQUIRED_ENV, r));
+    }
+    if let Err(e) = super::settings::set_server_env_keys(&super::settings::amux_home(), &set) {
+        return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("not saved: {e}"));
+    }
+    tracing::info!(configured = on, issuer = %issuer, required = ?b.required, measured = true, n_considered = 1,
+        verdict = "sso_config_changed", "the owner changed single sign-on");
+    Json(json!({"ok": true, "sso": report()})).into_response()
+}
+
 /// `sso` in `/api/contract/counters`.
 pub fn report() -> Value {
     use counters::*;
@@ -606,6 +744,7 @@ pub fn report() -> Value {
         "configured": cfg.is_some(),
         "issuer": cfg.as_ref().map(|c| c.issuer.clone()),
         "client_id": cfg.as_ref().map(|c| c.client_id.clone()),
+        "client_secret_set": cfg.as_ref().is_some_and(|c| !c.client_secret.is_empty()),
         "redirect_url": cfg.as_ref().and_then(|c| c.redirect_url.clone()),
         "jit_domains": cfg.as_ref().map(|c| c.jit_domains.clone()).unwrap_or_default(),
         "allow_unverified_email": cfg.as_ref().is_some_and(|c| c.allow_unverified_email),
@@ -619,6 +758,7 @@ pub fn report() -> Value {
             "signed_in": get(&SIGNED_IN),
             "provisioned": get(&PROVISIONED),
             "refused": get(&REFUSED),
+            "rate_limited": get(&RATE_LIMITED),
             "mfa_from_provider": get(&MFA_FROM_IDP),
             "required_would_refuse": get(&REQUIRED_WOULD_REFUSE),
             "required_refused": get(&REQUIRED_REFUSED),
@@ -658,6 +798,24 @@ mod tests {
     fn claims() -> Value {
         json!({"iss": "https://idp.test", "aud": "amux", "sub": "123", "exp": chrono::Utc::now().timestamp() + 300,
                "nonce": "n1", "email": "A@X.io", "email_verified": true, "name": "A", "amr": ["pwd", "mfa"]})
+    }
+
+    #[tokio::test]
+    async fn only_the_proven_owner_sets_the_provider_and_a_bad_one_is_not_saved() {
+        let home = tempfile::tempdir().unwrap();
+        let _g = crate::api::settings::test_env::set_home(home.path());
+        let body = |issuer: &str| Json(ConfigBody { issuer: issuer.into(), client_id: "c".into(), client_secret: None, jit_domains: String::new(), required: None });
+        let mut worker = HeaderMap::new();
+        worker.insert("x-amux-session", "w".parse().unwrap());
+        for h in [HeaderMap::new(), worker, crate::api::org::test_member_headers("m@x.io", true)] {
+            assert_eq!(put_config(h, body("https://idp.test")).await.status(), StatusCode::FORBIDDEN);
+        }
+        let mut owner = HeaderMap::new();
+        owner.insert(crate::api::human_proof::OWNER_PROOF_HEADER, "1".parse().unwrap());
+        assert_eq!(put_config(owner.clone(), body("http://idp.test")).await.status(), StatusCode::BAD_REQUEST, "not https");
+        assert_eq!(put_config(owner.clone(), body("http://127.0.0.1:9")).await.status(), StatusCode::BAD_GATEWAY, "nothing answers there");
+        assert!(!home.path().join("server.env").exists(), "nothing was saved");
+        assert_eq!(put_config(owner, body("")).await.status(), StatusCode::OK, "clearing needs no provider");
     }
 
     #[test]
@@ -700,13 +858,38 @@ mod tests {
     #[test]
     fn next_stays_on_this_site_and_issuers_are_https() {
         assert_eq!(safe_next(Some("/messages")), "/messages");
-        for bad in ["//evil.test", "https://evil.test", "/\\evil.test", "x"] {
+        for bad in ["//evil.test", "https://evil.test", "/\\evil.test", "x", "/\t/evil.test", "/%09/evil.test\u{0}", "/a\\b"] {
             assert_eq!(safe_next(Some(bad)), "/", "{bad}");
         }
         assert!(issuer_allowed("https://accounts.google.com"));
         assert!(issuer_allowed("http://127.0.0.1:9999"));
         assert!(!issuer_allowed("http://idp.example.com"));
         assert!(!issuer_allowed("http://127.0.0.1.evil.test"));
+        assert!(!issuer_allowed("http://localhost@evil.test"), "userinfo is not the host");
+        assert!(!issuer_allowed("http://127.0.0.1:1@evil.test/"));
+        assert!(!issuer_allowed("https://user@idp.example.com"));
+    }
+
+    #[test]
+    fn a_callback_counts_only_in_the_browser_that_started_it() {
+        let mut h = HeaderMap::new();
+        assert!(!started_here(&h, Some("s1")), "no cookie: an attacker's link");
+        h.insert(header::COOKIE, "a=b; __Host-amux-sso-state=s1".parse().unwrap());
+        assert!(started_here(&h, Some("s1")));
+        assert!(!started_here(&h, Some("s2")), "another sign-in's state");
+        assert!(!started_here(&h, None));
+    }
+
+    #[test]
+    fn sign_in_requests_are_rate_limited_per_address() {
+        let a: Peer = Some(Extension(ConnectInfo("198.51.100.9:1".parse().unwrap())));
+        let b: Peer = Some(Extension(ConnectInfo("198.51.100.10:1".parse().unwrap())));
+        for _ in 0..RATE_PER_MIN {
+            assert!(rate_ok(&a, "login"));
+        }
+        assert!(!rate_ok(&a, "login"), "the next one is refused");
+        assert!(rate_ok(&b, "login"), "another address is unaffected");
+        assert!(rate_ok(&a, "callback"), "each route has its own budget");
     }
 
     #[test]

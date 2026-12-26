@@ -221,7 +221,7 @@ pub(crate) fn primitive_of(path: &str) -> Primitive {
     } else if starts(&["/api/scope", "/api/env", "/api/settings", "/api/prefs", "/api/vault"]) {
         Primitive::Environment
     } else if starts(&["/api/gmail", "/api/email", "/api/calendar", "/api/telegram", "/api/push",
-        "/api/alert", "/api/tunnel", "/api/outbound", "/api/social", "/api/calls", "/api/crm"]) {
+        "/api/alert", "/api/tunnel", "/api/outbound", "/api/social", "/api/calls", "/api/crm", "/api/signatures", "/api/bookings"]) {
         Primitive::Outbound
     } else if starts(&["/api/connectors"]) {
         Primitive::Connectors
@@ -527,6 +527,12 @@ pub async fn enforce(State(state): State<AppState>, mut req: Request, next: Next
     // handler; routing it through a policy that needs approval could make the
     // recovery path recursively unavailable.
     if req.uri().path() == "/api/policy/approvals" {
+        return next.run(req).await;
+    }
+    // A page heartbeat or telemetry post decides nothing and changes no
+    // primitive; recording a receipt for each one queued every command's
+    // receipt behind them (interactions::is_heartbeat).
+    if super::interactions::is_heartbeat(req.uri().path()) {
         return next.run(req).await;
     }
     let (action, reversible) = classify(req.method(), req.uri().path());

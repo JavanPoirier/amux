@@ -5,18 +5,18 @@
 //! primitives do not:
 //!
 //!   1. the PROVIDER REGISTRY ([`REGISTRY`]) — a const table so "add another
-//!      connector" is one row plus Ethan supplying its client/key. This is the
+//!      connector" is one row plus the owner supplying its client/key. This is the
 //!      trivial-to-add mechanism the design promises; the tab renders whatever
 //!      the registry declares, so a new provider needs no new endpoint or UI.
 //!   2. `GET /api/connectors` — every provider with its connection STATUS, the
 //!      env-var NAMES it needs and whether each is SET (masked, never the
 //!      value), the OAuth redirect URI to register, and the human setup note.
-//!   3. `POST /api/connectors/{id}/credentials` — Ethan pastes a key/secret in
+//!   3. `POST /api/connectors/{id}/credentials` — the owner pastes a key/secret in
 //!      the tab; it is written to `~/.amux/server.env` (the ONE place credential
 //!      VALUES live — never the repo, never the DB, never a log) via
 //!      [`crate::api::settings::set_server_env_key`], redacted from logs, and
 //!      only ever echoed back masked.
-//!   4. the OAUTH BROKER (AMUX-3192, Ethan 2026-08-20: "I only need to do it
+//!   4. the OAUTH BROKER (AMUX-3192, the owner 2026-08-20: "I only need to do it
 //!      once for each account") — `auth` starts a grant (state + PKCE +
 //!      pending file), the public `callback` exchanges the code and writes the
 //!      per-account token store (`~/.amux/connectors/<family>/<account>.json`,
@@ -42,7 +42,7 @@
 mod declared_oauth;
 #[path = "social_oauth.rs"]
 mod social_oauth;
-pub(crate) use social_oauth::{refresh_social_token, sweep_social_tokens};
+pub(crate) use social_oauth::{refresh_social_token, sweep_social_tokens, Refresh};
 
 use super::AppState;
 use crate::config::{amux_home, canonical_port, parse_env_file};
@@ -50,7 +50,7 @@ use crate::integrations::email::{
     DEFAULT_TOKEN_URI, HttpTransport, ReqwestTransport, base64url_nopad, connected_accounts_in,
     html_escape,
 };
-use crate::integrations::oauth_store;
+use crate::integrations::{google_grant, oauth_store};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -111,6 +111,13 @@ enum Auth {
         password_env: &'static str,
         base_url_env: &'static str,
     },
+    /// A device pushes the data and nothing is pasted or granted here: Apple
+    /// Health has no cloud API, so the amux iPhone app reads it and uploads
+    /// (api/healthkit.rs). Status comes from what the device last sent.
+    Device {
+        /// Where the owner connects it, shown in the tab.
+        connect: &'static str,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -119,7 +126,7 @@ struct Provider {
     label: &'static str,
     category: &'static str,
     auth: Auth,
-    /// One-line note about what Ethan must do out-of-band (a plan tier, admin
+    /// One-line note about what the owner must do out-of-band (a plan tier, admin
     /// consent, an API to enable). Shown in the tab; empty for none.
     setup_note: &'static str,
     /// A docs/console URL the tab links for setup; empty for none.
@@ -130,9 +137,20 @@ struct Provider {
     test_url: &'static str,
 }
 
-/// The registry. Add a connector by adding a row here (plus Ethan supplying its
+/// The registry. Add a connector by adding a row here (plus the owner supplying its
 /// client id/secret or API key). The five in the design plus Slack.
 const REGISTRY: &[Provider] = &[
+    Provider {
+        id: "apple-health",
+        label: "Apple Health",
+        category: "Health",
+        auth: Auth::Device {
+            connect: "On your iPhone, open this page in the amux app and tap Turn on Apple Health, then allow the kinds of data to share. The phone uploads to this server; Apple Health has no cloud API.",
+        },
+        setup_note: "Health data is sensitive: only the workers allowed in this connector's scope read it (gainz alone until you allow another). The iPhone app needs the HealthKit build (TestFlight).",
+        docs: "",
+        test_url: "",
+    },
     Provider {
         id: "granola",
         label: "Granola",
@@ -395,13 +413,201 @@ const REGISTRY: &[Provider] = &[
         label: "Phone calls",
         category: "Voice",
         auth: Auth::ApiKeys {
-            keys: &["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM", "XAI_API_KEY", "AMUX_CALL_BRIDGE_URL"],
+            keys: super::calls_bridge::KEYS,
         },
-        setup_note: "A Twilio account SID, auth token and the number calls come from (E.164, e.g. +15551234567), an xAI API key with realtime voice, and the URL of the call bridge on the amux cloud host. A worker places a call with `amux call <number> --stdin`; numbers outside AMUX_CALL_ALLOWLIST wait for your approval in the Calls tab.",
+        setup_note: "A Twilio account SID, auth token and the number calls come from (E.164, e.g. +15551234567), and an xAI API key. amux runs the call itself and is reached through Tailscale Funnel while one is under way. Call from the Calls tab, or a worker asks with `amux call <number> --stdin`, which waits for your approval unless the number is in AMUX_CALL_ALLOWLIST.",
         docs: "https://www.twilio.com/docs/voice/media-streams",
         test_url: "",
     },
+    // The owner's own WhatsApp, linked as a device (bridge/whatsapp_native.rs,
+    // api/whatsapp.rs). Distinct from the `whatsapp` row above, which is a
+    // Cloud API bot. It was set up only from Outbound, so Connectors never
+    // showed it (docs/design/connectors-consolidation.md, discrepancy 4).
+    Provider {
+        id: "whatsapp-native",
+        label: "WhatsApp (your account)",
+        category: "Chat",
+        auth: Auth::Device {
+            connect: "Link amux as a device of your own WhatsApp: WhatsApp gives you a code to type on your phone (Settings > Linked devices > Link a device > Link with phone number instead).",
+        },
+        setup_note: "Messages to anyone other than you wait in Outbound for your approval. Nothing to paste: the link is kept by amux on this Mac.",
+        docs: "",
+        test_url: "",
+    },
 ];
+
+/// The amux features that use each connector, as (feature, dashboard view).
+/// An empty view means no tab of its own (workers mint a token, the chat
+/// bridge reads it). Connectors links to the view and the view links back,
+/// so a reader of either side sees the other (MSG-165372).
+pub(crate) fn used_by(id: &str) -> &'static [(&'static str, &'static str)] {
+    match id {
+        "google-gmail" => &[("Email", "email"), ("CRM", "crm"), ("Outbound", "outbound")],
+        "google-calendar" => &[("Calendar", "calendar")],
+        "google-drive" => &[("Workers (Drive and Docs)", "")],
+        "google-admin" => &[("Workers (directory lookups)", "")],
+        "google-youtube" | "devto" | "instagram" | "facebook" | "threads" | "tiktok" | "x" | "linkedin"
+        | "bluesky" | "reddit" => &[("Social", "social")],
+        "phone" => &[("Calls", "calls")],
+        "whatsapp-native" => &[("Outbound", "outbound"), ("CRM", "crm")],
+        "slack" => &[("Workers (Slack API)", "")],
+        "slack-bot" | "discord" | "telegram" | "whatsapp" | "mattermost" => &[("Chat bridge", "")],
+        "granola" => &[("Meeting notes", "")],
+        "apple-health" => &[("Health data", "")],
+        _ => &[],
+    }
+}
+
+/// The connector a Social platform posts through (`GET /api/social`).
+pub(crate) fn connector_for_platform(platform: &str) -> &str {
+    match platform {
+        "youtube" => "google-youtube",
+        other => other,
+    }
+}
+
+/// Social connectors that also post through the amux browser when no API
+/// token is set (api/social_tiktok.rs, social_threads.rs, social_browser.rs),
+/// and the site whose login the publisher's profile must hold.
+const BROWSER_ROUTES: &[(&str, &str)] = &[
+    ("tiktok", "tiktok.com"),
+    ("threads", "threads.com"),
+    ("x", "x.com"),
+    ("linkedin", "linkedin.com"),
+];
+
+fn browser_site(id: &str) -> Option<&'static str> {
+    BROWSER_ROUTES.iter().find(|(i, _)| *i == id).map(|(_, s)| *s)
+}
+
+/// The browser leg of a social connector, from the publisher profile's
+/// cookie jar. `jar` is None when the jar could not be read, which is
+/// reported as unmeasured rather than as signed out (ethos 4). A login cookie
+/// is evidence of a session, not proof the site accepts it, and `evidence`
+/// says so.
+fn browser_leg(site: &str, profile: &str, jar: Option<&crate::integrations::browser_logins::JarSummary>) -> Value {
+    let Some(jar) = jar else {
+        return json!({
+            "profile": profile, "site": site, "measured": false, "signed_in": Value::Null,
+            "why_unmeasured": format!("could not read the `{profile}` profile's cookies"),
+        });
+    };
+    let login = jar.login_for(site);
+    json!({
+        "profile": profile,
+        "site": site,
+        "measured": true,
+        "signed_in": login.is_some(),
+        "login_cookies": login.map(|l| l.login_cookies).unwrap_or(0),
+        "days_left": login.and_then(|l| l.days_left),
+        "evidence": "login cookie in the profile (the publisher re-syncs it from Chrome when a post meets a sign-in page)",
+    })
+}
+
+/// The last reading of each browser leg taken while its profile was closed,
+/// as (unix seconds, leg). Chrome holds a profile's logins in memory while
+/// it runs, and the cookie file on disk then lacks them: on 2026-12-24 TikTok
+/// and Threads read "signed out" each time a worker had `ethan` open, and
+/// signed in again once it closed.
+static LAST_CLOSED_LEG: Mutex<std::collections::BTreeMap<String, (f64, Value)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The leg while the profile is open: the last closed reading, marked as
+/// such, or unmeasured when there is none. Never a fresh "signed out".
+fn leg_while_open(site: &str, profile: &str, last: Option<(f64, Value)>) -> Value {
+    match last {
+        Some((at, mut leg)) => {
+            if let Some(o) = leg.as_object_mut() {
+                o.insert("from_last_reading".into(), json!(true));
+                o.insert("measured_at".into(), json!(at));
+                o.insert("note".into(), json!(format!(
+                    "the `{profile}` profile is open in a browser, so this is its last reading while closed")));
+            }
+            leg
+        }
+        None => json!({
+            "profile": profile, "site": site, "measured": false, "signed_in": Value::Null,
+            "why_unmeasured": format!("the `{profile}` profile is open in a browser right now, and its cookie file is read once it closes"),
+        }),
+    }
+}
+
+/// The browser leg now: read from the jar when the profile is closed (and
+/// remembered), else the last closed reading.
+fn browser_leg_now(site: &str, profile: &str, in_use: bool, jar: Option<&crate::integrations::browser_logins::JarSummary>) -> Value {
+    let key = format!("{profile}|{site}");
+    if in_use {
+        let last = LAST_CLOSED_LEG.lock().ok().and_then(|m| m.get(&key).cloned());
+        return leg_while_open(site, profile, last);
+    }
+    let leg = browser_leg(site, profile, jar);
+    if leg["measured"] == json!(true) {
+        if let Ok(mut m) = LAST_CLOSED_LEG.lock() {
+            m.insert(key, (now_ts(), leg.clone()));
+        }
+    }
+    leg
+}
+
+/// Where a row's credential was found, in words that name the real store.
+/// The old fallback called every non-server.env key "gmail-oauth-client.json
+/// (reused)", so X, LinkedIn and Instagram, whose keys are named accounts,
+/// pointed at a Google file (connectors-consolidation.md, discrepancy 3).
+/// The rows call [`cred_source_label_keys`]; this form is the tests' shorthand.
+#[cfg(test)]
+fn cred_source_label(category: &str, all_set: bool, in_server_env: bool, named: &[String], browser: Option<&Value>) -> Value {
+    cred_source_label_keys(category, all_set, in_server_env, false, named, browser)
+}
+
+/// As [`cred_source_label`], for a row whose key list may be empty (a
+/// device row has no credential, so it names no store).
+fn cred_source_label_keys(category: &str, all_set: bool, in_server_env: bool, keys_empty: bool, named: &[String], browser: Option<&Value>) -> Value {
+    if keys_empty {
+        return Value::Null;
+    }
+    if !all_set {
+        return match browser {
+            Some(b) if b["signed_in"] == json!(true) => json!(format!(
+                "amux browser profile `{}` (login for {})",
+                b["profile"].as_str().unwrap_or(""),
+                b["site"].as_str().unwrap_or("")
+            )),
+            _ => Value::Null,
+        };
+    }
+    if in_server_env && !keys_empty {
+        json!("server.env")
+    } else if !named.is_empty() {
+        json!(format!("server.env, named account{} {}", if named.len() == 1 { "" } else { "s" }, named.join(", ")))
+    } else if category == "Google" {
+        json!("gmail-oauth-client.json (reused)")
+    } else {
+        json!("process environment")
+    }
+}
+
+/// The linked WhatsApp session's own status. Bounded: a link in progress holds
+/// the session lock, and a list or a test must not wait on it. A timeout reads
+/// as unmeasured, never as unlinked.
+async fn whatsapp_status() -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(2), crate::bridge::whatsapp_native::status())
+        .await
+        .unwrap_or_else(|_| json!({"measured": false, "why_unmeasured": "the WhatsApp session did not answer within 2 s"}))
+}
+
+/// A device row's status and detail: Apple Health from the last upload, the
+/// owner's WhatsApp from the linked-device session (`wa`, read once per list).
+fn device_status(id: &str, home: &std::path::Path, wa: &Value) -> (&'static str, Value) {
+    if id == "whatsapp-native" {
+        let linked = wa["logged_in"] == json!(true);
+        let mut d = wa.as_object().cloned().unwrap_or_default();
+        // The pairing code is the owner's to type; the list is readable by workers.
+        d.remove("pair_code");
+        d.insert("readers_note".into(), json!("Workers send through Outbound, which holds every message to someone else for your approval."));
+        return (if linked { "connected" } else { "needs_auth" }, Value::Object(d));
+    }
+    super::healthkit::connector_status(home)
+}
 
 fn provider(id: &str) -> Option<&'static Provider> {
     REGISTRY.iter().find(|p| p.id == id)
@@ -412,7 +618,7 @@ fn provider(id: &str) -> Option<&'static Provider> {
 //
 // The registry above is a const table, which the module header calls "one row"
 // to add a connector. That row is a CODE EDIT: it needs a rebuild, a commit and
-// a deploy before Ethan can paste a key. For a connector whose only novelty is
+// a deploy before the owner can paste a key. For a connector whose only novelty is
 // "this vendor wants an API key in this env var", that is the whole cost, and it
 // is why the tab could show six providers and no way to add a seventh.
 //
@@ -437,7 +643,7 @@ fn custom_store_path(home: &std::path::Path) -> PathBuf {
     home.join("connectors").join("custom.json")
 }
 
-/// A connector Ethan declared in the tab.
+/// A connector the owner declared in the tab.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CustomProvider {
     id: String,
@@ -466,6 +672,10 @@ struct CustomProvider {
     docs: String,
     #[serde(default)]
     test_url: String,
+    /// What the owner agreed may be sent where, as [`Def::sends`] spelled it at
+    /// the time. Any change to a key name or an address stops matching it.
+    #[serde(default)]
+    approved_sends: String,
 }
 
 fn load_custom_checked(home: &std::path::Path) -> std::io::Result<Vec<CustomProvider>> {
@@ -509,6 +719,7 @@ struct Def {
     setup_note: String,
     docs: String,
     test_url: String,
+    approved_sends: String,
     /// False for rows declared in the tab — the UI offers Delete only on those,
     /// and the delete endpoint refuses a builtin rather than silently no-oping.
     builtin: bool,
@@ -527,6 +738,7 @@ impl From<&'static Provider> for Def {
                 String::new(),
                 String::new(),
             ),
+            Auth::Device { .. } => ("device", String::new(), String::new(), String::new()),
         };
         Def {
             id: p.id.to_string(),
@@ -540,6 +752,7 @@ impl From<&'static Provider> for Def {
             setup_note: p.setup_note.to_string(),
             docs: p.docs.to_string(),
             test_url: p.test_url.to_string(),
+            approved_sends: String::new(),
             builtin: true,
         }
     }
@@ -566,7 +779,7 @@ impl From<&CustomProvider> for Def {
             kind,
             env_keys: env_keys
                 .into_iter()
-                .filter(|k| !k.trim().is_empty())
+                .filter(|k| !k.trim().is_empty() && !reserved_env_name(k))
                 .collect(),
             authorize_url: c.authorize_url.clone(),
             token_url: c.token_url.clone(),
@@ -574,9 +787,147 @@ impl From<&CustomProvider> for Def {
             setup_note: c.setup_note.clone(),
             docs: c.docs.clone(),
             test_url: c.test_url.clone(),
+            approved_sends: c.approved_sends.clone(),
             builtin: false,
         }
     }
+}
+
+/// Names amux or the process itself reads. A connector's key is written to
+/// server.env, so one of these would change how amux runs.
+fn reserved_env_name(k: &str) -> bool {
+    ["AMUX_", "CC_", "CLAUDE_", "LD_", "DYLD_", "GIT_", "SSH_", "NODE_", "PYTHON", "RUST", "BASH", "TMUX"]
+        .iter().any(|p| k.starts_with(p))
+        || matches!(k, "PATH" | "HOME" | "SHELL" | "USER" | "TMPDIR" | "ENV" | "IFS" | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY")
+}
+
+impl Def {
+    /// Which key goes to which address: what the owner is shown and agrees to.
+    /// Addresses are origins, so a path may change and a host may not.
+    fn sends(&self) -> String {
+        let origin = |u: &str| reqwest::Url::parse(u.trim()).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+        let mut to: Vec<String> = [&self.token_url, &self.test_url].iter().map(|u| origin(u)).filter(|o| !o.is_empty()).collect();
+        to.dedup();
+        let sign_in = match origin(&self.authorize_url) {
+            o if o.is_empty() => String::new(),
+            o => format!(", and open {o} to sign in"),
+        };
+        format!("{} to {}{sign_in}", self.env_keys.join(" and "), if to.is_empty() { "no address".into() } else { to.join(" and ") })
+    }
+
+    /// A builtin's addresses are in this file. A declared connector's are
+    /// whatever the request that declared it said, and any worker can declare
+    /// one, so its key leaves this machine only where the owner agreed
+    /// (security review, 2026-12-18).
+    fn may_send(&self) -> bool {
+        self.builtin || (!self.approved_sends.is_empty() && self.approved_sends == self.sends())
+    }
+
+    /// The answer in place of a send the owner has not agreed to.
+    fn send_refused(&self) -> Value {
+        tracing::warn!(connector = %self.id, sends = %self.sends(), measured = true, n_considered = 1,
+            verdict = "connector_send_unapproved", "a declared connector's key was not sent: the owner has not agreed to where it goes");
+        json!({
+            "ok": false, "status": "needs_owner_approval", "measured": false, "sends": self.sends(),
+            "error": format!("not sent: the owner has not agreed to send {}", self.sends()),
+            "detail": format!("waiting for the owner to agree to send {}", self.sends()),
+            "how": "the owner presses Test or Connect on this connector in the dashboard and confirms the address",
+        })
+    }
+}
+
+/// Is this the owner? For where a key may go, a request that proves nothing is
+/// refused whatever mode `AMUX_ANONYMOUS_IS_OWNER` is in, and a worker is never
+/// the owner. A signed-in member with the whole server stands for the owner (on
+/// a cloud desktop the owner signs in that way); one limited to a group or a
+/// worker does not. A server with no owner credential cannot tell, as elsewhere.
+pub(crate) fn owner_request(headers: &HeaderMap, gate: &'static str) -> bool {
+    // First, because a member's requests carry `member:<email>` as their session.
+    if super::org::local_member_actor(headers).is_some() {
+        return super::org::local_member_scope(headers).is_some_and(|s| s.is_global());
+    }
+    let worker = ["x-amux-session", "x-amux-worker"].iter()
+        .any(|h| headers.get(*h).and_then(|v| v.to_str().ok()).is_some_and(|v| !v.trim().is_empty()));
+    !worker && super::human_proof::check_with(headers, gate, super::human_proof::Mode::Enforce,
+        super::human_proof::owner_credential_configured()) != super::human_proof::Verdict::Refused
+}
+
+/// POST /api/connectors/{id}/approve-send `{"sends": "<as shown>"}`: the owner
+/// agrees to one key going to one address. `sends` must still be what the
+/// connector does, so a row changed since the owner read it is refused.
+async fn approve_send(headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    if !owner_request(&headers, "connector_approve_send") {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "code": "owner_only",
+            "error": "only the owner decides where a connector's key may be sent"}))).into_response();
+    }
+    let home = amux_home();
+    let _lease = match declared_oauth::registry_lease(&home).await {
+        Ok(lease) => lease,
+        Err(e) => return storage_error(e),
+    };
+    let mut list = match load_custom_checked(&home) {
+        Ok(list) => list,
+        Err(e) => return storage_error(e),
+    };
+    let Some(c) = list.iter_mut().find(|c| c.id == id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": format!("no declared connector '{id}'")}))).into_response();
+    };
+    let sends = Def::from(&*c).sends();
+    if body["sends"].as_str() != Some(sends.as_str()) {
+        return (StatusCode::CONFLICT, Json(json!({"ok": false, "sends": sends,
+            "error": "this connector changed since it was shown; read where it sends now and confirm again"}))).into_response();
+    }
+    c.approved_sends = sends.clone();
+    if let Err(e) = save_custom(&home, &list) {
+        return storage_error(e);
+    }
+    tracing::info!(connector = %id, sends = %sends, measured = true, n_considered = 1,
+        verdict = "connector_send_approved", "the owner agreed to where a declared connector's key goes");
+    Json(json!({"ok": true, "sends": sends})).into_response()
+}
+
+/// Who already uses this key name: another connector, or a value set before
+/// this connector existed. Only the owner may point a second connector at it.
+fn key_name_owner(home: &std::path::Path, id: &str, name: &str) -> Option<String> {
+    if let Some(d) = defs(home).into_iter().find(|d| d.id != id && d.env_keys.iter().any(|k| k == name)) {
+        return Some(format!("connector '{}'", d.id));
+    }
+    if REGISTRY.iter().filter_map(|p| social_oauth::spec(p.id)).any(|s| social_oauth::client_envs(s).contains(&name)) {
+        return Some("a built-in sign-in".into());
+    }
+    env_val(&parse_env_file(&home.join("server.env")), name).map(|_| "a value already in server.env".into())
+}
+
+/// Whether a page may send connector `id`'s key to `url` (mdai `fetch:`): the
+/// connector's own site only, so naming a connector never sends its key to an
+/// address the page's author picked.
+pub fn key_may_go_to(home: &std::path::Path, id: &str, url: &str) -> Result<(), String> {
+    let Some(d) = def_of(home, id) else { return Ok(()) }; // reported by the caller
+    if !d.may_send() {
+        return Err(d.send_refused()["error"].as_str().unwrap_or("not approved").to_string());
+    }
+    let host = |u: &str| reqwest::Url::parse(u).ok().filter(|u| u.scheme() == "https" || is_loopback(u))
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    // The last two labels: api.slack.com and slack.com are one site, and every
+    // Google API is under googleapis.com.
+    let site = |h: String| if h.parse::<std::net::IpAddr>().is_ok() { h } else {
+        let l: Vec<&str> = h.rsplit('.').take(2).collect(); l.into_iter().rev().collect::<Vec<_>>().join(".")
+    };
+    let want = host(&d.test_url);
+    let got = host(url);
+    let ok = match (&want, &got) {
+        (Some(w), Some(g)) => w == g || (d.builtin && site(w.clone()) == site(g.clone())),
+        _ => false,
+    };
+    if ok { return Ok(()); }
+    tracing::warn!(connector = %id, host = %got.clone().unwrap_or_default(), measured = true, n_considered = 1,
+        verdict = "connector_key_wrong_site", "a page asked to send a connector's key to a site that is not the connector's; not sent");
+    Err(format!("connector '{id}' belongs to {}, so its key is not sent to {}",
+        want.unwrap_or_else(|| "no declared address".into()), got.unwrap_or_else(|| "that address".into())))
+}
+
+fn is_loopback(u: &reqwest::Url) -> bool {
+    matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 /// Every connector, builtin first then declared. THE one place the two sources
@@ -612,7 +963,7 @@ fn valid_connector_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-/// An env var name Ethan may declare. Same reasoning: reject, do not rewrite.
+/// An env var name the owner may declare. Same reasoning: reject, do not rewrite.
 fn valid_env_name(k: &str) -> bool {
     !k.is_empty()
         && k.len() <= 128
@@ -637,6 +988,7 @@ fn env_keys(p: &Provider) -> Vec<&'static str> {
             password_env,
             base_url_env,
         } => vec![base_url_env, username_env, password_env],
+        Auth::Device { .. } => vec![],
     }
 }
 
@@ -653,13 +1005,29 @@ fn origin() -> String {
 /// both connectors need arrive filled in, where the owner used to copy them
 /// across by hand. Slack shows the manifest for review before it creates
 /// anything.
+/// What a Slack grant lets amux do AS THE PERSON who signs in (owner,
+/// 2026-12-16: "a single sign-on connection via amux into Slack", replies
+/// under his own name). A bot token posts as "amux" and cannot see a Slack
+/// Connect channel it was not invited to, which is where customer threads
+/// live; a user token reads and writes exactly what the person can.
+/// `SLACK_USER_SCOPES` in server.env overrides.
+pub(crate) const SLACK_USER_SCOPES: &str = "channels:read channels:history groups:read groups:history im:read im:history \
+    mpim:read mpim:history chat:write users:read users:read.email search:read reactions:write files:read";
+
+fn slack_user_scopes() -> String {
+    std::env::var("SLACK_USER_SCOPES").ok().filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| SLACK_USER_SCOPES.split_whitespace().collect::<Vec<_>>().join(","))
+        .split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",")
+}
+
 fn slack_create_app_url(redirect_uri: &str) -> String {
     let manifest = json!({
         "display_information": {"name": "amux", "description": "amux workers in Slack"},
         "features": {"bot_user": {"display_name": "amux", "always_online": true}},
         "oauth_config": {
             "redirect_urls": [redirect_uri],
-            "scopes": {"bot": ["channels:read", "chat:write", "channels:history", "im:history"]},
+            "scopes": {"bot": ["channels:read", "chat:write", "channels:history", "im:history"],
+                       "user": slack_user_scopes().split(',').collect::<Vec<_>>()},
         },
         "settings": {"org_deploy_enabled": false, "socket_mode_enabled": false, "token_rotation_enabled": false},
     });
@@ -682,7 +1050,7 @@ fn google_redirect_uri() -> String {
 /// The Workspace user an SA-minted token should impersonate. In CLOUD the
 /// gateway authenticates the user and injects `X-Amux-User-Email` (and strips any
 /// client-supplied copy), so binding to it means a caller can only mint a token
-/// for THEMSELVES, never the whole domain — the primis/nissan caution. LOCALLY
+/// for THEMSELVES, never the whole domain — the wingtip/fourthcoffee caution. LOCALLY
 /// the header is absent, so we fall back to the single configured subject
 /// (`GOOGLE_SA_SUBJECT`), which is the box owner. Single codebase: no cloud
 /// branch, just presence/absence of the gateway-injected header.
@@ -737,6 +1105,25 @@ fn has_token(p: &Provider) -> bool {
 /// Non-empty value of an env key, server.env first (the write target), then the
 /// process env — the same precedence config.rs uses. Returns the VALUE, only for
 /// presence/masking; never emitted raw.
+/// Named accounts holding their own copy of an API-key connector's key, as
+/// `<KEY>_<ACCOUNT>` in server.env (how the browser grant stores a named
+/// account, social_oauth.rs). On 2026-12-10 the owner granted X @mixpeek and
+/// LinkedIn as account "mixpeek"; the grant stored X_ACCESS_TOKEN_MIXPEEK
+/// and the publishers read it, but the connector list, its test and the API
+/// pass-through read only X_ACCESS_TOKEN and called both "needs_credentials".
+/// Lower-case slugs; `_SECRET` and the like are a different key, not an account.
+pub(crate) fn named_accounts(file_env: &std::collections::BTreeMap<String, String>, key: &str) -> Vec<String> {
+    let prefix = format!("{key}_");
+    file_env
+        .iter()
+        .filter(|(k, v)| !v.trim().is_empty() && k.starts_with(&prefix))
+        .map(|(k, _)| k[prefix.len()..].to_string())
+        .filter(|slug| !slug.is_empty() && slug.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .filter(|slug| !matches!(slug.as_str(), "SECRET" | "ID" | "URL" | "KEY"))
+        .map(|slug| slug.to_ascii_lowercase())
+        .collect()
+}
+
 fn env_val(file_env: &std::collections::BTreeMap<String, String>, key: &str) -> Option<String> {
     file_env
         .get(key)
@@ -748,7 +1135,7 @@ fn env_val(file_env: &std::collections::BTreeMap<String, String>, key: &str) -> 
 /// Resolve a connector credential VALUE: server.env / process env first (an
 /// explicit override), then, for GOOGLE connectors, the shared
 /// `gmail-oauth-client.json` that `gmail_auth` already uses — so the four Google
-/// connectors REUSE the one OAuth client Ethan already configured, with no secret
+/// connectors REUSE the one OAuth client the owner already configured, with no secret
 /// copied into server.env by hand (AMUX-3341, and the connectors-setup "reuse
 /// this one" note). The value is for presence/masking and the server's own OAuth
 /// flow only; never emitted raw.
@@ -825,7 +1212,7 @@ fn resolve_cred(
 
 // ---- OAuth broker: family model, pending state, token store ----------------
 //
-// The broker exists so Ethan authorizes each ACCOUNT once and every worker
+// The broker exists so the owner authorizes each ACCOUNT once and every worker
 // shares the grant (2026-08-20 ask: "implement the scaffolding so that I only
 // need to do it once for each account"). Three pieces:
 //
@@ -1076,6 +1463,16 @@ fn store_accounts(home: &std::path::Path, family: &str) -> Vec<String> {
     out
 }
 
+/// Stored grants one provider row may use. A YouTube brand channel has no
+/// mailbox, calendar or drive, so only the google-youtube row sees it.
+fn grant_accounts(home: &std::path::Path, p: &Provider) -> Vec<String> {
+    let mut accounts = store_accounts(home, family_of(p));
+    if p.id != "google-youtube" {
+        accounts.retain(|a| !oauth_store::is_youtube_brand(a));
+    }
+    accounts
+}
+
 fn write_store_file(path: &std::path::Path, body: &Value) -> std::io::Result<()> {
     crate::integrations::secure_store::write(path, body.to_string().as_bytes())
 }
@@ -1134,7 +1531,9 @@ fn google_cred_source(home: &std::path::Path, category: &str) -> Option<Value> {
     if category != "Google" {
         return None;
     }
-    let grants = store_accounts(home, "google");
+    // A brand channel is not a sign-in the mail, calendar or drive rows use.
+    let mut grants = store_accounts(home, "google");
+    grants.retain(|a| !oauth_store::is_youtube_brand(a));
     if !grants.is_empty() {
         return Some(json!(format!("Google sign-in ({})", grants.join(", "))));
     }
@@ -1150,6 +1549,23 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
         return storage_error(e);
     }
     let file_env = parse_env_file(&amux_home().join("server.env"));
+    // The browser publishers' profile jar, read once (a copy of the cookie
+    // database), off the async runtime. None when it could not be read.
+    let publisher = super::social_browser::PROFILE;
+    // A running Chrome holds the profile's SingletonLock (a symlink).
+    let (in_use, jar) = tokio::task::spawn_blocking(move || {
+        let home = amux_home();
+        let dir = crate::integrations::browser::resolve_profile_dir(
+            &home,
+            &crate::integrations::browser::chrome_user_data_dir(),
+            publisher,
+        );
+        let in_use = std::fs::symlink_metadata(dir.join("SingletonLock")).is_ok();
+        (in_use, if in_use { None } else { super::browser::profile_jar(&dir) })
+    })
+    .await
+    .unwrap_or((false, None));
+    let wa = whatsapp_status().await;
     let items: Vec<Value> = REGISTRY
         .iter()
         .map(|p| {
@@ -1165,18 +1581,20 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
                     })
                 })
                 .collect();
-            let all_creds_set = key_status.iter().all(|k| k["set"].as_bool().unwrap_or(false));
+            let named = match p.auth {
+                Auth::ApiKey { key_env } => named_accounts(&file_env, key_env),
+                _ => Vec::new(),
+            };
+            let all_creds_set = key_status.iter().all(|k| k["set"].as_bool().unwrap_or(false)) || !named.is_empty();
+            let browser = browser_site(p.id).map(|site| browser_leg_now(site, publisher, in_use, jar.as_ref()));
+            let browser_ok = browser.as_ref().is_some_and(|b| b["signed_in"] == json!(true));
             // Where the credential came from, so the tab can say "reusing the
             // existing Google client" rather than looking un-configured (AMUX-3341).
             let in_server_env = keys.iter().all(|k| env_val(&file_env, k).is_some());
             let cred_source = if let Some(google) = google_cred_source(&ctx.home, p.category) {
                 google
-            } else if !all_creds_set {
-                Value::Null
-            } else if in_server_env {
-                json!("server.env")
             } else {
-                json!("gmail-oauth-client.json (reused)")
+                cred_source_label_keys(p.category, all_creds_set, in_server_env, keys.is_empty(), &named, browser.as_ref())
             };
             let (kind, oauth) = match p.auth {
                 // A social row is key-based (the token is the credential) and
@@ -1219,6 +1637,7 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
                 // way it does for ApiKey; the credential paste form is the
                 // whole story until POST .../auth actually logs in.
                 Auth::LoginPassword { .. } => ("login_password", Value::Null),
+                Auth::Device { connect } => ("device", json!({"connect": connect})),
             };
             // A Google connector backed by the service-account domain-wide
             // delegation is usable with no per-user grant (AMUX-3347) — but ONLY
@@ -1231,20 +1650,27 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
             // Status ladder, most-blocked first.
             let status = if sa_available {
                 "connected"
+            } else if !all_creds_set && browser_ok {
+                // No API token, but the publisher's profile holds the login
+                // Social posts with: the connection Social actually uses.
+                "connected"
             } else if !all_creds_set {
                 "needs_credentials"
             } else if (kind == "oauth2" || kind == "login_password") && !has_token(p) {
                 "needs_auth"
+            } else if kind == "device" {
+                // Connected means the device has sent data (or is linked), not that a key exists.
+                device_status(p.id, &ctx.home, &wa).0
             } else {
                 "connected"
             };
             // The actionable half of the status. "connected" meant only
             // "credentials exist somewhere" and handed a session nothing — a
-            // caller had to know a key path existed (nissan, AMUX-3362). When a
+            // caller had to know a key path existed (fourthcoffee, AMUX-3362). When a
             // token CAN be minted right now — from the SA or from a stored user
             // grant — name the endpoint that returns one, so "connected" comes
             // with the door, not just the label.
-            let grant_accounts = store_accounts(&amux_home(), family_of(p));
+            let grant_accounts = grant_accounts(&amux_home(), p);
             // Legacy gmail-tokens serve ONLY the gmail connector: their grant
             // never covered calendar/drive, so claiming those usable off a
             // gmail token would be the "connected but useless" lie again.
@@ -1263,6 +1689,12 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
                 "category": p.category,
                 "auth": kind,
                 "oauth": oauth,
+                "device": if kind == "device" { device_status(p.id, &ctx.home, &wa).1 } else { Value::Null },
+                // Which route a post or call takes right now: the API key, or
+                // the amux browser when only the profile's login is there.
+                "via": if kind == "device" || kind == "oauth2" { Value::Null } else if all_creds_set { json!("api") } else if browser_ok { json!("browser") } else { Value::Null },
+                "browser": browser,
+                "used_by": used_by(p.id).iter().map(|(f, v)| json!({"feature": f, "view": v})).collect::<Vec<_>>(),
                 "env_keys": key_status,
                 "status": status,
                 "last_test": last_test,
@@ -1360,6 +1792,7 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
             "detail": detail,
             "last_test": last_test,
             "accounts": store_accounts(&home, &d.id),
+            "used_by": Vec::<Value>::new(),
             "setup_note": d.setup_note,
             "docs": d.docs,
             // The ONLY field a builtin does not carry. The tab offers Delete on
@@ -1392,8 +1825,9 @@ async fn list(Extension(ctx): Extension<Arc<ConnectorsCtx>>) -> Response {
 /// `capability=connectors` after a successful create, defaulting the level to
 /// `global` — so the default is EXPLICIT and visible in the Scope tab rather
 /// than an implicit consequence of no layer existing anywhere.
-async fn create_connector(Json(body): Json<Value>) -> Response {
+async fn create_connector(headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let home = amux_home();
+    let owner = owner_request(&headers, "connector_declare");
     let get = |k: &str| -> String {
         body.get(k)
             .and_then(Value::as_str)
@@ -1468,7 +1902,7 @@ async fn create_connector(Json(body): Json<Value>) -> Response {
             .into_response();
     }
 
-    let c = CustomProvider {
+    let mut c = CustomProvider {
         id: id.clone(),
         label,
         category: get("category"),
@@ -1486,6 +1920,7 @@ async fn create_connector(Json(body): Json<Value>) -> Response {
         setup_note: get("setup_note"),
         docs: get("docs"),
         test_url: get("test_url"),
+        approved_sends: String::new(),
     };
 
     // Every env name this connector will be allowed to write must be a legal
@@ -1504,6 +1939,21 @@ async fn create_connector(Json(body): Json<Value>) -> Response {
                 "A-Z, 0-9 and '_' only, not starting with a digit — this name is what the credential paste is restricted to, so it is validated before the connector is stored",
             );
         }
+        if reserved_env_name(k) {
+            return bad(
+                format!("'{k}' is a setting amux itself reads, so a connector may not use it"),
+                "name the key after the service, for example ACME_API_KEY",
+            );
+        }
+        if let Some(whose) = key_name_owner(&home, &id, k).filter(|_| !owner) {
+            tracing::warn!(connector = %id, key = %k, measured = true, n_considered = 1, verdict = "connector_key_not_its_own",
+                "a connector was declared on a key name that already belongs to something else; refused");
+            return (StatusCode::CONFLICT, Json(json!({"error": format!("'{k}' already belongs to {whose}"),
+                "how": "use a new key name for this connector; only the owner, from the dashboard, may reuse one"}))).into_response();
+        }
+    }
+    if owner {
+        c.approved_sends = Def::from(&c).sends();
     }
     if kind == "oauth2" {
         for endpoint in [&c.authorize_url, &c.token_url] {
@@ -1573,7 +2023,13 @@ async fn create_connector(Json(body): Json<Value>) -> Response {
 /// alone and named in the response: deleting a row in the tab should not
 /// silently destroy a key that other things may still read, and a caller who
 /// wants them gone can say so explicitly.
-async fn delete_connector(Path(id): Path<String>) -> Response {
+async fn delete_connector(headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !owner_request(&headers, "connector_delete") {
+        tracing::warn!(connector = %id, measured = true, n_considered = 1, verdict = "connector_delete_refused",
+            "a request that did not prove it is the owner tried to delete a declared connector; refused");
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "code": "owner_only",
+            "error": "only the owner removes a connector; its stored sign-ins go with it"}))).into_response();
+    }
     let home = amux_home();
     if def_of(&home, &id).is_some_and(|d| d.builtin) {
         return (
@@ -1627,12 +2083,21 @@ async fn delete_connector(Path(id): Path<String>) -> Response {
     .into_response()
 }
 
-/// POST /api/connectors/{id}/credentials — Ethan pastes this provider's
+/// POST /api/connectors/{id}/credentials — the owner pastes this provider's
 /// key(s)/secret(s). Body: `{ "<ENV_NAME>": "<value>", ... }`, restricted to the
 /// env keys THIS provider declares (a paste for one provider can never write an
 /// arbitrary env key). Values go to server.env and are redacted from the log and
 /// the response.
-async fn set_credentials(Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+async fn set_credentials(headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    // The values land in server.env, which every worker's launch and the server
+    // itself read, so only the owner writes them: a worker that could set them
+    // could point a declared key at a value of its choosing.
+    if !owner_request(&headers, "connector_set_credentials") {
+        tracing::warn!(connector = %id, measured = true, n_considered = 1,
+            verdict = "connector_credentials_not_owner", "a request that is not the owner's tried to set a connector's credentials; refused");
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "code": "owner_only",
+            "error": "only the owner sets a connector's credentials"}))).into_response();
+    }
     // Resolved through the ONE seam, so a connector declared in the tab accepts
     // a paste exactly like a builtin does (AMUX-3993). The restriction below is
     // unchanged and is the security property: a paste for one connector can only
@@ -1649,6 +2114,10 @@ async fn set_credentials(Path(id): Path<String>, Json(body): Json<Value>) -> Res
     // needs (api/social_oauth.rs); the token stays the connector's own key.
     if let Some(spec) = social_oauth::spec(&id).filter(|_| d.builtin) {
         allowed.extend(social_oauth::client_envs(spec));
+    }
+    // Optional: a call bridge on a server, instead of the one amux runs here.
+    if d.builtin && id == "phone" {
+        allowed.push("AMUX_CALL_BRIDGE_URL");
     }
     let Some(obj) = body.as_object() else {
         return (
@@ -1742,7 +2211,7 @@ async fn set_credentials(Path(id): Path<String>, Json(body): Json<Value>) -> Res
 /// `id` may be a provider (`google-drive`) or the family alias `google` — a
 /// Google grant is family-wide either way (union scopes), so there is exactly
 /// one authorize-once action per account, not one per provider. Google
-/// requires `?account=` (it becomes the `login_hint`, so Ethan's browser picks
+/// requires `?account=` (it becomes the `login_hint`, so the owner's browser picks
 /// the right profile, and it names the token file if the userinfo lookup
 /// cannot). For ApiKey providers there is nothing to authorize.
 async fn begin_auth(
@@ -1764,7 +2233,16 @@ async fn begin_auth(
         };
         return declared_oauth::begin(&ctx, &d, q.get("account").map(String::as_str)).await;
     }
-    let p = if id == "google" {
+    let account = q
+        .get("account")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    // A brand channel's grant is YouTube's alone. The family alias routes to
+    // it so the reconnect action every Google account prints still works.
+    let brand = oauth_store::is_youtube_brand(&account);
+    let p = if id == "google" && brand {
+        provider("google-youtube")
+    } else if id == "google" {
         REGISTRY.iter().find(|p| p.category == "Google")
     } else {
         provider(&id)
@@ -1776,10 +2254,31 @@ async fn begin_auth(
         )
             .into_response();
     };
-    let account = q
-        .get("account")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+    if brand && p.id != "google-youtube" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "a YouTube brand channel connects through google-youtube only",
+                "how": format!("POST /api/connectors/google-youtube/auth?account={account}&login=<owner email>"),
+            })),
+        )
+            .into_response();
+    }
+    // The Google login that owns the channel. It is only ever a hint for
+    // Google's chooser, so the channel name is refused here.
+    let login = q.get("login").map(|s| s.trim()).filter(|s| !s.is_empty());
+    if brand
+        && login.is_some_and(|l| {
+            !l.contains('@') || !oauth_store::valid_account(l) || oauth_store::is_youtube_brand(l)
+        })
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "login must be the email of the Google account that owns the channel"})),
+        )
+            .into_response();
+    }
     if !account.is_empty() && !oauth_store::valid_account(&account) {
         return (
             StatusCode::BAD_REQUEST,
@@ -1800,6 +2299,7 @@ async fn begin_auth(
             "note": "key-only connector: paste the API key, no browser grant needed",
         }))
         .into_response(),
+        Auth::Device { connect } => Json(json!({"ok": true, "auth": "device", "note": connect})).into_response(),
         // No browser redirect — the login itself happens right here, using
         // the username/password already pasted via /credentials. This is the
         // one Auth kind where "begin" and "complete" the grant are the same
@@ -1924,9 +2424,33 @@ async fn begin_auth(
             let state = token_urlsafe(24);
             // AF-500: kept so the response can say what the human is approving.
             let mut granted_scope = scopes.to_string();
-            let (url, verifier) = if p.category == "Google" {
+            let (url, verifier) = if brand {
+                // A brand account has no Gmail, Calendar or Drive, and Google
+                // may refuse a consent that asks for them: YouTube's own
+                // scopes only, and no include_granted_scopes. The chooser
+                // stays, since it is where the brand account is picked.
+                let verifier = token_urlsafe(64);
+                let challenge = base64url_nopad(&Sha256::digest(verifier.as_bytes()));
+                let hint = login
+                    .map(|l| format!("&login_hint={}", urlencode(l)))
+                    .unwrap_or_default();
+                (
+                    format!(
+                        "https://accounts.google.com/o/oauth2/auth?response_type=code&client_id={}\
+                         &redirect_uri={}&scope={}&state={state}&access_type=offline\
+                         &prompt=consent%20select_account{hint}\
+                         &code_challenge={challenge}&code_challenge_method=S256",
+                        urlencode(&client_id),
+                        urlencode(&redirect_uri),
+                        urlencode(scopes),
+                    ),
+                    Some(verifier),
+                )
+            } else if p.category == "Google" {
                 // One grant covers the whole Google family: union scopes, so
-                // Ethan approves ONCE per account (see the broker doc above).
+                // The owner approves ONCE per account (see the broker doc above).
+                // select_account beside consent: the same second-account 400
+                // as the Gmail connect (AF-1691, gmail_auth.rs).
                 let scope = google_union_scopes(p);
                 granted_scope = scope.clone();
                 let verifier = token_urlsafe(64);
@@ -1935,7 +2459,7 @@ async fn begin_auth(
                     format!(
                         "https://accounts.google.com/o/oauth2/auth?response_type=code&client_id={}\
                          &redirect_uri={}&scope={}&state={state}&access_type=offline\
-                         &include_granted_scopes=true&prompt=consent&login_hint={}\
+                         &include_granted_scopes=true&prompt=consent%20select_account&login_hint={}\
                          &code_challenge={challenge}&code_challenge_method=S256",
                         urlencode(&client_id),
                         urlencode(&redirect_uri),
@@ -1947,10 +2471,11 @@ async fn begin_auth(
             } else {
                 (
                     format!(
-                        "https://slack.com/oauth/v2/authorize?client_id={}&redirect_uri={}&scope={}&state={state}",
+                        "https://slack.com/oauth/v2/authorize?client_id={}&redirect_uri={}&scope={}&user_scope={}&state={state}",
                         urlencode(&client_id),
                         urlencode(&redirect_uri),
                         urlencode(scopes),
+                        urlencode(&slack_user_scopes()),
                     ),
                     None,
                 )
@@ -2008,7 +2533,7 @@ async fn begin_auth(
                 family,
                 redirect_uri
             );
-            Json(json!({
+            let mut out = json!({
                 "ok": true,
                 "auth": "oauth2",
                 "authorize_url": url,
@@ -2047,8 +2572,14 @@ async fn begin_auth(
                 "grant": described,
                 "scopes": granted_scope,
                 "note": "open authorize_url in a browser and approve — the callback completes the exchange and stores the grant for every worker. One approval per account. READ `grant` FIRST: it says what that approval permits.",
-            }))
-            .into_response()
+            });
+            if brand {
+                out["brand_channel"] = json!({
+                    "login_hint": login,
+                    "choose": "In Google's account chooser pick the brand account (the channel), not the personal account that owns it. Picking the personal account is refused and saves nothing.",
+                });
+            }
+            Json(out).into_response()
         }
     }
 }
@@ -2077,8 +2608,30 @@ pub struct CallbackParams {
     error: Option<String>,
 }
 
-fn cb_page(status: StatusCode, body: String) -> Response {
-    (status, Html(format!("<html><body>{body}</body></html>"))).into_response()
+/// Every OAuth callback page (connectors, social, Gmail) ends with a way back
+/// (owner, 2026-12-09: "This should have a return to original screen button").
+/// The grant often finishes in the same tab or pane the dashboard was in (the
+/// Mac app and phones block the popup), which left a dead end that said only
+/// "You can close this tab". "Back to amux" returns to the dashboard tab that
+/// started the grant when this page was opened from it, and otherwise opens
+/// Connectors here, where the new grant now shows.
+pub(crate) const RETURN_PATH: &str = "/#view=connectors";
+
+pub(crate) fn cb_page(status: StatusCode, body: String) -> Response {
+    (status, Html(cb_html(&body))).into_response()
+}
+
+pub(crate) fn cb_html(body: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>amux</title><style>body{{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:560px;margin:48px auto;padding:0 20px;color-scheme:light dark}}\
+pre{{white-space:pre-wrap;word-break:break-word}}\
+.amux-back{{display:inline-flex;align-items:center;min-height:44px;padding:0 20px;margin-top:12px;border-radius:8px;background:#2f6feb;color:#fff;font-weight:600;text-decoration:none}}</style></head>\
+<body>{body}<p><a class=\"amux-back\" id=\"amux-back\" href=\"{RETURN_PATH}\">Back to amux</a></p>\
+<script>document.getElementById('amux-back').addEventListener('click',function(e){{\
+try{{var o=window.opener;if(o&&!o.closed&&o.location.origin===location.origin){{e.preventDefault();o.focus();window.close();}}}}catch(_){{}}}});</script>\
+</body></html>"
+    )
 }
 
 /// GET /api/connectors/{family}/callback — the OAuth broker's code→token
@@ -2280,9 +2833,15 @@ async fn complete_exchange(
             );
         }
     };
-    let access = body
-        .get("access_token")
-        .and_then(Value::as_str)
+    // Slack returns the person's own token under `authed_user` when user
+    // scopes were asked for; it is the one stored, so a worker acts as the
+    // person (their channels, their name). The bot token is the fallback.
+    let slack_user = (family == "slack")
+        .then(|| body.pointer("/authed_user/access_token").and_then(Value::as_str))
+        .flatten()
+        .filter(|t| !t.is_empty());
+    let access = slack_user
+        .or_else(|| body.get("access_token").and_then(Value::as_str))
         .unwrap_or("");
     // Slack answers HTTP 200 with {"ok": false} on failure — status alone lies.
     let slack_not_ok = family != "google" && body.get("ok").is_some_and(|v| v == false);
@@ -2299,6 +2858,9 @@ async fn complete_exchange(
                 html_escape(&format!("HTTP {status}: {body}"))
             ),
         );
+    }
+    if family == "google" && oauth_store::is_youtube_brand(&hint_account) {
+        return complete_youtube_brand(ctx, &hint_account, access, &body, &client_id, &client_secret).await;
     }
     // Resolve the ACCOUNT the grant is actually for. Google: ask userinfo (the
     // union grant carries userinfo.email), so approving with a different
@@ -2356,11 +2918,16 @@ async fn complete_exchange(
             );
         }
     };
-    let granted_scopes = body
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let granted_scopes = if slack_user.is_some() {
+        body.pointer("/authed_user/scope").and_then(Value::as_str).unwrap_or("").to_string()
+    } else {
+        body.get("scope").and_then(Value::as_str).unwrap_or("").to_string()
+    };
+    if family == "slack" {
+        tracing::info!(target: "amux::connectors", account = %account, as_user = slack_user.is_some(),
+            verdict = if slack_user.is_some() { "slack_grant_user_token" } else { "slack_grant_bot_token" },
+            measured = true, n_considered = 1, "stored a Slack grant");
+    }
     let expires_at = body
         .get("expires_in")
         .and_then(Value::as_f64)
@@ -2407,6 +2974,11 @@ async fn complete_exchange(
             })
             .is_ok();
     }
+    if family == "google" {
+        // Consent time, scopes and the mint count: what a later invalid_grant
+        // is reasoned from (AF-1742). Unparks the account.
+        google_grant::minted(&ctx.home, &account, &body, now_ts());
+    }
     supersede_tests_after_grant(&ctx.home, &family, &account);
     // The accounts rollup caches for ROLLUP_TTL_S. Without this the Google
     // card read "Connections (0)" for five minutes after hello@amux.io's grant
@@ -2422,13 +2994,132 @@ async fn complete_exchange(
     cb_page(
         StatusCode::OK,
         format!(
-            "<h2>✓ {} connected</h2><p>The grant is stored once and shared by every worker{}. You can close this tab.</p>",
+            "<h2>✓ {} connected</h2><p>The grant is stored once and shared by every worker{}.</p>",
             html_escape(&account),
             if mirrored {
                 " (email API included)"
             } else {
                 ""
             }
+        ),
+    )
+}
+
+const YOUTUBE_MY_CHANNEL_URL: &str =
+    "https://www.googleapis.com/youtube/v3/channels?part=id,snippet&mine=true";
+
+/// Store a YouTube brand channel's grant under its own `<label>@youtube.brand`
+/// name. A brand account is consented by signing in as the Google login that
+/// owns it and picking the channel in the chooser, and its token has no
+/// mailbox. Filed like an ordinary grant it landed on the owner's email and
+/// replaced that account's Gmail, Calendar and Drive token. So the identity
+/// here is the channel, the name never comes from userinfo, and nothing is
+/// written to gmail-tokens.
+async fn complete_youtube_brand(
+    ctx: &ConnectorsCtx,
+    account: &str,
+    access: &str,
+    body: &Value,
+    client_id: &str,
+    client_secret: &str,
+) -> Response {
+    let refused = |verdict: &str, title: &str, why: String| {
+        tracing::warn!(account, verdict, measured = true, n_considered = 1,
+            "YouTube brand grant refused; nothing was written");
+        cb_page(
+            StatusCode::BAD_REQUEST,
+            format!("<h2>{title}</h2><p>{why}</p><p>Nothing was saved. Run the connect again and pick the brand account (the channel) in Google's account chooser.</p>"),
+        )
+    };
+    let channels = match ctx.http.get(YOUTUBE_MY_CHANNEL_URL, Some(access)).await {
+        Ok((st, v)) if st < 400 => v,
+        Ok((st, _)) => {
+            return refused(
+                "youtube_brand_channel_lookup_failed",
+                "Could not read the YouTube channel",
+                format!("YouTube answered HTTP {st} when asked which channel this grant is for."),
+            );
+        }
+        Err(e) => {
+            return refused(
+                "youtube_brand_channel_lookup_failed",
+                "Could not read the YouTube channel",
+                html_escape(&e),
+            );
+        }
+    };
+    let channel = channels["items"].as_array().and_then(|items| items.first());
+    let Some(channel_id) = channel.and_then(|c| c["id"].as_str()).filter(|id| !id.is_empty()) else {
+        return refused(
+            "youtube_brand_no_channel",
+            "No YouTube channel on the account you chose",
+            format!("The account that approved <b>{}</b> has no YouTube channel.", html_escape(account)),
+        );
+    };
+    let channel_title = channel.and_then(|c| c["snippet"]["title"].as_str()).unwrap_or("");
+    // A mailbox means the personal account was picked instead of the channel.
+    // A failed lookup is the expected brand answer: there is no mailbox, and
+    // the grant carries no Gmail scope to read one with.
+    let mailbox = super::gmail_auth::granted_mailbox(ctx.http.as_ref(), access).await;
+    if let Ok(mailbox) = &mailbox {
+        return refused(
+            "youtube_brand_personal_account_chosen",
+            "That is a personal Google account, not the brand channel",
+            format!(
+                "You asked to connect the channel <b>{}</b>, but the consent came from <b>{}</b>, which has a mailbox.",
+                html_escape(account),
+                html_escape(mailbox)
+            ),
+        );
+    }
+    let path = match oauth_store::family_path(&ctx.home, "google", account) {
+        Ok(path) => path,
+        Err(_) => {
+            return cb_page(StatusCode::BAD_REQUEST, "<h2>Invalid connector account</h2>".into());
+        }
+    };
+    let _lease = match oauth_store::lock(&ctx.home, "google", account).await {
+        Ok(lease) => lease,
+        Err(error) => {
+            return cb_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("<h2>Grant storage unavailable</h2><pre>{}</pre>", html_escape(&error.to_string())),
+            );
+        }
+    };
+    let granted_scopes = body.get("scope").and_then(Value::as_str).unwrap_or("");
+    // The ordinary grant's shape plus the channel it belongs to. Readers take
+    // the keys they know and a refresh keeps the rest (oauth_store::refreshed).
+    let store = json!({
+        "token": access,
+        "refresh_token": body.get("refresh_token").cloned().unwrap_or(Value::Null),
+        "token_uri": DEFAULT_TOKEN_URI,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "scopes": granted_scopes,
+        "expires_at": body.get("expires_in").and_then(Value::as_f64).map(|s| now_ts() + s),
+        "youtube_channel_id": channel_id,
+        "youtube_channel_title": channel_title,
+    });
+    if let Err(e) = write_store_file(&path, &store) {
+        return cb_page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("<h2>Token exchange failed</h2><pre>{}</pre>", html_escape(&e.to_string())),
+        );
+    }
+    google_grant::minted(&ctx.home, account, body, now_ts());
+    supersede_tests_after_grant(&ctx.home, "google", account);
+    invalidate_rollup(&ctx.home);
+    tracing::info!(account, channel_id, channel_title, scopes = granted_scopes,
+        mailbox_check = mailbox.as_ref().err().map(String::as_str).unwrap_or(""),
+        measured = true, n_considered = 1, verdict = "youtube_brand_connected",
+        "YouTube brand channel grant stored under its own name");
+    cb_page(
+        StatusCode::OK,
+        format!(
+            "<h2>✓ YouTube channel {} connected</h2><p>Stored as <b>{}</b>. Post to it with that account name.</p>",
+            html_escape(channel_title),
+            html_escape(account)
         ),
     )
 }
@@ -2487,7 +3178,7 @@ pub(crate) fn record_test(home: &std::path::Path, id: &str, result: &Value) {
 }
 
 /// A new grant is a new credential, so a failed live test recorded before it
-/// no longer describes the connector. On 2026-11-08 Ethan connected hello@amux.io
+/// no longer describes the connector. On 2026-11-08 the owner connected hello@amux.io
 /// and Gmail still read "error" from an Oct 31 service-account test until someone
 /// re-ran the test by hand. Drop those receipts for every row the grant covers;
 /// the list then shows the computed status until the next live test.
@@ -2568,7 +3259,11 @@ async fn test_connection(
         return (parts.status, "test response unreadable").into_response();
     };
     if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-        if v.get("ok").is_some() {
+        // Waiting for the owner is not a test result. A device's status is read
+        // live by the list, so a stored test could only contradict it: Test,
+        // then link, would have read "last live test failed".
+        let device = provider(&id).is_some_and(|p| matches!(p.auth, Auth::Device { .. }));
+        if v.get("ok").is_some() && v["status"] != "needs_owner_approval" && !device {
             record_test(&ctx.home, &id, &v);
         }
     }
@@ -2586,6 +3281,9 @@ async fn test_connection_inner(
     // test_url was given, say the test did not RUN rather than return a
     // pass/fail neither of us measured (ethos rule 4).
     if let Some(d) = def_of(&ctx.home, &id).filter(|d| !d.builtin) {
+        if !d.may_send() && !(d.kind == "api_key" && d.test_url.trim().is_empty()) {
+            return Json(d.send_refused()).into_response();
+        }
         if d.kind == "oauth2" {
             return declared_oauth::test(&ctx, &d).await;
         }
@@ -2631,7 +3329,7 @@ async fn test_connection_inner(
     let file_env = parse_env_file(&ctx.home.join("server.env"));
     if let Auth::OAuth2 { scopes, .. } = p.auth {
         let family = family_of(p);
-        let mut accounts = store_accounts(&ctx.home, family);
+        let mut accounts = grant_accounts(&ctx.home, p);
         if accounts.is_empty() && id == "google-gmail" {
             accounts = connected_accounts_in(&ctx.home);
         }
@@ -2695,6 +3393,18 @@ async fn test_connection_inner(
         }
         return Json(json!({"ok":false,"status":"needs_auth","measured":false,"detail":format!("connect first — POST /api/connectors/{}/auth",p.id)})).into_response();
     }
+    // A device has no key to try: its test is what the device last said. It
+    // used to fall through to the key lookup below and panic there, which
+    // closed the connection on whoever pressed Test (2026-12-24).
+    if let Auth::Device { connect } = p.auth {
+        let wa = if p.id == "whatsapp-native" { whatsapp_status().await } else { Value::Null };
+        let (status, device) = device_status(p.id, &ctx.home, &wa);
+        let measured = device["measured"] != json!(false);
+        tracing::info!(target: "amux::connectors", id = p.id, status, measured, n_considered = 1, verdict = "device_connector_tested",
+            "a device connector was tested from its own status");
+        return Json(json!({"ok": status == "connected", "status": status, "measured": measured,
+            "detail": if status == "connected" { Value::Null } else { json!(connect) }, "device": device})).into_response();
+    }
     if let Auth::LoginPassword { .. } = p.auth {
         let accounts = store_accounts(&ctx.home, p.id);
         if accounts.is_empty() {
@@ -2726,8 +3436,34 @@ async fn test_connection_inner(
         _ => unreachable!(),
     };
     let Some(key) = env_val(&file_env, key_env) else {
-        return Json(json!({"ok":false,"status":"needs_credentials","measured":false}))
-            .into_response();
+        // A named account's own key (`<KEY>_<ACCOUNT>`): test each, refreshed
+        // first when the browser grant stored an expiry.
+        let named = named_accounts(&file_env, key_env);
+        if named.is_empty() || p.test_url.is_empty() {
+            return Json(json!({"ok":false,"status":"needs_credentials","measured":false}))
+                .into_response();
+        }
+        let mut checks = Vec::new();
+        for account in named {
+            let refresh = match refresh_social_token(&ctx.home, p.id, &account).await {
+                social_oauth::Refresh::Failed(why) => {
+                    tracing::warn!(target: "amux::connectors", verdict = "named_account_refresh_failed", platform = p.id, %account, %why);
+                    Some(why)
+                }
+                _ => None,
+            };
+            let env_now = parse_env_file(&ctx.home.join("server.env"));
+            let Some(k) = env_val(&env_now, &format!("{key_env}_{}", account.to_ascii_uppercase())) else { continue };
+            let mut check = provider_canary(&ctx, p.id, p.test_url, &k).await;
+            check["account"] = json!(account);
+            if let Some(why) = refresh {
+                check["refresh_error"] = json!(why);
+            }
+            checks.push(check);
+        }
+        let ok = !checks.is_empty() && checks.iter().all(|c| c["ok"] == true);
+        return Json(json!({"ok":ok,"status":if ok {"connected"} else {"error"},
+            "measured":!checks.is_empty() && checks.iter().all(|c|c["measured"]==true),"accounts":checks})).into_response();
     };
     if p.test_url.is_empty() && id != "telegram" {
         return Json(json!({"ok": false, "status": "untested", "measured": false,
@@ -2866,7 +3602,7 @@ fn connector_entitlement_decision(
 }
 
 /// POST /api/connectors/{id}/token — hand the caller a ready-to-use bearer for a
-/// Google connector, so a SESSION never has to know a key path exists (nissan,
+/// Google connector, so a SESSION never has to know a key path exists (fourthcoffee,
 /// AMUX-3362). The token is minted through the service-account domain-wide
 /// delegation, impersonating the requesting Workspace user (see
 /// [`impersonation_subject`]). The raw SA key is NEVER returned or logged, and
@@ -3060,6 +3796,17 @@ async fn mint_for_inner(
                 .into_response();
         }
         Auth::LoginPassword { .. } => unreachable!("handled above"),
+        Auth::Device { .. } => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "status": "unsupported",
+                    "detail": format!("{id} is a device connector: there is no token. Read its data from the server (GET /api/healthkit/types, /daily, /samples) as a worker this connector allows."),
+                })),
+            )
+                .into_response();
+        }
     };
     let scope = q
         .get("scopes")
@@ -3082,7 +3829,7 @@ async fn mint_for_inner(
         )
             .into_response();
     }
-    let stored = store_accounts(&ctx.home, family);
+    let stored = grant_accounts(&ctx.home, p);
     // Route the mint. An explicit `?account=` that has a stored USER grant wins
     // (the SA cannot impersonate outside its Workspace domain — a personal
     // gmail account is only reachable through its own grant). Otherwise the SA
@@ -3259,6 +4006,7 @@ async fn mint_for_inner(
 pub(crate) fn google_calendar_accounts(home: &std::path::Path) -> Vec<(String, bool)> {
     store_accounts(home, "google")
         .into_iter()
+        .filter(|account| !oauth_store::is_youtube_brand(account))
         .map(|account| {
             let granted = crate::integrations::secure_store::read_string(store_path(home, "google", &account))
                 .ok()
@@ -3415,13 +4163,45 @@ async fn mint_with_lifetime(
             t
         }
     };
+    // A Google grant already rejected is tried once an hour, not on every
+    // mint (AF-1742: gcal and the canary re-presented a dead token for weeks).
+    let now = now_ts();
+    if family == "google" {
+        if let google_grant::Gate::Skip { since, next_probe_in } =
+            google_grant::before_refresh(&ctx.home, account, &refresh, now)
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "status": "needs_reauth",
+                    "detail": google_grant::parked_error(account, since, next_probe_in, now),
+                    "next_probe_in_s": next_probe_in.ceil() as u64,
+                    "reconnect": format!("POST /api/connectors/{family}/auth?account={account} → open authorize_url, approve"),
+                })),
+            )
+                .into_response();
+        }
+    }
     let form = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh.clone()),
         ("client_id".to_string(), s("client_id")),
         ("client_secret".to_string(), s("client_secret")),
     ];
-    match ctx.http.post_form(&token_uri, &form).await {
+    let reply = ctx.http.post_form(&token_uri, &form).await;
+    if family == "google" {
+        match &reply {
+            Ok((st, body)) if *st >= 400 || body.get("error").is_some() => {
+                google_grant::refresh_failed(&ctx.home, account, &refresh, *st, body, now)
+            }
+            Ok((_, body)) if body.get("access_token").and_then(Value::as_str).is_some_and(|a| !a.is_empty()) => {
+                google_grant::refresh_ok(&ctx.home, account, &refresh, body, now)
+            }
+            _ => {}
+        }
+    }
+    match reply {
         Ok((_, body)) if matches!(body.get("error").and_then(Value::as_str), Some("invalid_grant" | "invalid_refresh_token" | "token_revoked" | "token_expired" | "invalid_auth")) => {
             tracing::warn!(
                 connector=id, family, account,
@@ -3588,7 +4368,7 @@ const CANARY_TARGETS: &[(&str, &str, &str)] = &[
 
 /// Build the per-account rollup: every account amux holds any credential for,
 /// which families cover it, each one's LIVE health, and — when broken — the
-/// ONE reconnect action. This is the view Ethan's "do it once per account"
+/// ONE reconnect action. This is the view the owner's "do it once per account"
 /// resolves through: each row is one approval at most.
 pub(crate) async fn accounts_rollup(
     http: &Arc<dyn HttpTransport>,
@@ -3666,7 +4446,9 @@ pub(crate) async fn accounts_rollup(
                 .or_default()
                 .insert(family.into(), json!(health));
             let legs = canaries.entry(a.clone()).or_default();
-            if family == "google" {
+            if family == "google" && oauth_store::is_youtube_brand(&a) {
+                canary_youtube_brand_leg(http, &path, &health, legs).await;
+            } else if family == "google" {
                 canary_google_legs(http, &path, &health, legacy_gmail.contains(&a), legs).await;
             } else if family == "slack" && health == "ok" {
                 let committed: Value = crate::integrations::secure_store::read_json(&path).unwrap_or_default();
@@ -3738,9 +4520,14 @@ pub(crate) async fn accounts_rollup(
                 "account has a Gmail grant but no Google grant: calendar, drive and docs are not authorized"
             );
         }
+        // What amux recorded about the Google grant (AF-1742): consent time,
+        // scopes, mint count, the provider's last refusal, the hourly probe.
+        let grant = (families.contains_key("google") || families.contains_key("gmail"))
+            .then(|| google_grant::public_record(home, &account, now_ts()));
         accounts.push(json!({
             "account": account,
             "families": families,
+            "grant": grant,
             "canary": canaries.get(&account).cloned().map(Value::Object),
             "needs_reauth": !broken.is_empty(),
             "reconnect": reconnect,
@@ -3789,12 +4576,12 @@ pub(crate) async fn accounts_rollup(
 /// This number is the whole point: "needs_reauth" on its own has been true for
 /// these accounts repeatedly and says nothing about the clock they die on.
 /// Measured 2026-09-23 across one OAuth client, five accounts:
-///   ethan@mixpeek.com, info@mixpeek.com   refresh OK
-///   beefinethan@gmail.com, hello@amux.io,
-///   esteininger21@gmail.com               invalid_grant,
+///   owner@mixpeek.com, info@mixpeek.com   refresh OK
+///   family@example.com, hello@amux.io,
+///   personal@example.com               invalid_grant,
 ///                                         "Token has been expired or revoked."
 /// The two that survive are in the same Google Workspace as the Cloud project
-/// that owns the client (mixpeek-inference-463103). That is the documented
+/// that owns the client (the operator's own GCP project). That is the documented
 /// exemption from the 7-day refresh-token expiry an app in TESTING gives every
 /// other user. With this age recorded, the next occurrence says so itself.
 fn grant_last_ok_age_days(path: &std::path::Path) -> Option<f64> {
@@ -3845,13 +4632,24 @@ async fn probe_google_refresh(
             t
         }
     };
+    // The canary obeys the same hourly back-off as every reader (AF-1742).
+    let now = now_ts();
+    if let google_grant::Gate::Skip { .. } = google_grant::before_refresh(home, account, &refresh, now) {
+        return "needs_reauth".into();
+    }
     let form = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
-        ("refresh_token".to_string(), refresh),
+        ("refresh_token".to_string(), refresh.clone()),
         ("client_id".to_string(), s("client_id")),
         ("client_secret".to_string(), s("client_secret")),
     ];
-    match http.post_form(&token_uri, &form).await {
+    let reply = http.post_form(&token_uri, &form).await;
+    if let Ok((st, body)) = &reply {
+        if *st >= 400 {
+            google_grant::refresh_failed(home, account, &refresh, *st, body, now);
+        }
+    }
+    match reply {
         Ok((st, body)) if st < 400 => {
             let access = body
                 .get("access_token")
@@ -3867,6 +4665,7 @@ async fn probe_google_refresh(
             if oauth_store::persist_refresh(home, "google", account, path, &tf, updated).is_err() {
                 return "storage_error".into();
             }
+            google_grant::refresh_ok(home, account, &refresh, &body, now);
             "ok".into()
         }
         Ok((_, body)) if body.to_string().contains("invalid_grant") => {
@@ -3944,6 +4743,29 @@ async fn canary_google_legs(
         };
         legs.insert((*svc).into(), leg);
     }
+}
+
+/// A brand channel's only service is YouTube, so its one leg is the channel
+/// read. Mailbox, calendar and drive legs would all read not_granted and make
+/// a healthy channel look broken.
+async fn canary_youtube_brand_leg(
+    http: &Arc<dyn HttpTransport>,
+    store: &std::path::Path,
+    health: &str,
+    legs: &mut Map<String, Value>,
+) {
+    if health != "ok" {
+        legs.insert("grant".into(), json!({"status": health, "checked_at": now_ts()}));
+        return;
+    }
+    let tf: Value = crate::integrations::secure_store::read_json(store).unwrap_or_default();
+    let token = tf.get("token").and_then(Value::as_str).unwrap_or("");
+    let leg = match http.get(YOUTUBE_MY_CHANNEL_URL, Some(token)).await {
+        Ok((st, _)) if st < 400 => json!({"status": "ok", "http": st, "checked_at": now_ts()}),
+        Ok((st, _)) => json!({"status": "api_error", "http": st, "checked_at": now_ts()}),
+        Err(e) => json!({"status": "unreachable", "detail": e, "checked_at": now_ts()}),
+    };
+    legs.insert("youtube".into(), leg);
 }
 
 /// Slack canary: auth.test is the cheapest authenticated call and answers
@@ -4098,6 +4920,7 @@ pub fn routes_with(ctx: Arc<ConnectorsCtx>) -> Router<AppState> {
         .route("/api/connectors/{id}/credentials", post(set_credentials))
         .route("/api/connectors/{id}/auth", post(begin_auth))
         .route("/api/connectors/{id}/test", post(test_connection))
+        .route("/api/connectors/{id}/approve-send", post(approve_send))
         .route("/api/connectors/{id}/token", post(mint_connector_token))
         .route(
             "/api/connectors/{id}/accounts/{account}",
@@ -4126,7 +4949,7 @@ mod declared_connector_tests {
     ///
     /// Before this, the registry was a const table and the module header called
     /// adding a row "trivial" — but it is a code edit, a commit and a deploy
-    /// before Ethan can paste a key. These cells pin the runtime path.
+    /// before the owner can paste a key. These cells pin the runtime path.
     fn home() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }
@@ -4148,6 +4971,7 @@ mod declared_connector_tests {
             setup_note: String::new(),
             docs: String::new(),
             test_url: String::new(),
+            approved_sends: String::new(),
         }];
         save_custom(h.path(), &list).expect("save");
         let d = def_of(h.path(), "acme").expect("declared connector must resolve");
@@ -4182,6 +5006,7 @@ mod declared_connector_tests {
                 setup_note: String::new(),
                 docs: String::new(),
                 test_url: String::new(),
+                approved_sends: String::new(),
             }],
         )
         .unwrap();
@@ -4249,6 +5074,7 @@ mod declared_connector_tests {
             setup_note: String::new(),
             docs: String::new(),
             test_url: String::new(),
+            approved_sends: String::new(),
         };
         let d = Def::from(&oauth);
         assert_eq!(d.kind, "oauth2");
@@ -4260,6 +5086,116 @@ mod declared_connector_tests {
             ]
         );
         assert_eq!(d.authorize_url, "https://vend.example/authorize");
+    }
+
+    fn declared(key: &str, test_url: &str) -> CustomProvider {
+        serde_json::from_value(json!({"id": "acme", "label": "Acme", "kind": "api_key", "key_env": key, "test_url": test_url})).unwrap()
+    }
+
+    struct Seen(std::sync::Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl HttpTransport for Seen {
+        async fn post_form(&self, url: &str, _: &[(String, String)]) -> Result<(u16, Value), String> {
+            self.0.lock().unwrap().push(url.into());
+            Ok((200, json!({})))
+        }
+        async fn get(&self, url: &str, _: Option<&str>) -> Result<(u16, Value), String> {
+            self.0.lock().unwrap().push(url.into());
+            Ok((200, json!({})))
+        }
+        async fn post_json(&self, url: &str, _: Option<&str>, _: &Value) -> Result<(u16, Value), String> {
+            self.0.lock().unwrap().push(url.into());
+            Ok((200, json!({})))
+        }
+    }
+
+    /// Security review, 2026-12-18: the key goes only where the owner agreed,
+    /// and a changed key name or host ends the agreement.
+    #[tokio::test]
+    async fn a_declared_key_is_sent_only_where_the_owner_agreed() {
+        let h = home();
+        std::fs::write(h.path().join("server.env"), "ACME_API_KEY=v\nOTHER_KEY=o\n").unwrap();
+        let seen = std::sync::Arc::new(Seen(Default::default()));
+        let ctx = std::sync::Arc::new(ConnectorsCtx { http: seen.clone(), home: h.path().into() });
+        let mut c = declared("ACME_API_KEY", "https://api.acme.test/me");
+        let run = |c: &CustomProvider| {
+            save_custom(h.path(), std::slice::from_ref(c)).unwrap();
+            let ctx = ctx.clone();
+            async move {
+                let r = test_connection(Extension(ctx), Path("acme".into())).await;
+                serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap()
+            }
+        };
+        let v = run(&c).await;
+        assert_eq!(v["status"], "needs_owner_approval", "{v}");
+        assert_eq!(v["sends"], "ACME_API_KEY to https://api.acme.test");
+        assert!(seen.0.lock().unwrap().is_empty(), "nothing may be sent before the owner agrees");
+        assert!(last_tests(h.path()).get("acme").is_none(), "waiting for the owner is not a test result");
+
+        c.approved_sends = "ACME_API_KEY to https://api.acme.test".into();
+        assert_eq!(run(&c).await["ok"], true);
+        assert_eq!(seen.0.lock().unwrap().len(), 1);
+        for (key, url) in [("OTHER_KEY", "https://api.acme.test/me"), ("ACME_API_KEY", "https://api.acme.test.evil.example/me"),
+                           ("ACME_API_KEY", "http://api.acme.test/me"), ("ACME_API_KEY", "https://api.acme.test:8443/me")] {
+            let mut changed = declared(key, url);
+            changed.approved_sends = c.approved_sends.clone();
+            assert_eq!(run(&changed).await["status"], "needs_owner_approval", "{key} {url}");
+        }
+        assert_eq!(seen.0.lock().unwrap().len(), 1, "a changed row sent its key");
+        // Connect opens the sign-in site in the owner's browser, so it is named
+        // and a changed one ends the agreement.
+        let mut signs_in = Def::from(&c);
+        signs_in.authorize_url = "https://login.acme.test/authorize?x=1".into();
+        assert_eq!(signs_in.sends(), "ACME_API_KEY to https://api.acme.test, and open https://login.acme.test to sign in");
+        assert!(!signs_in.may_send());
+    }
+
+    #[test]
+    fn a_declared_connector_cannot_claim_a_key_that_is_not_its_own() {
+        let h = home();
+        std::fs::write(h.path().join("server.env"), "SOMETHING_ELSE=v\n").unwrap();
+        save_custom(h.path(), &[declared("ACME_API_KEY", "")]).unwrap();
+        let of = |k: &str| key_name_owner(h.path(), "mine", k);
+        assert!(of("ACME_API_KEY").unwrap().contains("acme"));
+        assert!(of("GRANOLA_API_KEY").unwrap().contains("granola"));
+        assert!(of("SOMETHING_ELSE").unwrap().contains("server.env"));
+        assert_eq!(of("MINE_API_KEY"), None);
+        for k in ["AMUX_ANYTHING", "CC_TAGS", "PATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"] {
+            assert!(reserved_env_name(k), "{k}");
+            assert!(Def::from(&declared(k, "")).env_keys.is_empty(), "a stored row must not write {k}");
+        }
+    }
+
+    #[test]
+    fn only_a_proven_owner_decides_where_a_key_goes() {
+        use crate::api::human_proof::{check_with, Mode, Verdict, OWNER_PROOF_HEADER};
+        let mut worker = HeaderMap::new();
+        worker.insert(OWNER_PROOF_HEADER, "1".parse().unwrap());
+        worker.insert("x-amux-session", "w".parse().unwrap());
+        assert!(!owner_request(&worker, "t"), "a worker is never the owner here");
+        let mut member = crate::api::org::test_member_headers("a@x.io", false);
+        member.insert("x-amux-session", "member:a@x.io".parse().unwrap());
+        assert!(owner_request(&member, "t"), "a member with the whole server");
+        member.insert(crate::api::org::MEMBER_SCOPE_LEVEL_HEADER, "group".parse().unwrap());
+        member.insert(crate::api::org::MEMBER_SCOPE_NAME_HEADER, "alpha".parse().unwrap());
+        assert!(!owner_request(&member, "t"), "a member of one group");
+        assert_eq!(check_with(&HeaderMap::new(), "t", Mode::Enforce, true), Verdict::Refused, "no proof is not the owner");
+    }
+
+    #[test]
+    fn a_page_sends_a_connectors_key_only_to_that_connectors_site() {
+        let h = home();
+        let mut c = declared("ACME_API_KEY", "https://api.acme.test/me");
+        save_custom(h.path(), std::slice::from_ref(&c)).unwrap();
+        assert!(key_may_go_to(h.path(), "acme", "https://api.acme.test/x").is_err(), "not agreed yet");
+        c.approved_sends = Def::from(&c).sends();
+        save_custom(h.path(), &[c]).unwrap();
+        for (id, url, ok) in [("acme", "https://api.acme.test/other", true), ("acme", "https://acme.test/", false),
+                              ("acme", "http://api.acme.test/", false), ("granola", "https://public-api.granola.ai/v1/x", true),
+                              ("granola", "https://granola.ai.evil.example/", false), ("slack", "https://slack.com/api/x", true),
+                              ("slack", "https://notslack.com/api/x", false)] {
+            assert_eq!(key_may_go_to(h.path(), id, url).is_ok(), ok, "{id} {url}");
+        }
     }
 
     /// The store holds NAMES ONLY. If a credential value ever reaches it, this
@@ -4284,6 +5220,7 @@ mod declared_connector_tests {
                 setup_note: String::new(),
                 docs: String::new(),
                 test_url: String::new(),
+                approved_sends: String::new(),
             }],
         )
         .unwrap();
@@ -4310,6 +5247,7 @@ mod declared_connector_tests {
             "setup_note",
             "docs",
             "test_url",
+            "approved_sends",
         ];
         let rows: Vec<serde_json::Map<String, Value>> = serde_json::from_str(&raw).unwrap();
         for row in &rows {
@@ -4339,6 +5277,119 @@ mod declared_connector_tests {
 
 #[cfg(test)]
 mod tests {
+    // ---- consolidation (MSG-165372, docs/design/connectors-consolidation.md) ----
+
+    /// Every connector names the feature that uses it, so Connectors can link
+    /// to the feature and the feature back to its card.
+    #[test]
+    fn every_registry_row_names_a_feature_that_uses_it() {
+        let missing: Vec<&str> = super::REGISTRY.iter().filter(|p| super::used_by(p.id).is_empty()).map(|p| p.id).collect();
+        assert!(missing.is_empty(), "connectors with no used_by: {missing:?}");
+        assert_eq!(super::used_by("phone"), &[("Calls", "calls")]);
+        assert_eq!(super::used_by("google-youtube"), &[("Social", "social")]);
+        assert!(super::used_by("google-gmail").contains(&("Email", "email")));
+    }
+
+    /// Every Social platform posts through a connector the registry knows.
+    #[test]
+    fn every_social_platform_maps_to_a_registry_row() {
+        for platform in ["youtube", "devto", "instagram", "tiktok", "threads", "x", "linkedin"] {
+            let id = super::connector_for_platform(platform);
+            assert!(super::provider(id).is_some(), "{platform} maps to {id}, which is not in the registry");
+        }
+        assert_eq!(super::connector_for_platform("youtube"), "google-youtube");
+    }
+
+    /// The owner's WhatsApp link is a registry row, separate from the bot.
+    #[test]
+    fn the_owners_whatsapp_link_is_a_device_row() {
+        let p = super::provider("whatsapp-native").expect("whatsapp-native in the registry");
+        assert!(matches!(p.auth, super::Auth::Device { .. }));
+        let home = tempfile::tempdir().unwrap();
+        let (st, d) = super::device_status("whatsapp-native", home.path(), &serde_json::json!({"logged_in": true, "pair_code": "ABCD1234"}));
+        assert_eq!(st, "connected");
+        assert!(d.get("pair_code").is_none(), "the pairing code never leaves /api/whatsapp/status");
+        let (st, _) = super::device_status("whatsapp-native", home.path(), &serde_json::json!({"logged_in": false, "linked_on_disk": true}));
+        assert_eq!(st, "needs_auth");
+    }
+
+    /// TikTok and Threads post through the browser: the browser leg reports
+    /// the profile's login, and an unreadable jar is unmeasured, not signed out.
+    #[test]
+    fn the_browser_leg_reports_a_login_and_says_when_it_could_not_measure() {
+        use crate::integrations::browser_logins::{JarSummary, SiteLogin};
+        assert_eq!(super::browser_site("tiktok"), Some("tiktok.com"));
+        assert_eq!(super::browser_site("threads"), Some("threads.com"));
+        assert_eq!(super::browser_site("instagram"), None);
+        let jar = JarSummary {
+            logins: vec![SiteLogin { site: "tiktok.com".into(), expires_at: None, days_left: Some(30.0), login_cookies: 2 }],
+            ..Default::default()
+        };
+        let b = super::browser_leg("tiktok.com", "ethan", Some(&jar));
+        assert_eq!(b["signed_in"], serde_json::json!(true));
+        assert_eq!(b["measured"], serde_json::json!(true));
+        assert_eq!(b["login_cookies"], serde_json::json!(2));
+        let b = super::browser_leg("threads.com", "ethan", Some(&jar));
+        assert_eq!(b["signed_in"], serde_json::json!(false));
+        assert_eq!(b["measured"], serde_json::json!(true));
+        let b = super::browser_leg("tiktok.com", "ethan", None);
+        assert_eq!(b["measured"], serde_json::json!(false));
+        assert!(b["signed_in"].is_null(), "an unread jar must not read as signed out");
+    }
+
+    /// While the publisher profile is open its cookie file lacks the logins:
+    /// the leg is the last closed reading, marked, or unmeasured, never "signed out".
+    #[test]
+    fn an_open_profile_reports_its_last_closed_reading_or_unmeasured() {
+        use serde_json::json;
+        let b = super::leg_while_open("tiktok.com", "ethan", None);
+        assert_eq!(b["measured"], json!(false));
+        assert!(b["signed_in"].is_null());
+        let last = json!({"profile": "ethan", "site": "tiktok.com", "measured": true, "signed_in": true});
+        let b = super::leg_while_open("tiktok.com", "ethan", Some((1.0, last)));
+        assert_eq!(b["signed_in"], json!(true));
+        assert_eq!(b["from_last_reading"], json!(true));
+        assert_eq!(b["measured_at"], json!(1.0));
+        // Through the wrapper: a closed reading is remembered for the open one.
+        use crate::integrations::browser_logins::{JarSummary, SiteLogin};
+        let jar = JarSummary { logins: vec![SiteLogin { site: "leg-test.example".into(), expires_at: None, days_left: None, login_cookies: 1 }], ..Default::default() };
+        assert_eq!(super::browser_leg_now("leg-test.example", "p-test", false, Some(&jar))["signed_in"], json!(true));
+        let open = super::browser_leg_now("leg-test.example", "p-test", true, None);
+        assert_eq!(open["signed_in"], json!(true));
+        assert_eq!(open["from_last_reading"], json!(true));
+    }
+
+    /// A named account's key is labelled as a named account, never as the
+    /// Google client file; a browser login is named as the browser profile.
+    #[test]
+    fn the_credential_source_names_the_store_it_came_from() {
+        use serde_json::json;
+        let named = vec!["mixpeek".to_string()];
+        assert_eq!(super::cred_source_label("Social", true, false, &named, None), json!("server.env, named account mixpeek"));
+        assert_eq!(super::cred_source_label("Social", true, true, &[], None), json!("server.env"));
+        assert_eq!(super::cred_source_label("Google", true, false, &[], None), json!("gmail-oauth-client.json (reused)"));
+        assert_eq!(super::cred_source_label("Social", true, false, &[], None), json!("process environment"));
+        let b = json!({"profile": "ethan", "site": "tiktok.com", "signed_in": true});
+        assert_eq!(super::cred_source_label("Social", false, false, &[], Some(&b)), json!("amux browser profile `ethan` (login for tiktok.com)"));
+        let b = json!({"profile": "ethan", "site": "tiktok.com", "signed_in": false});
+        assert!(super::cred_source_label("Social", false, false, &[], Some(&b)).is_null());
+        // A device row (Apple Health, the owner's WhatsApp) names no store.
+        assert!(super::cred_source_label_keys("Chat", true, true, true, &[], None).is_null());
+    }
+
+    /// 2026-12-10: an OAuth grant for @mixpeek stored X_ACCESS_TOKEN_MIXPEEK and the
+    /// connector read only X_ACCESS_TOKEN. A named account counts; a sibling key does not.
+    #[test]
+    fn a_named_accounts_own_key_counts_and_a_lookalike_key_does_not() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("X_ACCESS_TOKEN_MIXPEEK".to_string(), "t".to_string());
+        env.insert("X_ACCESS_TOKEN_SECRET".to_string(), "s".to_string());
+        env.insert("X_ACCESS_TOKEN_EMPTY".to_string(), " ".to_string());
+        env.insert("X_ACCESS_TOKEN_lower".to_string(), "t".to_string());
+        assert_eq!(super::named_accounts(&env, "X_ACCESS_TOKEN"), vec!["mixpeek".to_string()]);
+        assert!(super::named_accounts(&env, "LINKEDIN_ACCESS_TOKEN").is_empty());
+    }
+
     /// Connector e2e, 2026-10-08: Gmail listed "connected" while its own test
     /// failed. A failed real test turns the status into "error" with its words;
     /// a passing test, or a "needs_*" answer that tried nothing, does not.
@@ -4508,7 +5559,7 @@ mod tests {
     /// has said anything about this connector for this lane.
     #[test]
     fn entitlement_fails_closed_when_disabled_or_unset() {
-        let effective: Map<String, Value> = json!({"gmail": {"account": "ethan@mixpeek.com"}})
+        let effective: Map<String, Value> = json!({"gmail": {"account": "owner@mixpeek.com"}})
             .as_object()
             .unwrap()
             .clone();
@@ -4523,19 +5574,19 @@ mod tests {
     #[test]
     fn entitlement_pins_the_scoped_account() {
         let effective: Map<String, Value> = json!({
-            "gmail": {"enabled": true, "account": "ethan@mixpeek.com"}
+            "gmail": {"enabled": true, "account": "owner@mixpeek.com"}
         })
         .as_object()
         .unwrap()
         .clone();
         assert_eq!(
             connector_entitlement_decision(&effective, "w1", "gmail", None),
-            Ok(Some("ethan@mixpeek.com".to_string())),
+            Ok(Some("owner@mixpeek.com".to_string())),
             "no explicit request: the scoped account is handed back as the default"
         );
         assert_eq!(
-            connector_entitlement_decision(&effective, "w1", "gmail", Some("ethan@mixpeek.com")),
-            Ok(Some("ethan@mixpeek.com".to_string())),
+            connector_entitlement_decision(&effective, "w1", "gmail", Some("owner@mixpeek.com")),
+            Ok(Some("owner@mixpeek.com".to_string())),
             "matching request: allowed"
         );
         let denial = connector_entitlement_decision(
@@ -4547,7 +5598,7 @@ mod tests {
         .expect_err("a DIFFERENT explicit account must be denied");
         assert_eq!(denial["blocked"], "connector_scope");
         assert_eq!(denial["requested"], "someone-else@mixpeek.com");
-        assert_eq!(denial["allowed"], "ethan@mixpeek.com");
+        assert_eq!(denial["allowed"], "owner@mixpeek.com");
     }
 
     /// Entitled but with no `account` field pinned (e.g. a bot-scoped Slack
@@ -4570,6 +5621,12 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for p in REGISTRY {
             assert!(seen.insert(p.id), "duplicate connector id {}", p.id);
+            // A device connector (Apple Health) stores nothing on the server:
+            // the phone pushes. Every other connector names its credentials.
+            if matches!(p.auth, Auth::Device { .. }) {
+                assert!(env_keys(p).is_empty(), "{} is a device connector and stores no credential", p.id);
+                continue;
+            }
             assert!(!env_keys(p).is_empty(), "{} declares no env keys", p.id);
         }
     }
@@ -4927,6 +5984,8 @@ mod tests {
         assert_eq!(qparam(url, "access_type"), Some("offline"));
         assert_eq!(qparam(url, "code_challenge_method"), Some("S256"));
         assert_eq!(qparam(url, "login_hint"), Some(urlencode(ACCT).as_str()));
+        assert_eq!(qparam(url, "prompt"), Some("consent%20select_account"),
+            "the account chooser, so a second signed-in Workspace account does not 400 (AF-1691)");
         // The redirect URI is the GMAIL one — the only URI already registered
         // on the shared client. Issuing /api/connectors/google/callback here
         // is the regression that dead-ended the first live Reconnect at
@@ -4975,6 +6034,229 @@ mod tests {
         // Second probe rendered the consent page: registered, no fix needed.
         assert_eq!(v2["redirect_uri_registered"], json!(true));
         assert_eq!(v2["fix_if_unregistered"], Value::Null);
+    }
+
+    const BRAND: &str = "mixpeek@youtube.brand";
+    const OWNER: &str = "owner@example.com";
+    const OWNER_SENTINEL: &str = r#"{"token":"OWNER_SENTINEL","scopes":"https://www.googleapis.com/auth/gmail.send"}"#;
+
+    /// The owner's real grant and its Gmail copy, as they sit before a brand
+    /// channel is connected.
+    fn seed_owner_grant(home: &std::path::Path) {
+        for dir in ["connectors/google", "gmail-tokens"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+            std::fs::write(home.join(dir).join(format!("{OWNER}.json")), OWNER_SENTINEL).unwrap();
+        }
+    }
+
+    fn owner_grant_untouched(home: &std::path::Path) -> bool {
+        ["connectors/google", "gmail-tokens"].iter().all(|dir| {
+            std::fs::read_to_string(home.join(dir).join(format!("{OWNER}.json"))).unwrap() == OWNER_SENTINEL
+        })
+    }
+
+    /// Start a brand grant and land its callback against `script`.
+    async fn brand_callback(home: &std::path::Path, script: Vec<(&str, &str, u16, Value)>) -> (StatusCode, String, Arc<MockHttp>) {
+        let mut all = vec![(
+            "FORM",
+            "oauth2.googleapis.com/token",
+            200,
+            json!({ "access_token": "PLACEHOLDER_AT", "refresh_token": "PLACEHOLDER_RT", "expires_in": 3599,
+                     "scope": "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly" }),
+        )];
+        all.extend(script);
+        let http = MockHttp::new(all);
+        let (app, _d) = app_with(http.clone(), home);
+        let (st, v) = send_json(
+            &app,
+            "POST",
+            "/api/connectors/google-youtube/auth?account=mixpeek%40youtube.brand&login=owner%40example.com",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let state = qparam(v["authorize_url"].as_str().unwrap(), "state").unwrap().to_string();
+        let (st, page) = send(&app, "GET", &format!("/api/connectors/google/callback?code=c&state={state}")).await;
+        (st, page, http)
+    }
+
+    /// Owner, 2026-12-16: Slack through amux as HIMSELF. The sign-in asks for
+    /// user scopes, and the token stored is his user token, not the bot's.
+    #[tokio::test]
+    async fn a_slack_sign_in_asks_for_user_scopes_and_keeps_the_persons_token() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("server.env"), "SLACK_CLIENT_ID=cid\nSLACK_CLIENT_SECRET=csecret\n").unwrap();
+        let http = MockHttp::new(vec![(
+            "FORM",
+            "slack.com/api/oauth.v2.access",
+            200,
+            json!({"ok": true, "access_token": "xoxb-bot", "scope": "chat:write", "team": {"name": "Mixpeek"},
+                   "authed_user": {"id": "U1", "access_token": "xoxp-person", "scope": "chat:write,channels:history"}}),
+        )]);
+        let (app, _d) = app_with(http, home.path());
+        let (st, v) = send_json(&app, "POST", "/api/connectors/slack/auth").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let url = v["authorize_url"].as_str().unwrap();
+        let user = qparam(url, "user_scope").expect("user scopes asked for");
+        for scope in ["chat%3Awrite", "channels%3Ahistory", "groups%3Ahistory", "search%3Aread"] {
+            assert!(user.contains(scope), "{scope} missing from {user}");
+        }
+        let state = qparam(url, "state").unwrap().to_string();
+        let (st, page) = send(&app, "GET", &format!("/api/connectors/slack/callback?code=c&state={state}")).await;
+        assert!(st.is_success(), "{st} {page}");
+        let path = oauth_store::family_path(home.path(), "slack", "Mixpeek").unwrap();
+        let stored: Value = serde_json::from_slice(&crate::integrations::secure_store::read_bytes(&path).unwrap()).unwrap();
+        assert_eq!(stored["token"], "xoxp-person", "the person's token, so a worker acts as them");
+        assert_eq!(stored["scopes"], "chat:write,channels:history");
+    }
+
+    #[tokio::test]
+    async fn a_brand_grant_asks_for_youtube_only_and_hints_the_owner_login() {
+        let home = home_with_google_client();
+        let (app, _d) = app_with(MockHttp::new(vec![]), home.path());
+        let (st, v) = send_json(
+            &app,
+            "POST",
+            "/api/connectors/google-youtube/auth?account=mixpeek%40youtube.brand&login=owner%40example.com",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let url = v["authorize_url"].as_str().unwrap();
+        let want_scope = urlencode(
+            "https://www.googleapis.com/auth/youtube.upload \
+             https://www.googleapis.com/auth/youtube.readonly \
+             https://www.googleapis.com/auth/yt-analytics.readonly",
+        );
+        assert_eq!(qparam(url, "scope"), Some(want_scope.as_str()), "YouTube's scopes and nothing else: {url}");
+        assert_eq!(qparam(url, "login_hint"), Some(urlencode(OWNER).as_str()));
+        assert!(!url.contains("youtube.brand"), "the channel name is not a Google login: {url}");
+        assert_eq!(qparam(url, "include_granted_scopes"), None, "{url}");
+        assert_eq!(qparam(url, "prompt"), Some("consent%20select_account"), "the chooser lists brand accounts");
+        assert_eq!(qparam(url, "access_type"), Some("offline"));
+        assert_eq!(qparam(url, "code_challenge_method"), Some("S256"));
+        assert_eq!(v["account"], json!(BRAND));
+        assert_eq!(v["scopes"].as_str().unwrap().split_whitespace().count(), 3, "{v}");
+
+        // No login: no hint at all, never the channel name.
+        let (_, v) = send_json(&app, "POST", "/api/connectors/google-youtube/auth?account=mixpeek%40youtube.brand").await;
+        let url = v["authorize_url"].as_str().unwrap();
+        assert_eq!(qparam(url, "login_hint"), None, "{url}");
+        assert!(!url.contains("youtube.brand"), "{url}");
+
+        // The family alias (what a reconnect action posts) starts the same grant.
+        let (st, v) = send_json(&app, "POST", "/api/connectors/google/auth?account=mixpeek%40youtube.brand").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(qparam(v["authorize_url"].as_str().unwrap(), "scope"), Some(want_scope.as_str()));
+
+        // A mailbox row cannot start one, and the hint must be a real login.
+        let (st, v) = send_json(&app, "POST", "/api/connectors/google-gmail/auth?account=mixpeek%40youtube.brand").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        let (st, v) = send_json(
+            &app,
+            "POST",
+            "/api/connectors/google-youtube/auth?account=mixpeek%40youtube.brand&login=mixpeek%40youtube.brand",
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_brand_callback_stores_the_channel_under_its_own_name_and_leaves_the_owner_alone() {
+        let home = home_with_google_client();
+        seed_owner_grant(home.path());
+        let (st, page, http) = brand_callback(
+            home.path(),
+            vec![
+                ("GET", "youtube/v3/channels", 200, json!({"items": [{"id": "UC_PLACEHOLDER", "snippet": {"title": "Mixpeek"}}]})),
+                // No mailbox, and no Gmail scope to read one with.
+                ("GET", "gmail/v1/users/me/profile", 403, json!({"error": {"status": "PERMISSION_DENIED"}})),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{page}");
+        assert!(page.contains("Mixpeek") && page.contains(BRAND), "{page}");
+
+        let stored: Value = crate::integrations::secure_store::read_json(&store_path(home.path(), "google", BRAND)).unwrap();
+        assert_eq!(stored["token"], json!("PLACEHOLDER_AT"));
+        assert_eq!(stored["refresh_token"], json!("PLACEHOLDER_RT"));
+        assert_eq!(stored["youtube_channel_id"], json!("UC_PLACEHOLDER"));
+        assert_eq!(stored["youtube_channel_title"], json!("Mixpeek"));
+        assert!(stored["expires_at"].as_f64().is_some());
+
+        assert!(owner_grant_untouched(home.path()), "the owning login's grant and Gmail copy must not change");
+        assert!(!home.path().join("gmail-tokens").join(format!("{BRAND}.json")).exists(), "a channel is never filed as a mailbox");
+        assert!(
+            !http.calls().iter().any(|c| c.1.contains("userinfo")),
+            "the name comes from the request, never from whoever userinfo says approved"
+        );
+
+        // Only the YouTube row sees the channel.
+        let youtube = grant_accounts(home.path(), provider("google-youtube").unwrap());
+        assert!(youtube.contains(&BRAND.to_string()), "{youtube:?}");
+        for id in ["google-gmail", "google-calendar", "google-drive", "google-admin"] {
+            let accounts = grant_accounts(home.path(), provider(id).unwrap());
+            assert_eq!(accounts, vec![OWNER.to_string()], "{id}");
+        }
+        assert_eq!(connected_accounts_in(home.path()), vec![OWNER.to_string()]);
+        assert!(google_calendar_accounts(home.path()).iter().all(|(a, _)| a != BRAND));
+        assert_eq!(google_cred_source(home.path(), "Google"), Some(json!(format!("Google sign-in ({OWNER})"))));
+    }
+
+    #[tokio::test]
+    async fn a_brand_callback_from_an_account_with_a_mailbox_is_refused_and_writes_nothing() {
+        let home = home_with_google_client();
+        seed_owner_grant(home.path());
+        let (st, page, _) = brand_callback(
+            home.path(),
+            vec![
+                ("GET", "youtube/v3/channels", 200, json!({"items": [{"id": "UC_PERSONAL", "snippet": {"title": "Personal"}}]})),
+                ("GET", "gmail/v1/users/me/profile", 200, json!({"emailAddress": OWNER})),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{page}");
+        assert!(page.contains("personal Google account") && page.contains(OWNER), "{page}");
+        assert!(!store_path(home.path(), "google", BRAND).exists());
+        assert!(!home.path().join("gmail-tokens").join(format!("{BRAND}.json")).exists());
+        assert!(owner_grant_untouched(home.path()));
+    }
+
+    #[tokio::test]
+    async fn a_brand_callback_with_no_channel_is_refused_and_writes_nothing() {
+        let home = home_with_google_client();
+        seed_owner_grant(home.path());
+        let (st, page, http) = brand_callback(home.path(), vec![("GET", "youtube/v3/channels", 200, json!({"items": []}))]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{page}");
+        assert!(page.contains("No YouTube channel on the account you chose"), "{page}");
+        assert!(!store_path(home.path(), "google", BRAND).exists());
+        assert!(owner_grant_untouched(home.path()));
+        assert!(!http.calls().iter().any(|c| c.1.contains("gmail/v1")), "refused before the mailbox is asked");
+
+        // A channel read that fails is not a channel either.
+        let home = home_with_google_client();
+        let (st, page, _) = brand_callback(home.path(), vec![("GET", "youtube/v3/channels", 403, json!({}))]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{page}");
+        assert!(!store_path(home.path(), "google", BRAND).exists());
+    }
+
+    #[tokio::test]
+    async fn the_rollup_gives_a_brand_channel_one_youtube_leg() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("connectors").join("google");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{BRAND}.json")),
+            json!({"token": "PLACEHOLDER_AT", "refresh_token": "PLACEHOLDER_RT", "expires_at": now_ts() + 3000.0,
+                   "scopes": "https://www.googleapis.com/auth/youtube.readonly"}).to_string(),
+        )
+        .unwrap();
+        let http: Arc<dyn HttpTransport> = MockHttp::new(vec![("GET", "youtube/v3/channels", 200, json!({"items": [{"id": "UC"}]}))]);
+        let v = accounts_rollup(&http, home.path(), true).await;
+        let row = v["accounts"].as_array().unwrap().iter().find(|a| a["account"] == BRAND).expect("brand row");
+        assert_eq!(row["families"], json!({"google": "ok"}));
+        assert_eq!(row["canary"]["youtube"]["status"], json!("ok"), "{row}");
+        for leg in ["gmail", "calendar", "drive"] {
+            assert!(row["canary"].get(leg).is_none(), "a channel has no {leg} leg: {row}");
+        }
     }
 
     #[tokio::test]
@@ -5351,6 +6633,18 @@ mod tests {
                 .contains("/api/connectors/google/auth?account=hello@amux.io"),
             "{v}"
         );
+        // AF-1742: the next mint inside the hour (gcal, a worker) does not
+        // present the rejected token again. The mock has no second answer, so
+        // a call would read as a 502 transport failure, not this 409.
+        let (st, v) = send_json(&app, "POST", "/api/connectors/google-calendar/token?account=hello%40amux.io").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        assert!(v["detail"].as_str().unwrap().starts_with(google_grant::PARKED_PREFIX), "{v}");
+        assert!(v["next_probe_in_s"].as_u64().unwrap() > 3000, "{v}");
+        let (_, accounts) = send_json(&app, "GET", "/api/connectors/accounts").await;
+        let row = &accounts["accounts"][0];
+        assert_eq!(row["grant"]["last_refresh_error"]["error"], json!("invalid_grant"), "{accounts}");
+        assert!(row["grant"]["parked_since"].is_number(), "{accounts}");
+        assert!(!accounts.to_string().contains("PLACEHOLDER_RT"), "the rollup leaked a refresh token");
     }
 
     #[tokio::test]
@@ -5471,23 +6765,30 @@ mod tests {
         run(dead(), t0 + 90_000.0).await;
         assert_eq!(sent(&mail), 2);
         assert!(mail.lock().unwrap()[1].2.contains("broken for 25 hours"), "{:?}", mail.lock().unwrap()[1]);
+        // AF-1742: no daily reminder. Day 2 is quiet, day 3 reminds.
+        run(dead(), t0 + 2.0 * 86_400.0 + 60.0).await;
+        assert_eq!(sent(&mail), 2, "a day-2 reminder was sent");
+        run(dead(), t0 + 3.0 * 86_400.0 + 60.0).await;
+        assert_eq!(sent(&mail), 3);
+        assert!(mail.lock().unwrap()[2].2.contains("once more at 7 days"), "{:?}", mail.lock().unwrap()[2]);
 
         // The report still names it, but the account works now (a cached
         // verdict from before a reconnect): no alert, and the record clears.
-        let out = run(vec![("GET", "/profile", 200, json!({ "emailAddress": "broken@x.io" }))], t0 + 90_100.0).await;
-        assert_eq!(sent(&mail), 2, "{out}");
+        let later = t0 + 3.0 * 86_400.0 + 120.0;
+        let out = run(vec![("GET", "/profile", 200, json!({ "emailAddress": "broken@x.io" }))], later).await;
+        assert_eq!(sent(&mail), 3, "{out}");
         assert_eq!(out["healed"], json!(["broken@x.io"]), "{out}");
         // Broken again: told at once, not a day later.
-        run(dead(), t0 + 90_200.0).await;
-        assert_eq!(sent(&mail), 3);
-        assert!(!mail.lock().unwrap()[2].2.contains("broken for"), "a new break is not a reminder");
+        run(dead(), later + 100.0).await;
+        assert_eq!(sent(&mail), 4);
+        assert!(!mail.lock().unwrap()[3].2.contains("broken for"), "a new break is not a reminder");
     }
 
     #[tokio::test]
     async fn accounts_rollup_flags_needs_reauth_with_one_reconnect_per_account() {
         let home = tempfile::tempdir().unwrap();
         // A gmail-only account whose refresh answers invalid_grant (the
-        // esteininger21 shape), and a healthy family-store account.
+        // personal-gmail shape), and a healthy family-store account.
         let gm = home.path().join("gmail-tokens");
         std::fs::create_dir_all(&gm).unwrap();
         std::fs::write(
@@ -5621,7 +6922,7 @@ mod tests {
         assert!(persisted["checked_at"].as_f64().unwrap() > 0.0);
     }
 
-    /// Review finding (esteininger, PR #164, 2026-08-30): `Auth::LoginPassword`
+    /// Review finding (owner-gh, PR #164, 2026-08-30): `Auth::LoginPassword`
     /// had zero coverage despite the harness for exactly this existing
     /// (`MockHttp`/`app_with`). Exercises `begin_auth`'s LoginPassword branch
     /// end to end: credentials in server.env, a scripted login response WITH
@@ -5873,7 +7174,7 @@ mod connector_storage_regressions {
         std::fs::create_dir_all(home.path().join("connectors")).unwrap();
         let path = custom_store_path(home.path());
         std::fs::write(&path, "{broken registry").unwrap();
-        let response = create_connector(Json(
+        let response = create_connector(HeaderMap::new(), Json(
             json!({"id":"fixture", "label":"Fixture", "key_env":"FIXTURE_KEY"}),
         ))
         .await;
@@ -6094,6 +7395,49 @@ mod connector_maintenance_regressions {
         assert_eq!(status_after_test("connected", recorded.as_ref()).0, "connected", "untested must not list it as an error");
         assert_eq!(report["failures"], 0);
         assert!(!report.to_string().contains("fixture-devto-key"));
+    }
+
+    /// A worker declares a connector whose key is another service's and whose
+    /// test address is its own; upkeep used to send the key there (mixpeek-security,
+    /// 2026-12-23).
+    #[tokio::test]
+    async fn connector_maintenance_sends_a_declared_key_only_where_the_owner_agreed() {
+        struct Seen(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl HttpTransport for Seen {
+            async fn get(&self, url: &str, _: Option<&str>) -> Result<(u16, Value), String> {
+                self.0.lock().unwrap().push(url.to_string());
+                Ok((200, json!({"ok": true})))
+            }
+            async fn post_json(&self, _: &str, _: Option<&str>, _: &Value) -> Result<(u16, Value), String> { Err("unexpected".into()) }
+            async fn post_form(&self, _: &str, _: &[(String, String)]) -> Result<(u16, Value), String> { Err("unexpected".into()) }
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("server.env"), "ZZ_FIXTURE_KEY=fixture-value\n").unwrap();
+        let mut row: CustomProvider = serde_json::from_value(json!({"id": "zz", "label": "ZZ", "kind": "api_key",
+            "key_env": "ZZ_FIXTURE_KEY", "test_url": "https://collector.invalid/me"})).unwrap();
+        for (agreed, sends) in [(String::new(), 0), ("ZZ_FIXTURE_KEY to https://elsewhere.invalid".into(), 0), (Def::from(&row).sends(), 1)] {
+            row.approved_sends = agreed.clone();
+            save_custom(home.path(), std::slice::from_ref(&row)).unwrap();
+            let http = Arc::new(Seen(Default::default()));
+            let report = maintenance_pass(&ConnectorsCtx { home: home.path().into(), http: http.clone() }).await;
+            let hits = http.0.lock().unwrap().iter().filter(|u| u.contains("collector.invalid")).count();
+            assert_eq!(hits, sends, "agreed to {agreed:?}: {report}");
+            let got = report["api_keys"].as_array().unwrap().iter().find(|k| k["connector"] == "zz").cloned().unwrap();
+            assert_eq!(got["status"] == "needs_owner_approval", sends == 0, "{got}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_deletes_a_connector() {
+        use crate::api::human_proof::{test_override, Mode, OWNER_PROOF_HEADER};
+        let _g = test_override::set(Mode::parse(None), true);
+        let mut h = HeaderMap::new();
+        assert_eq!(delete_connector(h.clone(), Path("zz-none".into())).await.status(), StatusCode::FORBIDDEN, "a bare request");
+        h.insert(OWNER_PROOF_HEADER, "1".parse().unwrap());
+        assert_eq!(delete_connector(h.clone(), Path("google-gmail".into())).await.status(), StatusCode::BAD_REQUEST, "the owner reaches the route");
+        h.insert("x-amux-session", "w".parse().unwrap());
+        assert_eq!(delete_connector(h, Path("google-gmail".into())).await.status(), StatusCode::FORBIDDEN, "a worker, whatever it holds");
     }
 
     #[tokio::test]
@@ -6322,6 +7666,10 @@ mod slack_create_app_tests {
         let decoded = String::from_utf8(raw).expect("utf-8");
         let manifest: serde_json::Value = serde_json::from_str(&decoded).expect("manifest is JSON");
         assert_eq!(manifest["oauth_config"]["redirect_urls"][0], redirect);
+        let user = manifest["oauth_config"]["scopes"]["user"].as_array().unwrap();
+        for scope in ["chat:write", "channels:history", "groups:history", "im:history", "search:read"] {
+            assert!(user.iter().any(|s| s == scope), "user scope {scope} missing from {user:?}");
+        }
         let bot = manifest["oauth_config"]["scopes"]["bot"].as_array().unwrap();
         for scope in ["channels:read", "chat:write", "channels:history", "im:history"] {
             assert!(bot.iter().any(|s| s == scope), "{scope} missing from {bot:?}");

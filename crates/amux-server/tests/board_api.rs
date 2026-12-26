@@ -911,7 +911,7 @@ async fn patch_archived_round_trip_with_cross_lane_guard() {
         &app,
         "PATCH",
         &format!("/api/board/{id2}"),
-        Some(json!({ "archived": "true", "archive_outcome": "Retiring this temporary lifecycle fixture; no production work is hidden", "authorized_by": "ethan" })),
+        Some(json!({ "archived": "true", "archive_outcome": "Retiring this temporary lifecycle fixture; no production work is hidden", "authorized_by": "owner" })),
         &[("X-Amux-Session", "lane-b")],
     )
     .await;
@@ -1236,7 +1236,7 @@ async fn gates_derive_from_type_and_retyping_is_the_honest_exit() {
 
 /// AMUX-3058: a gate OVERRIDE (`gate` field) pins the gate over the type, so
 /// ethos rule 3's "fix the type" escape was a DEAD END while an override stood
-/// (TUBES-1622: an override carrying code criteria on a non-code card). Retyping
+/// (TSPIN-1622: an override carrying code criteria on a non-code card). Retyping
 /// now clears a stale override so the gate re-derives from the new type. Both
 /// legs: the new type's gate becomes satisfiable, AND the gate is RE-DERIVED, not
 /// bypassed — a fresh card of the new type still refuses the old criteria.
@@ -2064,7 +2064,7 @@ async fn a_card_is_assigned_to_an_epic_and_can_be_cleared() {
     let (app, _dir) = app();
     let epic = create(
         &app,
-        json!({ "title": "TubeScience search reliability", "type": "epic" }),
+        json!({ "title": "Tailspin search reliability", "type": "epic" }),
     )
     .await;
     let epic_id = epic["id"].as_str().unwrap().to_string();
@@ -2506,7 +2506,7 @@ async fn needsyou_refuses_a_park_that_names_no_human_act() {
     assert_eq!(v["code"], json!("needsyou_ask_type_unknown"), "{v}");
     assert_eq!(st, StatusCode::CONFLICT);
 
-    // "Blocked on Ethan" with no question: the exact phrasing the rules call
+    // "Blocked on the owner" with no question: the exact phrasing the rules call
     // out as not-an-ask.
     let (st, _, v) = send(
         &app,
@@ -3278,7 +3278,7 @@ async fn python_shaped_row_round_trips_without_corruption() {
                  updated, owner_type, pos, notified, type, archived, depends_on, log, rev, pinned) \
              VALUES ('ORCH-42', 'Live python card', 'body from python\nsecond line', 'needsyou', \
                  'orch', 'orch', 1754000000, 1754000600, 'agent', -2048.0, 1, 'escalation', 0, \
-                 '[\"ORCH-1\"]', '`09:14` created by orch\n`09:20` STATUS (orch): waiting on Ethan', \
+                 '[\"ORCH-1\"]', '`09:14` created by orch\n`09:20` STATUS (orch): waiting on the owner', \
                  7, 0)",
             [],
         )
@@ -3395,7 +3395,7 @@ async fn python_shaped_row_round_trips_without_corruption() {
     assert_eq!(rev, 9, "two applied PATCHes bumped Python's counter twice");
     // The Python log lines are intact and ours were APPENDED after them in
     // the same `HH:MM` format.
-    assert!(log.starts_with("`09:14` created by orch\n`09:20` STATUS (orch): waiting on Ethan\n"));
+    assert!(log.starts_with("`09:14` created by orch\n`09:20` STATUS (orch): waiting on the owner\n"));
     assert!(log.contains("orch: needsyou -> doing"), "log: {log}");
 
     // Timestamp column types stayed INTEGER (a Python `int(time.time())`
@@ -4711,7 +4711,7 @@ async fn a_gate_without_a_named_peer_criterion_needs_no_reviewer() {
 /// The 409 said "set its type — the gate is DERIVED from the type" on EVERY
 /// refusal. That is true only when the type default is what refused. For a card
 /// in a worker- or group-scoped gate, retyping changes nothing: AF-168's
-/// reporter retyped TUBES-2053 code -> research, watched the done gate not move,
+/// reporter retyped TSPIN-2053 code -> research, watched the done gate not move,
 /// and concluded the override was pinned per-card. The hint sent them there.
 ///
 /// Both branches are asserted. A fix that simply deleted `wrong_type?` would
@@ -4787,7 +4787,7 @@ async fn the_retype_hint_prints_only_when_retyping_would_actually_help() {
 /// retyping changes) from a scoped override (which it cannot).
 ///
 /// Per TRANSITION, not per card: `group:amux` pins only `verified`,
-/// `tubescience` only `done`. A card-level summary would be wrong for every
+/// `tailspin` only `done`. A card-level summary would be wrong for every
 /// transition it did not describe.
 #[tokio::test]
 async fn the_contract_says_which_tier_each_gate_came_from() {
@@ -5024,7 +5024,7 @@ async fn the_desc_shrink_refusal_shows_how_to_append_not_just_the_field_name() {
 /// never produced by any HTTP test; a mutation making `retype_would_help`
 /// return true for Worker and Group left the whole suite green.
 ///
-/// TUBES-2053's shape exactly: a card owned by a worker that carries its own
+/// TSPIN-2053's shape exactly: a card owned by a worker that carries its own
 /// `done` gate. Retyping it does nothing, and reading the contract must say so
 /// BEFORE the transition is refused, which is the entire point of the card.
 #[tokio::test]
@@ -6459,7 +6459,7 @@ async fn artifact_crud_is_exact_and_missing_targets_fail_honestly() {
     );
 }
 
-/// Live controls from TUBES-2426/TUBES-2428: `.env` is a file even though its
+/// Live controls from TSPIN-2426/TSPIN-2428: `.env` is a file even though its
 /// basename begins with a dot, while `1.93M` is a quantity even though it has
 /// a dot and an alphabetic suffix.
 #[tokio::test]
@@ -6480,7 +6480,7 @@ async fn evidence_assets_keep_hidden_files_and_reject_decimal_measurements() {
         "PATCH",
         &format!("/api/board/{id}"),
         Some(json!({
-            "evidence": "validated customers/tubescience/.env across 1.93M rows",
+            "evidence": "validated customers/tailspin/.env across 1.93M rows",
         })),
     )
     .await;
@@ -6495,7 +6495,7 @@ async fn evidence_assets_keep_hidden_files_and_reject_decimal_measurements() {
         .collect::<Vec<_>>();
     assert_eq!(
         refs,
-        vec!["customers/tubescience/.env"],
+        vec!["customers/tailspin/.env"],
         "parser regressed: {detail}"
     );
 }
@@ -6776,7 +6776,7 @@ async fn a_patch_whose_every_key_is_unwritable_is_422_and_a_real_noop_is_not() {
 /// AMUX-3715: `?count=1` agrees with the list it describes, and refuses to look
 /// like one.
 ///
-/// Requested by tubescience: they archive in bulk (81 cards in one session) and
+/// Requested by tailspin: they archive in bulk (81 cards in one session) and
 /// lost the ability to see that group, because `amux board archive` sets
 /// archived=1 and leaves `status` alone, so archived work scatters under its old
 /// status with nowhere to review it.
@@ -6963,7 +6963,7 @@ async fn change_feed_never_skips_a_row_written_during_the_read() {
 /// AMUX-3715: archiving a card that carries a live trigger says so, and one
 /// without a trigger does not.
 ///
-/// tubescience's finding, and it is about the primitive rather than the view
+/// tailspin's finding, and it is about the primitive rather than the view
 /// they asked for: `archived` hides a card from every board view AND every
 /// autonomy loop, so a `--trigger` in `source_ref` will never fire again. The
 /// card reads as parked-on-a-condition and is parked forever.
@@ -7074,7 +7074,7 @@ async fn entering_an_undrained_status_stamps_a_revisit_date() {
             "{status} date {due} must be in the future"
         );
         // The stamp is on the card's own history, not only in a response the
-        // caller may never read (Ethan: the card is the source of truth for
+        // caller may never read (owner: the card is the source of truth for
         // its own history).
         let log = got["log"].as_str().unwrap_or("");
         assert!(
@@ -7703,7 +7703,7 @@ async fn a_decision_card_can_be_filed_and_closed_without_claiming_a_merge() {
     //    — the honest `none:` path is offered in `how_to_fix`, so there IS a way
     //    through, but a reader debugging one of the five live cards would see the
     //    artifact demand first and the mis-gating never.
-    const DECIDED: &str = "none: Ethan chose us-east-1 on 2026-08-31; a decision ships no artifact";
+    const DECIDED: &str = "none: The owner chose us-east-1 on 2026-08-31; a decision ships no artifact";
     let (st, _, v) = send(
         &app,
         "PATCH",
@@ -8845,6 +8845,84 @@ async fn review_and_done_are_refused_with_every_unmet_check_listed_together() {
     assert_eq!(v["status"], json!("review"), "{v}");
 }
 
+// ---- AF-1686 (GitHub #510): archived children release their epic ----------
+
+/// An epic whose remaining children were archived as obsolete closes on `done`
+/// without a hand edit of its dependencies. The children are linked both ways
+/// the planner links them (`epic` and the root's `depends_on`). A claim on a
+/// card whose input was archived still waits, and its refusal names the write
+/// that drops the dependency.
+#[tokio::test]
+async fn an_epic_whose_open_children_are_archived_closes_on_done() {
+    let (app, _dir) = app();
+    let epic = create(
+        &app,
+        json!({ "title": "weekly brief", "session": "lane-510", "type": "epic",
+        "desc": "artifact: crates/amux-server/src/api/board.rs" }),
+    )
+    .await;
+    let epic_id = epic["id"].as_str().unwrap().to_string();
+    let mut kids = Vec::new();
+    for title in ["invented undo fix", "invented history fix"] {
+        let v = create(
+            &app,
+            json!({ "title": title, "session": "lane-510", "type": "code", "status": "backlog" }),
+        )
+        .await;
+        let id = v["id"].as_str().unwrap().to_string();
+        let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{id}"),
+            Some(json!({ "epic": epic_id })), &[("X-Amux-Session", "lane-510")]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        kids.push(id);
+    }
+    // The planner's root is claimed before its required outcomes exist.
+    move_as(&app, &epic_id, "doing", "lane-510").await;
+    let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{epic_id}"),
+        Some(json!({ "depends_on": kids })), &[("X-Amux-Session", "lane-510")]).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // Control: while the children are live, done is refused on them.
+    let done = json!({ "status": "done", "evidence": EV,
+        "gate_checked": ["Outcome recorded in the item (what happened, and why it is closed)"] });
+    let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{epic_id}"),
+        Some(done.clone()), &[("X-Amux-Session", "lane-510")]).await;
+    assert_eq!(st, StatusCode::CONFLICT, "live children must hold the epic: {v}");
+
+    for id in &kids {
+        let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{id}"),
+            Some(json!({ "archived": 1, "archive_outcome": "obsolete: not named by the brief" })),
+            &[("X-Amux-Session", "lane-510")]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    // A dependent claim still waits on an archived input, and says how to drop it.
+    let waiting = create(
+        &app,
+        json!({ "title": "needs the undo fix", "session": "lane-510", "type": "chore",
+        "status": "backlog", "next_action": "Do the scoped work" }),
+    )
+    .await;
+    let waiting_id = waiting["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_with(&app, "PATCH", &format!("/api/board/{waiting_id}"),
+        Some(json!({ "depends_on": [kids[0].clone()] })), &[("X-Amux-Session", "lane-510")]).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{waiting_id}"),
+        Some(json!({ "status": "doing", "next_action": "Do the scoped work now" })),
+        &[("X-Amux-Session", "lane-510")]).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    let m = v["missing"].as_array().unwrap().iter()
+        .find(|m| m["check"] == "dependency_archived")
+        .unwrap_or_else(|| panic!("the claim refusal names the archived input: {v}"));
+    assert!(m["fix"].as_str().unwrap().contains("\"depends_on\":[]"), "{m}");
+
+    let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{epic_id}"),
+        Some(done), &[("X-Amux-Session", "lane-510")]).await;
+    assert_eq!(st, StatusCode::OK, "archived children release their epic: {v}");
+    let (_, _, closed) = send_with(&app, "GET", &format!("/api/board/{epic_id}"), None, &[]).await;
+    assert_eq!(closed["status"], json!("done"), "{closed}");
+    assert_eq!(closed["depends_on"], json!(kids), "no dependency edit was needed: {closed}");
+}
+
 // ---- AMUX-4786: the refusal names the DEPENDENCY's type, not a constant -----
 
 /// Park a dependency at `done` carrying an exact type.
@@ -9357,4 +9435,55 @@ async fn an_unchanged_board_with_nothing_stale_still_answers_304() {
     );
     let (st, _, _) = send_with(&app, "GET", "/api/board", None, &[("if-none-match", &etag)]).await;
     assert_eq!(st, StatusCode::NOT_MODIFIED);
+}
+
+// ---- GET /api/board?match= (AF-1789) --------------------------------------
+//
+// Workers searched the board by downloading all of it (?all=1&slim=0) and
+// grepping title+desc themselves. The filter runs on the server now, over the
+// whole desc even for a slim reply, and says it ran.
+
+#[tokio::test]
+async fn board_match_filters_on_id_title_and_desc_and_says_it_ran() {
+    let (app, _dir) = app();
+    let a = create(&app, json!({"title": "alpha card", "desc": "mentions Zebra and lion", "session": "w1"})).await;
+    let b = create(&app, json!({"title": "beta card", "desc": "zebra only", "session": "w2"})).await;
+    create(&app, json!({"title": "gamma card", "desc": "nothing here", "session": "w1"})).await;
+    let (a, b) = (a["id"].as_str().unwrap().to_string(), b["id"].as_str().unwrap().to_string());
+    let ids = |v: &Value| -> Vec<String> {
+        let mut x: Vec<String> = v.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        x.sort();
+        x
+    };
+
+    let (st, h, v) = send(&app, "GET", "/api/board?match=zebra&slim=0", None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let mut want = vec![a.clone(), b.clone()];
+    want.sort();
+    assert_eq!(ids(&v), want, "a word in desc matches, case-insensitively");
+    assert_eq!(hdr(&h, "x-amux-match"), "zebra");
+    assert_eq!(hdr(&h, "x-amux-match-considered"), "3");
+
+    let (_, _, v) = send(&app, "GET", "/api/board?match=ZEBRA%20lion", None).await;
+    assert_eq!(ids(&v), vec![a.clone()], "every word must appear");
+    assert!(v[0].get("desc").is_none(), "a slim reply stays slim; the match read the whole desc");
+
+    let (st, _, v) = send(&app, "GET", "/api/board?q=lion", None).await;
+    assert_eq!(st, StatusCode::OK, "q is an alias of match now: {v}");
+    assert_eq!(ids(&v), vec![a.clone()]);
+
+    let (_, _, v) = send(&app, "GET", "/api/board?match=card&session=w1", None).await;
+    assert_eq!(v.as_array().unwrap().len(), 2, "match composes with session");
+
+    let (_, _, v) = send(&app, "GET", "/api/board?match=zebra&count=1", None).await;
+    assert_eq!(v["count"], json!(2), "count counts the filtered set: {v}");
+
+    let (_, h, v) = send(&app, "GET", &format!("/api/board?match={}", b.to_lowercase()), None).await;
+    assert_eq!(ids(&v), vec![b.clone()], "the id is searched too");
+    assert!(h.get("x-amux-full-dump").is_none());
+
+    // A slim list loads only a prefix of each desc; a match must read it all.
+    let deep = create(&app, json!({"title": "delta card", "desc": format!("{} platypus", "x".repeat(2000))})).await;
+    let (_, _, v) = send(&app, "GET", "/api/board?match=platypus", None).await;
+    assert_eq!(ids(&v), vec![deep["id"].as_str().unwrap().to_string()], "a word past the slim prefix is found");
 }

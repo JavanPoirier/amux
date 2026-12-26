@@ -1,6 +1,6 @@
 # Orchestration contract
 
-Adopted by Ethan on 2026-10-05 ("adopt them all"), after a week of goal spec 12
+Adopted by the owner on 2026-10-05 ("adopt them all"), after a week of goal spec 12
 showed where amux coordinates well and where it does not measure, protect or
 offload. The harness enforces these rules through board transitions, git, launch
 configuration and the steering queue. Prompts may describe a rule; they never
@@ -257,6 +257,26 @@ disabled and does not pass it; `enforce` passes it with `--settings` and sets
 refuses to run the shell instead of running it unconfined; `off` writes nothing.
 `GET /api/workers/{name}/sandbox` shows each rule's source and the measured
 runtime; counters are under `cli_sandbox`. Codex lanes report `unsupported`.
+Home credential files are denied too (`cli_sandbox::CREDENTIALS`): `.my.cnf`,
+`.s3cfg`, `.vault-token`, `~/.config/op`, `~/.password-store`, `.git-credentials`,
+the Gemini and Codex sign-ins by default, and `~/.ssh`, `~/.gnupg`, `~/.aws` and
+`~/.config/gcloud`, which Claude Code's own sandbox preset already denies (measured
+on 2.1.353); `.pgpass`, `.netrc`, `~/.kube/config`, `~/.docker/config.json`, `.npmrc`
+and `.pypirc` only when the owner opts in, because lanes use them.
+`AMUX_CAP_CREDENTIALS` (worker, group or global, most specific wins) takes names:
+`gcloud,ssh` grants (for a preset one that writes `sandbox.filesystem.allowRead`,
+so a gcloud lane can be granted instead of broken), `-kube` denies, `*` and `-*`
+cover all; the view lists each credential with its decision and an unknown name is
+logged, never guessed.
+
+**Turn checkpoints** (`api/turn_checkpoints.rs`): with `AMUX_TURN_CHECKPOINTS=1`
+(worker, group or global; off by default) each turn end records the worker's checkout
+as `refs/amux/checkpoints/<worker>/<n>` from a temporary index, so its index and HEAD
+are untouched; clean and unchanged trees are skipped; `AMUX_TURN_CHECKPOINT_KEEP`
+(20) per worker. `GET /api/workers/{name}/checkpoints` lists them (the owner or the
+worker); `POST .../checkpoints/{n}/restore` is the owner's (a worker gets 403
+`checkpoint_restore_owner_only`) and checkpoints the current state first. Isolated
+workers are skipped. Counters are under `turn_checkpoints`.
 
 **Customer boundary** (governance PR 17, `api/customer_isolation.rs`): the owner
 marks a group (or a worker, or the whole server) with `AMUX_CAP_ISOLATION=boundary`;
@@ -422,7 +442,7 @@ lane is told. `GET /api/land` lists them under `red`. `AMUX_LAND_RED=0` in
 
 ## Acceptance: measured on goal spec 12
 
-Ethan, 2026-10-05: "make sure you monitor gs12 work as the acceptance criteria
+The owner, 2026-10-05: "make sure you monitor gs12 work as the acceptance criteria
 for these rules". A rule is accepted when GS-12 shows its effect, not when its
 code merges. Rollout per rule: a short dogfood on the `amux` lanes, then the
 `gs12-platform` group, then the fleet. The hourly GS-12 check (SCHED-543)

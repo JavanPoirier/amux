@@ -2943,7 +2943,7 @@ STATUS: fixed
 DATE: 2026-09-14
 SESSION: codex
 CARD: none — POST /api/board timed out after 30 seconds; the subsequent backlog read found no matching card
-SYMPTOM: TubeScience Pause returned success and lifecycle=paused while running=true and the terminal badge still said WORKING. Resume re-rendered the old card without a verified runtime transition.
+SYMPTOM: Tailspin Pause returned success and lifecycle=paused while running=true and the terminal badge still said WORKING. Resume re-rendered the old card without a verified runtime transition.
 COST: User could not stop running work; required process-tree, queue, provider-protocol and browser regression tests.
 FIX: Lifecycle integration stops owned provider/tool descendants, gates queued delivery and bootstrap, preserves the conversation reference, and acknowledges only verified transitions. Pending/failed transitions are visible and retryable. Signals: worker_lifecycle_applied, worker_lifecycle_failed, pause_process_stopped, protocol_turn_paused. Process fixtures cover Claude/Codex/Gemini and an unrelated process; browser checks cover desktop, phone and Safari.
 
@@ -2954,7 +2954,7 @@ STATUS: fixed
 DATE: 2026-09-14
 SESSION: codex
 CARD: none — filing the related lifecycle incident timed out; no matching backlog card was returned
-SYMPTOM: Ethan's recording shows mixpeek-finances briefly displaying history, then replacing it with a few native screen lines. TubeScience reproduces the same mostly blank terminal. Claude was on the normal screen (alternate_on=0), and the peek handler only hydrated its saved JSONL history in alternate-screen mode.
+SYMPTOM: Ethan's recording shows mixpeek-finances briefly displaying history, then replacing it with a few native screen lines. Tailspin reproduces the same mostly blank terminal. Claude was on the normal screen (alternate_on=0), and the peek handler only hydrated its saved JSONL history in alternate-screen mode.
 COST: User lost usable conversation navigation; required matching the recording to live tmux state and repeated refresh/resize browser tests.
 FIX: Load Claude conversation history in either terminal screen mode. Signal normal_screen_history_restored identifies the recovered path. A server regression test pins normal-screen history and a browser test covers reopen, refresh and resize from desktop to phone.
 
@@ -3055,7 +3055,7 @@ STATUS: open
 DATE: 2026-09-17
 SESSION: Ethan via Codex
 CARD: AF-911
-SYMPTOM: Two Stop tubescience rows appeared with a 15-second timeout. The two interaction IDs were attempted five and two times; both eventually reached the asynchronous handler and emitted stopped at 13:08:46 UTC. A separate start followed. The same interval had a 65-second health probe. Policy role lookup and legacy worker routing still acquired database readers synchronously on HTTP runtime threads; Stop also typed slash commands into a busy composer and waited for its shell.
+SYMPTOM: Two Stop tailspin rows appeared with a 15-second timeout. The two interaction IDs were attempted five and two times; both eventually reached the asynchronous handler and emitted stopped at 13:08:46 UTC. A separate start followed. The same interval had a 65-second health probe. Policy role lookup and legacy worker routing still acquired database readers synchronously on HTTP runtime threads; Stop also typed slash commands into a busy composer and waited for its shell.
 COST: Ethan could not tell whether Stop was accepted or effective, repeated the action, and waited through duplicate requests while tools continued running.
 FIX: Cache the running executable hash once per process: writer-origin telemetry measured invariant recording at 97.6s and 89.9s because roughly 700 result rows each rehashed the whole executable inside the serialized write. Candidate activation hashing stays uncached so replacement binaries are still checked. Yield during policy-role/routing reads, persist and coalesce pending Stop intent across tabs, preserve Stop/Start ordering, and route Stop through the existing process-tree termination used by Pause. Record confirmed stop/failure and final interaction progress. Fault-injection tests exercise exhausted readers, browser outage/replay on desktop and mobile, and descendant termination. Originator confirmation remains pending.
 
@@ -3110,9 +3110,9 @@ STATUS: open
 DATE: 2026-09-17
 SESSION: Ethan via Codex
 CARD: AF-914
-SYMPTOM: TubeScience TUBES-2461 acknowledged its Doing gate, then the next tick parked it against a Done census mis-typed as code. Old serial-order requirements survived in flat gate overrides and waiting fields after dependency edges had been removed. Active workers had 25 cross-board dependencies, including Studio waiting on paused backend work. Routed requests and peer-message capture bypassed the own-board create rule. Blocker-review identities included appended descriptions, so progress notes could rearm model turns.
+SYMPTOM: Tailspin TSPIN-2461 acknowledged its Doing gate, then the next tick parked it against a Done census mis-typed as code. Old serial-order requirements survived in flat gate overrides and waiting fields after dependency edges had been removed. Active workers had 25 cross-board dependencies, including Studio waiting on paused backend work. Routed requests and peer-message capture bypassed the own-board create rule. Blocker-review identities included appended descriptions, so progress notes could rearm model turns.
 COST: Workers ran without a valid highlighted card, or waited for other workers and repeated reviews instead of completing their own outcomes.
-FIX: Make boards self-contained by default: refuse cross-board assignments/dependency writes, retain peer messages as coordination without minting tasks, and correct fleet guidance. Keep the explicit legacy cooperative opt-in separate from the default. Reject unready Doing transitions atomically using the pickup predicate. Suppress blocker-review repeats on note-only changes. Repair TubeScience's measured census type, preserve outcome requirements in acceptance criteria with per-column gates, and turn active workers' foreign waits into owned next actions while preserving real access, spend and customer-outbound restrictions. Originator confirmation remains pending.
+FIX: Make boards self-contained by default: refuse cross-board assignments/dependency writes, retain peer messages as coordination without minting tasks, and correct fleet guidance. Keep the explicit legacy cooperative opt-in separate from the default. Reject unready Doing transitions atomically using the pickup predicate. Suppress blocker-review repeats on note-only changes. Repair Tailspin's measured census type, preserve outcome requirements in acceptance criteria with per-column gates, and turn active workers' foreign waits into owned next actions while preserving real access, spend and customer-outbound restrictions. Originator confirmation remains pending.
 
 ## Studio repeatedly waits for approval of the same variable-path cleanup pattern
 AREA: gates
@@ -3746,7 +3746,7 @@ STATUS: fixed
 DATE: 2026-09-23
 SESSION: amux
 CARD: AMUX-4934
-SYMPTOM: `board.todo_is_reachable_by_dispatch` asserts "every live todo card belongs to a lane board_drive will actually dispatch to" and derives "stranded" from `session_is_isolated` alone. board_drive does skip isolated lanes, so the claim is true about PUSH and silent about PULL. A running isolated lane serves its own board, so its `todo` card is the item it picks up next. The check failed for 19065 evaluations between 2026-09-06 and 2026-09-21 and did not self-heal. At re-check it named gs-1-tubescience-parity and gs-4-gke-minimization, which had moved their OWN cards 58 and 23 times, 22 of those to `done`, with no other actor in `board_change_log`. Each held 1 doing and 1 todo, plus 17 and 4 done. One was ACTIVE at the time.
+SYMPTOM: `board.todo_is_reachable_by_dispatch` asserts "every live todo card belongs to a lane board_drive will actually dispatch to" and derives "stranded" from `session_is_isolated` alone. board_drive does skip isolated lanes, so the claim is true about PUSH and silent about PULL. A running isolated lane serves its own board, so its `todo` card is the item it picks up next. The check failed for 19065 evaluations between 2026-09-06 and 2026-09-21 and did not self-heal. At re-check it named gs-1-tailspin-parity and gs-4-gke-minimization, which had moved their OWN cards 58 and 23 times, 22 of those to `done`, with no other actor in `board_change_log`. Each held 1 doing and 1 todo, plus 17 and 4 done. One was ACTIVE at the time.
 COST: The remedy printed in its own failure message is "reassign them to a lane that is dispatched, or move them to `backlog`", so following the instrument would have demoted the queued next item of two working lanes, one of them live. The population also refills by design, so the card can never be closed by draining it: AMUX-4850 was filed for the same signature, closed honestly by working the single card it named rather than sweeping, and the fault returned as AMUX-4934 with a different population two weeks later. Two full investigation cycles, and 15 days of an invariant surface carrying a permanent red that trains readers to discount it.
 FIX: 62f9e7ba. A lane must ALSO not be running to count as stranded, using `is_running`, the same probe `registered_lanes_running_check`, the sessions list and `amux start-all` already trust, resolved only for isolated lanes that hold todo cards rather than the whole fleet. The 2026-09-06 defect that justified the check (123 of 209 live todo cards parked on one lane) is still reported, because a lane nobody is running cannot pull either, and the test pins that half as an explicit control: excluding every isolated lane would satisfy the new assertion while silently retiring the old one. The general shape, and why this belongs with the other 38 `instruments` entries: the check measured the mechanism it knew about (dispatch) and reported it as the only mechanism, so a lane doing the same work by another route read as a failure with no truthful move (ethos rule 3).
 
@@ -6076,7 +6076,7 @@ SYMPTOM: at ~04:2xZ amux-helper asked the owner a question with Claude Code's
   ScheduleWakeup chain could not fire (the turn never ended), and its sessions
   API row kept reading status=active, turn_state=running, so no dashboard or
   sweep showed a stall.
-COST: ~8 h with no orchestration on a deadline night. The TubeScience chain
+COST: ~8 h with no orchestration on a deadline night. The Tailspin chain
   failed three times and aborted, a breaker re-tripped hourly, and three release
   decisions went unanswered until the owner noticed by hand.
 FIX: scripts/worker-stall-watch.sh, run every 5 min as a shell schedule for the
@@ -6094,9 +6094,9 @@ STATUS: fixed
 DATE: 2026-10-26
 SESSION: amux-helper
 CARD: none (amux-helper is isolated and has no board)
-SYMPTOM: tubescience-parity's hourly reminder SCHED-819 (kind shell, command
-  `amux send tubescience-parity ...`) never woke it. The scheduler row read
-  last_delivery=error, last_refusal_reason "send to tubescience-parity FAILED:
+SYMPTOM: tailspin-parity's hourly reminder SCHED-819 (kind shell, command
+  `amux send tailspin-parity ...`) never woke it. The scheduler row read
+  last_delivery=error, last_refusal_reason "send to tailspin-parity FAILED:
   target is an isolated (raw-agent) worker: amux automation is not delivered into
   it". The stall watchdog (scripts/worker-stall-watch.sh) woke idle lanes the same
   way, with output to /dev/null, and logged action=wake_sent whatever happened,
@@ -6120,7 +6120,7 @@ STATUS: open
 DATE: 2026-10-26
 SESSION: amux-helper
 CARD: none (amux-helper is isolated and has no board)
-SYMPTOM: the owner made TubeScience latency the #1 priority at 16:22Z and asked
+SYMPTOM: the owner made Tailspin latency the #1 priority at 16:22Z and asked
   for a sub-second design study. mxp-gs12 had 8 subagents running
   (AMUX_MAX_SUBAGENTS), two of them sub-agents spawned by a reviewer, and the
   boundary-guard refused the new Agent call. A stopped agent keeps its slot
@@ -6365,7 +6365,7 @@ STATUS: fixed
 DATE: 2026-11-28
 SESSION: mxp-presales
 CARD: AF-1451
-SYMPTOM: ~/.amux/tmp/mxp-presales/burst.HnLZ (103 MB: the runner, 200 fetched pages, state.json, events.jsonl and the per-leg reports for Primis's 11-27 burst proof) vanished, and so did its sibling e2e.7BQG a day earlier. The lane did not delete them and could not find what did; boundaries.jsonl had no rm of either path.
+SYMPTOM: ~/.amux/tmp/mxp-presales/burst.HnLZ (103 MB: the runner, 200 fetched pages, state.json, events.jsonl and the per-leg reports for Wingtip's 11-27 burst proof) vanished, and so did its sibling e2e.7BQG a day earlier. The lane did not delete them and could not find what did; boundaries.jsonl had no rm of either path.
 COST: the per-article timings for leg 2's two batches were lost unread, and about an hour went into rebuilding the runner from the transcript for a re-run.
 MECHANISM: scripts/mac-cleanup-tick.sh reap_lane_tmp (SCHED-465, hourly) removes a lane TMPDIR entry once nothing in it changed for LANE_TMP_IDLE_MIN, which ~/.amux/amux.env sets to 720. burst.HnLZ was last written 11-27 17:45Z and removed 11-28 06:58Z. Every removal was logged to ~/.amux/logs/mac-cleanup/lane-tmp-removed.log, but only entries of 500 MB or more were given notice, so a smaller entry went with no message to its lane, which did not know the ledger existed.
 FIX: an idle entry under the notice size is held in ~/.amux/tmp/.held/<lane>/<entry>.<epoch> for LANE_TMP_HOLD_H (48) hours instead of deleted, and the lane gets one message per tick naming where each held entry went and how to keep it (verdict=lane_tmp_entry_held). The ledger line carries held=<path>; past the hold it is deleted with verdict=lane_tmp_held_purged. LANE_TMP_HOLD_H=0 restores immediate deletion. scripts/test-mac-cleanup-lane-tmp.sh covers hold, message, purge and hold off.
@@ -6527,7 +6527,7 @@ STATUS: fixed
 DATE: 2026-11-29
 SESSION: mixpeek-meta-worker
 CARD: AF-1484
-SYMPTOM: the "Shared checkouts" section's READER recipe was `git show origin/main:scripts/graft-push.sh > "$GP" && bash "$GP" --from <sha> <paths>`. mxp-tubescience followed it five times in a week (96007f03311, 4ad594f286, 840c6e0b38, 8911979775, 75dcc14483), pushing straight to mixpeek's main with no merge-queue candidate.
+SYMPTOM: the "Shared checkouts" section's READER recipe was `git show origin/main:scripts/graft-push.sh > "$GP" && bash "$GP" --from <sha> <paths>`. mxp-tailspin followed it five times in a week (96007f03311, 4ad594f286, 840c6e0b38, 8911979775, 75dcc14483), pushing straight to mixpeek's main with no merge-queue candidate.
 COST: 96007f03311 reached main with its own infra gate red, and every server and infra land stalled 81.68 min.
 FIX: the recipe now uses a generic script, and a paragraph beside it says it is for running a script, that member paths land through `amux land`, and that graft-push.sh is not a landing path. mixpeek-cicd is changing graft-push.sh itself to refuse or hand off (due 11-30 12:00Z).
 
@@ -6539,7 +6539,7 @@ DATE: 2026-11-29
 SESSION: mixpeek-meta-worker
 CARD: AF-1486
 SYMPTOM: git-shared-guard.py matches graft-push.sh and `git push ... main` (contract rule 5) but refuses only when GET /api/land/policy answers queue=true. For mixpeek it answered {"declared":false,"gate":null,"queue":false,"tree_read":true}, because only amux.queueGate counted as a declaration, while mixpeek's land.conf sets landmergequeue = enforce.
-COST: with the CLAUDE.md recipe (AF-1484), five mxp-tubescience commits skipped the merge queue this week, and one stalled every server and infra land for 82 min.
+COST: with the CLAUDE.md recipe (AF-1484), five mxp-tailspin commits skipped the merge queue this week, and one stalled every server and infra land for 82 min.
 MECHANISM: one field, queue, meant both "the server lands this lane" (read by `amux land` to hand off) and "a push to main is refused" (read by the guard). An enforced client merge queue is the second without the first.
 FIX: /api/land/policy also answers push_refused (queue, or landMergeQueue = enforce at origin/main) and merge_queue; the guard refuses on push_refused with a reason naming the merge queue, and the refusal logs verdict=worker_push_refused via=. queue is unchanged, so mixpeek's lands stay on its merge queue.
 
@@ -6781,3 +6781,487 @@ CARD: AF-1614
 SYMPTOM: mvs-infra filed two owner decisions on expiry rules as `amux board add "<title>"` then `amux board needsyou <id>`. The add carried no structure, so semantic intake folded each into the open card MI-6149 (card log 12:11: action=append target=MI-6149) and answered with MI-6149's id. The CLI printed that id the way it prints a new card, so the needsyou that followed rewrote MI-6149's ask and moved it to needsyou until mvs-infra moved it back. `board add` had no way to carry the ask, so the lane could not file the asks at all.
 COST: two owner asks never became cards; mixpeek-meta-worker carried them to the owner by hand, and MI-6149 sat in the owner's queue with someone else's question.
 FIX: `amux board add --actor --ask --question --unblocks` creates the card in needsyou with its typed ask in one POST. ask_* are structured keys, so intake never compares it, and the server's needsyou create gate validates the four fields in that request. Every create answered card_created=false now prints "NOT a new card", the target id and intake's reason, with verdict=board_create_folded. The server already logs the fold as "semantic intake: action=append" on the card and in server-rs.log. scripts/test-board-add-owner-ask.sh: 12 checks; dropping the warning fails 3, filing the ask as todo fails 1.
+
+## The land gate blames a change for a test that also fails on main when its rerun does not measure
+AREA: land
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-06
+SESSION: amux-frustrations
+CARD: AF-1629
+SYMPTOM: AF-1617's land (fcadfe5a7, 4 files in the order-fill path) read rust_fail on amux-server::dead_pane_status retained_dead_pane_cannot_remain_idle_in_worker_api with flaky=[] and inherited=[] (receipt d1807997560343a45fc34248c656a3f5397ca05d). The same test fails 2 of 2 on origin/main on this host. rust_leg reruns a failure on the change and then on origin/main, and a rerun that returns no result (non-zero exit with no FAIL line, or a timeout) counted as "still failing, and not on main". The report said nothing about it.
+COST: about 60 min of gate time over two runs on a loaded host; AF-1617 and AF-1621 stayed off main.
+FIX: rust_leg records rerun_unmeasured and base_unmeasured with the run's tail, the report prints an "unclassified" line naming which rerun could not judge, and the gate logs verdict=rust_failures_unclassified. It still blocks, since an unmeasured rerun cannot claim a pass. scripts/test-land-gate-rust-classify.py: 8 checks; dropping the record fails 3. The checks step that ran test-land-gate-revert-first.py on its own line under `set -uo pipefail` without -e never failed the step; both tests are now in its && chain.
+
+## amux order fills nothing on a Stripe Checkout that shows a payment-method list
+AREA: payments
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-05
+SESSION: mixpeek-finances
+CARD: AF-1617
+SYMPTOM: `amux order --amount 25 --url <Stripe Checkout on the merchant's own domain>` answered "no payment field on this page took a value": every key not_found, nothing submitted. The lane read it as card fields on the page itself that the fill skipped. The page holds them in a Stripe Payment Element frame (js.stripe.com, which the fill does reach: attached=6 reached=6 filled=[]), and that frame shows Card and Bank as radios and mounts no card field until Card is chosen. A retry against Stripe's own checkout host was refused by the payments boundary, because that command also piped through python3 and the rule matches an interpreter word plus a provider host anywhere in the command.
+COST: a real-card e2e the owner approved (MF-4819) blocked, and a wrong mechanism (custom domain, no iframe) reported upstream. On 2026-12-06 mixpeek-funnel hit the same page from the owner's flagship test (studio/e2e/flagship-lifecycle.mjs, PAY=card): same answer, email included, since Stripe shows it prefilled and read-only; its card payment was blocked too.
+FIX: vault_fill.js chooses the card payment method when a card is wanted and no card field shows (a radio or tab with value card, or a radio, tab, label or expandable button whose whole text is Card), waits up to 5 s for its fields, and returns revealed=card or card_clicked_no_fields. vault_fill_frames logs revealed=[host:card]. e2e/vault-fill-script.test.mjs: 2 new tests (radio and button openers; controls for no card wanted, a field already shown, and "Gift card balance"); dropping the click fails one, loosening the text match fails the other.
+
+## A worker's answer to an admin-group worker is refused and nobody is told
+AREA: messaging
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-05
+SESSION: mixpeek-meta-worker
+CARD: AF-1621
+SYMPTOM: mixpeek-meta-worker (groups admin, infra, mxp-cloud) messages any worker with owner reach. Its 18:00Z sweep reached mixpeek-studio, mxp-tailspin and mxp-canvas-apps; each answered at about 18:47Z and got "worker group boundary refused: mixpeek-studio [plg] -> mixpeek-meta-worker [admin, infra, mxp-cloud]". The refusal reached only the sender. The admin worker that asked saw silence and re-asked.
+COST: three answers unread for three hours, repeated re-asks to lanes that had already answered, and three lanes asking the owner to relay.
+FIX: when send_post refuses a worker's message to an admin-group worker on the group boundary, the admin worker gets a fixed notice naming the sender, the time and `amux peek <sender>`, with none of the sender's words (one per pair per hour, verdict=admin_reply_refused). The refusal itself is unchanged. An admin worker already reads any pane, so the notice reaches nothing it could not. Letting the answer through (a reply grant) is left to the owner: mention_grants.rs records the owner's rule that workers cannot open the boundary themselves.
+
+## The ChatGPT/Codex connector fails with -32603 because cloud.amux.io stopped serving /mcp, and the relay status read ok
+AREA: connectors
+SEVERITY: blocks-work
+STATUS: open
+DATE: 2026-12-06
+SESSION: amux-mentions bridge (Codex, on the owner's request)
+CARD: AF-1634
+SYMPTOM: codex_apps/amux.list_workers({}) failed three times with "Mcp error: -32603: Internal error" while the local API answered 200. No tool_call has reached the server since 2026-10-08 (chatgpt-app-audit.jsonl). /api/tunnel/status read running=true ok=true with url=null and error "register failed: 404 for https://cloud.amux.io/tunnel/register". cloud.amux.io is now the Cloudflare Worker: /mcp and the OAuth metadata 302 to amux.io/concierge (aa4e58578), POST /mcp is 404. gateway.py still carries the /mcp front door and /tunnel/register, but nothing routes that host to it.
+COST: the installed ChatGPT/Codex connector is dead with an opaque error; a lane built a separate local plugin to reach workers; the relay retried every 30 s for weeks with nothing in the log.
+FIX: partial. /api/tunnel/status gains verdict (relay_serving, relay_unregistered, relay_stopped) and reachable, and a failing registration logs WARN verdict=tunnel_register_failed (first failure, then every 120th). A public MCP endpoint needs the owner: route cloud.amux.io's /mcp, OAuth and /tunnel paths from the Worker to the gateway, or move the connector to another host.
+
+## amux order still filled nothing on Stripe's hosted checkout after the AF-1617 fix: its Card control is a div role=button
+AREA: payments
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mixpeek-funnel
+CARD: AF-1617
+SYMPTOM: supersedes the 2026-12-05 entry's FIX. After 5250479a6 the flagship PAY=card run (02:50Z) still answered "no payment field on this page took a value", and vault_fill_frames logged revealed=[]. On pay.mixpeek.com every payment field, the email included, is in the js.stripe.com elements-inner-habanero frame; the top page holds only the promo code input. Its Card method is <div role="button" data-value="card" aria-expanded="false"> whose text is "Card Visa Mastercard American Express Discover". The opener looked for a radio, tab or role=radio with value card, or an exact "Card" text, so it matched nothing. The fixture had a radio and a plain button, never the real shape.
+COST: the owner's flagship card test failed a second time after the fix was reported live; one more round trip for mixpeek-funnel.
+FIX: the opener also accepts [role="button"][data-value="card"]. Checked on the live session through the logged CDP proxy: the selector finds Stripe's p-AccordionButton and clicking it mounts cc-number, cc-exp, cc-csc and cc-name (nothing typed, nothing submitted). e2e/vault-fill-script.test.mjs gains that exact control as a fixture; removing the selector fails it.
+
+## A detached land waiter exits rc 1 with no line when a holder's batch replays its commit under a new sha
+AREA: land
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mixpeek-frustrations
+CARD: AF-1639
+SYMPTOM: holder backend landed batch bf4612912c4 on mixpeek main at 04:55Z, its own line naming all four waiting tickets. The waiters at positions 3 and 4 logged "landed in a batch"; the waiters at 1 and 2 (mixpeek-frustrations abef081a7f5, mxp-namespace-templates becfecab5f2) ended rc 1 after "still waiting ... verdict=land_waiting" with no further line. Both commits are on main, replayed by the batch: abef081a7f5 as 2bd55a800a0, becfecab5f2 as 672ed70f237. The waiter's already-landed check was an ancestry test, which cannot see a replay, and its EXIT trap only cleaned up, so whatever failed under set -e left no trace. Same shape twice on 12-06 for 88959fb47d0.
+COST: each silent exit read as a commit dropped from the queue; the lane ran a daily check to find them a day later, and requeued one that had landed.
+FIX: _land_ticket_on_remote counts a ticket as landed when it is an ancestor or every commit it has beyond the branch is there as the same patch; the waiter's already-landed check uses it (verdict=land_already_on_remote). The waiter's EXIT trap now logs "WARN the waiter ended with rc N; last command: ...; ticket X: its change IS (or is not) on <branch> verdict=land_waiter_exit". LAND_BEHAVIOR_VERSION 2026-12-07.72 so queued waiters re-exec onto it. scripts/test-land-waiter-replayed.sh: 8 checks; dropping the patch test fails 2, reverting the call site fails 1. Which command failed in the 12-07 waiters is not recoverable from their logs; the next one will name it.
+
+## amux order --auto-submit filled Stripe's checkout, then exited 1 with no reason and never pressed Subscribe
+AREA: payments
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mixpeek-funnel
+CARD: AF-1617
+SYMPTOM: flagship run 26 (04:23Z): the fill worked (revealed=[js.stripe.com:card], number, exp, cvc, name, zip filled, verdict=order_completed), but amux order exited 1 after printing only "order form filled by the harness". The submit step searched the top page alone, for a button reading "place order", "complete", "pay now", "submit order" or "confirm". Stripe's hosted checkout keeps <button type="submit" data-testid="payment-form-submit-button">Subscribe</button> inside the js.stripe.com frame, so nothing was clicked, and cmd_order ended on `[[ "$submitted" == "yes" ]] && echo`, whose false test became the function's silent rc 1. e2e/vault-fill-script.test.mjs, the only test of the fill script, was not in any CI workflow.
+COST: a third flagship run with no payment, and a round trip for mixpeek-funnel to ask why.
+FIX: when the page has no submit button, the server runs FRAME_SUBMIT_JS in each payment frame: Stripe's test id first, else a submit button whose text starts with a pay verb ("Pay with", a plain button, is never pressed); it logs verdict=order_submit with where it clicked. cmd_order prints "filled but NOT submitted: <reason> (verdict=order_submit_missing)" and returns 1. Tests: scripts/test-order-submit-missing.sh (4 checks), a frame-submit case in e2e/vault-fill-script.test.mjs that mutating either rule fails by name, and both now run in the checks catalogue.
+
+## amux order's submit found no payment frame because Chrome reports each frame's attach only once
+AREA: payments
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mixpeek-funnel
+CARD: AF-1617
+SYMPTOM: flagship run 28 (05:53Z, after 265b2515a) filled the card in the js.stripe.com frame, then answered "filled but NOT submitted: no submit button found"; the server logged verdict=order_submit place=- n_considered=1, so the frame step tried no frame. CdpClient::attach_frames read the frames from Target.attachedToTarget events after Target.setAutoAttach. Chrome sends those once per frame, on the first setAutoAttach of a connection: the fill's call took them, and the submit's second call on the same connection got an empty list. The 265b2515a tests stubbed frames, so they could not see it.
+COST: a fourth flagship run with no payment.
+FIX: CdpClient keeps the iframe sessions it has attached (added on attachedToTarget, dropped on detachedFromTarget) and attach_frames returns all of them. attached_frames_tests: a second attach with no new events still returns the first attach's frame, and a detached one is dropped; returning nothing from the merge fails it.
+
+## amux browser for google.com says to start route on ethan, which always stops at Google's password page
+AREA: browser
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mxp-brand-a-day
+CARD: AF-1640
+SYMPTOM: troubleshooting Google sign-in for the owner, the lane followed `amux browser for https://drive.google.com`, whose "start it:" line read `amux browser route start {"profile":"ethan"}`. Every attempt stopped at "Enter your password". The same output's why line said google.com binds its session to the browser that signed in and named `amux cdp open`, and profile-for returned session_bound=true, but the actionable line ignored both. What worked: CDP into the owner's Chrome, and for Studio's Drive OAuth (state bound to an HttpOnly mxp_oauth_state cookie, MS-1378) setting that cookie in the tab with `amux cdp evalraw <tab> Network.setCookie` before `amux cdp nav` to the consent URL.
+COST: several failed sign-in attempts before the lane found the CDP path on its own.
+FIX: for a session_bound site the start line is `amux cdp open <url>` with verdict=browser_for_session_bound, followed by the state-cookie step. scripts/test-browser-for-session-bound.sh: 4 checks; dropping the branch fails 3. The CUA Docker half of the report is AF-1641.
+
+## amux order said "order submitted" while Stripe kept the checkout open: the billing address never reached its frame
+AREA: payments
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mixpeek-funnel
+CARD: AF-1617
+SYMPTOM: flagship run 29 (06:40Z, after b5c0a925b): verdict=order_submit submitted=true place=js.stripe.com, amux order rc 0 "order submitted", yet no subscription appeared, and the checkout session (cs_live_bgW2...) still showed the open form when reopened read-only. Stripe's card frame also holds the billing address (addressLine1, locality, postalCode), which this checkout requires. FRAME_KEYS sent only card fields and zip into payment frames, and the address and city matchers wanted an exact autocomplete="address-line1" where Stripe writes "billing address-line1" and names the city input locality. The submit step returned after 2 s without reading the form, so a refused click read as submitted.
+COST: a fifth flagship run with no payment, a false "order submitted", and mixpeek-finances asked to check Stripe for a charge.
+FIX: FRAME_KEYS adds address, city, state and country; the address fields match autocomplete by token (~=), and city also by locality. After the click, FRAME_SUBMIT_JS reads the frame's alerts and field errors for up to 6 s and returns them; the server logs form_errors on verdict=order_submit, and amux order prints "submit was clicked, but the payment form shows: ... (verdict=order_submit_rejected)" with rc 1. Tests: billing-address fixture, post-click error fixture, CLI case; mutating each rule fails its test by name.
+
+## amux order's submit answered "no submit button found in the payment frame" for every frame, and could not say why
+AREA: payments
+SEVERITY: blocks-work
+STATUS: open
+DATE: 2026-12-07
+SESSION: mixpeek-funnel
+CARD: AF-1617
+SYMPTOM: flagship run 30 (07:30Z, after f274263e6) filled all nine fields in Stripe's frame, then logged verdict=order_submit submitted=false reason="no submit button found in the payment frame" n_considered=12, 0.6 s after the fill. Run 29 found and clicked the same button. A payment frame whose submit script failed to run counted as tried and logged nothing, so the line could not tell a frame without the button from one that never answered. A check on an open session through the logged CDP proxy ruled out one cause: setting the billing country does not re-mount Stripe's card frame (same target id, button present).
+COST: a sixth flagship run with no payment; the mechanism is still unknown.
+FIX: partial, for evidence and resilience. The submit opens a fresh CDP connection per attempt (CdpClient::reopen), so every frame is reported as it is at that moment, and tries 3 times 2 s apart. A frame whose script fails logs verdict=order_submit_frame_unreachable, and the order_submit line carries frames=[<frame>: <answer>] for every frame tried. The next run names which frame said what.
+
+## The waiter exit note I added in 18e1fb118 turned a waiter's rc 7 into rc 1 and redded main
+AREA: land
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: amux-frustrations
+CARD: AF-1639
+SYMPTOM: from 265b2515a on, checks shard 2 failed scripts/test-land-remote-lease.sh case 31 ("rcw=1 rca=0", a waiter whose worktree is deleted must end rc 7). It passes on 18e1fb118^ and fails after. The waiter's EXIT trap runs after cmd_land has returned, when its locals me, log and key are gone; _land_waiter_exit_note logged through _land_log, which reads $me, so set -u stopped the trap with "me: unbound variable" and the process ended rc 1. The comment beside that trap warned of exactly this. My test called the note directly, with those names set, so it could not see it; 18e1fb118's own checks run never executed shard 2 ("ran nowhere").
+COST: main's checks red on 6 pushes alongside two other reds; a waiter with a deleted checkout reported rc 1 instead of 7.
+FIX: the trap passes log, me and key expanded when it is set, and the note writes its line itself. test-land-waiter-replayed.sh adds "the note runs with no cmd_land locals set" and "an exit through the note keeps its status" (rc 7); reading $me again fails both. test-land-remote-lease.sh passes in full locally. LAND_BEHAVIOR_VERSION 2026-12-07.73.
+
+## amux send reports send_delivery_unknown for sends the server delivered, so senders resend the same instruction
+AREA: messaging
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mxp-brand-a-day
+CARD: AF-1663
+SYMPTOM: 12-07 13:40-14:00 ET, `amux send gtm-engine` returned send_delivery_unknown three times while /api/health answered 200, and the sender saw nothing in gtm-engine's pane. gtm-engine's message history holds all four copies (18:39, 18:40, 18:43, 18:43Z), each submit_verdict=confirmed, and the server logged client_left_mid_send for them: the sends outlasted the CLI and the server finished them detached (AMUX-4589). The CLI gave a send one try plus two 5 s retries, about 12 s, then printed UNCONFIRMED. 62 send_delivery_unknown rows in ~/.amux/logs/send-failures.jsonl in 24 h, 55 of them 15:00-18:00Z under host load.
+COST: duplicate instructions to a working lane and hand resends; the sender had no way to confirm delivery short of reading the recipient's pane, which is the wrong instrument.
+FIX: transport failures retry the same message ID on a time budget (AMUX_SEND_SETTLE_S, default 90 s) instead of after two tries; the server answers "pending" for a send still in flight and then its settled outcome, so the CLI prints the real result. To confirm a send by hand: the recipient's GET /api/history entry for that message shows submit_verdict. scripts/test-send-settle-budget.sh: 3 checks; restoring the two-try break fails the recovery case.
+
+## A schedule deferred by host pressure shows no reason: it reads enabled, never run, never refused
+AREA: scheduler
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: mxp-presales
+CARD: AF-1660
+SYMPTOM: SCHED-3156, a once shell step due 15:55Z, read enabled 1, run_count 0, last_run null, last_refusal_reason null at 16:00Z, and nothing said why. The host was critical: the 15:50Z tick logged due=104 fired=0 dispatched=1 deferred=103, and the starvation floor fires one held schedule per tick, oldest first, after 30 minutes, so this one waited behind about a hundred older ones. A deferral was counted in the tick line with no schedule id and written nowhere on the row, and its creator was not told that critical=1 makes a timed shell schedule fire on time.
+COST: a timed production proof step started six minutes late by hand, found only because the next step looked for its output file.
+FIX: on its first deferral at a given due time a schedule's row gets last_delivery=deferred and a last_refusal_reason naming the host level, the floor, and critical=1 as the way to run on time, logged verdict=schedule_host_deferred with the id; a later fire's record_run overwrites the stamp. scheduler test a_critical_host_defers_a_fire_without_recording_or_advancing_it asserts the stamp and its replacement; removing the stamp fails it.
+
+## The backlog drain hands out the oldest card first, so a lane closes S3s while S1s wait
+AREA: board
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-07
+SESSION: amux-frustrations
+CARD: AF-1653
+SYMPTOM: auditing mixpeek-frustrations for the owner (AF-1650): in the week to 12-07 it closed 13 S1, 112 S2 and 144 S3 cards while 63 S1/S2 cards older than 24 h sat in its backlog. drainable_backlog_rows returned eligible cards ORDER BY pinned, created ASC, and the drain promoted the first; pickup_score (pins, tag severity, dependents) ran only for cards already in todo. The frustration lanes also write severity as S1/S2, which tag_severity did not read.
+COST: the worst defects on the busiest frustration lane waited behind older minor ones.
+FIX: the drain sorts its eligible cards by pickup_score, so a severity tag, a pin or a card others depend on comes first, logged verdict=backlog_drain_severity_first; tag_severity also reads s1/s2 and sev:s1/sev:s2. board_drive test: a newer S1-tagged card is offered before an older untagged one.
+
+## The CRM files our own mail and vendor robots' mail as a contact's reply
+AREA: crm
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-08
+SESSION: amux-frustrations
+CARD: AF-1693
+SYMPTOM: reported by gtm-engine, forwarded by mixpeek-frustrations: a GTM cockpit email from info@mixpeek.com to ethan@mixpeek.com fired crm.contact.replied on PPL-12889 (email info@mixpeek.com, name "info"), with the digest body as the reply snippet; a Calendly "New Event" notice from notifications@calendly.com did the same on PPL-7873. capture_events attached any email.received to the contact whose email matched the sender, whoever sent it.
+COST: phantom replied events in the engagement stream; any touch or nudge logic keyed on a reply could queue a touch to our own inbox or stop a sequence on a robot's mail. Benign on 12-08 (open and stopped touches 0 on both).
+FIX: mail from the receiving inbox's own domain or from one of the CRM's sending inboxes (crm_mailboxes) is internal and attaches to no one (verdict=crm_capture_internal_skipped); mail from an automated sender (local part no-reply, notifications, mailer-daemon and the like) likewise (verdict=crm_capture_automated_skipped). crm_agent test: both cases produce no interaction and no event; disabling either rule fails it at its own line. The two existing contacts are left for the owner to remove.
+
+## Every Rust land leg is refused target_size although the cleanup sweep has nothing left to take
+AREA: build
+SEVERITY: blocks-work
+STATUS: fixed
+DATE: 2026-12-09
+SESSION: amux-frustrations
+CARD: AF-1714
+SYMPTOM: land gates for 1701, enroll, 505a and the AF-1672 retry each reported rust_unmeasured after 7 to 18 s: cargo_budget_refused reason=target_size, debug 72.4G against the 64G cap. debug/deps held 459 test executables over 154 stems, three per stem, which is what mac-cleanup-tick keeps; its superseded arm pruned 0 executables on the same ticks.
+COST: four lands failed without running a Rust test, and each re-queue waited hours for a gate slot (one waited 4h20m); every lane sharing the target was refused the same way.
+FIX: cargo-budget asks what the sweep would leave. When the sweep cannot bring the target under the cap, the cap grows by the kept test executables past their 60% share and logs verdict=cargo_budget_cap_below_floor; other growth still refuses. scripts/test-cargo-budget.py covers both arms, each mutated red.
+
+## The session header shows a worker's launch folder, not the worktrees it works in, so its file links look missing
+AREA: dashboard
+SEVERITY: costs-correctness
+STATUS: open
+DATE: 2026-12-09
+SESSION: studio-plg
+CARD: AF-1743
+SYMPTOM: Ethan, 10:45: studio-plg's session header read /Users/ethan/Dev/mixpeek/studio with a detached-HEAD warning, while all its work that day was in mixpeek worktrees .worktrees/studio-plg-wt36, -wt37, -wt38 and one Claude agent worktree under .claude/worktrees. A doc path the worker gave existed only in wt38, so the owner opened it and found nothing. Claude returns the shell to the launch cwd after every command, so the cwd amux reads is never the worktree.
+COST: the owner cannot see where a worker's uncommitted work lives, a file link from a worker looks broken, and the launch checkout's HEAD warning reads as a problem with work that is not there.
+FIX: open. The session view should list the worktrees a worker uses (git worktree list filtered by .worktrees/<worker>-* and .claude/worktrees, plus the checkout named in its land logs), each with branch or detached sha, dirty or clean and any queued land, and resolve a file path inside one in the file viewer.
+
+## A scheduled prompt naming a card rewrote that card's title, whole desc and criteria
+AREA: board
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-10
+SESSION: mixpeek-frustrations
+CARD: AF-1768
+SYMPTOM: a tmux schedule's prompt ("MF-4470: read ref-check cargo run <id> ... Green: land <sha> ... Red: read the failure") was captured as MSG-139443 (type schedule, origin [SCHED-3886] ...), decomposed, and intake chose action=update on the card it named. board_lifecycle::apply set the title to the prompt's, replaced the ~10 KB desc (old text only in one log line) and cleared acceptance_criteria with no log at all. MF-4922 lost a criterion a peer had just amended.
+COST: two cards' records (MF-4470, MF-4922) overwritten; restored by hand from the log and memory, the cleared criterion from the peer.
+FIX: apply reads the message's type and origin through conversations::history_author. Only a person's own message to the lane owning the card supersedes, and it first logs the prior title, criteria and desc in full (verdict=intake_update_superseded). A schedule, peer worker, harness, MCP or unknown origin appends "Request MSG-<id>: ..." to desc and adds criteria deduped, title untouched (verdict=intake_update_appended). Tests in board_lifecycle cover schedule, peer, harness and owner; mutating the origin check reds them.
+
+## The scheduling practices taught a field the schedules API refused
+AREA: scheduler
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-12
+SESSION: amux-frustrations
+CARD: AF-1820
+SYMPTOM: ~/.claude/CLAUDE.md's scheduling practice 1 and the server's own practice_notes told every lane to gate a frequent tmux schedule with a `when_check`. POST /api/schedules refused that field with 422 unknown field: the body field is `when`, stored in the when_check column. Reported by mixpeek-meta-worker (SCHED-4243 needed a second try with `when`).
+COST: every lane following the practice got a 422 on its first try, from the same response that told it to add the field.
+FIX: b150cd135: when_check is a serde alias of when, and the practice note says to set `when` (api::schedules 37 passed, including a create with when_check read back as when). ~/.claude/CLAUDE.md now names `when`.
+
+## A launchd job ran a six-week-old script from the shared checkout
+AREA: deploy
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-12
+SESSION: amux-frustrations
+CARD: AF-1826
+SYMPTOM: com.amux.amuxhelper-poll ran /Users/ethan/Dev/amux/scripts/amuxhelper-poll.sh, a shared checkout 1891 commits behind main, every 5 minutes. That copy pulled /api/board?all=1&slim=0; origin/main's has asked ?session=amuxhelper&status=todo since 5f2fa607b (11-02). com.amux.tmux-watchdog ran a stale tmux-watchdog.sh too. Found only by a ps probe of every whole-board caller (MSG-140265); no instrument compared what launchd runs with main.
+COST: about 280 whole-board reads (~73 GB) a day for six weeks, a fix that never deployed, and a day of board-load measuring that blamed unnamed callers.
+FIX: the owner approved reloading both jobs (12-12 12:43); they run ~/.amux/activation-source, the builder's copy of main, and amuxhelper's first tick read only its own cards. Invariant host.launchd_jobs_run_main fails for any com.amux.* job whose program differs from origin/main while its checkout has been behind main for over an hour.
+
+## A one-off schedule waited behind recurring runs, and a hand-run one fired again
+AREA: scheduler
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-12
+SESSION: mixpeek-meta-worker
+CARD: AF-1822
+SYMPTOM: SCHED-4212 (once 10:05Z) and SCHED-4241 (once 13:30Z, the owner's 8:30 AM report) did not fire at their time. Log: 13:30:26Z schedule_waiting_for_slot SCHED-4241 "all 4 shell slots are running" (12 ids listed: critical runs, which pass the cap, were counted against it). 292 slot waits in one log generation. Run by hand at 13:32:47Z, SCHED-4241 stayed due and fired again at 13:35:32Z, posting the report twice (posts 10945, 10946).
+COST: the owner's report 2 min late only because a worker checked by hand, then posted twice; a one-off nobody watches does not run.
+FIX: ONE_OFF_RESERVE (2) slots past the cap that only a once schedule may take; critical runs no longer count against the cap; a wait past 5 min logs schedule_overdue; a once schedule run by hand is consumed (enabled=0, "one-shot: run by hand at ..."), a shell one when it starts and a prompt one when delivered. Tests in runtime_jobs::scheduler; removing the reserve or the consume reds them by name.
+
+## worker-lifecycle fails in nearly every land gate, and whether that blocks a land is a coin flip
+AREA: gates
+SEVERITY: blocks
+STATUS: open
+DATE: 2026-12-15
+SESSION: amux-frustrations
+CARD: none (this worker's board is switched off; 403 board_off)
+SYMPTOM: e2e/worker-lifecycle.spec.ts failed in 13 of the 14 land gates since 12-12 that served a built server (land-gate receipts that ran the spec, all lanes). The gate reruns a failing spec on origin/main and calls it inherited only if it fails there too, so the same failure sometimes passes a land and sometimes blocks it. It blocked a worker identity fix three times and a steer fix twice on 12-15. Locally the spec skips its running half (test.skip "this server does not spawn workers from a throwaway AMUX_HOME"), with the default server and with a built one, so the failing half could not be reproduced.
+COST: five land attempts at 30 to 60 minutes of gate queue each; two wrong "it passed locally" reports to the owner, read from runs that had skipped the half that fails.
+FIX: find why the running half fails under the gate (needs its error text, see the next entry); until then the gate should treat a spec that also failed on main in recent receipts as inherited, not rerun it once and decide on that.
+
+## The land gate keeps the names of failing e2e tests and throws away why they failed
+AREA: gates
+SEVERITY: slows
+STATUS: open
+DATE: 2026-12-15
+SESSION: amux-frustrations
+CARD: none (this worker's board is switched off; 403 board_off)
+SYMPTOM: scripts/land_gate.py playwright() parses the JSON report into test names (res["unexpected"]) and unlinks the report in a finally block. The receipt and the land log name "FAIL [mobile] worker-lifecycle.spec.ts > ..." with no error message, no step, no location, and the gate's temporary tree is removed, so nothing anywhere holds the error.
+COST: every e2e gate failure has to be re-run by hand to learn its cause, and some (a spec that only runs its real half under the gate's server) cannot be reproduced at all.
+FIX: keep the first error message and location of each unexpected test in the receipt (results[].error in the JSON report). land_gate.py is an [owner] path, so this needs the owner's approval of the diff.
+
+## A duplicate start re-minted a running worker's token, so the worker could not add a vault entry
+AREA: identity
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-15
+SESSION: amux-frustrations
+CARD: none (this lane's board is off); request MSG-154330
+SYMPTOM: `amux vault add` from inside amux-frustrations answered "this request names worker 'amux-frustrations' without that worker's token" while AMUX_WORKER_TOKEN was set. Ten queued resume calls ran start_session one after another: the first started Claude at 16:01:15Z with token A; the second minted token B over the lane's hash at 16:01:22Z, then logged start_found_live_worker and launched nothing. The live worker kept A, which matched no hash. 11 lanes log worker_identity_would_refuse; report mode lets those requests through everywhere except the vault's worker path, which needs a valid token.
+COST: no long-running worker could store a secret it minted (the owner asked for workers to create vault entries, MSG-154330), and the refusal told it to restart, which only holds until the next duplicate start.
+FIX: start_session reads the lane's hash before minting, and restore_hash puts it back when the start finds the agent alive and launches nothing (verdict worker_token_kept_for_live_worker). Test a_start_that_launches_nothing_keeps_the_running_workers_token. A lane already stale recovers at its next real launch.
+
+## amux cdp type reported "Typed N characters" while nothing editable had focus
+AREA: browser
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-14
+SESSION: mxp-tailspin
+CARD: AF-1884
+SYMPTOM: After the owner approved OUT-25 (a Slack direct message), the worker clicked the composer with `amux cdp click` ("Clicked <DIV>") and typed it with `amux cdp type`, which answered "Typed N characters" each time. The composer read back empty (0 of 1071 characters) twice. A script click does not move focus into a rich editor, so the text went to <body>, and Input.insertText answers {} whether or not anything took it.
+COST: the approved message was not sent; the owner sent it by hand, and the worker could not confirm where it landed. Only the worker's own read-back stopped a false "sent".
+FIX: `type` refuses when nothing editable has focus (cdp_type_no_focus) and fails when the focused field did not grow (cdp_type_not_landed); focus inside an iframe types and says it is unverified. `click <selector>` focuses the field it was aimed at, or the editable inside the wrapper it clicked. skills/chrome-cdp/scripts/cdp-type.test.mjs, run by checks; removing either check fails its test by name.
+
+## Looking at an app on this Mac: screencapture saved a black image and nothing named amux computer mac
+AREA: computer-use
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-16
+SESSION: amux-app
+CARD: none (this lane's board is off); owner asked to look at the Athena app on the Mac (06:41 AM)
+SYMPTOM: Asked to "open athena intelligence app on my mac", the worker ran `open -a Athena` and `/usr/sbin/screencapture -x`, which exited 0 and saved an all-black PNG: a worker's process has no Screen Recording permission. It then tried the web app through `amux cdp`, which reached a login page. The primitive made for this, `amux computer mac list_windows` / `get_window_state`, appeared nowhere in the access ladder every worker reads; rung 3 described `amux computer` only as a sandboxed Linux desktop.
+COST: four wasted tool rounds and a wrong path (the web app, signed out) until the owner said "you have computer use amux".
+FIX: ~/.claude/CLAUDE.md rung 3 now names `amux computer mac list_windows` then `get_window_state` for an app on this Mac, says a raw screencapture from a worker is black with exit 0, and that `app_not_allowed` files the owner a Needs-you card to wait on. Not in the repo: that file has no repo source.
+
+## The land gate's Rust leg reads "unmeasured" on a wide change: its test filter no longer parses
+AREA: land-gate
+SEVERITY: blocks
+STATUS: open
+DATE: 2026-12-16
+SESSION: amux
+CARD: none (this lane's board is off); owner asked to take personal details out of the repo (MSG-154761)
+SYMPTOM: A text-only commit touching 688 files landed twice with `rust: rust_unmeasured`. The receipt's `legs.rust.detail` is a nextest filterset diagnostic (an underline and a `┬` pointer with no readable message): the gate builds one `-E` expression naming every changed module and binary, and at this width the expression does not parse, so no test runs. The verdict says unmeasured, which is honest, but neither the CLI summary nor the receipt says the filter itself was the cause.
+COST: two full gate runs (about 16 minutes of Rust leg each) that measured nothing; the Rust evidence for that commit had to come from a separate full `nextest run` by hand (6358 of 6388 passed; the rest traced to the change and fixed, or failing on main too).
+FIX: not made: scripts/land_gate.py is an [owner]-tier path. Proposal: past a few hundred changed modules, run the whole crate's tests instead of a per-module filter, and print the parse error's message in `detail` with verdict rust_filter_invalid.
+
+## The land gate's Rust leg is "unmeasured" whenever a file under tests/fixtures/ changes
+AREA: land-gate
+SEVERITY: blocks
+STATUS: open
+DATE: 2026-12-17
+SESSION: amux-app
+CARD: none (the fix is in scripts/land_gate.py, an [owner]-tier path); adds the cause to the 2026-12-16 entry on the filter that does not parse
+SYMPTOM: Changing crates/amux-server/tests/fixtures/boundary/live_recorded.json made the gate add `binary(=fixtures)` to its nextest filter. No test binary has that name, nextest refuses the whole filter (exit 94, "no binary names matched this"), and the receipt reads rust_unmeasured with no test run.
+COST: one full gate run (530 s of e2e) that could not pass, and a fixture repair made in the test instead of the fixture.
+FIX: not made. scripts/land_gate.py maps tests/<dir>/ to a binary of that name: keep the clause only when tests/<dir>.rs or tests/<dir>/main.rs exists, and for a fixture run the test files that name it.
+
+## A land test ended other lanes' processes with `pkill -f 'sleep 120'`
+AREA: tests
+SEVERITY: wrong-result
+STATUS: fixed
+DATE: 2026-12-19
+SESSION: amux-frustrations
+CARD: none (this lane's board is off); fixed in the commit that adds this entry
+SYMPTOM: scripts/test-land-cancel-holder.sh cleaned up with `pkill -f 'sleep 120'`, which matches every process of this user. It ended the sleep inside another script on this Mac that was waiting to land a commit.
+COST: one waiting land stopped and had to be started again.
+FIX: the test sleeps 120.<its pid> and kills only that.
+
+## A gate that compiles nothing waits hours behind gates that compile
+AREA: gates
+SEVERITY: slows
+STATUS: fixed
+DATE: 2026-12-19
+SESSION: amux-frustrations
+CARD: none (this lane's board is off); docs/velocity-audits/2026-12-19.md B1
+SYMPTOM: Two gate slots hold compiles to two, and every gate stood in their one line. 13 of 43 slot waits on 12-18/19 were changes with no Rust test and no server build; they waited 20.3 h, 91 min at the median, for 42 s of browser tests.
+COST: 20 h of waiting in a day; a one-line test fix (8c7d54983) waited 49 min and was landed by amux meanwhile (ba0f8c419), so it was written twice.
+FIX: the commit that adds this entry: a light gate queues on AMUX_LAND_GATE_LIGHT_SLOTS (verdict=land_gate_light)
+
+## The CLI put every credential header on curl's command line
+AREA: cli
+SEVERITY: blocks
+STATUS: fixed
+DATE: 2026-12-19
+SESSION: amux-frustrations (reported by mixpeek-funnel, relayed by mixpeek-frustrations)
+CARD: none (this lane's board is off); fixed in the commit that adds this entry
+SYMPTOM: an interrupted `amux subscribe --dry-run` printed the worker's auth header. `_curl` passed X-Amux-Worker-Token, the owner bearer, the front-door secret and the step-up token to curl as arguments, on every CLI call, so `ps` and any listing of a stalled process showed them. On origin/main the new test reads `curl ... -H X-Amux-Worker-Token: <value>` straight out of `ps`.
+COST: a credential exposed in a worker's output (S2); the reporter withheld the value. Also found: `amux subscribe` from the owner's own terminal sent nothing on bash 3.2 (an empty array under set -u).
+FIX: `_curl` takes every secret header, its own and any a caller passes with -H, off argv and hands it to curl through a pipe (-H @/dev/fd/N). scripts/test-curl-secret-argv.py stalls a real request, reads `ps`, interrupts it, and scans the CLI for a raw curl that passes a credential.
+
+## A Converse sidecar outlives the call that opened it, and voice work has no set path
+AREA: converse
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-18
+SESSION: owner (MSG-156614)
+CARD: none (this lane's board is off)
+SYMPTOM: The owner: "actions for a worker should be performed via a sidecar ... When the Converse session ends, the sidecar should close as well." Converse's helper kept one endless conversation across calls, a running turn went on after the call ended, and named sidecars opened by voice ran until somebody stopped them. A fix by amux-cloud (9563596b3, 2026-12-16) sat unlanded for two days.
+COST: terminals and turns left running after a call, spending tokens for nobody; the owner had to ask for it twice.
+FIX: converse_session.rs: the first request opens the call's sidecar, the call's end stops it and the ones it opened, and a one-minute job ends calls nobody ended. Verdicts converse_sidecar_opened, converse_sidecar_stopped, converse_named_sidecars_stopped. e2e/converse-sidecar-session.spec.ts.
+
+## Converse did not know which workers it could message, and asked again before sending
+AREA: converse
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-18
+SESSION: owner (MSG-156618)
+CARD: none (this lane's board is off)
+SYMPTOM: The owner: "Converse should be able to do the same without extra friction." The voice had its worker's reach but not the names in it, so it had to look a worker up first, and its instructions required a spoken confirmation for every send. A sidecar's own sends were judged as an unknown worker in no group and refused. Of 78 voice tool calls from 12-11 to 12-15, one was a reach refusal, and that one was correct.
+COST: an extra lookup and an extra yes for every message.
+FIX: the context names the reachable workers (reach), a send the owner asked for is not confirmed again, and sidecars::parent gives a sidecar exactly its worker's reach.
+
+## Converse could not say what a worker was waiting on
+AREA: converse
+SEVERITY: costs-time
+STATUS: fixed
+DATE: 2026-12-18
+SESSION: owner (MSG-156622)
+CARD: none (this lane's board is off)
+SYMPTOM: The owner: "Make it very easy for Converse to understand the current state of the worker, including peak output, what it's working on, and any waiting or blocked state." worker_status said "waiting for an answer from the owner" and never the question; the terminal needed a second tool.
+COST: a second question and a second wait every time the owner asked how things stood.
+FIX: the live context carries the question with its choices (waiting) and the newest terminal lines, secrets masked (terminal). A new or answered question is pushed as a live update.
+
+## A sidecar started without its worker's context and could read every other worker
+AREA: converse
+SEVERITY: costs-correctness
+STATUS: fixed
+DATE: 2026-12-18
+SESSION: owner (MSG-156638, MSG-156643)
+CARD: none (this lane's board is off)
+SYMPTOM: The owner: "full context for the current worker, strict scoping to that worker." A named sidecar was not told which worker it sat beside, and the amux API answered it for any worker's terminal, messages, cards and files.
+COST: none measured. The exposure was every worker's state to any sidecar.
+FIX: sidecars::scope_note at launch and sidecar_scope.rs on every request (verdict sidecar_read_refused). Open part: a sidecar's CLI runs as the same macOS user, so its own file tools are told the rule and not held to it; that needs an OS sandbox.
+
+## The land gate names a failing browser test and throws away why it failed
+AREA: gates
+SEVERITY: slows
+STATUS: open
+DATE: 2026-12-19
+SESSION: amux-frustrations
+CARD: none (this lane's board is off); proposed change to scripts/land_gate.py, an [owner] path, needs the owner's approval
+SYMPTOM: the Converse sidecars land failed on `[mobile] converse-sidecar-session.spec.ts`. The receipt and the log hold only the test's name. Playwright's JSON report carries the assertion and the line, but the gate reads only the names from it and deletes the output folder.
+COST: about 40 minutes and four local reruns (24 passes, 0 failures, with and without spawns, under stress) trying to reproduce a failure whose one line would have named it; the fix landed is a guess at the load-sensitive waits.
+FIX: proposed: for each failing test, print the first error line and its spec:line from the JSON report under the FAIL line, and keep the output folder of a failed run beside the receipt.
+
+## A Rust test that scans the bash CLI does not run when only the CLI changes
+AREA: gates
+SEVERITY: breaks-main
+STATUS: open
+DATE: 2026-12-20
+SESSION: amux-frustrations
+CARD: none (this lane's board is off); proposed change to scripts/land_gate.py, an [owner] path, needs the owner's approval
+SYMPTOM: 81bf69f24 changed only `amux` and added two `command curl` lines without `--connect-timeout`. tests/cli_curl_timeout_guard.rs reads `amux` and refuses exactly that, but the land gate picks Rust tests from changed Rust modules and crates, so it never ran. Main's `rust` carried the red, and later lands marked it "inherited", which is how it was found.
+COST: main's cli_curl_timeout_guard red from 81bf69f24 until the fix; every land in between reported it as inherited, which reads as someone else's.
+FIX: the curl lines carry the timeout themselves (this commit). Proposed for the gate: a Rust test that names a non-Rust file (`include_str!`, or a path it reads such as `amux`) is selected when that file changes, the way the pre-push script-tests leg selects by the files a test names.
+
+## A headless start of a Chrome-synced browser profile deletes every login copied into it
+AREA: browser
+SEVERITY: breaks-work
+STATUS: open
+DATE: 2026-12-20
+SESSION: amux
+CARD: none (this lane's board is off)
+SYMPTOM: the `ethan` profile's cookie DB held 7 threads.com, 40 linkedin and 58 tiktok rows right after `POST /api/browser/sync-logins`. One `amux browser route start '{"profile":"ethan"}'` (headless, the worker default) later it held 0, 0 and 1, and threads.com showed "Log in". The process was real Chrome (`--headless=new`), which on macOS decrypts with a mock keychain, cannot read rows copied from the owner's Chrome (encrypted with the "Chrome Safe Storage" key) and drops them on load, then writes the jar back. The social publishers start headed, so they decrypt fine and this hides until a worker opens the profile headless. The next sync pass restores the rows only while no browser holds the profile.
+COST: about 30 minutes chasing a Threads sign-in that had synced, and three headless starts that each wiped the owner's copied logins for every worker using `ethan` until a re-sync.
+FIX: proposed: a headless start of a profile with `sync.from = chrome` launches with the real keychain (or refuses headless and says why), and the browser start logs a verdict when the profile's cookie count drops across a launch.
+
+## The resource guard refuses a command that only reads or writes text naming a build tool
+AREA: hooks
+SEVERITY: costs-time
+STATUS: open
+DATE: 2026-12-21
+SESSION: amux-frustrations
+CARD: none (this lane's board is off)
+SYMPTOM: on a critical host the boundary guard matches its `heavy` patterns against the whole Bash command, quoted text included. Between 08:02 and 08:20 it refused six commands from this lane that ran no build and no test: `git show origin/main:scripts/safe-cargo.sh | awk ...`, a `ps | grep` for running gates, a heredoc writing an audit document, a `grep` of review-tiers.txt, a `sed` of land_gate.py, and a Python read of the guard's own log. The refusals are in ~/.amux/logs/boundaries.jsonl (`resources_refused`, boundary resources).
+COST: six rewritten commands in one turn. It also teaches lanes to reach for AMUX_RESOURCES_ACK on harmless commands, which weakens the record of real overrides.
+FIX: proposed, owner-tier (scripts/hooks/boundary-guard.py): match `heavy` at command positions only, with quoted strings and heredoc bodies removed, except the argument of `bash -c`, `sh -c` and `eval`. Add the `git show ... | awk` case to `heavy_allow_examples`.
+
+## A foreground land that updates itself while waiting runs its whole land gate again
+AREA: land
+SEVERITY: costs-time
+STATUS: fixed (this commit)
+DATE: 2026-12-22
+SESSION: amux-frustrations
+CARD: none (this lane's board is off)
+SYMPTOM: e3bcd0240 passed its land gate (Rust 3132 s, e2e 2727 s, review) at about 06:10. While it waited for the push lock a newer land was installed, the waiter logged "re-executing at its place verdict=land_self_upgrade_reexec", and the new process ran the gate from the start, at place 13 of 13 in the gate line. The re-exec replayed `amux land` without AMUX_LAND_GUARDED; a detached land carries that flag, a foreground one did not. The log line says "at its place", which was true of the push queue and false of the gate.
+COST: a passed 90-minute gate thrown away, and the fix for main's red `rust` check sent to the back of a 13-deep line while swap held the machine to one gate slot. Every foreground waiter is exposed each time the land code version changes.
+FIX: the self-upgrade re-exec sets AMUX_LAND_GUARDED=1 and logs verdict=land_reexec_keeps_gate. scripts/test-land-reexec-keeps-gate.sh counts the gate's runs across a re-exec (one, and two with the fix removed).
+
+## A worker can send a calendar invite to outside people without any approval
+AREA: notices
+SEVERITY: costs-trust
+STATUS: open
+DATE: 2026-12-23
+SESSION: black-spruce
+CARD: AF-1946 (filed by amux-frustrations; the reporting lane has no board)
+SYMPTOM: the owner asked a customer worker to send a meeting invite. The worker minted the hello@ token with `POST /api/connectors/google-drive/token?account=hello@amux.io`, which also carries Calendar scope. It then called Google Calendar `events.insert` with `sendUpdates=all`, and Google emailed the invite to two external attendees (event f1396favplejmt6ct9b7kvqms0, 2026-12-23 about 19:00Z). amux saw nothing: no approval card and no row in `/api/email/log`. The same worker cannot send a plain email to those people without a held card.
+COST: one external send with no owner review. This time it was fine, because the owner had asked for it. A worker that misreads an instruction could invite customers to the wrong time or the wrong meeting, or cancel one, and the owner would learn about it from the customer. The owner asked that invites go through the outbound flow like email.
+FIX: proposed. (1) Add an `amux calendar invite` command with an approval card showing the title, the time and time zone, the attendees, the description and the Meet link. The owner can edit the card, and nothing is created until they approve; updates and cancellations get cards too. Use the same OUR_DOMAINS rule as email, so internal-only invites send without a hold. (2) Remove Calendar write scope from the tokens workers can mint, and keep freeBusy and read access. Without (2), a worker can still go around (1).
+
+## The guard's critical-load refusal tells workers to wait and retry, so they poll
+AREA: gates
+SEVERITY: slows
+STATUS: open
+DATE: 2026-12-23
+SESSION: amux-frustrations
+CARD: AF-1967
+SYMPTOM: at critical load the boundary guard refuses a heavy command with "Wait and retry, lower parallelism, or move the work to remote hardware." Workers read that as an instruction to poll. want-craft-mut6 and file-type each sleep-looped on `amux resources` until the level dropped, and those watchers exited after about 30 minutes with nothing left to wake them. At 14:35 four of the 21 Home Work items were sleep loops on load.
+COST: work that waits on load stalls until the owner notices and pokes it. Each poll is also a turn spent on nothing. `amux wait resources` now exists and nothing at the refusal names it.
+FIX: proposed. The guard's owner adds one line to the resources refusal: "Or run `amux wait resources` and end your turn; it wakes you once when the machine leaves critical." amux-frustrations did not edit the guard text: it belongs to the owner.
+
+## Adding one line to checks.yml makes the land gate's push-hook leg time out
+AREA: gates
+SEVERITY: blocks
+STATUS: open
+DATE: 2026-12-25
+SESSION: amux-security
+CARD: none (board access is off for this worker)
+SYMPTOM: a land that wired one new test into `.github/workflows/checks.yml` failed with `push hooks: push_hooks_unmeasured ... timed out after 1800s` (receipt 4af8f139f1d9). The leg averaged 0.13 cores for the whole 30 minutes. `_script_tests_for` in `scripts/git-hooks/pre-push` picks every wired test whose body names a changed file by its full path, and 17 wired tests name `.github/workflows/checks.yml`. It runs 12 of them (`_SCRIPT_TESTS_MAX`) at up to 300 s each (`_SCRIPT_TEST_TIMEOUT_S`), with a base-tree run and a rerun for any that fail. That can take far longer than `PUSH_HOOKS_TIMEOUT_S` (1800). Review and every other leg passed.
+COST: two land attempts and about an hour for a 3-file fix to a security monitor that was failing every 10 minutes. Any lane that wires a test into checks.yml hits the same wall, and the receipt names a timeout, not the 12 unrelated harness tests behind it.
+FIX: proposed. Either do not count checks.yml as a source for test selection (a test that names the workflow file is about wiring, not about the line being added), or make the push-hook budget at least `_SCRIPT_TESTS_MAX * _SCRIPT_TEST_TIMEOUT_S` plus margin, and print which tests used the budget when the leg times out. The `AMUX_LAND_GATE_PUSH_HOOKS_TIMEOUT_S` override got this land through.

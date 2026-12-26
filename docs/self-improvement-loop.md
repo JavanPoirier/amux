@@ -1,6 +1,6 @@
 # Recursive self-improvement from usage
 
-Asked by Ethan, 2026-08-23: "figure out how to make amux recursively self improve as a
+Asked by the owner, 2026-08-23: "figure out how to make amux recursively self improve as a
 harness based on usage (messages and board items)".
 
 The short answer is that the loop already runs, it ran hard today, and exactly one of its
@@ -96,7 +96,7 @@ is visible.
   word.
 - **Model calls for what is computable.** AREA counts, nudge tallies, delta arithmetic are
   all `grep` and SQL. Rule 2.
-- **Deciding what a cluster means.** Whether the tubescience gate override should exist, or
+- **Deciding what a cluster means.** Whether the tailspin gate override should exist, or
   whether 25 orphaned entries may be retired by a successor, are the human's (rule 8, and
   both are live on AF-155 and AF-168 right now).
 

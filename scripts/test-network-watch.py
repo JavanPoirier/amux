@@ -23,6 +23,10 @@ spec = importlib.util.spec_from_file_location("nw", WATCH)
 nw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(nw)
 
+# Keep the checks offline and fast: never let baseline_of reach out to
+# api.github.com/meta. is_github still works from the static GitHub nets.
+nw.github_nets_from_meta = lambda: []
+
 fails = 0
 count = 0
 
@@ -107,9 +111,18 @@ check("a cargo test binary's child shares one key across ports and runs",
       len(ka) == 1 and ka == {r["key"] for r in kids_b if r["kind"] == "LISTENER"}, str(ka))
 check("a cargo test binary's child is still reported and says so",
       any("cargo test binary" in nw.line(r) for r in kids_a), str([nw.line(r) for r in kids_a]))
+own_dir = "/u/.amux/tmp/lane/tgt-x/debug/deps/commit_tail_boot-8a775cde04d37f78"
+own_a = nw.evaluate({**snap, "wide": [kid(14, "65349", own_dir), kid(14, "65348", own_dir)]}, base, reqs)
+own_b = nw.evaluate({**snap, "wide": [kid(15, "61001", own_dir)]}, base, reqs)
+oka = {r["key"] for r in own_a if r["kind"] == "LISTENER"}
+check("a test binary's child under a custom CARGO_TARGET_DIR shares one key",
+      len(oka) == 1 and oka == {r["key"] for r in own_b if r["kind"] == "LISTENER"}, str(oka))
 orphan = nw.evaluate({**snap, "wide": [kid(12, "60751", "/bin/zsh"), kid(12, "60748", "")]}, base, reqs)
 check("the same target/ binary without a test parent keeps one key per port",
       len({r["key"] for r in orphan if r["kind"] == "LISTENER"}) == 2)
+inproc = nw.evaluate(snap, base, {**reqs, "clients": [("", 1, 1, 0)]})
+check("an in-process request (empty client_ip) is not an UNKNOWN-CLIENT",
+      not any(r["kind"] == "UNKNOWN-CLIENT" for r in inproc), str([nw.line(r) for r in inproc]))
 check("loopback burst is an AUTH-BURST, not an UNKNOWN-CLIENT",
       not any(r["kind"] == "UNKNOWN-CLIENT" and r["ip"] == "127.0.0.1" for r in nw.evaluate(snap, base, reqs)))
 check("known peer below the burst threshold is quiet",
@@ -128,7 +141,7 @@ check("an app bundle is exempt from egress alerts",
       and nw.is_app_bundle("/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/Contents/MacOS/identityservicesd"))
 check("command-line tools still alert on egress",
       not any(nw.is_app_bundle(p) for p in ["/usr/bin/curl", "/usr/local/bin/restic",
-              "/Applications/evil", "/Users/ethan/.local/bin/x", "/tmp/payload"]))
+              "/Applications/evil", "/Users/owner/.local/bin/x", "/tmp/payload"]))
 shell_snap = {**snap, "egress": {"bash": {"140.82.114.4", "203.0.113.5", "198.51.100.2"}}}
 shell_rows = [r for r in nw.evaluate(shell_snap, {**base, "egress": ["claude", "bash"]}, reqs)
               if r["kind"] == "NEW-EGRESS"]
@@ -163,8 +176,16 @@ kept = nw.remember({"listener:node:3931": now - 3600, "old": now - 25 * 3600}, [
 check("a key gone for an hour stays quiet, one gone a day alerts again",
       "listener:node:3931" in kept and "old" not in kept and kept["new"] == now, str(kept))
 check("older list-shaped state still loads", set(nw.remember(["a"], [], now)) == {"a"})
-check("GitHub's range only", nw.is_github("140.82.114.4") and not nw.is_github("140.82.128.1")
-      and not nw.is_github("140.82.11.4"))
+check("GitHub's range, including github.com on Azure",
+      nw.is_github("140.82.114.4") and nw.is_github("40.121.125.192")
+      and nw.is_github("40.121.125.208") and not nw.is_github("140.82.128.1")
+      and not nw.is_github("140.82.11.4") and not nw.is_github("40.121.0.1")
+      and not nw.is_github("40.76.4.15") and not nw.is_github("not-an-ip"))
+check("a git fetch to github.com on Azure is quiet",
+      not any(r["kind"] == "NEW-EGRESS" for r in nw.evaluate(
+          {**snap, "egress": {"git-remote-https": {"40.121.125.192"}}}, base, reqs)))
+check("baseline caches GitHub nets, static Azure /24 included",
+      nw.baseline_of(snap)["github_nets"] == sorted(nw.STATIC_GITHUB_NETS))
 check("parse_lsof normalises claude's version name",
       nw.parse_lsof("p9\nc2.1.318\nn127.0.0.1:1\n")[0]["command"] == "claude")
 check("private ranges", all(nw.is_private(a) for a in ["10.0.0.1", "172.20.1.1", "100.100.1.1", "[fe80::1]"])

@@ -1,5 +1,5 @@
 //! Event subscriptions, the parts beside the engine in `signals.rs`
-//! (docs/design/event-subscriptions.md; Ethan, 2026-11-11: "workers can
+//! (docs/design/event-subscriptions.md; the owner, 2026-11-11: "workers can
 //! 'subscribe' to events and there's a list of events across every piece of
 //! activity it can listen to and define its own natural language -> filters
 //! criteria").
@@ -142,6 +142,49 @@ pub(crate) fn filter_matches(filter: &Value, ev: &Value) -> bool {
     }
 }
 
+/// Why `filter` cannot be read, if it cannot. [`filter_matches`] fails closed
+/// on a shape it does not know, so a typo there saves as a trigger that never
+/// fires and says nothing; this names the problem when the filter is written.
+pub(crate) fn filter_problem(filter: &Value) -> Option<String> {
+    const OPS: [&str; 8] = ["eq", "ne", "in", "contains", "regex", "gt", "lt", "exists"];
+    match filter {
+        Value::Null => None,
+        Value::Object(o) if o.is_empty() => None,
+        Value::Object(o) => {
+            for k in ["all", "any"] {
+                if let Some(v) = o.get(k) {
+                    let Some(items) = v.as_array() else {
+                        return Some(format!("\"{k}\" must be a list of filters"));
+                    };
+                    return items.iter().find_map(filter_problem);
+                }
+            }
+            if let Some(n) = o.get("not") {
+                return filter_problem(n);
+            }
+            let field = o.get("field").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            if field.is_empty() {
+                return Some(format!("a condition needs \"field\" (or all/any/not): {filter}"));
+            }
+            let op = o.get("op").and_then(Value::as_str).unwrap_or("");
+            if !OPS.contains(&op) {
+                return Some(format!("op {op:?} on {field} is not one of {}", OPS.join(", ")));
+            }
+            let want = o.get("value").unwrap_or(&Value::Null);
+            if op == "in" && !want.is_array() {
+                return Some(format!("op \"in\" on {field} needs a list value"));
+            }
+            if op == "regex" {
+                if let Err(e) = regex::RegexBuilder::new(&as_text(want)).size_limit(1 << 16).build() {
+                    return Some(format!("regex on {field} does not compile: {e}"));
+                }
+            }
+            None
+        }
+        other => Some(format!("a filter is a JSON object, not {other}")),
+    }
+}
+
 /// `{{field}}` placeholders filled from the event view; unknown ones become
 /// empty, so a dedupe key never carries a literal `{{...}}`.
 pub(crate) fn fill(template: &str, ev: &Value) -> String {
@@ -194,6 +237,7 @@ pub(crate) fn board_event(conn: &rusqlite::Connection, row_id: &str, op: &str, o
 /// What each common type means. A type that is emitted and not listed here is
 /// reported `documented: false`, so the catalog itself shows the drift.
 const MEANINGS: &[(&str, &str)] = &[
+    ("worker.deleted", "a worker was deleted: its folder (dir), the repo and branch checked out there, whether that folder is a linked worktree and still exists, and whether amux reclaimed its own worktree. A shell schedule with trigger_on=worker.deleted is the place for the owner's own cleanup (api/worker_deleted.rs)"),
     ("browser.blocked", "a browser route landed on a page it cannot get past by itself: reason captcha or bot_check, with provider, url, profile and worker"),
     ("browser.route.start", "a worker started a browser route (profile, url)"),
     ("browser.route.action", "a worker acted in a browser route (click, type, key) and the page it ended on"),
@@ -205,6 +249,8 @@ const MEANINGS: &[(&str, &str)] = &[
     ("email.received", "a new email arrived in a connected Gmail inbox: fields account (the inbox), from (\"Name <addr>\"), from_address, from_domain, to, cc, subject, snippet (the first lines), thread_id, message_id, labels, unread, bulk (true for a mailing list or newsletter). Match a sender with eq on from_address or from_domain, an inbox with eq on account, drop newsletters with bulk eq false; judge when the request is about what the mail means"),
     ("slack.message", "a person wrote in a Slack channel or DM the amux app's bot is in (Events API at /api/bridge/hook/slack, signature-checked; the bot's own posts are not events): fields team (workspace id), channel (id), channel_type (channel, group, im, mpim), user (Slack user id), text, ts, thread_ts (the thread's parent ts, empty for a top-level message), is_reply, key. Match a channel with eq on channel, a workspace with eq on team, top-level only with is_reply eq false; judge when the request is about what the message means. A reply is posted through the chat bridge (link the channel with /link) and held for the owner's approval"),
     ("linkedin.message_received", "a new LinkedIn message (read or not) to the owner (read from the ethan browser profile about every 45 minutes, without opening it): fields account, from_name, snippet (the list preview), time_label (LinkedIn's own label, such as 3:45 PM or Nov 14), is_inmail, sponsored, conversation_url (the inbox; the list has no per-thread link), key. Match a sender with eq on from_name, drop InMail with is_inmail eq false; judge when the request is about what the message means"),
+    ("linkedin.notification", "a new card on the owner's LinkedIn notifications page (read from the ethan browser profile about every 45 minutes; opening that page clears LinkedIn's unread notification badge, for the owner too): fields account, kind (comment, reaction, mention, profile_view, repost, endorsement, connection_accepted, post_stats, post, milestone, job or other, classified from the text), actor (the first bold name, may be empty), text (the card's sentence), time_label, url (when the card links a post or profile), key. Match comments on the owner's posts with eq on kind comment, a person with contains on text or eq on actor; judge when the request is about what was said"),
+    ("linkedin.invitation_received", "a new pending LinkedIn connection invitation to the owner (read from the ethan browser profile's received-invitations page about every 45 minutes; nothing is accepted or ignored): fields account, name, headline, note (the invitation's message, often empty), key. Match a person with eq on name, invitations with a message with ne on note \"\"; judge when the request is about who they are"),
     ("crm.channel.changed", "a watched CRM channel shows something new (a company's careers page lists a new job, a person's profile a new post): fields channel_id, kind (careers, website, linkedin, x, instagram, ...), owner_kind (contact or account), owner_id, owner_name, url, added (the new items, each with title and maybe url), n_added, summary, checked_by. Match a company or person with eq on owner_name or owner_id, a kind with eq on kind; judge when the request is about what the change means"),
     ("crm.touch.approved", "the owner approved a planned outreach touch in the CRM, so its assignee does it now (except an email with mailbox set, which the CRM sends itself from its sending pool, and a message with send_via set (imessage, sms, whatsapp, slack, telegram, discord), which the CRM sends itself: for those the assignee does nothing): fields id, contact_id, contact_name, account_name, channel (linkedin, x, email, ...), action (dm, comment, connect, email, ...), body (the approved text), target_url, assignee. A worker matches its own with eq on assignee"),
     ("crm.touch.done", "a CRM touch was done or failed: fields id, contact_id, contact_name, channel, action, status (done or failed), result, result_url, done_by"),
@@ -242,6 +288,83 @@ pub(crate) fn meaning(event_type: &str) -> Option<&'static str> {
 }
 
 const SAMPLES_PER_TYPE: i64 = 20;
+
+/// How long a computed catalog counts as fresh. Computing it groups a week of
+/// session_events, and SQLite plans that as a walk of the whole table (1.0M
+/// rows on 2026-12-10) that took 38-52s once the pages were cold, which made
+/// the MCP `events` tool look hung (Muse, 2026-12-09). Event types change
+/// slowly, so a stale catalog is served at once while a fresh one is
+/// computed in the background ([`catalog_served`]), and the server warms it
+/// at boot ([`warm_catalog`]).
+pub(crate) const CATALOG_TTL_S: f64 = 900.0;
+
+fn catalog_cache() -> &'static std::sync::Mutex<std::collections::HashMap<i64, (f64, Value)>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, (f64, Value)>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The last catalog computed for `days`, fresh or not, with its age.
+pub(crate) fn cached_catalog(days: i64, now: f64) -> Option<(Value, f64)> {
+    let c = catalog_cache().lock().ok()?;
+    let (at, v) = c.get(&days)?;
+    Some((v.clone(), now - at))
+}
+
+fn refreshing() -> &'static std::sync::Mutex<std::collections::HashSet<i64>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<i64>>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// Recompute the catalog for `days` in the background, one at a time per `days`.
+pub(crate) fn refresh_catalog(state: &AppState, days: i64) {
+    if !refreshing().lock().map(|mut r| r.insert(days)).unwrap_or(false) {
+        return;
+    }
+    let store = state.store.clone();
+    tokio::spawn(async move {
+        let t = std::time::Instant::now();
+        let r = store.read_async(move |conn| Ok(catalog_remembered(conn, days)?)).await;
+        if let Ok(mut set) = refreshing().lock() {
+            set.remove(&days);
+        }
+        match r {
+            Ok(_) => tracing::info!(days, took_ms = t.elapsed().as_millis() as u64, measured = true, n_considered = 1,
+                verdict = "event_catalog_refreshed", "event catalog recomputed in the background"),
+            Err(e) => tracing::warn!(days, error = %e, measured = false, n_considered = 0,
+                verdict = "event_catalog_refresh_failed", "event catalog could not be recomputed; the last one is still served"),
+        }
+    });
+}
+
+/// The catalog a caller gets: the cached one at once (refreshed in the
+/// background when older than [`CATALOG_TTL_S`]), or a computed one when
+/// none exists yet.
+pub(crate) async fn catalog_served(state: &AppState, days: i64) -> Result<Value, String> {
+    if let Some((mut v, age)) = cached_catalog(days, crate::config::now_f64()) {
+        if age >= CATALOG_TTL_S {
+            refresh_catalog(state, days);
+        }
+        v["cached_age_s"] = json!(age.round());
+        v["stale"] = json!(age >= CATALOG_TTL_S);
+        return Ok(v);
+    }
+    state.store.read_async(move |conn| Ok(catalog_remembered(conn, days)?)).await.map_err(|e| e.to_string())
+}
+
+/// Compute the week's catalog once at boot, so no caller waits on a cold scan.
+pub(crate) fn warm_catalog(state: &AppState) {
+    refresh_catalog(state, 7);
+}
+
+/// [`catalog`], remembered. Call it inside the read so a caller that stops
+/// waiting still leaves the result for the next one.
+pub(crate) fn catalog_remembered(conn: &rusqlite::Connection, days: i64) -> rusqlite::Result<Value> {
+    let v = catalog(conn, days)?;
+    if let Ok(mut c) = catalog_cache().lock() {
+        c.insert(days, (crate::config::now_f64(), v.clone()));
+    }
+    Ok(v)
+}
 
 /// Every type emitted in the last `days`, busiest first: count, last seen,
 /// the field names in its recent `data`, one example and its meaning.
@@ -321,6 +444,7 @@ pub(crate) fn catalog(conn: &rusqlite::Connection, days: i64) -> rusqlite::Resul
 /// none observed, so without this a subscription to it compiled and was then
 /// refused ("the filter reads fields email.received does not have").
 pub(crate) const DECLARED_FIELDS: &[(&str, &[&str])] = &[
+    ("worker.deleted", super::worker_deleted::FIELDS),
     (
         "email.received",
         &["account", "from", "from_address", "from_domain", "to", "cc", "subject", "snippet", "thread_id", "message_id",
@@ -331,6 +455,8 @@ pub(crate) const DECLARED_FIELDS: &[(&str, &[&str])] = &[
         "linkedin.message_received",
         &["account", "from_name", "snippet", "time_label", "is_inmail", "sponsored", "conversation_url", "key"],
     ),
+    ("linkedin.notification", &["account", "kind", "actor", "text", "time_label", "url", "key"]),
+    ("linkedin.invitation_received", &["account", "name", "headline", "note", "key"]),
     ("crm.channel.changed", &["channel_id", "kind", "owner_kind", "owner_id", "owner_name", "url", "added", "n_added", "summary", "checked_by"]),
     ("crm.touch.approved", &["id", "contact_id", "contact_name", "account_id", "account_name", "channel", "action", "body", "target_url", "assignee", "due_date", "sequence", "step", "mailbox", "send_via"]),
     ("crm.touch.done", &["id", "contact_id", "contact_name", "channel", "action", "status", "result", "result_url", "done_by"]),
@@ -756,6 +882,20 @@ mod tests {
         assert_eq!((d["title"].as_str(), d["status"].as_str(), d["old_status"].as_str()), (Some("Ship it"), Some("done"), Some("doing")));
         assert_eq!(board_event(&conn, "A-1", "UPDATE", Some("done"), Some("done"), None).0, "board.card.updated");
         assert_eq!(board_event(&conn, "A-1", "INSERT", None, Some("todo"), None).0, "board.card.created");
+    }
+
+    #[test]
+    fn a_computed_catalog_is_served_again_and_says_its_age_once_stale() {
+        let conn = crate::db::migrate::test_memdb();
+        let days = 61; // a key no other test uses
+        assert!(cached_catalog(days, crate::config::now_f64()).is_none());
+        let v = catalog_remembered(&conn, days).unwrap();
+        let now = crate::config::now_f64();
+        let (hit, age) = cached_catalog(days, now).expect("remembered");
+        assert_eq!(hit, v);
+        assert!(age < 5.0);
+        let (_, old) = cached_catalog(days, now + CATALOG_TTL_S + 1.0).expect("a stale catalog is still served");
+        assert!(old > CATALOG_TTL_S, "and says how old it is");
     }
 
     #[test]

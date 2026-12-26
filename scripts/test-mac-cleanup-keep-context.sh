@@ -4,6 +4,7 @@
 # VM restarted any way but `colima start` left lanes on "context not found":
 # gs12-tiering, 2026-10-03). Runs keep_docker_context against a stub docker.
 set -uo pipefail
+. "$(dirname "$0")/mac-cleanup-test-env.sh"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d "${TMPDIR:-/tmp}/kc.XXXXXX")"
 mkdir -p "$T/bin"

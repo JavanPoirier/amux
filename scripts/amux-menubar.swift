@@ -203,7 +203,7 @@ class MenuBarController: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
         var req = URLRequest(url: url)
         req.timeoutInterval = 5
         if let token = token { req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
-        let session = URLSession(configuration: .ephemeral, delegate: InsecureDelegate(), delegateQueue: nil)
+        let session = URLSession(configuration: .ephemeral, delegate: ServerTrustDelegate(), delegateQueue: nil)
         session.dataTask(with: req) { [weak self] data, resp, _ in
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
@@ -653,15 +653,101 @@ class MenuBarController: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
     }
 }
 
-// Allow self-signed certs for the amux API
-class InsecureDelegate: NSObject, URLSessionDelegate {
+/// Self-signed certificates are trusted for local and private-network hosts,
+/// which is where an amux server lives. The numeric ranges match only an IPv4
+/// literal, so a name such as `10.example.com` is not local.
+func isLocalHost(_ rawHost: String) -> Bool {
+    let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    if host == "localhost" || host == "::1" || host.hasSuffix(".local") { return true }
+    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 4 else { return false }
+    let octets = parts.compactMap { p -> Int? in
+        guard !p.isEmpty, p.count <= 3, p.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(p), n <= 255 else { return nil }
+        return n
+    }
+    guard octets.count == 4 else { return false }
+    return octets[0] == 127 || octets[0] == 10
+        || (octets[0] == 192 && octets[1] == 168)
+        || (octets[0] == 172 && (16...31).contains(octets[1]))
+}
+
+/// What a native call does with a server's TLS certificate (security audit,
+/// 2026-12-16). Native calls carry the owner's bearer token (and, with the
+/// cookie bridge, the WebKit session cookies), so any certificate is accepted
+/// only from a local or private-network host. Every other host must pass the
+/// system's own validation, or the call is refused before a byte is sent.
+enum ServerTrustVerdict: Equatable {
+    case acceptAnyCertificate   // local host: a self-signed certificate is fine
+    case systemValidated        // public host whose certificate the system trusts
+    case refused                // public host whose certificate the system rejects
+}
+
+func serverTrustVerdict(host: String, systemTrusts: () -> Bool) -> ServerTrustVerdict {
+    if isLocalHost(host) { return .acceptAnyCertificate }
+    return systemTrusts() ? .systemValidated : .refused
+}
+
+/// The old name, kept so a branch written against it (the cookie bridge,
+/// contrib/cf-access-owner-session-v3) still compiles and gets the check.
+/// It is no longer insecure: it IS ServerTrustDelegate. Remove once no
+/// call site names it.
+typealias InsecureDelegate = ServerTrustDelegate
+
+/// Answers a TLS server-trust challenge by serverTrustVerdict, for native
+/// calls and the WebKit windows alike (`surface` names which in the log).
+/// The system's validation can block, so it runs off the caller's thread;
+/// `done` is called on a background queue.
+func answerServerTrust(_ challenge: URLAuthenticationChallenge, surface: String,
+                       _ done: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+    guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+          let trust = challenge.protectionSpace.serverTrust else {
+        done(.performDefaultHandling, nil)
+        return
+    }
+    let host = challenge.protectionSpace.host
+    if isLocalHost(host) { done(.useCredential, URLCredential(trust: trust)); return }
+    DispatchQueue.global(qos: .userInitiated).async {
+        var why = ""
+        let verdict = serverTrustVerdict(host: host) {
+            var err: CFError?
+            let ok = SecTrustEvaluateWithError(trust, &err)
+            if let e = err { why = CFErrorCopyDescription(e) as String? ?? "" }
+            return ok
+        }
+        switch verdict {
+        case .acceptAnyCertificate:
+            done(.useCredential, URLCredential(trust: trust))
+        case .systemValidated:
+            done(.performDefaultHandling, nil)
+        case .refused:
+            ServerTrustDelegate.logRefusal(host: host, surface: surface, why: why)
+            done(.cancelAuthenticationChallenge, nil)
+        }
+    }
+}
+
+/// The URLSession delegate for every native call to an amux server.
+class ServerTrustDelegate: NSObject, URLSessionDelegate {
+    private static let logLock = NSLock()
+    private static var lastRefusalLog: [String: Date] = [:]
+
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
+        answerServerTrust(challenge, surface: "native", completionHandler)
+    }
+
+    /// One line per host per minute: a poll against a hostile network would
+    /// otherwise write one every few seconds.
+    static func logRefusal(host: String, surface: String, why: String) {
+        logLock.lock()
+        let now = Date()
+        let key = surface + " " + host
+        let due = lastRefusalLog[key].map { now.timeIntervalSince($0) >= 60 } ?? true
+        if due { lastRefusalLog[key] = now }
+        logLock.unlock()
+        if due {
+            NSLog("amux: verdict=tls_untrusted_refused surface=%@ host=%@ reason=%@", surface, host,
+                  why.replacingOccurrences(of: "\n", with: " "))
         }
     }
 }

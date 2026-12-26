@@ -20,10 +20,12 @@
 //!   wins) and, past a hard cap, dropping the oldest ops and telling the client
 //!   so it resyncs from a peer's snapshot.
 //!
-//! WHAT IT DOES NOT DO: own document content. Rooms live in process memory
-//! only, like typing presence (api/typing.rs, ethos rule 5): a deploy drops
-//! every room, clients reconnect and resync, and the durable truth stays the
-//! file on disk. This is not a CRDT and not a store.
+//! YJS (owner, 2026-12-14): a room can also carry a Yjs document, held and
+//! merged by the server with yrs (api/rt_y.rs). Clients send `y` updates; the
+//! server applies each to its copy, relays it in order, answers `y_sync` from
+//! its copy, and saves the merged doc (`doc:<name>` rooms to their own file,
+//! a `file:<path>.md` room to the markdown file itself). Rooms without a doc
+//! still relay opaque `op`s and own no content, as before.
 //!
 //! Fallback transport: `GET /api/rt/events` (SSE down) + `POST /api/rt/send`
 //! (batched up) carry the same messages for a network that blocks WebSocket
@@ -82,6 +84,8 @@ struct Item {
     /// The seq of the previous chain message THIS client was due in this room.
     prev: Option<u64>,
     body: Map<String, Value>,
+    /// Already written out, once for everyone it goes to.
+    raw: Option<Arc<str>>,
     bytes: usize,
 }
 
@@ -99,9 +103,17 @@ impl Item {
             }
         };
         let bytes = body.get("data").map(|d| d.to_string().len()).unwrap_or(0) + 128;
-        Self { room: room.map(str::to_string), ck, seq, prev: None, body, bytes }
+        Self { room: room.map(str::to_string), ck, seq, prev: None, body, raw: None, bytes }
+    }
+    /// A state message shared by all its recipients: a screen goes to every
+    /// viewer, and writing it out per viewer was the cost that grew with them.
+    fn shared(room: &str, ck: &str, text: Arc<str>) -> Self {
+        Self { room: Some(room.to_string()), ck: Some(ck.to_string()), seq: None, prev: None, body: Map::new(), bytes: text.len() + 128, raw: Some(text) }
     }
     fn render(&self) -> String {
+        if let Some(t) = &self.raw {
+            return t.to_string();
+        }
         let mut m = self.body.clone();
         if let Some(s) = self.seq {
             m.insert("seq".into(), json!(s));
@@ -284,14 +296,30 @@ impl Outbox {
 #[derive(Debug, Clone)]
 pub(crate) struct Ident {
     pub actor: String,
+    /// The same caller, by what it proved, for the edit record.
+    pub who: super::doc_api::Who,
     /// A scoped invited member's grant; None for the owner, a worker lane, or
     /// any caller the auth layer already admitted as unscoped.
     pub scope: Option<MemberScope>,
 }
 
 impl Ident {
+    /// The name others see. What the connection proved, else the name it gave,
+    /// marked as unproven on a server that could have proved it.
+    fn label(&self) -> String {
+        if self.who.actor != "anonymous" {
+            return self.who.label();
+        }
+        let name = super::typing::label(&self.actor);
+        if super::human_proof::owner_credential_configured() { format!("{name} (unverified)") } else { name }
+    }
+
     pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
-        Self { actor: super::typing::actor(headers), scope: super::org::local_member_scope(headers) }
+        Self {
+            actor: super::typing::actor(headers),
+            who: super::doc_api::Who::from_headers(headers, "room"),
+            scope: super::org::local_member_scope(headers),
+        }
     }
 }
 
@@ -308,8 +336,16 @@ pub(crate) fn normalize_room(room: &str) -> Result<String, &'static str> {
     if room.len() > MAX_ROOM_KEY {
         return Err("room key too long");
     }
+    if let Some(name) = room.strip_prefix("doc:") {
+        return if super::rt_y::valid_doc_name(name) { Ok(room.to_string()) } else { Err("doc rooms are doc:<name>: letters, digits, . _ - and :") };
+    }
+    // worker:<name>: who has a worker open, and who is typing to it (the
+    // server mirrors /api/sessions/<name>/typing into the room as presence).
+    if let Some(name) = room.strip_prefix("worker:") {
+        return if super::deep_links::worker_hash(name).is_some() { Ok(room.to_string()) } else { Err("worker rooms are worker:<worker name>") };
+    }
     let Some(path) = room.strip_prefix("file:") else {
-        return Err("unknown room kind (only file:<absolute path> is supported)");
+        return Err("unknown room kind (file:<absolute path>, doc:<name> or worker:<name>)");
     };
     if !path.starts_with('/') {
         return Err("file rooms need an absolute path");
@@ -320,6 +356,24 @@ pub(crate) fn normalize_room(room: &str) -> Result<String, &'static str> {
 
 /// The file API's rules applied to a room: read to watch, write to change.
 pub(crate) fn room_access(ident: &Ident, room: &str) -> Result<Access, &'static str> {
+    if let Some(worker) = room.strip_prefix("worker:") {
+        // Only someone who may see the worker learns who else has it open.
+        return match &ident.scope {
+            Some(scope) if !scope.allows_worker(worker) => Err("not one of your workers"),
+            // Write is the shared draft, a person's unsent words. A worker that
+            // could change them would speak as that person when they press Send.
+            _ if !is_person(&ident.who) => Ok(Access::Read),
+            _ => Ok(Access::Write),
+        };
+    }
+    if room.starts_with("doc:") {
+        // A doc with no file behind it: the owner and unscoped callers write;
+        // a scoped member watches.
+        return Ok(match &ident.scope {
+            Some(scope) if !scope.is_global() => Access::Read,
+            _ => Access::Write,
+        });
+    }
     let path = room.strip_prefix("file:").ok_or("unknown room kind")?;
     let p = Path::new(path);
     if !super::fs::is_path_allowed(p) {
@@ -364,6 +418,11 @@ struct Room {
     members: Vec<u64>,
     saver: Option<u64>,
     ops: u64,
+    /// Who is shown the worker's screen (rt_screen.rs), and the last one sent.
+    watchers: Vec<u64>,
+    screen: Option<Arc<str>>,
+    /// The task that watches the terminal; a new one has a new number.
+    screen_task: u64,
 }
 
 #[derive(Default)]
@@ -378,6 +437,12 @@ struct Stats {
     coalesced: u64,
     dropped: u64,
     saver_handoffs: u64,
+    y_updates: u64,
+    y_saves: u64,
+    y_save_failures: u64,
+    y_disk_readbacks: u64,
+    screens: u64,
+    screens_sent: u64,
     op_times: VecDeque<Instant>,
     latency_p50: VecDeque<f64>,
     latency_p95: VecDeque<f64>,
@@ -402,8 +467,31 @@ pub(crate) fn hub() -> &'static Hub {
     H.get_or_init(Hub::default)
 }
 
+/// Whether this caller is a worker, proven or by the name it gave.
+fn is_worker(who: &super::doc_api::Who) -> bool {
+    who.claimed.as_deref().filter(|_| who.actor == "anonymous").unwrap_or(&who.actor).starts_with("worker:")
+}
+
+/// A person: proven, or on a server that has nothing to prove it with, anyone
+/// that does not call itself a worker.
+fn is_person(who: &super::doc_api::Who) -> bool {
+    match who.actor.as_str() {
+        // The owner's credential in a worker's hands is still the worker.
+        "owner" => who.claimed.is_none(),
+        "anonymous" => !super::human_proof::owner_credential_configured() && !is_worker(who) && who.claimed.is_none(),
+        a => a.starts_with("member:"),
+    }
+}
+
+/// The same person or worker keeps one colour, and two who are here together
+/// get different ones while there are enough.
+fn color_for(actor: &str, taken: &[&str]) -> &'static str {
+    let first = actor.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b.into())) % COLORS.len();
+    (0..COLORS.len()).map(|i| COLORS[(first + i) % COLORS.len()]).find(|c| !taken.contains(c)).unwrap_or(COLORS[first])
+}
+
 fn from_of(cid: u64, c: &Client) -> Value {
-    json!({"cid": cid, "actor": c.ident.actor, "label": c.label, "color": c.color})
+    json!({"cid": cid, "actor": c.ident.actor, "label": c.label, "color": c.color, "is_worker": is_worker(&c.ident.who)})
 }
 
 impl Inner {
@@ -479,6 +567,40 @@ impl Inner {
         }
     }
 
+    fn watch_screen(&mut self, cid: u64, room: &str, on: bool) {
+        let Some(worker) = room.strip_prefix("worker:") else {
+            return self.error(cid, Some(room), "no_screen", "only a worker's room has a screen");
+        };
+        self.next += 1;
+        let id = self.next;
+        let Some(r) = self.rooms.get_mut(room) else { return };
+        r.watchers.retain(|m| *m != cid);
+        if !on {
+            return;
+        }
+        r.watchers.push(cid);
+        let last = r.screen.clone();
+        if r.screen_task == 0 {
+            r.screen_task = id;
+            super::rt_screen::start(room.to_string(), worker.to_string(), id);
+        }
+        if let Some(text) = last {
+            self.send(cid, Item::shared(room, "screen", text));
+        }
+    }
+
+    /// Send every member a doc update the server itself made or merged.
+    fn relay_y(&mut self, room: &str, from: Value, update: &[u8]) {
+        let Some(r) = self.rooms.get_mut(room) else { return };
+        r.seq += 1;
+        let seq = r.seq;
+        let members = r.members.clone();
+        let body = json!({"type": "y", "room": room, "from": from, "u": super::rt_y::b64(update)});
+        for m in members {
+            self.send(m, Item::new(Some(room), None, Some(seq), body.clone()));
+        }
+    }
+
     fn leave(&mut self, cid: u64, room: &str, why: &str) {
         let Some(c) = self.clients.get_mut(&cid) else { return };
         if c.rooms.remove(room).is_none() {
@@ -487,6 +609,7 @@ impl Inner {
         c.out.forget_room(room);
         let Some(r) = self.rooms.get_mut(room) else { return };
         r.members.retain(|m| *m != cid);
+        r.watchers.retain(|m| *m != cid);
         if r.saver == Some(cid) {
             let clients = &self.clients;
             r.saver = r
@@ -499,6 +622,7 @@ impl Inner {
         }
         if r.members.is_empty() {
             self.rooms.remove(room);
+            y_close(room);
         } else {
             self.broadcast_members(room);
         }
@@ -511,8 +635,9 @@ impl Hub {
         g.next += 1;
         let cid = g.next;
         let out = Arc::new(Outbox::new());
-        let label = super::typing::label(&ident.actor);
-        let color = COLORS[(cid as usize) % COLORS.len()];
+        let label = ident.label();
+        let taken: Vec<&str> = g.clients.values().filter(|c| c.ident.actor != ident.actor).map(|c| c.color).collect();
+        let color = color_for(&ident.actor, &taken);
         match transport {
             "ws" => g.stats.opened_ws += 1,
             _ => g.stats.opened_sse += 1,
@@ -532,6 +657,33 @@ impl Hub {
         }
         if let Some(c) = g.clients.remove(&cid) {
             c.out.close();
+        }
+    }
+
+    /// Whether anyone still wants what task `id` watches. When not, the task is
+    /// forgotten here, under the lock, so the next viewer starts another.
+    pub(crate) fn screen_wanted(&self, room: &str, id: u64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(r) = g.rooms.get_mut(room).filter(|r| r.screen_task == id) else { return false };
+        if r.watchers.is_empty() {
+            (r.screen_task, r.screen) = (0, None);
+            return false;
+        }
+        true
+    }
+
+    /// Show a screen to everyone watching. One that is not newer than what a
+    /// slow viewer has queued replaces it there.
+    pub(crate) fn show_screen(&self, room: &str, id: u64, text: String) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(r) = g.rooms.get_mut(room).filter(|r| r.screen_task == id) else { return };
+        let text: Arc<str> = text.into();
+        r.screen = Some(text.clone());
+        let to = r.watchers.clone();
+        g.stats.screens += 1;
+        g.stats.screens_sent += to.len() as u64;
+        for m in to {
+            g.send(m, Item::shared(room, "screen", text.clone()));
         }
     }
 
@@ -613,9 +765,13 @@ impl Hub {
                 let peers = r.members.len() - 1;
                 g.clients[&cid].out.reset_chain(&room, seq);
                 let you = from_of(cid, &g.clients[&cid]);
-                g.send(cid, Item::state(Some(&room), None, json!({"type": "joined", "room": room, "asked": raw_room, "seq": seq,
+                g.send(cid, Item::state(Some(&room), None, json!({"type": "joined", "room": room, "asked": raw_room, "n": msg.get("n"), "seq": seq,
                     "you": you, "can_write": access == Access::Write, "peers": peers})));
                 g.broadcast_members(&room);
+                let fresh = msg.get("v").and_then(Value::as_u64).unwrap_or(0) >= Y_FRESH_JOIN;
+                if let Some(state) = may_read_doc(&room, access).then(|| y_state_on_join(&room, fresh)).flatten() {
+                    g.send(cid, Item::state(Some(&room), Some("y_state".into()), state));
+                }
                 if peers > 0 {
                     g.request_snapshot(&room, cid, "join");
                 }
@@ -624,7 +780,7 @@ impl Hub {
                 g.leave(cid, &room, "leave");
                 g.send(cid, Item::state(Some(&room), None, json!({"type": "left", "room": room})));
             }
-            "presence" | "op" | "snapshot" | "snapshot_request" => {
+            "presence" | "op" | "snapshot" | "snapshot_request" | "y" | "y_sync" | "screen" => {
                 let Some(access) = g.clients[&cid].rooms.get(&room).copied() else {
                     g.error(cid, Some(&room), "not_joined", "join the room first");
                     return;
@@ -643,10 +799,91 @@ impl Hub {
                     "snapshot_request" => {
                         g.request_snapshot(&room, cid, msg.get("why").and_then(Value::as_str).unwrap_or("gap"));
                     }
+                    "screen" => {
+                        let on = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
+                        g.watch_screen(cid, &room, on);
+                    }
+                    "y_sync" if !may_read_doc(&room, access) => {
+                        g.error(cid, Some(&room), "read_only", "a draft is seen by people only");
+                    }
+                    "y_sync" => {
+                        // The server's copy, or what a client holding `sv` lacks.
+                        let sv = msg.get("sv").and_then(Value::as_str).and_then(|s| super::rt_y::unb64(s).ok());
+                        let docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+                        let body = match docs.get(&room) {
+                            Some(d) => json!({"type": "y_state", "room": room, "u": super::rt_y::b64(&d.state(sv.as_deref())), "sv": super::rt_y::b64(&d.state_vector())}),
+                            None => json!({"type": "y_state", "room": room, "u": null, "sv": null}),
+                        };
+                        drop(docs);
+                        g.send(cid, Item::state(Some(&room), Some("y_state".into()), body));
+                    }
                     _ if access != Access::Write => {
                         g.error(cid, Some(&room), "read_only", "you can watch this file but not change it");
                     }
+                    "y" if is_rebuilt_room(&room) && msg.get("v").and_then(Value::as_u64).unwrap_or(0) < Y_FRESH_JOIN => {
+                        // A page from before 2026-12-17 reconnects with the doc of a
+                        // room that has since closed. Merged with the reopened file,
+                        // the two histories are the whole text twice, on disk.
+                        tracing::warn!(room = %room, verdict = "rt_y_old_page_refused", "an update from a page that predates fresh joins was refused; it would double the file");
+                        g.error(cid, Some(&room), "reload_needed", "reload this page to keep editing this file");
+                    }
+                    "y" => {
+                        let Some(bytes) = msg.get("u").and_then(Value::as_str).and_then(|s| super::rt_y::unb64(s).ok()) else {
+                            g.error(cid, Some(&room), "bad_update", "y needs `u`, a base64 Yjs update");
+                            return;
+                        };
+                        let ident = g.clients[&cid].ident.clone();
+                        let held = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&room);
+                        if !held && super::rt_y::backing_for(&crate::config::amux_home(), &room).is_some_and(|b| !super::rt_y::can_open(&b)) {
+                            g.error(cid, Some(&room), "not_live", "this file is too large or not text, so it has no live document");
+                            return;
+                        }
+                        let applied = {
+                            let mut docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+                            let home = crate::config::amux_home();
+                            let d = docs.entry(room.clone()).or_insert_with(|| {
+                                super::rt_y::YRoom::open(super::rt_y::backing_for(&home, &room).unwrap_or(super::rt_y::Backing::Memory))
+                            });
+                            d.apply_from(&bytes, &ident.actor, &ident.who)
+                        };
+                        ensure_y_saver();
+                        if let Err(e) = applied {
+                            g.error(cid, Some(&room), "bad_update", &e);
+                            return;
+                        }
+                        g.stats.y_updates += 1;
+                        let Some(r) = g.rooms.get_mut(&room) else {
+                            g.error(cid, Some(&room), "not_joined", "the room closed before the update could be relayed");
+                            return;
+                        };
+                        r.seq += 1;
+                        r.ops += 1;
+                        let seq = r.seq;
+                        let members = r.members.clone();
+                        let peers: Vec<u64> = members.into_iter().filter(|m| *m != cid && g.clients.get(m).and_then(|c| c.rooms.get(&room)).is_some_and(|a| may_read_doc(&room, *a))).collect();
+                        let body = json!({"type": "y", "room": room, "from": from, "u": msg.get("u")});
+                        for p in peers {
+                            g.send(p, Item::new(Some(&room), None, Some(seq), body.clone()));
+                        }
+                        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                        g.send(cid, Item::state(Some(&room), Some("ack".into()), json!({"type": "ack", "room": room, "seq": seq, "id": id})));
+                    }
                     "op" => {
+                        // `record` names the app's document kind and what this op
+                        // did, for the edit record. Never relayed, never read.
+                        if let Some(rec) = msg.get("record") {
+                            let kind = rec.get("kind").and_then(Value::as_str).unwrap_or("");
+                            let (Some(path), Some(op), true) = (room.strip_prefix("file:"), rec.get("op"), super::doc_edits::valid_doc_kind(kind)) else {
+                                g.error(cid, Some(&room), "bad_record", "record is {kind, op} on a file room; kind is a short lowercase word other than text");
+                                return;
+                            };
+                            if super::doc_edits::enabled() {
+                                let who = g.clients[&cid].ident.who.clone();
+                                super::doc_edits::record(vec![super::doc_edits::Job::Op(Box::new(super::doc_edits::Op {
+                                    path: path.into(), who, doc_kind: kind.to_string(), op: op.clone(),
+                                }))]);
+                            }
+                        }
                         let r = g.rooms.get_mut(&room).expect("joined room exists");
                         r.seq += 1;
                         r.ops += 1;
@@ -748,12 +985,23 @@ impl Hub {
                 "ops": g.stats.ops,
                 "ops_per_s_10s": (ops_10s as f64) / 10.0,
                 "presence": g.stats.presence,
+                "y_updates": g.stats.y_updates,
+                "y_saves": g.stats.y_saves,
+                "y_save_failures": g.stats.y_save_failures,
+                "y_disk_readbacks": g.stats.y_disk_readbacks,
+                "y_stale_writes_merged": super::rt_y::STALE_MERGED.load(Ordering::Relaxed),
+                "y_docs": super::rt_y::docs().rooms.lock().map(|d| d.len()).unwrap_or(0),
+                "y_docs_kept_closed": super::rt_y::docs().rooms.lock().map(|d| d.values().filter(|x| x.kept).count()).unwrap_or(0),
                 "snapshots_relayed": g.stats.snapshots,
                 "resyncs": g.stats.resyncs,
                 "refused": g.stats.refused,
                 "coalesced": g.stats.coalesced,
                 "dropped": g.stats.dropped,
                 "saver_handoffs": g.stats.saver_handoffs,
+                "screens_watched": g.rooms.values().filter(|r| !r.watchers.is_empty()).count(),
+                "screen_viewers": g.rooms.values().map(|r| r.watchers.len()).sum::<usize>(),
+                "screens": g.stats.screens,
+                "screens_sent": g.stats.screens_sent,
                 "coalesced_live_clients": coalesced_live,
                 "dropped_live_clients": dropped_live,
             },
@@ -797,23 +1045,23 @@ pub(crate) fn cross_origin(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
     !origin_host.eq_ignore_ascii_case(&host)
 }
 
-fn refuse_cross_origin(headers: &HeaderMap, path: &str) -> Response {
+pub(super) fn refuse_cross_origin(headers: &HeaderMap, path: &str) -> Response {
     let origin = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("");
     tracing::warn!(path, origin, verdict = "rt_cross_origin_refused", measured = true, n_considered = 1,
         "realtime request from another origin refused");
     (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "cross-origin realtime request refused"}))).into_response()
 }
 
-async fn ws_upgrade(ws: WebSocketUpgrade, uri: axum::http::Uri, headers: HeaderMap) -> Response {
+async fn ws_upgrade(ws: WebSocketUpgrade, uri: axum::http::Uri, headers: HeaderMap, member: Option<axum::Extension<super::org::MemberWatch>>) -> Response {
     if cross_origin(&headers, &uri) {
         return refuse_cross_origin(&headers, "/api/rt");
     }
     let ident = Ident::from_headers(&headers);
     ws.max_message_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| run_ws(socket, ident))
+        .on_upgrade(move |socket| run_ws(socket, ident, member.map(|m| m.0)))
 }
 
-async fn run_ws(socket: WebSocket, ident: Ident) {
+async fn run_ws(socket: WebSocket, ident: Ident, member: Option<super::org::MemberWatch>) {
     let (cid, out) = hub().connect(ident, "ws");
     let (mut sink, mut stream) = socket.split();
     let writer_out = out.clone();
@@ -839,6 +1087,8 @@ async fn run_ws(socket: WebSocket, ident: Ident) {
     tokio::select! {
         _ = writer => {}
         _ = reader => {}
+        // Opened by a member: closed when their access ends or changes (org::MemberWatch).
+        _ = async { match member { Some(m) => m.ended().await, None => std::future::pending().await } } => {}
     }
     hub().disconnect(cid);
 }
@@ -898,6 +1148,311 @@ async fn debug_rt() -> Json<Value> {
     Json(hub().debug(super::client_debug_of_kind("rt")))
 }
 
+// ───────────────────────────── yjs docs ─────────────────────────────
+
+/// Pages that join a markdown room with a new doc every time send `v` of at
+/// least this. The room's doc is rebuilt from the file each time it opens, so a
+/// doc kept across a reconnect must never be merged into it.
+const Y_FRESH_JOIN: u64 = 2;
+
+fn is_md_room(room: &str) -> bool {
+    matches!(super::rt_y::backing_for(&crate::config::amux_home(), room), Some(super::rt_y::Backing::Markdown(_)))
+}
+
+/// The server makes this room's doc anew from text each time it opens.
+fn is_rebuilt_room(room: &str) -> bool {
+    use super::rt_y::Backing;
+    matches!(super::rt_y::backing_for(&crate::config::amux_home(), room), Some(Backing::Markdown(_) | Backing::Draft(_)))
+}
+
+/// A worker's room holds a person's unsent message: only those who may write it
+/// see it. Every other room's doc is for all who joined.
+fn may_read_doc(room: &str, access: Access) -> bool {
+    access == Access::Write || !room.starts_with("worker:")
+}
+
+/// A room with a durable doc (`doc:`, markdown files, or one that already has
+/// a doc) opens it on join and sends the joiner its state.
+fn y_state_on_join(room: &str, fresh: bool) -> Option<Value> {
+    if is_rebuilt_room(room) && !fresh {
+        return None; // the page falls back to ordinary saves
+    }
+    let home = crate::config::amux_home();
+    let mut docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+    if !docs.contains_key(room) {
+        let backing = super::rt_y::backing_for(&home, room)?;
+        if !super::rt_y::can_open(&backing) {
+            // No doc: the page keeps the text it loaded and saves as usual.
+            tracing::info!(room, verdict = "rt_y_file_not_live", measured = true, n_considered = 1, "a markdown file is too large or not text; its page saves it without a live document");
+            return None;
+        }
+        docs.insert(room.to_string(), super::rt_y::YRoom::open(backing));
+        drop(docs);
+        ensure_y_saver();
+        docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+    }
+    let d = docs.get_mut(room)?;
+    if d.kept {
+        // Kept since its last page left: read the file again before showing it.
+        super::rt_y::save_room(d, Instant::now(), false);
+        d.kept = false;
+    }
+    Some(json!({"type": "y_state", "room": room, "u": super::rt_y::b64(&d.state(None)), "sv": super::rt_y::b64(&d.state_vector()), "disk": d.disk_state()}))
+}
+
+/// The last member left: save now and let the doc go (it reloads on the next join).
+fn y_close(room: &str) {
+    let mut docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mut d) = docs.remove(room) {
+        if let super::rt_y::Saved::Failed(e) = super::rt_y::save_room(&mut d, Instant::now(), true) {
+            tracing::warn!(room, error = %e, verdict = "rt_y_save_failed", "a Yjs doc could not be saved when its room emptied");
+            return;
+        }
+        super::doc_edits::record(d.settled_edits(Instant::now(), true).into_iter().collect());
+        super::rt_y::keep_closed(&mut docs, room, d);
+    }
+}
+
+/// One background task saves dirty docs (debounced) and reads markdown files
+/// changed on disk back into their rooms, relaying that change to members.
+fn ensure_y_saver() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        STARTED.store(false, Ordering::SeqCst);
+        return;
+    };
+    rt.spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            y_save_pass();
+        }
+    });
+}
+
+// ── The server's own edits to a document (api/doc_api.rs) ──
+
+pub(crate) struct Edited {
+    /// The whole text now.
+    pub text: String,
+    pub changes: usize,
+    /// The caller's version was not the newest one.
+    pub merged: bool,
+    /// The file's room was live.
+    pub open: bool,
+}
+
+pub(crate) enum NotEdited {
+    /// Why, and the text as it is now.
+    Refused(super::doc_merge::Refused, String),
+    Failed(String),
+}
+
+pub(crate) fn file_room(path: &Path) -> String {
+    format!("file:{}", path.to_string_lossy())
+}
+
+/// A document's text as its readers see it: the room's when one holds it,
+/// else the file's. True when a room does.
+pub(crate) fn doc_text(path: &Path) -> Result<(String, bool), String> {
+    let docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(d) = docs.get(&file_room(path)).filter(|d| d.is_markdown()) {
+        return Ok((d.text(super::rt_y::MD_TEXT), !d.kept));
+    }
+    std::fs::read_to_string(path).map(|t| (t, false)).map_err(|e| e.to_string())
+}
+
+/// Make `edits`, written against `version`, to the document at `path`: in its
+/// room when one is open, so every page sees them as they land, otherwise in a
+/// doc opened from the file with the same code. Blocking: file and lock work.
+pub(crate) fn edit_doc(path: &Path, version: Option<&str>, edits: &[super::doc_merge::Edit], who: &super::doc_api::Who) -> Result<Edited, NotEdited> {
+    use super::rt_y::{save_room, Backing, Saved, YRoom, MD_TEXT};
+    let room = file_room(path);
+    let base = version.and_then(|v| super::doc_api::text_of_version(path, v));
+    let plan = |cur: &str| -> Result<(Vec<super::doc_merge::Change>, bool), NotEdited> {
+        let plan = super::doc_merge::plan(base.as_deref(), cur, edits).map_err(|r| NotEdited::Refused(r, cur.to_string()))?;
+        Ok((plan, version.is_some_and(|v| v != super::doc_api::version_of(cur))))
+    };
+    // The hub lock first, always (rt_y::Docs).
+    let mut g = hub().inner.lock().unwrap_or_else(|p| p.into_inner());
+    let mut docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(d) = docs.get_mut(&room).filter(|d| d.is_markdown()) {
+        let open = !d.kept;
+        if d.kept {
+            // Its file may have changed since the last pass, with nobody to tell.
+            save_room(d, Instant::now(), false);
+        }
+        let (changes, merged) = plan(&d.text(MD_TEXT))?;
+        if changes.is_empty() {
+            return Ok(Edited { text: d.text(MD_TEXT), changes: 0, merged, open });
+        }
+        let update = d.edit(&changes, who);
+        drop(docs);
+        g.stats.y_updates += 1;
+        let from = from_who(who, &room, &g.clients);
+        g.relay_y(&room, from, &update);
+        drop(g);
+        // Where its last change ends, in the text as it is after all of them.
+        let end = changes.iter().map(|(_, del, ins)| i64::from(super::doc_merge::units(ins)) - i64::from(*del)).sum::<i64>() + changes.last().map_or(0, |(at, del, _)| i64::from(at + del));
+        doc_presence(path, who, json!({"doing": "editing", "at": end}));
+        // On disk before the caller is answered: it may read the file next. A
+        // change found on disk first takes a pass of its own.
+        for _ in 0..3 {
+            y_save_pass();
+            let docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+            let text = match docs.get(&room) {
+                Some(d) if d.unsaved() => continue,
+                Some(d) => d.text(MD_TEXT),
+                // The last page left, and closing the room saved it.
+                None => std::fs::read_to_string(path).map_err(|e| NotEdited::Failed(e.to_string()))?,
+            };
+            return Ok(Edited { text, changes: changes.len(), merged, open });
+        }
+        return Err(NotEdited::Failed("the edit is in the open document but could not be saved to the file yet; it is retried".into()));
+    }
+    drop(g);
+    // Not open. The docs lock is held to the end, so a page that opens the
+    // file meanwhile reads it after this edit is on disk.
+    let mut d = YRoom::open(Backing::Markdown(path.to_path_buf()));
+    let (changes, merged) = plan(&d.text(MD_TEXT))?;
+    if !changes.is_empty() {
+        d.edit(&changes, who);
+        if let Saved::Failed(e) = save_room(&mut d, Instant::now(), true) {
+            return Err(NotEdited::Failed(e));
+        }
+    }
+    let text = d.text(MD_TEXT);
+    super::doc_edits::record(d.settled_edits(Instant::now(), true).into_iter().collect());
+    if is_md_room(&room) && super::rt_y::keep_closed(&mut docs, &room, d) {
+        drop(docs);
+        ensure_y_saver();
+    }
+    Ok(Edited { text, changes: changes.len(), merged, open: false })
+}
+
+/// How many of a document's edits are made and not recorded yet.
+pub(crate) fn doc_edits_pending(path: &Path) -> usize {
+    let docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+    docs.get(&file_room(path)).map_or(0, |d| d.pending_edits())
+}
+
+/// A worker's hook says it wrote `path`: put its name on that change in the
+/// file's room, whichever of the two comes first.
+pub(crate) fn wrote_by_hook(path: &Path, worker: &str, source: &str) {
+    let path = super::fs::resolve_nonstrict(path);
+    let mut docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(d) = docs.get_mut(&file_room(&path)) else { return };
+    let who = super::doc_api::Who::from_hook(worker, source);
+    if !d.name_disk_change(&who) {
+        super::rt_y::expect_name(&path, who);
+    }
+}
+
+/// `who` saved the whole of `path` through amux. A room that holds the file
+/// finds the change on disk and records it there; otherwise it is recorded here.
+pub(crate) fn file_saved(path: &Path, was: Option<String>, now: Option<&str>, who: &super::doc_api::Who) {
+    let Some(now) = now.filter(|t| t.len() as u64 <= super::rt_y::MAX_MD_BYTES && super::doc_edits::enabled()) else { return };
+    let was = was.unwrap_or_default();
+    let path = super::fs::resolve_nonstrict(path);
+    if was == now || was.len() as u64 > super::rt_y::MAX_MD_BYTES
+        || super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&file_room(&path)) {
+        return;
+    }
+    let mut t = super::doc_edits::Tracker::new(&path, &was);
+    t.change(&super::rt_y::line_edits(&was, now), who, Instant::now());
+    super::doc_edits::record(t.settled(Instant::now(), true).into_iter().collect());
+}
+
+/// The `from` of a change the server makes for a caller, from what it proved.
+fn from_who(who: &super::doc_api::Who, room: &str, clients: &HashMap<u64, Client>) -> Value {
+    let taken: Vec<&str> = clients.values().filter(|c| c.rooms.contains_key(room)).map(|c| c.color).collect();
+    json!({"cid": 0, "actor": who.actor, "label": who.label(), "color": color_for(&who.actor, &taken), "is_worker": is_worker(who), "on_behalf_of": who.on_behalf_of})
+}
+
+/// Tell the pages in a document's room that `who` is `doing` something in it.
+pub(crate) fn doc_presence(path: &Path, who: &super::doc_api::Who, mut data: Value) -> usize {
+    data["ttl_ms"] = json!(8000);
+    let room = file_room(path);
+    let from = from_who(who, &room, &hub().inner.lock().unwrap_or_else(|p| p.into_inner()).clients);
+    presence_from(&room, from, &format!("p:{}", who.actor), data)
+}
+
+pub(crate) fn y_save_pass() {
+    let now = Instant::now();
+    let mut relay: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
+    let mut saved: Vec<(String, Value)> = Vec::new();
+    let (mut saves, mut failures) = (0u64, 0u64);
+    let mut edits = Vec::new();
+    {
+        let mut docs = super::rt_y::docs().rooms.lock().unwrap_or_else(|p| p.into_inner());
+        for (room, d) in docs.iter_mut() {
+            match super::rt_y::save_room(d, now, false) {
+                super::rt_y::Saved::Wrote => saves += 1,
+                super::rt_y::Saved::ReadBack(u) => relay.push((room.clone(), u)),
+                super::rt_y::Saved::Gone => gone.push(room.clone()),
+                super::rt_y::Saved::Failed(e) => {
+                    failures += 1;
+                    tracing::warn!(room = %room, error = %e, verdict = "rt_y_save_failed", "a Yjs doc could not be saved; it stays dirty and is retried");
+                }
+                super::rt_y::Saved::Nothing => {}
+            }
+            if let Some(disk) = d.newly_saved() {
+                saved.push((room.clone(), disk));
+            }
+            edits.extend(d.settled_edits(now, false));
+        }
+        super::rt_y::drop_kept(&mut docs);
+    }
+    super::doc_edits::record(edits);
+    if saves == 0 && failures == 0 && relay.is_empty() && gone.is_empty() && saved.is_empty() {
+        return;
+    }
+    let mut g = hub().inner.lock().unwrap_or_else(|p| p.into_inner());
+    g.stats.y_saves += saves;
+    g.stats.y_save_failures += failures;
+    for room in gone {
+        tracing::info!(room = %room, verdict = "rt_y_file_gone", "a shared file was deleted or moved while open; its members were told");
+        let members = g.rooms.get(&room).map(|r| r.members.clone()).unwrap_or_default();
+        for m in members {
+            g.send(m, Item::new(Some(&room), None, None, json!({"type": "y_gone", "room": room})));
+        }
+    }
+    for (room, u) in relay {
+        g.stats.y_disk_readbacks += 1;
+        tracing::info!(room = %room, verdict = "rt_y_disk_readback", "a shared file changed on disk; the change was merged into its room");
+        g.relay_y(&room, json!({"cid": 0, "actor": "server", "label": "file on disk", "color": "#5A5A5A"}), &u);
+    }
+    // After the relays, so a page has the text before it hears it is saved.
+    for (room, disk) in saved {
+        let members = g.rooms.get(&room).map(|r| r.members.clone()).unwrap_or_default();
+        for m in members {
+            g.send(m, Item::state(Some(&room), Some("y_saved".into()), json!({"type": "y_saved", "room": room, "disk": disk})));
+        }
+    }
+}
+
+/// Presence the server itself publishes into a room (no client sends it):
+/// the typing list for `worker:<name>`. Nothing is sent when nobody is in
+/// the room. Returns how many members got it.
+pub(crate) fn server_presence(room: &str, label: &str, data: Value) -> usize {
+    presence_from(room, json!({"cid": 0, "actor": "server", "label": label, "color": "#5A5A5A"}), "p:server", data)
+}
+
+fn presence_from(room: &str, from: Value, key: &str, data: Value) -> usize {
+    let mut g = hub().inner.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(r) = g.rooms.get(room) else { return 0 };
+    let members = r.members.clone();
+    let body = json!({"type": "presence", "room": room, "from": from, "data": data});
+    g.stats.presence += 1;
+    for m in &members {
+        g.send(*m, Item::state(Some(room), Some(key.to_string()), body.clone()));
+    }
+    members.len()
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/rt", get(ws_upgrade))
@@ -937,8 +1492,11 @@ mod tests {
 
     use super::*;
 
+    fn named(actor: &str, scope: Option<MemberScope>) -> Ident {
+        Ident { actor: actor.into(), scope, ..Ident::from_headers(&HeaderMap::new()) }
+    }
     fn owner() -> Ident {
-        Ident { actor: "owner".into(), scope: None }
+        named("owner", None)
     }
 
     fn tmpfile(name: &str) -> (tempfile::TempDir, String) {
@@ -1012,7 +1570,7 @@ mod tests {
     fn the_server_stamps_the_actor_and_ignores_a_client_claim() {
         let h = Hub::default();
         let (_d, room) = tmpfile("c.excalidraw");
-        let (a, _ao) = h.connect(Ident { actor: "member:alice@x.com".into(), scope: None }, "ws");
+        let (a, _ao) = h.connect(named("member:alice@x.com", None), "ws");
         let (b, bo) = h.connect(owner(), "ws");
         send(&h, a, json!({"t": "join", "room": room}));
         send(&h, b, json!({"t": "join", "room": room}));
@@ -1029,13 +1587,67 @@ mod tests {
         assert_eq!(of_type(&bm, "presence")[0]["from"]["actor"], "member:alice@x.com");
     }
 
+    /// 2026-12-17: a page that reconnected with the doc of a closed markdown room
+    /// sent all of it back, and the reopened room wrote the file twice over.
+    #[test]
+    fn a_page_that_rejoins_with_an_old_doc_cannot_double_a_markdown_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("plan.md");
+        std::fs::write(&f, "# Plan\n").unwrap();
+        let room = format!("file:{}", f.canonicalize().unwrap().display());
+        let h = Hub::default();
+        let (a, ao) = h.connect(owner(), "ws");
+        send(&h, a, json!({"t": "join", "room": room, "v": 2}));
+        let first = msgs(&ao);
+        let held = of_type(&first, "y_state")[0]["u"].clone();
+        assert!(of_type(&first, "y_state")[0]["disk"]["etag"].is_string());
+        h.disconnect(a);
+        // Back, as a page from before: no doc is offered and its copy is refused.
+        let (b, bo) = h.connect(owner(), "ws");
+        send(&h, b, json!({"t": "join", "room": room}));
+        send(&h, b, json!({"t": "y", "room": room, "u": held}));
+        let bm = msgs(&bo);
+        assert!(of_type(&bm, "y_state").is_empty(), "{bm:?}");
+        assert_eq!(of_type(&bm, "error")[0]["code"], "reload_needed");
+        h.disconnect(b);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "# Plan\n");
+    }
+
+    /// A markdown file past the room's limit and under the viewer's opened as
+    /// an empty doc: a blank page, and typing in it replaced the file.
+    #[test]
+    fn a_markdown_file_a_room_cannot_hold_is_never_opened_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "a line of text\n".repeat(300_000);
+        assert!(big.len() as u64 > super::super::rt_y::MAX_MD_BYTES);
+        for (name, bytes) in [("big.md", big.into_bytes()), ("latin1.md", b"caf\xe9\n".to_vec())] {
+            let f = dir.path().join(name);
+            std::fs::write(&f, &bytes).unwrap();
+            let room = format!("file:{}", f.canonicalize().unwrap().display());
+            let h = Hub::default();
+            let (a, ao) = h.connect(owner(), "ws");
+            send(&h, a, json!({"t": "join", "room": room, "v": 2}));
+            assert!(of_type(&msgs(&ao), "y_state").is_empty(), "{name}: no empty doc is offered");
+            let typed = yrs::Doc::new();
+            let u = {
+                use yrs::{ReadTxn, Text, Transact};
+                typed.get_or_insert_text("content").insert(&mut typed.transact_mut(), 0, "x");
+                super::super::rt_y::b64(&typed.transact().encode_state_as_update_v1(&yrs::StateVector::default()))
+            };
+            send(&h, a, json!({"t": "y", "room": room, "v": 2, "u": u}));
+            assert_eq!(of_type(&msgs(&ao), "error")[0]["code"], "not_live", "{name}");
+            h.disconnect(a);
+            assert_eq!(std::fs::read(&f).unwrap(), bytes, "{name} is untouched");
+        }
+    }
+
     #[test]
     fn permission_refuses_blocked_paths_scoped_writes_and_unknown_rooms() {
         let h = Hub::default();
         let (a, ao) = h.connect(owner(), "ws");
         let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
         send(&h, a, json!({"t": "join", "room": format!("file:{home}/.ssh/id_rsa")}));
-        send(&h, a, json!({"t": "join", "room": "worker:x"}));
+        send(&h, a, json!({"t": "join", "room": "nosuchkind:x"}));
         send(&h, a, json!({"t": "join", "room": "file:relative/path"}));
         let am = msgs(&ao);
         let errs = of_type(&am, "error");
@@ -1046,7 +1658,7 @@ mod tests {
 
         // A scoped member outside any worker folder cannot even watch.
         let (_d, room) = tmpfile("d.excalidraw");
-        let (m, mo) = h.connect(Ident { actor: "member:e@x.com".into(), scope: Some(MemberScope::Worker("no-such-worker-zz".into())) }, "ws");
+        let (m, mo) = h.connect(named("member:e@x.com", Some(MemberScope::Worker("no-such-worker-zz".into()))), "ws");
         send(&h, m, json!({"t": "join", "room": room}));
         assert_eq!(of_type(&msgs(&mo), "error")[0]["code"], "forbidden");
 

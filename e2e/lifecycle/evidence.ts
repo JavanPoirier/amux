@@ -76,8 +76,14 @@ export async function deleteOwnedWorkers(page: Page, request: APIRequestContext,
     await page.locator('#tab-sessions').click();
     const card = page.locator(`.card[data-session="${name}"]`).locator('visible=true').first();
     await expect(card).toBeVisible();
-    await card.locator('.card-menu-btn').click();
-    await page.locator('.card-menu.open [data-worker-action="delete"]').click();
+    // A worker arriving in the list moves the cards, and a click already aimed
+    // can land on the next card's button. Go on only with this worker's menu.
+    const menu = page.locator(`[id="menu-${name}"]`);
+    await expect(async () => {
+      if (!(await menu.isVisible())) await card.locator('.card-menu-btn').click({ timeout: 3_000 });
+      await expect(menu).toBeVisible({ timeout: 1_000 });
+    }).toPass({ timeout: 20_000 });
+    await menu.locator('[data-worker-action="delete"]').click();
     await expect(page.locator('#modal-msg')).toHaveText(`Delete worker "${name}"?`);
     await page.locator('#modal-btns').getByRole('button', { name: 'Delete', exact: true }).click();
     await expect.poll(async () => {
@@ -87,7 +93,9 @@ export async function deleteOwnedWorkers(page: Page, request: APIRequestContext,
       // 500 that a moment later would have resolved on its own.
       if (!rows.ok()) return true;
       return (await rows.json()).some((row: any) => row.name === name);
-    }, { message: `UI deletion must actually unregister ${name}`, timeout: 15_000 }).toBe(false);
+      // Delete stops the worker first; on a loaded land gate that ran past 15 s
+      // (lifecycle/composer, desktop and mobile, 12-16).
+    }, { message: `UI deletion must actually unregister ${name}`, timeout: 45_000 }).toBe(false);
   }
 }
 

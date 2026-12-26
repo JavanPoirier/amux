@@ -5,7 +5,7 @@ this machine. This file documents NAMES ONLY and is safe to commit. Never paste 
 here.**
 
 This inventory exists because of a failure that is cheap to repeat: on 2026-08-06 a
-session spent a round trip asking Ethan to create a Clerk account and to choose whether
+session spent a round trip asking the owner to create a Clerk account and to choose whether
 to hand over a `sk_live_` key — while `E2E_CLERK_SECRET_KEY` (an `sk_live_` key) and a
 full `AMUX_QA_*` god-mode login were already sitting in `server.env`, in the same file
 that session had been reading `E2E_COOKIE_SECRET` from all day. A credential you cannot
@@ -47,6 +47,7 @@ grep -oE '^[A-Z0-9_]+=' ~/.amux/server.env | tr -d '=' | sort
 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE_ID` | DNS + WAF for amux.io. Relevant to the bot-challenge rules on `accounts.amux.io`. |
 | `AMUX_S3_BUCKET`, `AMUX_S3_KEY`, `AMUX_S3_REGION` | Public iCal feed. `AMUX_S3_KEY` is a random token and must NEVER be committed — a guessable key leaked once. |
 | `AMUX_TUNNEL_TOKEN` | Reverse proxy for exposing a localhost service. |
+| `AMUX_BOX_TAILSCALE_CLIENT_ID`, `AMUX_BOX_TAILSCALE_CLIENT_SECRET` | Tailscale OAuth client (scope `auth_keys`, tag `AMUX_BOX_TAILSCALE_TAG`) that `amux box` uses to mint a one-time, ephemeral key per box. Unset: boxes connect over an IAP tunnel. |
 | `AMUX_MIXPEEK_OPS_TOKEN`, `AMUX_MIXPEEK_OPS_URL` | mixpeek ops API. |
 
 ## Third-party APIs
@@ -88,7 +89,7 @@ happened here:
 
 Tracked as AC-160 (unredacted prompt capture).
 
-ROTATION: recommended for AC-239, AC-214, AC-156 and `AMUX_GODMODE_PASSWORD`, and DECLINED by the owner — Ethan, 2026-08-06 14:52: "no need to rotate just continue." Recorded so this reads as a weighed decision by the party entitled to make it rather than an outstanding action nobody picked up. The exposures themselves are unchanged and still described on those cards.
+ROTATION: recommended for AC-239, AC-214, AC-156 and `AMUX_GODMODE_PASSWORD`, and DECLINED by the owner — the owner, 2026-08-06 14:52: "no need to rotate just continue." Recorded so this reads as a weighed decision by the party entitled to make it rather than an outstanding action nobody picked up. The exposures themselves are unchanged and still described on those cards.
 
 ## Verifying nothing is committed
 
@@ -127,6 +128,28 @@ forwarded headers, LAN addresses, other tailnet users, tagged devices and expire
 devices do not qualify. Existing invited-member sessions retain their scope.
 The server exchanges this verified identity for its existing Secure, HttpOnly owner
 session cookie; it never puts the owner key in a link or browser storage.
+
+Behind a Cloudflare Tunnel with an Access application in front, set
+`AMUX_CF_ACCESS_TEAM_DOMAIN` (e.g. `yourteam.cloudflareaccess.com`) and
+`AMUX_CF_ACCESS_AUD` (the application's AUD tag; comma-separate several) so the
+Access sign-in itself signs the owner in, on any browser or installed phone app,
+with no `?_token=`. `AMUX_CF_ACCESS_EMAILS` (comma-separated) names the owner's
+address(es) and is required: an Access policy can admit people who are not the
+owner, so with the list empty every sign-in is refused (`cf_access_rejected
+reason=no_owner_emails`, which names the verified address to add). The server
+verifies the `Cf-Access-Jwt-Assertion` signature against the team's published
+keys, the issuer, the audience and the expiry; the header alone is never a
+credential, and service tokens (no email) never qualify. None of these are
+secrets: the AUD tag appears in every Access login redirect. Off when unset; a
+signed request that arrives while they are unset logs `cf_access_unconfigured`
+once with the issuer and audience it claimed. Setup walkthrough: [`docs/remote-access/cloudflare.md`](remote-access/cloudflare.md).
+A request a local proxy relays (it carries `X-Forwarded-For`, `Forwarded`, `X-Real-Ip` or
+`Cf-Connecting-Ip`) is held to the remote rule even though it connects from localhost: its API
+calls need the owner bearer or a member cookie, and each new caller shape logs
+`relayed_loopback_treated_as_remote` (counted under `loopback` in `/api/contract/counters`).
+`AMUX_TRUST_RELAYED_LOOPBACK=1` restores the old admission, for a proxy that only relays
+trusted callers. A proxy that adds none of those headers (nginx's `proxy_pass` by default)
+cannot be told from this machine: configure it to send `X-Forwarded-For`.
 Unavailable identity checks leave ordinary token sign-in available and log
 `tailnet_owner_unmeasured`; completed checks log `tailnet_owner_checked`.
 
@@ -146,6 +169,18 @@ The maintained helper defaults to loopback port 18102. `AMUX_IOS_NATIVE_URL` and
 `AMUX_IOS_NATIVE_UDID` are optional test-runner overrides for an already running
 XCTest runner; they must identify the same simulator and a loopback URL. Ordinary
 use leaves these overrides unset so Appium starts the correct device runner.
+
+## Mail server for Signatures
+
+For a host with no connected Gmail account (`docs/design/signatures.md`). Set them in
+Craft > Signatures > settings, which never shows the password again.
+
+- `AMUX_SMTP_HOST`, `AMUX_SMTP_PORT` (587; 465 for TLS from the start), `AMUX_SMTP_USER`,
+  `AMUX_SMTP_PASSWORD`, `AMUX_SMTP_FROM`.
+
+The seal and record keys are files, `~/.amux/signatures/seal.key` and `mac.key` (0600), made
+on first use. Losing `mac.key` makes every stored document unreadable: it is in the backup of
+`~/.amux`.
 
 ## Brex (tokenized card scaffolding, DISABLED by default, AR 2026-09-12)
 

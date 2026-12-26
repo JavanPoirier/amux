@@ -11,6 +11,18 @@ import * as os from 'os';
 import { E2E_ANTHROPIC_KEY, geminiStubPort } from './test-env';
 import { reapStaleTmp } from './tmp-reap';
 
+// A NODE THAT DROPS GOOD CONNECTIONS (2026-12-18). Node 22.24.0 destroys a new
+// agent socket that already holds unread bytes (`onSocketNT` in _http_client).
+// Playwright's API client hands its `localhost` sockets over when TCP connects,
+// so TLS handshake bytes count as unread and `request.post` fails with "socket
+// hang up" before anything reaches the server. Measured on Linux with the CI
+// binary: 9 of 1,500 requests failed on 22.24.0 and 0 of 3,000 on 22.23.5.
+// CI pins 22.23.5; a run on an affected Node says so here.
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+if (nodeMajor === 22 && nodeMinor >= 24 && process.env.TEST_WORKER_INDEX === undefined) {
+  console.warn(`[e2e] verdict=e2e_node_drops_connections node=${process.version}: a "socket hang up" from request.* in this run can be Node's, not the server's. Use Node 22.23.5.`);
+}
+
 // CI: AMUX_E2E_PLAN names a shard plan from scripts/e2e-plan.mjs. Unset (any
 // local run) means every project runs every spec, exactly as before.
 const SHARD_PLAN: { current: number; total: number; projects: Record<string, string[]> } | null =
@@ -61,7 +73,7 @@ const TARGETS = [
   // render without overflow.
   { name: 'mobile', port: 18833 + PORT_OFFSET, use: { viewport: { width: 375, height: 667 } } },
   // iOS SAFARI IS ITS OWN TARGET, not a viewport (AMUX tab-customizer, 2026-08-13).
-  // A bottom-sheet fix passed desktop+mobile Chromium at 375px while Ethan still
+  // A bottom-sheet fix passed desktop+mobile Chromium at 375px while the owner still
   // could not see the menu on his phone — Chromium at a phone WIDTH is not Safari
   // on a phone. WebKit differs on exactly what this UI depends on: position:fixed
   // inside a transformed ancestor, env(safe-area-inset-*), and dvh/vh behaviour.
@@ -219,8 +231,9 @@ function checkSeeded<P extends { name: string; use?: { storageState?: unknown } 
   return p;
 }
 
-export default defineConfig({
+const config = defineConfig({
   testDir: '.',
+  globalTeardown: path.join(__dirname, 'global-teardown.ts'),
   reporter: process.env.AMUX_E2E_EVIDENCE_DIR
     ? [['line'], ['./ci-evidence-reporter.mjs']] : undefined,
   // Real providers and peer coordination require the dedicated lifecycle lab.
@@ -288,6 +301,16 @@ export default defineConfig({
       // specs AMUX-4967 catalogued were ios-safari). Widening it to the others
       // is a one-line change if a desktop failure ever needs it.
       ...(t.name === 'ios-safari' ? { trace: 'retain-on-failure' as const } : {}),
+      // NO SOUND FROM A TEST BROWSER (owner, 2026-12-17: "what are these deep
+      // beep sounds i hear from my mac speakers"). converse.spec.ts fakes a
+      // call's remote voice with a 220 Hz tone, and the dashboard plays call
+      // audio as it should, so every run hummed through the owner's speakers,
+      // several times a day from land gates. Chromium is muted at launch, which
+      // leaves every element's `muted` as the app set it (converse.spec checks
+      // it); WebKit has no such flag, so fixtures.ts zeroes media volume there.
+      // AMUX_E2E_AUDIO=1 lets a person hear a run on purpose.
+      ...(t.name !== 'ios-safari' && process.env.AMUX_E2E_AUDIO !== '1'
+        ? { launchOptions: { args: ['--mute-audio'] } } : {}),
       // WALKTHROUGH OFF BY DEFAULT — opt-OUT, like serviceWorkers above and for
       // the same reason (AMUX-4986/4987). `_wtMaybeStart` opens it 1500ms after
       // load when `sessions.length === 0`, which is the NORMAL state of every CI
@@ -339,7 +362,8 @@ export default defineConfig({
     // above, seed included.
     ...(t.name === 'ios-safari' ? { timeout: 90_000 } : {}),
   })).map(checkSeeded),
-  webServer: TARGETS.map((t) => ({
+  // Only the servers this run uses: `--project=desktop` started all three.
+  webServer: TARGETS.filter((t) => !selected.length || selected.includes(t.name)).map((t) => ({
     // Builds from COMMITTED HEAD, not this shared working tree — a peer
     // mid-edit used to fail runs with a Rust error against JS-only changes,
     // and a red run caused by a stranger's half-saved file is
@@ -385,6 +409,10 @@ export default defineConfig({
       // the real billed API; a spec that needs an answer listens there
       // (e2e/transcription-settings.spec.ts). Nothing listening is a failure.
       AMUX_GEMINI_BASE: `http://127.0.0.1:${geminiStubPort(t.port)}`,
+      // The other speech-to-text providers (api/stt.rs) go to the same stub
+      // port, so a fallback from Gemini never reaches a billed API either.
+      AMUX_OPENAI_BASE: `http://127.0.0.1:${geminiStubPort(t.port)}/v1`,
+      AMUX_ELEVENLABS_BASE: `http://127.0.0.1:${geminiStubPort(t.port)}`,
       // An app's own port (static_files/app_ports.rs) comes from the gap
       // between this target and the next (10 apart). The default, the 32 after
       // the apps port, runs into the next target's server.
@@ -393,6 +421,15 @@ export default defineConfig({
       // a first cold email (api/crm_close.rs). Specs use made-up domains, so
       // the lookup is off here and the check reports measured: false.
       AMUX_CRM_MX_CHECK: '0',
+      // A chat turn (the Chat tab, a chat worker) runs this fake provider, so a
+      // spec can watch a real streamed reply without a model or an account.
+      AMUX_CHAT_CLAUDE_BIN: path.join(__dirname, 'fixtures/fake-claude-stream.py'),
+      // A busy test host must not refuse a spec's Start for memory.
+      AMUX_START_MEM_GATE: '0',
     },
   })),
 });
+// For a test that starts a server of its own (e2e/own-server.ts); workers inherit it.
+const first = [config.webServer].flat()[0];
+if (first && !process.env.AMUX_E2E_SERVER_ENV) process.env.AMUX_E2E_SERVER_ENV = JSON.stringify(first.env);
+export default config;

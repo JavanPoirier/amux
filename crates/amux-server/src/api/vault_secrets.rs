@@ -46,7 +46,10 @@
 //! Only the owner: no worker origin, not an invited member, and on a host
 //! with an auth token the owner bearer itself (the dashboard sends it). A
 //! worker origin is refused on every write and sees only the metadata of
-//! items that apply to it. Exactly one endpoint returns a value: `reveal`,
+//! items that apply to it, with one exception (AF-1801): a worker that proves
+//! itself with its minted token may add a secret to its OWN worker scope, for
+//! a key nobody else has set for it, and rotate only what it added
+//! (`worker_create`). Exactly one endpoint returns a value: `reveal`,
 //! owner only, one item per call, audited, `Cache-Control: no-store`, and
 //! the dashboard masks it again after `REVEAL_REMASK_S`.
 //!
@@ -140,8 +143,81 @@ impl Scope {
     }
 }
 
+/// Names the server itself sets in a worker's environment at launch (the
+/// worker identity, the API it calls, the status channel). Most also appear in
+/// the CLI; listed here so the refusal does not depend on that.
+const HARNESS_SET_ENV: &[&str] = &[
+    "AMUX_API", "AMUX_HOME", "AMUX_ISOLATED_WORKER", "AMUX_SESSION", "AMUX_STATUS_HOME",
+    "AMUX_STATUS_RUN_ID", "AMUX_STATUS_URL", "AMUX_STATUS_WORKER", "AMUX_URL", "AMUX_WORKER",
+    "AMUX_WORKER_TOKEN",
+];
+
+type NameSets = (std::collections::BTreeSet<String>, Vec<String>);
+
+/// Every `AMUX_` name the worker-side CLI (`amux`, the script every worker
+/// runs) reads or sets, scanned once from the copy compiled into this binary.
+/// A token ending in `_` (`AMUX_CLI_VERSION__`) is a family and refuses every
+/// name that starts with it; the bare `AMUX_` is not a family.
+fn cli_env_names() -> &'static NameSets {
+    static NAMES: std::sync::OnceLock<NameSets> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| scan_amux_names(include_str!("../../../../amux")))
+}
+
+fn scan_amux_names(text: &str) -> NameSets {
+    let mut exact = std::collections::BTreeSet::new();
+    let mut prefixes = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(off) = text[i..].find("AMUX_") {
+        let start = i + off;
+        let before_ok = start == 0 || !(b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_');
+        let mut end = start + 5;
+        while end < b.len() && (b[end].is_ascii_uppercase() || b[end].is_ascii_digit() || b[end] == b'_') {
+            end += 1;
+        }
+        let after_ok = end >= b.len() || !b[end].is_ascii_lowercase();
+        if before_ok && after_ok && end > start + 5 {
+            let name = &text[start..end];
+            if name.ends_with('_') {
+                prefixes.push(name.to_string());
+            } else {
+                exact.insert(name.to_string());
+            }
+        }
+        i = end;
+    }
+    (exact, prefixes)
+}
+
+/// Why `k` is a name amux itself uses, or None. `AMUX_` alone does not make a
+/// name amux's: `AMUX_IO_<X>_PASSWORD` names a credential for a domain that
+/// happens to start with AMUX. Refused: the harness-set names, every key the
+/// environment registry resolves (the Scope tab's switches), every name the
+/// worker CLI reads, and the vault's own staging prefix.
+pub(crate) fn reserved_amux_name(k: &str) -> Option<&'static str> {
+    if !k.starts_with("AMUX_") {
+        return None;
+    }
+    if k.starts_with("AMUX_VAULT_") {
+        return Some("vault_internal");
+    }
+    if HARNESS_SET_ENV.contains(&k) {
+        return Some("harness_set");
+    }
+    if crate::environment::spec(k).is_some() {
+        return Some("env_registry");
+    }
+    let (exact, prefixes) = cli_env_names();
+    if exact.contains(k) || prefixes.iter().any(|p| k.starts_with(p.as_str())) {
+        return Some("worker_cli");
+    }
+    None
+}
+
 /// A key a worker's environment can carry. Harness variables are refused: a
 /// vault value named CC_DIR or AMUX_URL would silently re-route the worker.
+/// An `AMUX_` key is refused only when amux itself uses that name
+/// ([`reserved_amux_name`]); any other `AMUX_` key is a plain credential name.
 pub(crate) fn valid_key(k: &str) -> Result<(), String> {
     let ok = !k.is_empty()
         && k.len() <= 128
@@ -150,8 +226,18 @@ pub(crate) fn valid_key(k: &str) -> Result<(), String> {
     if !ok {
         return Err("key must be an environment variable name: A-Z, 0-9 and _, not starting with a digit".into());
     }
-    if k.starts_with("CC_") || k.starts_with("AMUX_") || ["PATH", "HOME", "SHELL", "USER", "TMPDIR"].contains(&k) {
+    let reserved = reserved_amux_name(k);
+    if k.starts_with("CC_") || reserved.is_some() || ["PATH", "HOME", "SHELL", "USER", "TMPDIR"].contains(&k) {
+        if let Some(why) = reserved {
+            tracing::info!(key = k, why, measured = true, n_considered = 1,
+                verdict = "vault_key_amux_reserved", "vault: refused a key amux itself uses");
+        }
         return Err(format!("{k} is a harness or shell variable; a vault value there would change how the worker runs, not what it can reach"));
+    }
+    if k.starts_with("AMUX_") {
+        tracing::info!(key = k, measured = true, n_considered = 1,
+            verdict = "vault_key_amux_prefix_allowed",
+            "vault: an AMUX_ key amux does not use is accepted as a plain credential name");
     }
     Ok(())
 }
@@ -164,8 +250,55 @@ pub(crate) fn keystore_is_file() -> bool {
     match std::env::var("AMUX_VAULT_KEYSTORE").ok().as_deref().map(str::trim) {
         Some("file") => true,
         Some("keychain") => false,
-        _ => !cfg!(target_os = "macos"),
+        // A throwaway home keeps its key in itself. In the Keychain it outlived
+        // the home, and a test's HOME has no Keychain, so macOS asked whoever was
+        // at the screen for one (2026-12-18).
+        _ => !cfg!(target_os = "macos")
+            || crate::parent_watch::is_throwaway_home(&crate::config::amux_home(), &std::env::temp_dir()),
     }
+}
+
+/// `security` answers in well under a second. It waits for as long as a Keychain
+/// prompt goes unanswered, and nobody may be at the screen.
+const KEYCHAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Run `cmd` with `input` on stdin and end it at `budget`: a caller here can be
+/// holding the database writer, and one prompt stopped every write on a server
+/// until it was killed (2026-12-18).
+fn run_bounded(mut cmd: std::process::Command, input: &str, budget: std::time::Duration) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run security: {e}"))?;
+    // One key or one line of error: far below a pipe's buffer, so waiting first
+    // cannot deadlock on unread output.
+    let sent = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(input.as_bytes()).map_err(|e| format!("could not write to security: {e}")),
+        None => Ok(()),
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(_) => break,
+            None if started.elapsed() >= budget => {
+                let ended = child.kill().and_then(|()| child.wait()).is_ok();
+                tracing::warn!(budget_ms = budget.as_millis() as u64, ended, measured = true, n_considered = 1, verdict = "keychain_no_answer",
+                    "the Keychain did not answer in time, so it is probably waiting at a prompt on this Mac's screen; the caller goes on without the key");
+                return Err(format!("the Keychain did not answer in {} s; a prompt may be open on this Mac", budget.as_secs()));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    // Its own refusal says more than the broken pipe that came with it.
+    if out.status.success() {
+        sent?;
+    }
+    Ok(out)
 }
 
 /// One Keychain account per home, so a test home never shares the real key.
@@ -197,11 +330,9 @@ fn read_keychain(home: &Path) -> Result<Option<[u8; 32]>, String> {
 /// One 32-byte key from the login Keychain under `service`, per home. Shared
 /// with the ledger checkpoint signing key (governance PR 10).
 pub(crate) fn read_keychain_item(service: &str, home: &Path) -> Result<Option<[u8; 32]>, String> {
-    let out = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-a", &keychain_account(home), "-w"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run security: {e}"))?;
+    let mut cmd = std::process::Command::new("/usr/bin/security");
+    cmd.args(["find-generic-password", "-s", service, "-a", &keychain_account(home), "-w"]);
+    let out = run_bounded(cmd, "", KEYCHAIN_BUDGET)?;
     if out.status.code() == Some(44) {
         return Ok(None); // errSecItemNotFound
     }
@@ -222,28 +353,16 @@ fn write_keychain(home: &Path, key: &[u8; 32]) -> Result<(), String> {
 }
 
 pub(crate) fn write_keychain_item(service: &str, label: &str, home: &Path, key: &[u8; 32]) -> Result<(), String> {
-    use std::io::Write;
     // `security -i` reads commands from stdin: the key never becomes an argv
     // element of any process.
-    let mut child = std::process::Command::new("/usr/bin/security")
-        .arg("-i")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run security: {e}"))?;
+    let mut cmd = std::process::Command::new("/usr/bin/security");
+    cmd.arg("-i");
     let line = format!(
         "add-generic-password -U -s {service} -a {} -l \"{label}\" -w {}\n",
         keychain_account(home),
         hex::encode(key)
     );
-    child
-        .stdin
-        .take()
-        .ok_or("no stdin")?
-        .write_all(line.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = run_bounded(cmd, &line, KEYCHAIN_BUDGET)?;
     if !out.status.success() {
         return Err(format!("security add-generic-password failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -430,7 +549,11 @@ fn item_kind(item: &Value) -> &str {
 fn body_kind(body: &Value) -> Option<Result<&'static str, String>> {
     let k = body.get("kind")?.as_str().unwrap_or("").trim();
     Some(SECRET_KINDS.iter().find(|x| **x == k).copied()
-        .ok_or_else(|| format!("kind must be one of {SECRET_KINDS:?}")))
+        .ok_or_else(|| {
+            tracing::info!(kind = k, measured = true, n_considered = SECRET_KINDS.len(),
+                verdict = "vault_kind_refused", "vault: a kind outside SECRET_KINDS was asked for");
+            format!("kind must be one of {SECRET_KINDS:?}; a password is a secret (the default kind)")
+        }))
 }
 
 /// One writer at a time for the store and the delivery ledger. The temp file
@@ -1124,6 +1247,13 @@ fn create_item(home: &Path, key: &str, scope: &Scope, value: &str, by: &str, not
 fn create_item_of_kind(home: &Path, key: &str, scope: &Scope, value: &str, by: &str, note: &str, source: Option<&str>, kind: &str) -> Result<Value, (StatusCode, Value)> {
     let _g = store_lock().lock().unwrap_or_else(|p| p.into_inner());
     let mut items = load(home).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})))?;
+    push_item(home, &mut items, key, scope, value, by, note, source, kind)
+}
+
+/// Add one item to `items` and save, for a caller that already holds
+/// store_lock and loaded `items` under it.
+#[allow(clippy::too_many_arguments)]
+fn push_item(home: &Path, items: &mut Vec<Value>, key: &str, scope: &Scope, value: &str, by: &str, note: &str, source: Option<&str>, kind: &str) -> Result<Value, (StatusCode, Value)> {
     if let Some(dup) = items.iter().find(|i| i["key"] == key && item_scope(i).as_ref() == Some(scope)) {
         return Err((StatusCode::CONFLICT, json!({"error": "this key already has a value at this scope; edit or rotate it instead",
             "id": dup["id"]})));
@@ -1138,7 +1268,7 @@ fn create_item_of_kind(home: &Path, key: &str, scope: &Scope, value: &str, by: &
         "nonce": nonce, "ct": ct, "key_fp": fingerprint(&master), "created": now, "updated": now,
         "version": 1, "by": by, "note": note, "source": source, "kind": kind});
     items.push(item.clone());
-    save(home, &items).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})))?;
+    save(home, items).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})))?;
     Ok(item)
 }
 
@@ -1156,8 +1286,162 @@ fn parse_body_scope(home: &Path, body: &Value, default_kind: &str, default_targe
     Ok(scope)
 }
 
+/// Why a worker's own create was refused, for the 403/409 and the audit.
+fn worker_refused(home: &Path, w: &str, code: StatusCode, verdict: &'static str, key: &str, body: Value) -> Response {
+    tracing::warn!(session = w, key, measured = true, n_considered = 1, verdict,
+        "vault: a worker's own secret was refused (AF-1801)");
+    audit(home, json!({"ts": now_f64(), "event": "secret_write_refused", "action": "worker_create",
+        "by": format!("worker:{w}"), "key": key, "why": verdict}));
+    err(code, body)
+}
+
+/// A worker stores a secret it minted or received (AF-1801; Ethan 2026-12-11:
+/// a worker that mints a token or resets a password had nowhere safe to put
+/// it). Bounded so that no worker can change what another lane, or the
+/// owner, set:
+///
+/// - **Proven, not asserted.** The request carries the worker's minted
+///   `X-Amux-Worker-Token` for the lane it names (the amux CLI sends it).
+///   A header alone is refused: that is how one lane could re-point another
+///   lane's credentials, which is why every worker write was refused before.
+/// - **Its own worker scope only.** Group and global stay the owner's.
+/// - **Never shadows or replaces the owner.** A key the owner (or anyone else)
+///   set at any scope that reaches this worker is refused, because a worker
+///   scope wins over group and global and would silently replace it.
+/// - **Rotates only what it wrote.** `replace: true` re-seals the worker's
+///   own item; owner items stay owner-only to change or delete.
+/// - **Write-only.** No value comes back; reveal is still owner-only. The
+///   worker receives the value the way every vault value arrives, in its
+///   environment at its next start.
+fn worker_create(home: &Path, verified: bool, w: &str, body: &Value) -> Response {
+    let key = body.get("key").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if !verified {
+        return worker_refused(home, w, StatusCode::FORBIDDEN, "vault_worker_create_unverified", &key, json!({
+            "error": format!("this request names worker '{w}' without that worker's token"),
+            "how": "run `amux vault add` from inside the worker: the CLI sends its AMUX_WORKER_TOKEN. \
+                    A worker started before tokens were minted gets one at its next restart."}));
+    }
+    if let Err(e) = valid_key(&key) {
+        return err(StatusCode::BAD_REQUEST, json!({"error": e, "field": "key"}));
+    }
+    let scope = match Scope::parse(body["scope"].as_str().unwrap_or("worker"), body["target"].as_str().unwrap_or(w)) {
+        Ok(s) => s,
+        Err(e) => return err(StatusCode::BAD_REQUEST, json!({"error": e})),
+    };
+    let own = Scope::Worker(w.to_string());
+    if scope != own {
+        return worker_refused(home, w, StatusCode::FORBIDDEN, "vault_worker_scope_refused", &key, json!({
+            "error": "a worker stores secrets only in its own worker scope",
+            "asked": {"scope": scope.kind(), "target": scope.target()},
+            "how": "omit scope (it defaults to your own); a group or global secret is the owner's to add"}));
+    }
+    let value = match body_value(body) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, json!({"error": e, "field": "value"})),
+    };
+    let note = match body_note(body).unwrap_or(Ok(String::new())) {
+        Ok(n) => n,
+        Err(e) => return err(StatusCode::BAD_REQUEST, json!({"error": e, "field": "description"})),
+    };
+    let kind = match body_kind(body).unwrap_or(Ok("secret")) {
+        Ok(k) => k,
+        Err(e) => return err(StatusCode::BAD_REQUEST, json!({"error": e, "field": "kind"})),
+    };
+    let replace = body["replace"].as_bool() == Some(true);
+    let by = format!("worker:{w}");
+    let groups = worker_groups(home, w);
+    // Under ONE hold of the store lock: is the key already set for this
+    // worker, and by whom, and the write itself. A create after releasing it
+    // could land beside an owner item written in between and shadow it.
+    enum Stored { Added(Value), Rotated(Value, u64) }
+    let stored = {
+        let _g = store_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let mut items = match load(home) {
+            Ok(i) => i,
+            Err(e) => return store_unreadable(e),
+        };
+        let reaching = items.iter().position(|it| {
+            it["key"] == key.as_str() && item_scope(it).is_some_and(|s| applies(&s, w, &groups))
+        });
+        match reaching {
+            None => match push_item(home, &mut items, &key, &own, &value, &by, &note, None, kind) {
+                Ok(item) => Stored::Added(item),
+                Err((code, v)) => return err(code, v),
+            },
+            Some(pos) if item_scope(&items[pos]).as_ref() == Some(&own) && items[pos]["by"] == by.as_str() => {
+                if !replace {
+                    return worker_refused(home, w, StatusCode::CONFLICT, "vault_worker_key_exists", &key, json!({
+                        "error": format!("you already stored {key}"), "id": items[pos]["id"],
+                        "how": "send it again with replace (amux vault add --replace) to rotate it"}));
+                }
+                let master = match master_key(home, true) {
+                    Ok(Some(m)) => m,
+                    Ok(None) => { let (c, v) = key_unavailable("missing"); return err(c, v); }
+                    Err(e) => { let (c, v) = key_unavailable(&e); return err(c, v); }
+                };
+                if let Err(e) = reseal(&mut items, pos, &master, &key, &own, &value) {
+                    return err(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e}));
+                }
+                let version = item_version(&items[pos]) + 1;
+                let now = now_f64();
+                let it = &mut items[pos];
+                it["version"] = json!(version);
+                it["updated"] = json!(now);
+                it["rotated"] = json!(now);
+                if !note.is_empty() {
+                    it["note"] = json!(note);
+                }
+                let view = public_view(it);
+                if let Err(e) = save(home, &items) {
+                    return err(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e}));
+                }
+                Stored::Rotated(view, version)
+            }
+            Some(pos) => {
+                let s = item_scope(&items[pos]);
+                return worker_refused(home, w, StatusCode::CONFLICT, "vault_worker_would_shadow", &key, json!({
+                    "error": format!("{key} is already set for you by {}; a worker cannot replace or shadow it",
+                        items[pos]["by"].as_str().unwrap_or("the owner")),
+                    "scope": s.as_ref().map(Scope::kind), "target": s.as_ref().map(|s| s.target().to_string()),
+                    "how": "store it under another key, or ask the owner to change that item"}));
+            }
+        }
+    };
+    let item = match stored {
+        Stored::Added(item) => item,
+        Stored::Rotated(view, version) => {
+            audit(home, json!({"ts": now_f64(), "event": "secret_replaced", "item": view["id"], "key": key,
+                "scope": "worker", "target": w, "version": version, "by": by}));
+            tracing::info!(session = w, key = %key, version, measured = true, n_considered = 1,
+                verdict = "vault_worker_secret_rotated", "vault: a worker rotated its own secret (no value logged) (AF-1801)");
+            return Json(json!({"ok": true, "item": view,
+                "applies": "you receive the new value at your next start"})).into_response();
+        }
+    };
+    audit(home, json!({"ts": now_f64(), "event": "secret_added", "item": item["id"], "key": key,
+        "scope": "worker", "target": w, "version": 1, "by": by, "kind": kind}));
+    tracing::info!(session = w, key = %key, kind, measured = true, n_considered = 1,
+        verdict = "vault_worker_secret_added", "vault: a worker stored its own secret (no value logged) (AF-1801)");
+    (StatusCode::CREATED, Json(json!({"ok": true, "item": public_view(&item),
+        "applies": "you receive it in your environment at your next start; nobody but the owner can read it back"})))
+        .into_response()
+}
+
 async fn create(State(state): State<super::AppState>, uri: Uri, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let home = amux_home();
+    // AF-1801: a worker (not an admin worker, which manages everything) may
+    // store a secret in its own scope; see `worker_create` for the bounds.
+    // A signed-in member's session is stamped member:<email>, which reads as a
+    // worker name here; members keep owner_only's handling.
+    let lane = super::session_verbs::admin_origin(&headers, "vault_secrets").is_none()
+        && admin_member(&headers).is_none()
+        && !super::org::is_verified_local_member(&headers);
+    if lane {
+        if let Some(w) = worker_origin(&headers) {
+            let verified = super::loopback_trust::worker_token_valid(&headers);
+            return worker_create(&home, verified, &w, &body);
+        }
+    }
     if let Err(r) = owner_only(&state, &headers, &uri, &home, "create") {
         return *r;
     }
@@ -1681,6 +1965,38 @@ mod tests {
 
     use super::*;
 
+    /// 2026-12-18: a Keychain prompt nobody answered held the database writer,
+    /// and with it every write on the server.
+    #[cfg(unix)]
+    #[test]
+    fn a_keychain_that_does_not_answer_is_given_up_on_and_one_that_does_is_read() {
+        let sh = |script: &str| {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args(["-c", script]);
+            c
+        };
+        let budget = std::time::Duration::from_millis(400);
+        let t = std::time::Instant::now();
+        let gave_up = run_bounded(sh("exec sleep 30"), "", budget).unwrap_err();
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "waited {:?}", t.elapsed());
+        assert!(gave_up.contains("did not answer"), "{gave_up}");
+        let ok = run_bounded(sh("cat; echo note >&2; exit 3"), "the key\n", std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!((ok.status.code(), ok.stdout, ok.stderr), (Some(3), b"the key\n".to_vec(), b"note\n".to_vec()));
+    }
+
+    /// A test server's key stays in its own home, never in the owner's Keychain.
+    #[test]
+    fn a_throwaway_home_keeps_its_key_in_a_file_unless_told_otherwise() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::api::settings::test_env::set_home(home.path());
+        std::env::remove_var("AMUX_VAULT_KEYSTORE");
+        assert!(keystore_is_file());
+        std::env::set_var("AMUX_VAULT_KEYSTORE", "keychain");
+        assert!(!keystore_is_file());
+        std::env::remove_var("AMUX_VAULT_KEYSTORE");
+        assert!(!crate::parent_watch::is_throwaway_home(std::path::Path::new("/Users/owner/.amux"), std::path::Path::new("/var/folders/x/T")));
+    }
+
     fn home() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("sessions")).unwrap();
@@ -1701,6 +2017,36 @@ mod tests {
         for bad in ["", "1X", "lower", "A-B", "A B", "CC_DIR", "AMUX_URL", "PATH", "HOME", "AMUX_VAULT_STAGE_X"] {
             assert!(valid_key(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// An AMUX_-prefixed credential for a domain (AMUX_IO_...) is a plain key;
+    /// names amux itself sets, resolves or reads in the worker CLI stay refused.
+    #[test]
+    fn an_amux_prefixed_domain_key_is_accepted_and_harness_names_stay_refused() {
+        assert!(valid_key("AMUX_IO_CONSOLE_PASSWORD").is_ok());
+        assert_eq!(reserved_amux_name("AMUX_IO_CONSOLE_PASSWORD"), None);
+        assert_eq!(reserved_amux_name("AMUX_WORKER_TOKEN"), Some("harness_set"));
+        assert_eq!(reserved_amux_name("AMUX_PUSH_STRATEGY"), Some("env_registry"));
+        assert_eq!(reserved_amux_name("AMUX_VAULT_STAGE_GH_TOKEN"), Some("vault_internal"));
+        // A name only the worker CLI reads: pins the CLI scan, not the lists.
+        assert_eq!(reserved_amux_name("AMUX_LAND_PRECHECK_TIMEOUT_S"), Some("worker_cli"));
+        let (exact, prefixes) = scan_amux_names("x=$AMUX_FOO_BAR y=AMUX_FAM_ z=XAMUX_NO w=AMUX_lower");
+        assert!(exact.contains("AMUX_FOO_BAR") && exact.len() == 1, "{exact:?}");
+        assert_eq!(prefixes, vec!["AMUX_FAM_".to_string()]);
+        for bad in ["AMUX_URL", "AMUX_SESSION", "AMUX_WORKSPACE_ISOLATION", "AMUX_LAND_ADOPT"] {
+            assert!(valid_key(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The CLI's usage line offers exactly the kinds the server accepts.
+    #[test]
+    fn cli_add_usage_names_the_server_kinds() {
+        const CLI: &str = include_str!("../../../../amux");
+        let line = CLI.lines().find(|l| l.contains("Usage: amux vault add")).expect("usage line");
+        let kinds = line.split("--kind ").nth(1).expect("--kind in usage").split(']').next().unwrap();
+        assert_eq!(kinds.split('|').collect::<Vec<_>>(), SECRET_KINDS.to_vec(), "{line}");
+        let e = body_kind(&json!({"kind": "password"})).unwrap().unwrap_err();
+        assert!(e.contains("password is a secret"), "{e}");
     }
 
     #[test]
@@ -1838,6 +2184,56 @@ mod tests {
         assert!(audit.contains("secrets_delivered") && audit.contains("API_TOKEN"));
         assert!(audit.contains("\"path\":\"shell_schedule\""), "the path is named");
         assert!(!audit.contains("tok-123") && !audit.contains("tok-global"), "no value in the audit");
+    }
+
+    /// AF-1801: what a worker may store, and every way it is held back.
+    #[tokio::test]
+    async fn a_worker_stores_only_its_own_new_secret_and_never_reads_or_shadows() {
+        let h = home();
+        std::env::set_var("AMUX_VAULT_KEYSTORE", "file");
+        std::fs::write(h.path().join("sessions/w1.env"), "CC_TAGS=\"ops\"\n").unwrap();
+        std::fs::write(h.path().join("sessions/w2.env"), "").unwrap();
+        create_item(h.path(), "OWNER_KEY", &Scope::Group("ops".into()), "owner-v", "owner", "", None).unwrap();
+        let code = |r: Response| r.status();
+
+        // Unproven: the header alone is refused.
+        assert_eq!(code(worker_create(h.path(), false, "w1", &json!({"key": "MINTED", "value": "v1"}))),
+            StatusCode::FORBIDDEN, "no token");
+        // Proven, own scope by default: created, and no value comes back.
+        let r = worker_create(h.path(), true, "w1", &json!({"key": "MINTED", "value": "minted-v1"}));
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let got = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        assert!(!String::from_utf8_lossy(&got).contains("minted-v1"), "the reply never carries the value");
+        // Another worker's scope, group or global: refused.
+        for (scope, target) in [("worker", "w2"), ("group", "ops"), ("global", "")] {
+            let r = worker_create(h.path(), true, "w1",
+                &json!({"key": "OTHER", "value": "x", "scope": scope, "target": target}));
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{scope}:{target}");
+        }
+        // A key the owner set for this worker (here via its group): refused.
+        assert_eq!(code(worker_create(h.path(), true, "w1", &json!({"key": "OWNER_KEY", "value": "mine"}))),
+            StatusCode::CONFLICT, "would shadow the owner's value");
+        // Its own key again: refused unless it asks to rotate; then version 2.
+        assert_eq!(code(worker_create(h.path(), true, "w1", &json!({"key": "MINTED", "value": "minted-v2"}))),
+            StatusCode::CONFLICT);
+        assert_eq!(code(worker_create(h.path(), true, "w1",
+            &json!({"key": "MINTED", "value": "minted-v2", "replace": true}))), StatusCode::OK);
+        // An owner item at the worker's own scope is not the worker's to rotate.
+        create_item(h.path(), "PINNED", &Scope::Worker("w1".into()), "owner-pinned", "owner", "", None).unwrap();
+        assert_eq!(code(worker_create(h.path(), true, "w1",
+            &json!({"key": "PINNED", "value": "x", "replace": true}))), StatusCode::CONFLICT);
+
+        let got = deliver(h.path(), "w1", DeliveryPath::Launch).unwrap();
+        let v: std::collections::BTreeMap<_, _> = got.values.into_iter().collect();
+        assert_eq!(v.get("MINTED").map(String::as_str), Some("minted-v2"), "the worker receives its own value at start");
+        assert_eq!(v.get("OWNER_KEY").map(String::as_str), Some("owner-v"), "the owner's value still wins");
+        assert_eq!(v.get("PINNED").map(String::as_str), Some("owner-pinned"));
+        assert!(!deliver(h.path(), "w2", DeliveryPath::Launch).unwrap().values.iter().any(|(k, _)| k == "MINTED"),
+            "another worker never receives it");
+        let audit = std::fs::read_to_string(h.path().join("logs/vault-audit.jsonl")).unwrap();
+        assert!(audit.contains("\"by\":\"worker:w1\"") && audit.contains("secret_added") && audit.contains("secret_replaced"));
+        assert!(audit.contains("vault_worker_would_shadow") && audit.contains("vault_worker_create_unverified"));
+        assert!(!audit.contains("minted-v1") && !audit.contains("minted-v2"), "no value in the audit");
     }
 
     #[test]

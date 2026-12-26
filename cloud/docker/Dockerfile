@@ -81,10 +81,14 @@ COPY frustrations-archive.md frustrations-archive.md
 # The worker boundary registry: api/boundaries.rs embeds it with include_str!
 # so a box without the installed copy still has the rule text.
 COPY boundaries.toml boundaries.toml
+# include_str! in crates/amux-server/src/api/tools.rs.
+COPY tools tools
 # The browser methods registry: api/browser_routing.rs embeds it with include_str!.
 COPY browser-methods.toml browser-methods.toml
 # The skills amux ships: api/skills.rs embeds skills/amux-contribute.md with include_str!.
 COPY skills skills
+# api/workspace_plan.rs embeds tests/workspace-eval/cases.json with include_str!.
+COPY tests tests
 
 # --release is REQUIRED, not a preference. `rust-embed` is built without the
 # `debug-embed` feature, so a DEBUG binary reads the dashboard from
@@ -95,7 +99,7 @@ COPY skills skills
 # The cache mounts make an incremental rebuild cheap, and they are also why the
 # binaries are copied to /out INSIDE this RUN: a cache mount is not part of the
 # layer, so anything left in /src/target vanishes when the step ends.
-# No .git in this context, so CI names the commit (build.rs reads it) and /health reports it.
+# No .git in this context, so CI names the commit (build_script.rs reads it) and /health reports it.
 ARG AMUX_SOURCE_COMMIT=
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,sharing=locked \
@@ -187,6 +191,14 @@ COPY --from=build /out/amux-rs        /usr/local/bin/amux-rs
 # agent instructions it cannot follow (ethos rule 1: capability that never
 # reaches the model). It needs curl + python3, both installed above.
 COPY amux /usr/local/bin/amux
+# The system libraries the Craft apps' Linux command-line builds load (docs/design/external-tools.md).
+COPY scripts/tools/linux-runtime-deps.sh /tmp/linux-runtime-deps.sh
+RUN bash /tmp/linux-runtime-deps.sh && rm -rf /tmp/linux-runtime-deps.sh /var/lib/apt/lists/*
+# The Craft apps' installer and its registry, in the repo's layout, so a container
+# with AMUX_TOOLS=1 installs them (runtime_jobs/tools_sync.rs looks here) and
+# workers' first craft call installs an app on demand.
+COPY scripts/tools /usr/local/share/amux/scripts/tools
+COPY tools/registry.json /usr/local/share/amux/tools/registry.json
 RUN chmod 0755 /usr/local/bin/amux-server-rs /usr/local/bin/amux-rs /usr/local/bin/amux
 
 WORKDIR /app

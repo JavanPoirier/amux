@@ -23,13 +23,17 @@ for (const modelFamily of ['sonnet', 'haiku']) {
     // First-run boot is deliberately part of this journey. WebKit under the
     // full six-worker matrix once reached guarded delete at 30.1s, so the
     // generic 30s whole-test limit would make host load the verdict. Every
-    // product wait below remains separately bounded.
-    test.setTimeout(90_000);
+    // product wait below remains separately bounded. On a loaded land gate a
+    // roster read after a config change took 9-28 s (2026-12-20, the same wait
+    // LC-ISOLATED-OWNER hit), so the whole journey gets room for two of them.
+    test.setTimeout(180_000);
     const token = await appToken(page);
     const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
     const uiToken = await page.evaluate(() => (window as any)._AMUX_UI_TOKEN as string);
     expect(uiToken, 'served bootstrap must provide the human-only destructive guard').toBeTruthy();
-    const worker = `e2e-life-${modelFamily}-${testInfo.project.name}-${Date.now()}`;
+    // The millisecond clock alone collided under --repeat-each (two runs got
+    // one name: the second create answered 409 and the first lost its worker).
+    const worker = `e2e-life-${modelFamily}-${testInfo.project.name}-${Date.now()}${String(Math.floor(Math.random() * 1000)).padStart(3, '0')}`;
     const prompt = `Lifecycle ${modelFamily} delivery probe ${worker}`;
     const workerAuth = { ...auth, 'X-Amux-Worker': worker };
     let card = '';
@@ -44,6 +48,8 @@ for (const modelFamily of ['sonnet', 'haiku']) {
       await page.waitForFunction(() => typeof (window as any).fetchSessions === 'function');
       await page.click('#add-btn');
       await page.locator('text=New worker').first().click();
+      // New worker opens on Plan it; the Full form tab is one tap away.
+      await page.locator('#modal-msg [data-nw-tab="form"]').click();
       await page.waitForSelector('#create-name', { state: 'visible' });
       await expect.poll(async () => page.evaluate(
         () => (document.getElementById('create-model') as HTMLSelectElement).options.length)).toBeGreaterThan(1);
@@ -87,7 +93,7 @@ for (const modelFamily of ['sonnet', 'haiku']) {
         message: 'the create-time prompt must be durably attributed to this worker',
         timeout: 30_000,
       }).toContain(prompt);
-      // ── NO BOARD UNTIL SOMEONE TURNS IT ON (Ethan, 2026-11-02: "the board
+      // ── NO BOARD UNTIL SOMEONE TURNS IT ON (owner, 2026-11-02: "the board
       // is just getting in the models way") ─────────────────────────────────
       // A new worker gets its prompt as plain text. Nothing files it as a card,
       // its own board calls are refused, and its Board switch reads Off.
@@ -110,13 +116,20 @@ for (const modelFamily of ['sonnet', 'haiku']) {
       await page.evaluate(name => (window as any).openPeek(name), worker);
       await page.locator('#peek-tab-issues').click();
       const boardSwitch = page.locator('#peek-board-config .board-one-switch');
-      await expect(boardSwitch).toHaveText('Off');
+      // The switch renders once the new worker's row in `sessions` carries
+      // board_decompose, which can take a refresh cycle after create. On a
+      // loaded land gate 5 s missed it ("element(s) not found", mobile, 12-16).
+      await expect(boardSwitch).toHaveText('Off', { timeout: 30_000 });
       await Promise.all([
         page.waitForResponse(r => r.url().includes(`/api/sessions/${encodeURIComponent(worker)}/config`)
           && r.request().method() === 'PATCH'),
         boardSwitch.click(),
       ]);
-      await expect.poll(boardUsed, { timeout: 20_000 }).toBe(true);
+      // The switch's PATCH has answered; the roster read is what lags. Its first
+      // full rebuild after the change waits on the fleet's tmux probe, which a
+      // loaded gate host has measured past 5 s per call (probe_output_timeout),
+      // so 20 s timed out in land-gate receipts on 2026-12-20.
+      await expect.poll(boardUsed, { timeout: 60_000 }).toBe(true);
       await expect(boardSwitch).toHaveText('On');
       await page.evaluate(() => (window as any).closePeek());
 

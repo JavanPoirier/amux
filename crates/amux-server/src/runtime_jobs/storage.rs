@@ -307,6 +307,26 @@ pub struct SweepSpec {
 /// has anything to delete on tick one (1,845 of 20,626 rows); every other table
 /// holds less history than its cap, so tick one is a no-op for them.
 pub const SPECS: &[SweepSpec] = &[
+    // Decisions with their text (api/decision_record.rs), about 4 KB a row and
+    // tens a day: ten years is well under 1 GB. Kept long because what a person
+    // decided cannot be collected again.
+    SweepSpec {
+        table: "decision_records",
+        ts_col: "decided_at",
+        unit: TsUnit::Secs,
+        env: "AMUX_DECISION_RECORDS_RETAIN_DAYS",
+        default_days: 3650.0,
+    },
+    // One row per worker turn (api/turn_capture.rs), about 1 KB and 2,400 a day:
+    // under 1 GB a year. A starting state cannot be collected again. The files a
+    // row names live in ~/.amux/replay under their own cap.
+    SweepSpec {
+        table: "turn_captures",
+        ts_col: "started_at",
+        unit: TsUnit::Secs,
+        env: "AMUX_REPLAY_RETAIN_DAYS",
+        default_days: 3650.0,
+    },
     // 180k rows, 101 B/row, ~4,742 rows/day, 7 insert sites in board_drive driven
     // by a periodic loop — i.e. it grows whether or not anyone is using amux.
     // 90d x 4,742 x 101B = ~43MB steady state.
@@ -317,7 +337,7 @@ pub const SPECS: &[SweepSpec] = &[
         env: "AMUX_SESSION_EVENTS_RETAIN_DAYS",
         default_days: 90.0,
     },
-    // The session.* status rows of the same table, kept 30 days (Ethan's yes on
+    // The session.* status rows of the same table, kept 30 days (The owner's yes on
     // AMUX-6067/AMUX-6016, 2026-10-16). session.native_status alone was 354K rows
     // and 2.7GB, ~7.7KB/row; message.* and task.* rows keep the 90 days above.
     // Listed AFTER the 90-day spec: the chat.message test finds the first one.
@@ -405,6 +425,24 @@ pub const SPECS: &[SweepSpec] = &[
         unit: TsUnit::Secs,
         env: "AMUX_STEERING_HISTORY_RETAIN_DAYS",
         default_days: 30.0,
+    },
+    // Who changed what in a document (api/doc_edits.rs), kept a year because it
+    // is read to learn from: at most 64 KB a row, a few hundred bytes for a
+    // line. Pruned by age alone; nothing else deletes a row.
+    SweepSpec {
+        table: "doc_edits",
+        ts_col: "ts",
+        unit: TsUnit::Secs,
+        env: crate::api::doc_edits::RETAIN_ENV,
+        default_days: crate::api::doc_edits::RETAIN_DAYS,
+    },
+    // Who wrote a file's text, one row per file not edited in that long.
+    SweepSpec {
+        table: "doc_authorship",
+        ts_col: "ts",
+        unit: TsUnit::Secs,
+        env: crate::api::doc_edits::RETAIN_ENV,
+        default_days: crate::api::doc_edits::RETAIN_DAYS,
     },
     // _amux_invariant_result is not listed: invariants/store.rs already trims
     // it to 7 days (1 hour for passing rows) on every monitor pass.
@@ -1396,7 +1434,7 @@ pub fn last_report() -> Option<StorageReport> {
 }
 
 /// The directories the storage sweep REAPS BY AGE — the single authority on what
-/// "ephemeral" means on this box (nissan, AMUX-3386). Each entry is (dir name
+/// "ephemeral" means on this box (fourthcoffee, AMUX-3386). Each entry is (dir name
 /// under home, retain-days env var, default days). `settings::is_ephemeral_path`
 /// reads the NAMES from here so a config value persisted into ANY of them is
 /// refused, and the reaper and the guard cannot drift: whatever gets pruned is,
@@ -1576,7 +1614,7 @@ pub async fn storage_tick(state: &AppState, home: &Path) -> StorageReport {
     )
     .await;
     rep.memory_entries_removed = crate::api::session_verbs::sweep_transcript_evidence();
-    // Scratchpad expiry (Ethan, 2026-10-09: "everything should expire after 1
+    // Scratchpad expiry (owner, 2026-10-09: "everything should expire after 1
     // week, configurable in the scratchpad tab"). It moves, so it frees nothing.
     (rep.scratchpad_moved, rep.scratchpad_moved_bytes) = crate::api::scratchpad::sweep(home);
 
@@ -1925,7 +1963,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         aged_file(dir.path(), "referenced.png", 10 * 86_400);
         aged_file(dir.path(), "orphan.png", 10 * 86_400);
-        let conn = board(&[("AMUX-1", "see /Users/ethan/.amux/uploads/referenced.png", 0)]);
+        let conn = board(&[("AMUX-1", "see /Users/owner/.amux/uploads/referenced.png", 0)]);
         let keep = card_referenced_uploads(&conn, dir.path()).unwrap();
         assert!(
             keep.contains("referenced.png"),
@@ -1959,9 +1997,9 @@ mod tests {
             aged_file(dir.path(), name, 0);
         }
         let conn = board(&[
-            ("DISC-1", "/Users/ethan/.amux/uploads/discarded.png", 0),
-            ("AMUX-2", "/Users/ethan/.amux/uploads/archived.png", 1),
-            ("AMUX-3", "/Users/ethan/.amux/uploads/live.png", 0),
+            ("DISC-1", "/Users/owner/.amux/uploads/discarded.png", 0),
+            ("AMUX-2", "/Users/owner/.amux/uploads/archived.png", 1),
+            ("AMUX-3", "/Users/owner/.amux/uploads/live.png", 0),
         ]);
         let keep = card_referenced_uploads(&conn, dir.path()).unwrap();
         assert!(
@@ -1991,7 +2029,7 @@ mod tests {
         let conn = board(&[
             (
                 "A",
-                "make it automatic @/Users/ethan/.amux/uploads/at-form.png",
+                "make it automatic @/Users/owner/.amux/uploads/at-form.png",
                 0,
             ),
             ("B", "screenshot: /api/uploads/url-form.png", 0),

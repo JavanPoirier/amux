@@ -4,9 +4,9 @@ const CACHE = 'amux-v__AMUX_ASSET_VER__';   // same derived hash as APP_VER, sta
 // load after every deploy) had nothing to start from when the SERVER was down
 // and the browser was online: the cached '/' came back, app.js and app.css did
 // not, and the page read "Failed to load", so the unsent messages in its
-// outbox could not be resent until a reload after the server was back (Ethan,
+// outbox could not be resent until a reload after the server was back (owner,
 // 2026-11-28: "anything that weren't sent ... automatically resent").
-const SHELL_URLS = ['/', '/app.js?v=__AMUX_ASSET_VER__', '/app.css?v=__AMUX_ASSET_VER__', '/state/kernel.js', '/state/control-registry.json', '/vendor/md.js', '/state/feedback.css', '/manifest.json', '/icon.svg', '/icon.png', '/icon-192.png', '/icon-512.png', '/icon-notification-192.png', '/icon-badge-96.png'];
+const SHELL_URLS = ['/', '/app.js?v=__AMUX_ASSET_VER__', '/app.css?v=__AMUX_ASSET_VER__', '/state/kernel.js', '/state/control-registry.json', '/vendor/md.js', '/vendor/yjs.js', '/state/feedback.css', '/manifest.json', '/icon.svg', '/icon.png', '/icon-192.png', '/icon-512.png', '/icon-notification-192.png', '/icon-badge-96.png'];
 
 // Every CDN library and stylesheet index.html loads. Pre-cached one by one at
 // install so the WHOLE app works offline, including features not opened yet
@@ -33,6 +33,10 @@ const CDN_URLS = [
   'https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js',
   'https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js',
   'https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11.0/lib/addon-web-links.min.js',
+  // The terminal's optional addons (app.js _LAZY_LIBS xtermExtras).
+  'https://cdn.jsdelivr.net/npm/@xterm/addon-webgl@0.18.0/lib/addon-webgl.min.js',
+  'https://cdn.jsdelivr.net/npm/@xterm/addon-unicode11@0.8.0/lib/addon-unicode11.min.js',
+  'https://cdn.jsdelivr.net/npm/@xterm/addon-search@0.15.0/lib/addon-search.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js',
   'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js',
   'https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js',
@@ -156,18 +160,50 @@ self.addEventListener('notificationclick', e => {
   );
 });
 
+// A SHELL IS CACHED ONLY UNDER ITS OWN VERSION (MSG-159203). The shell names
+// its asset version in `/app.js?v=<ver>`, the same hash this worker's CACHE is
+// named for. During a deploy the old worker's background refresh of '/' got
+// the NEW page and stored it in the OLD cache, so the next load paired a shell
+// with a worker (and cached app.js) from another version. A shell whose
+// version differs is not stored; the worker asks for its own update instead,
+// which installs the matching worker and cache. Beaconed as
+// kind=sw-shell-version verdict=sw_shell_version_mismatch.
+const SW_VER = CACHE.slice('amux-v'.length);
+function _shellVer(html) {
+  const m = /\/app\.js\?v=([^"'&\s>]+)/.exec(html || '');
+  return m ? m[1] : null;
+}
+async function _shellPutIfCurrent(cache, req, html, src) {
+  const ver = _shellVer(html);
+  if (ver === SW_VER) {
+    await cache.put(req, new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8' } }));
+    return true;
+  }
+  try { self.registration.update().catch(err => console.warn('[sw] update after shell mismatch failed', err)); }
+  catch (err) { console.warn('[sw] update after shell mismatch failed', err); }
+  try {
+    await fetch('/api/client-debug', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'sw-shell-version', verdict: 'sw_shell_version_mismatch', measured: true,
+        n_considered: 1, src, sw_ver: SW_VER, html_ver: ver || '' }) });
+  } catch (err) { console.warn('[sw] shell mismatch beacon not sent', err); }
+  return false;
+}
+
 self.addEventListener('message', e => {
   if (e.data && e.data.type === 'SKIP_WAITING') self.skipWaiting();
   // Client can push HTML into SW for localStorage-backed fallback
   if (e.data && e.data.type === 'CACHE_HTML') {
-    caches.open(CACHE).then(cache => {
-      const resp = new Response(e.data.html, {
-        headers: { 'Content-Type': 'text/html; charset=utf-8' }
-      });
-      cache.put('/', resp);
-    });
+    e.waitUntil(caches.open(CACHE).then(cache => _shellPutIfCurrent(cache, '/', String(e.data.html || ''), 'cache_html')));
   }
 });
+
+// The front door redirected `/`: tell every open window (the one this load is
+// creating may not exist yet, so all of them) to sign in again. Each window
+// decides when to navigate; the message carries no credential.
+async function _signinRequired(clientId) {
+  const all = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+  for (const c of all) c.postMessage({ type: 'amux-signin-required', forClient: clientId || '' });
+}
 
 self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
@@ -192,12 +228,11 @@ self.addEventListener('fetch', e => {
     // a clean URL. Never answer that one-time exchange from the canonical `/`
     // cache: doing so drops the query before the server sees it and leaves the
     // correct owner credential looking exactly like an unauthenticated peer.
-    // `fetch(e.request)` follows the server redirect on the network, applying
-    // Set-Cookie before the clean owner shell is returned.
-    if (url.searchParams.has('_token') || url.searchParams.has('_fresh')) {
-      e.respondWith(fetch(e.request));
-      return;
-    }
+    // The browser takes these loads itself: it applies Set-Cookie, and follows
+    // a sign-in proxy's redirect to another site. Answered from here, that
+    // redirect failed in WebKit ("internal error", nightly run 50329640463)
+    // and left the saved copy up with no login page.
+    if (url.searchParams.has('_token') || url.searchParams.has('_fresh')) return;
     const canonical = new Request('/', { headers: { 'Accept': 'text/html' } });
     // STALE-WHILE-REVALIDATE, not network-first. The shell is ~1.6MB of inline
     // HTML/CSS/JS; network-first meant every single load blocked on that full
@@ -210,19 +245,39 @@ self.addEventListener('fetch', e => {
     // real deploy installs a new SW, whose activate wipes the old cache and
     // whose install re-fetches '/' fresh, then controllerchange reloads. The
     // worst case is being one load behind within a single version.
+    //
+    // A sign-in proxy in front (Cloudflare Access) answers an expired sign-in
+    // with a redirect to its own login site. amux never redirects a plain `/`,
+    // so a redirect here means "sign in again". Followed inside this fetch it
+    // fails as a cross-origin error and the app kept opening its saved copy
+    // with nothing behind it and no login prompt (Android app, 2026-12-15).
+    // Fetch with redirect:'manual' instead and tell the open windows, which
+    // navigate to the login page at the top level (app.js).
     e.respondWith(
       caches.open(CACHE).then(c => c.match(canonical).then(cached => {
-        const net = fetch(canonical).then(response => {
-          if (response.ok) c.put(canonical, response.clone());
+        const net = fetch(canonical, { redirect: 'manual' }).then(response => {
+          if (response.type === 'opaqueredirect') {
+            // Returned, so waitUntil(net) keeps the worker alive until the
+            // message is posted (land gate F1, 2026-12-15).
+            return _signinRequired(e.resultingClientId || e.clientId).then(() => null, () => null);
+          }
+          if (response.ok) {
+            const put = response.clone().text().then(html => _shellPutIfCurrent(c, canonical, html, 'refresh'))
+              .catch(err => console.warn('[sw] shell refresh not saved', err));
+            try { e.waitUntil(put); } catch (err) { console.warn('[sw] shell refresh not kept alive', err); }
+          }
           return response;
         }).catch(() => null);
         if (cached) {
           e.waitUntil(net);   // keep the SW alive for the background refresh
           return cached;
         }
-        return net.then(r => r || new Response('Offline — please reload when connected', {
-          status: 503, headers: { 'Content-Type': 'text/plain' }
-        }));
+        // Nothing saved: a navigation can take the redirect itself.
+        return net.then(r => r || (e.request.mode === 'navigate'
+          ? fetch(e.request).catch(() => null) : null))
+          .then(r => r || new Response('Offline — please reload when connected', {
+            status: 503, headers: { 'Content-Type': 'text/plain' }
+          }));
       }))
     );
     return;

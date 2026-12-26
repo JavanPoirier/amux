@@ -80,6 +80,13 @@ export const RUST_FULL = [
 // calls read_dir is in neither list, so a new walker cannot be silently missed.
 export const TREE_GUARDS = {
   legacy_port_guard: { prefixes: ['crates/', 'scripts/', 'e2e/', 'tests/'], lines: /8822/ },
+  // Reads EVERY tracked file (docs included) for a real Mixpeek infrastructure
+  // identifier; the empty prefix matches any path. The regex is written so it
+  // does not match itself.
+  public_identifiers_guard: { prefixes: [''], lines: /ephemeral-r\d|\.svc\.cluster\.local|mixpeek-inference-\d|\b(?:org|col|bkt|ns)_[0-9a-f]{12}/i },
+  // Reads every tracked file for a customer's name (hashed in the test, so the
+  // list is not published); the empty prefix matches any path.
+  customer_names_guard: { prefixes: [''] },
   inv_tags: { prefixes: ['crates/', 'scripts/', 'e2e/', 'docs/rust-rebuild-plan.md'], lines: /INV-/ },
   e2e_route_stub_guard: { prefixes: ['e2e/'], lines: /\.route\(|@playwright\/test|fixtures/ },
   workflow_pipefail_guard: { prefixes: ['.github/workflows/'] },
@@ -94,13 +101,23 @@ export const TREE_GUARDS = {
   // Reads every script and git hook for a GNU-safe mktemp template
   // (e4fee90bf). Its CLI checks are already selected by the "amux" path literal.
   cli_syntax_guard: { prefixes: ['amux', 'scripts/', '.githooks/'], lines: /mktemp/ },
+  // Walks the repository for Electron fuses, loosened entitlements and Swift
+  // that stores a credential; the empty prefix matches any path.
+  native_app_guards: { prefixes: [''], lines: /forKey|\.write\(to|electron|RunAsNode|EnableNodeCliInspect|EnableEmbeddedAsar|allow-dyld-environment|disable-library-validation|--entitlements/i },
+  // Reads the dashboard's own .js, .mjs and .html for native dialogs.
+  dashboard_assets: { prefixes: ['crates/amux-dashboard/'] },
+  // Reads the tree for a table migration 0178 dropped. The brackets keep this
+  // line from being a match itself.
+  telegram_links_are_bridge_links: { prefixes: ['crates/', 'scripts/', 'e2e/', '.claude/commands/', 'amux'], lines: /telegram[_]mappings/ },
 };
 export const RUST_ONLY_WALKERS = [
   'dead_pub_api', 'kill_on_drop_guard', 'no_ollama_cli', 'schema_fixtures', 'runtime_tick_bracketing',
   'raw_status_write_guard',
+  // Opens the store it made in its own temporary directory.
+  'bulk_migrate_attribution',
   'tmux_target_audit',
   // read_dir over a temp dir the test made, not the repository:
-  'chat_delegate', 'restart_persistence', 'worker_integration_e2e',
+  'chat_delegate', 'chat_threads', 'restart_persistence', 'worker_integration_e2e', 'rt_yjs',
 ];
 
 // The SMOKE set runs on every PR that runs e2e at all. Fast (~72s planned over
@@ -282,7 +299,7 @@ export function classify({ event, files, repo, pushBase }) {
   const reasons = { rust: [], e2e: [], spa: [] };
   const allPaths = files.map(f => f.path);
   const verdictBase = { verdict: 'ci_affected', measured: true, event, n_considered: allPaths.length };
-  // A PUSH TO MAIN SCOPES ITS E2E LIKE A PR (Ethan, 2026-11-12: "full amux cicd
+  // A PUSH TO MAIN SCOPES ITS E2E LIKE A PR (owner, 2026-11-12: "full amux cicd
   // less than 2 mins"). Every push ran all 16 e2e shards, about 105 of the 157
   // runner-minutes a push costs on a plan with 20 runners, so main's verdicts
   // queued behind each other. The land gate already ran these specs before the
@@ -317,7 +334,7 @@ export function classify({ event, files, repo, pushBase }) {
     for (const f of nonRust) {
       const lines = f.hunks.flatMap(h => [...h.added, ...h.removed]);
       for (const [bin, g] of Object.entries(TREE_GUARDS)) {
-        if (!g.prefixes.some(pre => pre.endsWith('/') ? f.path.startsWith(pre) : f.path === pre)) continue;
+        if (!g.prefixes.some(pre => pre === '' || (pre.endsWith('/') ? f.path.startsWith(pre) : f.path === pre))) continue;
         if (g.lines && !lines.some(l => g.lines.test(l)) && f.path !== 'docs/rust-rebuild-plan.md') continue;
         note(`(package(=amux-server) & binary(=${bin}))`, f.path, `tree guard ${bin}`);
       }

@@ -134,6 +134,11 @@ pub(super) async fn pass(ctx: &ConnectorsCtx) -> Value {
         if let Some(key) = env_val(&file_env, &definition.key_env) {
             let mut check = if definition.test_url.is_empty() {
                 json!({"status":"unverified","measured":false})
+            } else if !Def::from(definition).may_send() {
+                // Any worker can declare a connector and name its test address, so
+                // upkeep sends a key only where the owner agreed, as Test does. No
+                // log line: this pass runs every five minutes.
+                json!({"status":"needs_owner_approval","measured":false})
             } else {
                 provider_canary(ctx, &definition.id, &definition.test_url, &key).await
             };
@@ -184,7 +189,15 @@ pub(super) async fn pass(ctx: &ConnectorsCtx) -> Value {
                 )
             })
             .count();
-    let mut report = json!({"failures":failures,"measured":true,"n_considered":results.len()+keys.len(),"checked_at":now_ts(),"refresh_window_s":REFRESH_WINDOW,"grants":results,"api_keys":keys,"accounts":accounts,"needs_reauth":rollup["needs_reauth"],"durable":false});
+    // Social tokens (x, linkedin, instagram) live in server.env, outside the
+    // grant stores above, so this pass never refreshed them: a daily schedule
+    // did, and an account that posted with no token warned only in a log line
+    // (12-15: @mixpeekai Reels stalled, and a worker polled every 15 minutes for
+    // a reconnect nobody was told about). Refresh the due ones here, every
+    // pass, and hand what needs the owner to the reauth alert.
+    let social = social_oauth::sweep_in(&ctx.home, ctx.http.as_ref(), true).await;
+    let failures = failures + social["warn"].as_array().map_or(0, Vec::len);
+    let mut report = json!({"failures":failures,"measured":true,"n_considered":results.len()+keys.len(),"checked_at":now_ts(),"refresh_window_s":REFRESH_WINDOW,"grants":results,"api_keys":keys,"accounts":accounts,"needs_reauth":rollup["needs_reauth"],"social":social,"durable":false});
     let path = ctx.home.join("connectors/maintenance.json");
     report["durable"] = json!(true);
     if crate::integrations::secure_store::write(&path, report.to_string().as_bytes()).is_err() {

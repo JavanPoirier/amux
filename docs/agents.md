@@ -14,13 +14,23 @@ older than the server you are talking to.
 | Every API family with a one-line summary | `GET /api/discover` |
 | One family: its routes, methods and the docs of the code that serves them | `GET /api/discover/{family}` (for example `crm`, `board`, `workers`) |
 | Where something is, by words | `GET /api/discover/search?q=send+email` |
-| The same through MCP | `POST /api/mcp-server` (tools `discover`, `search`, `call`, `troubleshoot`, `events`) |
+| The same through MCP | `POST /api/mcp-server` (tools `discover`, `search`, `call`, `troubleshoot`, `session`, `ask`, `events`) |
 | Every route with its methods | `GET /api/debug/routes` |
+| Every route as an OpenAPI 3.1 document | `GET /api/openapi.json` |
+| The tools a voice conversation (Converse) gets, with each one's effect and path | `GET /api/converse/tools` |
 | The events you can subscribe to, with their fields | `GET /api/subscriptions/catalog` |
 | The CLI | `amux help` (and `amux help <verb>`) |
 
 Read a family's docs before calling it: they name each route's body, the
 refusal codes it returns, and what to do about each.
+
+Which one to use: an agent that works in turns uses MCP. Its three discovery
+tools (`discover`, `search`, `call`) reach every route without a tool per
+route, which keeps a voice or chat model's tool list short. The OpenAPI
+document is for code and importers that want the whole contract at once.
+Both are generated from the same route table and module docs, so neither can
+name a route the server does not mount. Request bodies are documented in the
+family docs, not as schemas.
 
 ## Where amux is and who you are
 
@@ -89,7 +99,12 @@ When something does not work, in this order:
 6. `GET /api/debug/routes`: whether the route you called exists, and its methods.
 7. Your own worker: `GET /api/workers/{you}` for status, limits and why it is waiting.
 
-The MCP tool `troubleshoot` runs steps 1 to 4 and returns them together.
+The MCP tool `troubleshoot` runs steps 1 to 4 and reads the machine's pressure
+(`GET /api/resources`), then answers with one `verdict`: `ok`, `wait` (busy:
+heavy work is refused or a deploy is in progress, so retry later) or `degraded`
+(something is broken), with its `reason` and the counts behind it. Pass
+`detail: true` for every source's full payload. The MCP tool `session` answers
+for one worker whether it is working, idle or waiting on the owner.
 
 Raw logs live in `~/.amux/logs/server-rs.log` on the host (grep with `-a`).
 

@@ -221,6 +221,23 @@ pub(super) async fn begin(ctx: &ConnectorsCtx, s: &Spec, account: &str) -> Respo
         )
             .into_response();
     };
+    if s.id == "instagram" {
+        if let Some(name) = facebook_app_name(ctx, &file_env, &client_id, secret.as_deref().unwrap_or_default()).await {
+            tracing::warn!(platform = s.id, app = %name, verdict = "instagram_app_id_is_facebook_app", "INSTAGRAM_APP_ID is a Facebook App ID; Instagram login answers Invalid platform app");
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("INSTAGRAM_APP_ID is the Facebook App ID of \"{name}\". Instagram login needs the Instagram app ID and Instagram app secret, or Instagram answers \"Invalid platform app\"."),
+                    "code": "instagram_app_id_is_facebook_app",
+                    "need_env": client_envs(s),
+                    "how": "In the Meta app, open Instagram > API setup with Instagram login, copy the Instagram app ID and Instagram app secret, and set them as INSTAGRAM_APP_ID and INSTAGRAM_APP_SECRET (POST /api/connectors/instagram/credentials).",
+                    "console_url": s.console,
+                })),
+            )
+                .into_response();
+        }
+    }
     let ep = endpoints(s, &file_env);
     let redirect = redirect_uri(s);
     let scope = scopes(s, &file_env);
@@ -269,10 +286,29 @@ pub(super) async fn begin(ctx: &ConnectorsCtx, s: &Spec, account: &str) -> Respo
     .into_response()
 }
 
+/// Instagram login takes the Instagram app ID, a different number from the
+/// Meta app's Facebook App ID on the same app. The two are easy to swap, and
+/// Instagram's consent page then says only "Invalid platform app". A Facebook
+/// App ID answers the Graph app lookup with its own app token; an Instagram
+/// app ID does not. Any failure to ask (network, 4xx) reads as "not a
+/// Facebook app" so a check that cannot run never blocks a grant.
+async fn facebook_app_name(ctx: &ConnectorsCtx, file_env: &BTreeMap<String, String>, id: &str, secret: &str) -> Option<String> {
+    let base = env_val(file_env, "AMUX_INSTAGRAM_OAUTH_BASE")
+        .map(|b| b.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "https://graph.facebook.com/v21.0".to_string());
+    let url = format!("{base}/{}?fields=id,name&access_token={}", urlencode(id), urlencode(&format!("{id}|{secret}")));
+    match ctx.http.get(&url, None).await {
+        Ok((200, body)) if body.get("id").and_then(Value::as_str) == Some(id) => {
+            Some(body.get("name").and_then(Value::as_str).unwrap_or("this app").to_string())
+        }
+        _ => None,
+    }
+}
+
 fn fail_page(s: &Spec, why: &str) -> Response {
     cb_page(
         StatusCode::BAD_GATEWAY,
-        format!("<h2>{} connection failed</h2><pre>{}</pre><p>Close this tab and re-run the connect action.</p>", s.label, html_escape(why)),
+        format!("<h2>{} connection failed</h2><pre>{}</pre><p>Go back to amux and run the connect action again.</p>", s.label, html_escape(why)),
     )
 }
 
@@ -379,7 +415,7 @@ pub(super) async fn complete(
     cb_page(
         StatusCode::OK,
         format!(
-            "<h2>✓ {} connected for {}</h2><p>Stored in server.env as {}. You can close this tab.</p>",
+            "<h2>✓ {} connected for {}</h2><p>Stored in server.env as {}.</p>",
             s.label,
             html_escape(&who),
             html_escape(&written.join(", "))
@@ -562,6 +598,22 @@ pub(crate) async fn sweep_in(home: &std::path::Path, http: &dyn HttpTransport, r
             }));
         }
     }
+    // An account that posts with no stored token at all. The loop above sees
+    // only tokens that exist, so a platform that was never connected (or was
+    // removed) never warned: 12-13, Instagram @mixpeekai had 9 posts in 30
+    // days and no token, warn was empty, and video 139 missed its 9:00 slot.
+    for (platform, account, n, last) in unconnected_posting_accounts(home, &before) {
+        // Some of these still post, through the browser publisher or from
+        // outside amux (12-13: linkedin/amux posted 3 times from the queue
+        // with no token), so say what is missing, not that posting fails.
+        let p = format!("posted {n} times in the last 30 days (last {last}) with no stored API token: its posts depend on a browser sign-in or a tool outside amux, and amux cannot refresh either");
+        tracing::warn!(platform = %platform, account = %account, posts = n, verdict = "social_account_not_connected",
+            "a social account that posts has no stored token: POST /api/connectors/{platform}/auth");
+        warn.push(json!({
+            "platform": platform, "account": account, "problem": p,
+            "reconnect": format!("POST /api/connectors/{platform}/auth{}", if account.is_empty() { String::new() } else { format!("?account={account}") }),
+        }));
+    }
     json!({
         "measured": true,
         "n_considered": tokens.len(),
@@ -570,6 +622,33 @@ pub(crate) async fn sweep_in(home: &std::path::Path, http: &dyn HttpTransport, r
         "warn": warn,
         "note": "Browser-granted x, linkedin and instagram tokens in server.env. A pasted token has no stored expiry (result no_expiry_stored). Google tokens (YouTube) are in GET /api/gmail/accounts health.",
     })
+}
+
+/// Accounts on a token-backed platform (x, linkedin, instagram) that posted
+/// in the last 30 days (`social_posts` in the amux database) with no token in
+/// `env`: neither the account's own key nor the platform's default key.
+/// `(platform, account, posts, last post date)`.
+fn unconnected_posting_accounts(home: &std::path::Path, env: &BTreeMap<String, String>) -> Vec<(String, String, i64, String)> {
+    let Ok(c) = rusqlite::Connection::open_with_flags(home.join("amux.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return vec![];
+    };
+    let since = now_ts() as i64 - 30 * 86400;
+    let Ok(mut st) = c.prepare(
+        "SELECT platform, account, COUNT(*), date(MAX(posted_at), 'unixepoch') FROM social_posts \
+         WHERE posted_at > ?1 GROUP BY platform, account ORDER BY platform, account") else {
+        return vec![];
+    };
+    let rows: Vec<(String, String, i64, String)> = st
+        .query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter(|(platform, account, _, _)| {
+            let Some(s) = SPECS.iter().find(|s| s.id == platform) else { return false };
+            env_val(env, s.token_env).is_none()
+                && (account.is_empty() || env_val(env, &keyed(s.token_env, &account.to_ascii_uppercase())).is_none())
+        })
+        .collect()
 }
 
 /// [`sweep_in`] against the live providers.
@@ -651,6 +730,7 @@ mod tests {
                     }
                 }),
             )
+            .route("/fbapp", get(|| async { Json(json!({"id":"fbapp","name":"Brand Scout"})) }))
             .route(
                 "/refresh_access_token",
                 get(move |headers: HeaderMap, Query(q): Query<BTreeMap<String, String>>| {
@@ -833,6 +913,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn instagram_refuses_a_facebook_app_id_and_names_the_right_one() {
+        let (base, _seen) = fake().await;
+        let h = home(&base, "INSTAGRAM_APP_ID=fbapp\n");
+        let (app, _db) = router(h.path());
+        let (st, body) = send(&app, "POST", "/api/connectors/instagram/auth?account=mixpeek").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["code"], "instagram_app_id_is_facebook_app");
+        assert!(v["error"].as_str().unwrap().contains("Brand Scout"), "{body}");
+        assert!(v.get("authorize_url").is_none());
+    }
+
+    #[tokio::test]
     async fn instagram_grant_exchanges_for_a_long_lived_token_and_refreshes_it() {
         let (base, seen) = fake().await;
         let h = home(&base, "");
@@ -896,6 +989,29 @@ mod tests {
         assert_eq!(warn[0]["platform"], "linkedin");
         assert_eq!(warn[0]["reconnect"], "POST /api/connectors/linkedin/auth?account=amux");
         assert!(!v.to_string().contains("x-at-2"), "no token value is returned");
+    }
+
+    /// 12-13: Instagram @mixpeekai posted 9 times in 30 days with no stored
+    /// token, and warn was empty because the sweep only reads stored tokens.
+    #[tokio::test]
+    async fn an_account_that_posts_with_no_token_is_warned() {
+        let (base, _seen) = fake().await;
+        let h = home(&base, "X_ACCESS_TOKEN_ETHAN=x\n");
+        let c = rusqlite::Connection::open(h.path().join("amux.db")).unwrap();
+        c.execute_batch("CREATE TABLE social_posts (id INTEGER PRIMARY KEY, platform TEXT NOT NULL, account TEXT NOT NULL DEFAULT '', post_id TEXT NOT NULL, posted_at INTEGER NOT NULL);").unwrap();
+        let now = now_ts() as i64;
+        for (i, (p, a, at)) in [("instagram", "mixpeek", now - 86400), ("instagram", "mixpeek", now - 2 * 86400),
+            ("x", "ethan", now - 3600), ("youtube", "hello@amux.io", now - 3600), ("linkedin", "amux", now - 40 * 86400)].iter().enumerate() {
+            c.execute("INSERT INTO social_posts (platform, account, post_id, posted_at) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![p, a, format!("p{i}"), at]).unwrap();
+        }
+        drop(c);
+        let v = sweep_in(h.path(), &ReqwestTransport::new(), false).await;
+        let warn = v["warn"].as_array().unwrap();
+        assert_eq!(warn.len(), 1, "{v}");
+        assert_eq!((warn[0]["platform"].as_str(), warn[0]["account"].as_str()), (Some("instagram"), Some("mixpeek")));
+        assert!(warn[0]["problem"].as_str().unwrap().starts_with("posted 2 times"), "{v}");
+        assert_eq!(warn[0]["reconnect"], "POST /api/connectors/instagram/auth?account=mixpeek");
     }
 
     #[tokio::test]

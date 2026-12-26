@@ -9,6 +9,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TICK="$HERE/mac-cleanup-tick.sh"
 FIX=$(mktemp -d)                      # never a fixed name: /tmp is shared by every lane
 export AMUX_CLEANUP_FSEVENTSD_CMD=true AMUX_CLEANUP_SQLITE_PS_CMD=true AMUX_CLEANUP_HEALTH_PROBES=off
+. "$(dirname "$0")/mac-cleanup-test-env.sh"
 export AMUX_CLEANUP_CLAUDE_TMP_ROOT="$FIX/no-claude-tmp" AMUX_CLEANUP_SCOPE_FILE=/dev/null AMUX_CLEANUP_SESSIONS_CMD=false
 # The pruner now always adds TARGET_KEEP, whose default is the live shared target:
 # a test must never prune the real ~/.amux/rust-build-target.
@@ -42,21 +43,28 @@ mk() {
   touch -t 202001010000 "$D/libmvs_shard-aaaaaaaaaaaaaaaa.rlib"
   : > "$D/mvs_shard-9999999999999999.mvs_shard.x-cgu.01.rcgu.o"; touch -t 202001010000 "$D/mvs_shard-9999999999999999.mvs_shard.x-cgu.01.rcgu.o"
   : > "$D/mvs_shard-8888888888888888.mvs_shard.x-cgu.02.rcgu.o"   # fresh: a compile in flight
+  : > "$D/mvs_shard-7777777777777777.temp-stream-0a0662"; touch -t 202001010000 "$D/mvs_shard-7777777777777777.temp-stream-0a0662"
+  : > "$D/mvs_shard-6666666666666666.temp-stream-1b1773"   # fresh: a link in flight
 }
 run() { prune_superseded_artifacts "$R" "${1:-3}" "${2:-60}" "${3:-0}" > "$FIX/out.txt"; }
 
-echo "0. a kept target over the cargo budget keeps one fewer per stem; under it, keep is unchanged"
+echo "0. a kept target over the cargo budget keeps the newest one per stem; under it, keep is unchanged"
 mk
 superseded_keep 3 "$T" 1 > "$FIX/keep.txt"
-check "over the cap: keep lowered to 2" 2 "$SUPERSEDED_KEEP_EFFECTIVE"
+check "over the cap: keep lowered to 1" 1 "$SUPERSEDED_KEEP_EFFECTIVE"
 check "and it says so" yes "$(grep -q 'verdict=superseded_keep_lowered_over_cap' "$FIX/keep.txt" && echo yes || echo no)"
 superseded_keep 3 "$T" 999999999 > "$FIX/keep.txt"
 check "under the cap: keep stays 3" 3 "$SUPERSEDED_KEEP_EFFECTIVE"
 superseded_keep 1 "$T" 1 > "$FIX/keep.txt"
 check "never below 1" 1 "$SUPERSEDED_KEEP_EFFECTIVE"
+superseded_keep 3 "$T" 999999999 48 150 > "$FIX/keep.txt"
+check "under the disk floor: keep lowered to 1" 1 "$SUPERSEDED_KEEP_EFFECTIVE"
+superseded_keep 3 "$T" 999999999 -1 150 > "$FIX/keep.txt"
+check "free space unread (-1): keep stays 3" 3 "$SUPERSEDED_KEEP_EFFECTIVE"
+check "and no line claims -1G free" no "$(grep -q -- '-1G free' "$FIX/keep.txt" && echo yes || echo no)"
 superseded_keep 3 "$T" 1 > /dev/null; run "$SUPERSEDED_KEEP_EFFECTIVE" 60
-check "over the cap, the third newest goes too" no "$(ex "$D/mvs_shard-3333333333333333")"
-check "over the cap, the two newest stay" yes "$(ex "$D/mvs_shard-4444444444444444")"
+check "over the cap, the second newest goes too" no "$(ex "$D/mvs_shard-4444444444444444")"
+check "over the cap, the newest stays" yes "$(ex "$D/mvs_shard-5555555555555555")"
 
 echo "0b. a kept target's superseded incremental trees are pruned; the two newest and idle-young ones stay"
 I="$FIX/kept/debug/incremental"; rm -rf -- "${FIX:?}/kept"; mkdir -p "$I"
@@ -83,17 +91,56 @@ check "newest kept"                 yes "$(ex "$D/mvs_shard-5555555555555555")"
 check "an rlib is never an executable target" yes "$(ex "$D/libmvs_shard-aaaaaaaaaaaaaaaa.rlib")"
 check "an old orphaned .rcgu.o pruned"        no  "$(ex "$D/mvs_shard-9999999999999999.mvs_shard.x-cgu.01.rcgu.o")"
 check "a fresh .rcgu.o (compile in flight) kept" yes "$(ex "$D/mvs_shard-8888888888888888.mvs_shard.x-cgu.02.rcgu.o")"
+check "an old unfinished link output pruned"   no  "$(ex "$D/mvs_shard-7777777777777777.temp-stream-0a0662")"
+check "a fresh link output (link in flight) kept" yes "$(ex "$D/mvs_shard-6666666666666666.temp-stream-1b1773")"
+check "the summary counts link outputs" yes "$(grep -q '+ 1 unfinished link output(s)' "$FIX/out.txt" && echo yes || echo no)"
 check "the summary counts them" yes "$(grep -q 'pruned 2 superseded executable(s) + 1 orphaned .rcgu.o' "$FIX/out.txt" && echo yes || echo no)"
 
-echo "1b. a shared target with no CACHEDIR.TAG is still pruned (disk RCA 20261025-190143)"
-mk; rm -f "$T/CACHEDIR.TAG"
+echo "1b. a shared target the scan cannot see is still pruned (disk RCA 20261025-190143)"
+# No tag and no .rustc_info.json: an untagged target WITH it is found by the scan
+# since RCA 20261219-191352, and this cell is about the keep-list fallback.
+mk; rm -f "$T/CACHEDIR.TAG" "$T/.rustc_info.json"
 TARGET_KEEP_SAVED=$TARGET_KEEP; TARGET_KEEP="$FIX/elsewhere:$T"
 run 3 60
 TARGET_KEEP=$TARGET_KEEP_SAVED
 check "its old orphaned .rcgu.o pruned"        no  "$(ex "$D/mvs_shard-9999999999999999.mvs_shard.x-cgu.01.rcgu.o")"
 check "its oldest superseded copy pruned"      no  "$(ex "$D/mvs_shard-1111111111111111")"
 check "its newest copy kept"                   yes "$(ex "$D/mvs_shard-5555555555555555")"
-check "the summary says it came from the keep list" yes "$(grep -q 'targets 1 (1 shared without CACHEDIR.TAG)' "$FIX/out.txt" && echo yes || echo no)"
+check "the summary says it came from the keep list" yes "$(grep -q 'targets 1 (1 added from the keep list)' "$FIX/out.txt" && echo yes || echo no)"
+
+echo "1c. kept targets come first, and under the disk floor keep one per stem without measuring (disk RCA 20261221-171725)"
+mk; rm -f "$T/CACHEDIR.TAG" "$T/.rustc_info.json"
+TARGET_KEEP_SAVED=$TARGET_KEEP; TARGET_KEEP="$T"
+# A scan that spends longer than the arm's whole budget: before, the kept target
+# was reached only after it and the arm pruned nothing.
+find_cargo_targets_saved=$(declare -f find_cargo_targets)
+# Scan 6 s, budget 5 s: the budget starts after the scan, with room for lsof on a loaded Mac.
+find_cargo_targets() { sleep 6; }
+prune_superseded_artifacts "$R" 3 60 0 5 > "$FIX/out.txt"
+eval "$find_cargo_targets_saved"
+check "a slow scan still reaches the kept target" no "$(ex "$D/mvs_shard-1111111111111111")"
+check "and says complete=yes" yes "$(grep -q 'complete=yes' "$FIX/out.txt" && echo yes || echo no)"
+mk; rm -f "$T/CACHEDIR.TAG" "$T/.rustc_info.json"
+du() { echo "du must not run under the floor" >&2; return 1; }
+superseded_keep 3 "$T" 1 145.0 150 > "$FIX/keep.txt"
+unset -f du
+check "under the floor: keep 1" 1 "$SUPERSEDED_KEEP_EFFECTIVE"
+check "and it says so" yes "$(grep -q 'verdict=superseded_keep_lowered_disk_floor' "$FIX/keep.txt" && echo yes || echo no)"
+superseded_keep 3 "$T" 999999999 300.0 150 > "$FIX/keep.txt"
+check "above the floor and under the cap: keep stays 3" 3 "$SUPERSEDED_KEEP_EFFECTIVE"
+run 1 60
+check "keep 1: the second newest goes" no "$(ex "$D/mvs_shard-4444444444444444")"
+check "keep 1: the newest stays" yes "$(ex "$D/mvs_shard-5555555555555555")"
+TARGET_KEEP=$TARGET_KEEP_SAVED
+
+echo "1d. the size probe spends from the arm's share (Mac self RCA 20261221-181614)"
+mk
+printf '#!/bin/sh\nsleep 3\necho "1\t$3"\n' > "$FIX/slow-du"; chmod +x "$FIX/slow-du"
+TICK_ARM_SHARE=4; s0=$(date +%s)
+AMUX_CLEANUP_SUPERSEDED_DU="$FIX/slow-du" superseded_keep 3 "$T:$T:$T:$T" 1 > "$FIX/keep.txt"
+el=$(( $(date +%s) - s0 )); unset TICK_ARM_SHARE
+check "four slow probes stop at half a 4s share (took ${el}s)" yes "$( [ "$el" -le 3 ] && echo yes || echo no)"
+check "and the rest say why" yes "$(grep -q 'verdict=superseded_keep_probe_out_of_share' "$FIX/keep.txt" && echo yes || echo no)"
 
 echo "2. the age floor: a superseded copy younger than the floor stays"
 mk; run 3 360      # 6h floor: every copy is younger
@@ -135,5 +182,31 @@ echo "7. the tick runs the arm"
 case "$TARGET_ROOTS" in "$HOME/.amux/tmp@3:$HOME/.amux/tmp@9:"*) r=yes ;; *) r=no ;; esac
 check "per-worker targets (~/.amux/tmp@3) are scanned before the deep walk" yes "$r"
 check "wired into the tick" yes "$(grep -q 'prune_superseded_artifacts "$TARGET_ROOTS"' "$TICK" && echo yes || echo no)"
+check "the tick passes the free space and floor" yes "$(grep -q 'superseded_keep "$SUPERSEDED_KEEP" "$TARGET_KEEP" .* "$tgt_free" "$DISK_FLOOR_GB"' "$TICK" && echo yes || echo no)"
+
+
+echo "idle test programs: under the floor, one not run for hours goes even as the newest copy (disk RCA 20261222-091713)"
+idle_mk() {
+  mk; f="$D/board_api-abababababababab"; echo x > "$f"; chmod +x "$f"; : > "$f.d"; aged "$f" 5
+  g="$D/tools_api-cdcdcdcdcdcdcdcd"; echo x > "$g"; chmod +x "$g"; aged "$g" 1
+}
+idle_mk; prune_idle_test_binaries "$T" 0 48 150 > "$FIX/idle.txt"
+check "the newest copy, idle 5 h, goes" no "$(ex "$f")"
+check "with its .d" no "$(ex "$f.d")"
+check "one run an hour ago stays" yes "$(ex "$g")"
+check "a library stays" yes "$(ex "$D/libmvs_shard-aaaaaaaaaaaaaaaa.rlib")"
+check "it is said, with the count" yes "$(grep -q 'pruned [1-9][0-9]* not run for 120 min.*verdict=idle_test_programs_pruned' "$FIX/idle.txt" && echo yes || echo no)"
+check "and out of how many" yes "$(grep -q 'measured=true n_considered=7 dirs=1 scan_failed=0' "$FIX/idle.txt" && echo yes || echo no)"
+prune_idle_test_binaries "$FIX/no-such-target" 0 48 150 > "$FIX/idle.txt"
+check "with no folder to look in, 0 is not a measurement" yes "$(grep -q 'pruned 0 .*measured=false n_considered=0 dirs=0' "$FIX/idle.txt" && echo yes || echo no)"
+chmod 000 "$D"; prune_idle_test_binaries "$T" 0 48 150 > "$FIX/idle.txt"; chmod 755 "$D"
+[ "$(id -u)" = 0 ] || check "a folder it cannot read is not a measurement either" yes "$(grep -q 'measured=false .*scan_failed=[1-9]' "$FIX/idle.txt" && echo yes || echo no)"
+idle_mk; prune_idle_test_binaries "$T" 0 151 150 > /dev/null; check "above the floor nothing goes" yes "$(ex "$f")"
+idle_mk; prune_idle_test_binaries "$T" 1 48 150 > /dev/null; check "a dry run deletes nothing" yes "$(ex "$f")"
+idle_mk; touch -a "$f" 2>/dev/null; prune_idle_test_binaries "$T" 0 48 150 > /dev/null; check "old but read just now stays" yes "$(ex "$f")"
+idle_mk; { cat "$FIX/lsof.base"; echo "board_api 9 me txt REG 1,18 2 3 $f"; } > "$FIX/lsof.open"
+LSOF_CMD="cat $FIX/lsof.open"; prune_idle_test_binaries "$T" 0 48 150 > "$FIX/idle.txt"; check "one a process holds open stays" yes "$(ex "$f")"
+LSOF_CMD=false; prune_idle_test_binaries "$T" 0 48 150 > "$FIX/idle.txt"; check "with no lsof nothing goes" yes "$(ex "$f")"
+LSOF_CMD="cat $FIX/lsof.base"
 
 [ "$fails" -eq 0 ] && echo "PASS: superseded-artifact arm" || { echo "FAIL: $fails cell(s)"; exit 1; }

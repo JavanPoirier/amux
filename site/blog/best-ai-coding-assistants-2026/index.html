@@ -19,10 +19,7 @@
   <meta property="og:type" content="article">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=20261212">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -47,16 +44,18 @@
     "mainEntityOfPage": "https://amux.io/blog/best-ai-coding-assistants-2026/"
   }
   </script>
-  <link rel="stylesheet" href="/nav.css?v=20261108">
-  <script src="/site.js?v=20261108"></script>
+  <link rel="stylesheet" href="/nav.css?v=20261224">
   <meta property="og:site_name" content="amux">
   <meta name="twitter:image" content="https://amux.io/og/blog-best-ai-coding-assistants-2026.jpg">
   <meta name="twitter:title" content="Best AI Coding Assistants in 2026: Cursor, Copilot, Claude Code &amp; More — amux">
   <meta name="twitter:description" content="Comprehensive comparison of the best AI coding assistants in 2026. Rated on code quality, speed, cost, autonomy, and parallel operation.">
+  <link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/site.js?v=20261224"></script>
+  <link rel="stylesheet" href="/stage.css?v=20261224">
 </head>
 <body>
   <header class="site-header">
-    <a class="logo" href="/">amux</a>
+    <a class="logo" href="/" aria-label="amux home"><svg class="logo-mark" viewBox="0 0 64 64" aria-hidden="true"><defs><mask id="amux-hdr-m"><rect width="64" height="64" fill="#fff"/><rect x="9.5" y="34" width="45" height="12" rx="6" fill="#000"/></mask></defs><path mask="url(#amux-hdr-m)" d="M32 9 L11 55 M32 9 L53 55" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="12" y="36.5" width="11" height="7" rx="3.5"/><rect x="26.5" y="36.5" width="11" height="7" rx="3.5"/><rect x="41" y="36.5" width="11" height="7" rx="3.5"/></svg>amux</a>
     <nav aria-label="Main">
       <details class="nav-drop" data-cta-loc="nav-solutions">
         <summary><span class="nd-label">solutions</span><span class="nd-sr">Menu</span><svg class="nd-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="nd-burger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
@@ -68,11 +67,13 @@
           <a href="/solutions/dental-practices/" data-cta-loc="nav-solutions-dental-practices">Dental practices</a>
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
           <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
+          <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
+          <a href="/solutions/law-firms/" data-cta-loc="nav-solutions-law-firms">Law firms</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
-          <div class="nd-more" data-cta-loc="nav-menu"><a href="/demos/">demos</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
+          <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
       </details>
-      <a href="/demos/" class="hide-mobile">demos</a>
+      <a href="/features/" class="hide-mobile">features</a>
       <a href="/docs/" class="hide-mobile">docs</a>
       <a href="/pricing/" class="hide-mobile">pricing</a>
       <div class="theme-pick">
@@ -83,11 +84,11 @@
           <button type="button" role="menuitemradio" aria-checked="false" data-theme-set="dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>Dark</button>
         </div>
       </div>
-      <a href="/#get" class="nav-cta nav-cta-primary">Get started</a>
-      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars">★</span></a>
+      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
-  <main>
+  <main class="has-rail">
+    <aside class="rail"><div class="rail-in"><img class="rail-print" src="/art/prints/hours-4.svg" width="1200" height="900" alt=""></div></aside>
     <div class="breadcrumb"><a href="/">amux</a> &rsaquo; <a href="/blog/">Blog</a> &rsaquo; Best AI Coding Assistants in 2026</div>
     <h1>Best AI Coding Assistants in 2026: Cursor, Copilot, Claude Code &amp; More</h1>
     <p class="subtitle">A practical comparison of the seven tools that matter. We rate each on code quality, speed, cost, autonomy level, and the ability to run parallel workloads — because in 2026, shipping fast means running multiple agents at once.</p>
@@ -164,7 +165,7 @@
     <h2>7. amux (Claude Code multiplexer)</h2>
     <p>amux is not a coding model — it's an orchestration layer that runs multiple Claude Code, Codex and Gemini CLI sessions in parallel. It manages tmux sessions, git worktrees, task assignment, and monitoring through a web dashboard.</p>
     <p><strong>Strengths:</strong> Unlocks parallel operation for Claude Code, Codex and Gemini CLI from one dashboard, an iPhone and iPad app, or a Mac app. Everything runs locally — your code never leaves your machine. The dashboard provides real-time monitoring of all sessions. The kanban board tracks task assignment and progress. Free to self-host under MIT + Commons Clause, or run on amux Cloud. Works with your existing subscriptions or API keys.</p>
-    <p><strong>Weaknesses:</strong> Requires at least one agent CLI, since it orchestrates agents rather than replacing them. Needs tmux 3.2+ on a macOS or Linux machine. The overhead of managing parallel agents requires good task decomposition skills. Learning curve for the orchestration concepts.</p>
+    <p><strong>Weaknesses:</strong> Requires at least one agent CLI, since it orchestrates agents rather than replacing them. Needs a macOS or Linux machine. The overhead of managing parallel agents requires good task decomposition skills. Learning curve for the orchestration concepts.</p>
     <p><strong>Cost:</strong> Free to self-host; amux Cloud is $39, $69 or $129 a month. You pay your model provider as normal.</p>
     <p><strong>Verdict:</strong> If you already use Claude Code, Codex or Gemini CLI and want to go faster, amux is the obvious next step. It turns a single powerful agent into a team of parallel agents.</p>
 
@@ -210,6 +211,6 @@
   </div>
 </footer>
 
-<script>fetch('https://api.github.com/repos/mixpeek/amux').then(function(r){return r.json()}).then(function(d){var el=document.getElementById('gh-stars');if(el&&d.stargazers_count) el.textContent='\u2605 '+d.stargazers_count}).catch(function(){})</script>
+<script>fetch('https://api.github.com/repos/mixpeek/amux').then(function(r){return r.json()}).then(function(d){var el=document.getElementById('gh-stars');if(el&&d.stargazers_count) el.textContent=d.stargazers_count}).catch(function(){})</script>
 </body>
 </html>

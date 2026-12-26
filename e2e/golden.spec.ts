@@ -165,7 +165,7 @@ test('golden_offline_queue_and_replay', async ({ page, request }, testInfo) => {
   // directly; a wrongly-"online" SPA attempts the fetch, the outbox
   // interceptor catches the rejection, queues, and counts the failure.
   for (const title of titles) {
-    await page.click('.board-new-btn');
+    await page.click('.board-new-btn:visible, .board-page-heading .btn:visible');
     await expect(page.locator('#board-edit-overlay')).toHaveClass(/active/);
     await page.fill('#be-title', title);
     await page.click('.be-save');
@@ -220,7 +220,7 @@ test('golden_offline_queue_and_replay', async ({ page, request }, testInfo) => {
   }
   // Failed reads outrank the pending count in the pill. Neither legitimate
   // state says Live. Offline with nothing FAILED takes no banner: the pill is
-  // the whole indicator (Ethan 2026-09-24, real estate).
+  // the whole indicator (The owner 2026-09-24, real estate).
   await expect(page.locator('#conn-status').first()).toHaveText(/^(3 pending|Sync error)$/);
   await expect(page.locator('#offline-banner')).not.toHaveClass(/active/);
   const offlineEvidence = {

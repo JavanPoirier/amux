@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 
-// AMUX-3663. Ethan, with a screenshot of these exact links in the Terminal tab:
+// AMUX-3663. The owner, with a screenshot of these exact links in the Terminal tab:
 // "make sure i can click the links and they work / open the files".
 //
 // They worked, and they opened the containing FOLDER. Clicking a path ending in
@@ -33,7 +33,7 @@ import { test, expect } from '@playwright/test';
 // already opened the file and never reached `_openPathFromOutput` at all.
 //
 // `_linkifyPaths` exists precisely for what that regex cannot see — the bare
-// `customers/rothco/data/x.csv` a worker writes inside its own cwd — and THAT
+// `customers/fabrikam/data/x.csv` a worker writes inside its own cwd — and THAT
 // is the branch that opened a folder instead of the file. Same blue span, two
 // behaviours, decided by whether the path happened to start with a slash.
 const CWD = '/private/tmp/amux-e2e-3663';

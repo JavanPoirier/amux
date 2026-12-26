@@ -99,6 +99,7 @@ pub mod ids {
     pub const GOAL_KEEPER: &str = "goal-keeper";
     pub const TASK_TITLES: &str = "task-titles";
     pub const DESC_REFRESH: &str = "desc-refresh";
+    pub const REQUEST_ROLLUP: &str = "request-rollup";
     pub const EVENT_DISPATCH: &str = "event-dispatch";
     pub const EMAIL_EVENTS: &str = "email-events";
     pub const LINKEDIN_EVENTS: &str = "linkedin-events";
@@ -113,6 +114,7 @@ pub mod ids {
     pub const SELF_ADOPT: &str = "self-adoption";
     pub const TUNNEL: &str = "tunnel-relay";
     pub const BROWSER_REAPER: &str = "browser-idle-reaper";
+    pub const IDLE_REAPER: &str = "idle-worker-reaper";
     pub const COMPUTER_REAPER: &str = "computer-sandbox-reaper";
     pub const ZOMBIE_REAPER: &str = "orphan-zombie-reaper";
     pub const SEARCH_INGEST: &str = "search-ingest";
@@ -124,10 +126,16 @@ pub mod ids {
     pub const BOARD_DRIVE: &str = "board-drive";
     pub const CDC_POLLER: &str = "cdc-poller";
     pub const PANE_SIZE: &str = "pane_size";
+    pub const TERMINAL_RECOVERY: &str = "terminal-recovery";
     pub const WORKTREE_HYGIENE: &str = "worktree-hygiene";
+    pub const APP_INSTANCES: &str = "app-instances";
+    pub const GROUP_EXPIRY: &str = "group-expiry";
     pub const STORAGE: &str = "storage";
     pub const HEARTBEAT: &str = "heartbeat";
     pub const TAILNET_WATCH: &str = "tailnet-watch";
+    pub const TOOLS_SYNC: &str = "tools-sync";
+    pub const PIPELINE_OPPORTUNITIES: &str = "pipeline-opportunities";
+    pub const SIGNATURES: &str = "signatures";
     pub const TELEGRAM_POLL: &str = "telegram-poll";
     pub const BRIDGE_OUTBOUND: &str = "bridge-outbound";
     pub const BRIDGE_DISCORD: &str = "bridge-discord";
@@ -156,14 +164,18 @@ pub mod ids {
     pub const CAPTURE_RECONCILE: &str = "capture-reconcile";
     pub const EMAIL_APPROVAL_DIGEST: &str = "email-approval-digest";
     pub const EMAIL_SCHEDULED_SEND: &str = "email-scheduled-send";
+    pub const CONVERSATION_SCHEDULE: &str = "conversation-schedule";
     pub const OUTBOUND_SENDER: &str = "outbound-sender";
+    pub const CONVERSATION_REMINDERS: &str = "conversation-reminders";
     pub const DECISION_DIGEST: &str = "decision-digest";
     pub const DIRECTIVE: &str = "directive";
     pub const NEEDS_INPUT_AUTO: &str = "needs-input-auto";
     pub const CONTRACT_WATCH: &str = "contract-watch";
     pub const LAND_QUEUE: &str = "land-queue";
     pub const CONVERSE_RETENTION: &str = "converse-retention";
+    pub const CONVERSE_SIDECARS: &str = "converse-sidecars";
     pub const MEMORY_DREAM: &str = "memory-dream";
+    pub const VERSIONS_SWEEP: &str = "versions-sweep";
 }
 
 /// Every id above, enumerated. `mod ids` is a set of constants and Rust cannot
@@ -188,16 +200,23 @@ pub const ALL_IDS: &[&str] = &[
     ids::TUNNEL,
     ids::BROWSER_REAPER,
     ids::COMPUTER_REAPER,
+    ids::IDLE_REAPER,
     ids::ZOMBIE_REAPER,
     ids::SEARCH_INGEST,
     ids::AUTOFIX,
     ids::BOARD_DRIVE,
     ids::CDC_POLLER,
     ids::PANE_SIZE,
+    ids::TERMINAL_RECOVERY,
     ids::WORKTREE_HYGIENE,
+    ids::APP_INSTANCES,
+    ids::GROUP_EXPIRY,
     ids::STORAGE,
     ids::HEARTBEAT,
     ids::TAILNET_WATCH,
+    ids::TOOLS_SYNC,
+    ids::PIPELINE_OPPORTUNITIES,
+    ids::SIGNATURES,
     ids::TELEGRAM_POLL,
     ids::BRIDGE_OUTBOUND,
     ids::BRIDGE_DISCORD,
@@ -218,6 +237,7 @@ pub const ALL_IDS: &[&str] = &[
     ids::GOAL_KEEPER,
     ids::TASK_TITLES,
     ids::DESC_REFRESH,
+    ids::REQUEST_ROLLUP,
     ids::EVENT_DISPATCH,
     ids::EMAIL_EVENTS,
     ids::LINKEDIN_EVENTS,
@@ -237,15 +257,19 @@ pub const ALL_IDS: &[&str] = &[
     ids::CAPTURE_RECONCILE,
     ids::EMAIL_APPROVAL_DIGEST,
     ids::EMAIL_SCHEDULED_SEND,
+    ids::CONVERSATION_SCHEDULE,
     ids::OUTBOUND_SENDER,
+    ids::CONVERSATION_REMINDERS,
     ids::DECISION_DIGEST,
     ids::DIRECTIVE,
     ids::NEEDS_INPUT_AUTO,
     ids::CONTRACT_WATCH,
     ids::LAND_QUEUE,
     ids::CONVERSE_RETENTION,
+    ids::CONVERSE_SIDECARS,
     ids::WORKER_RESOURCES,
     ids::MEMORY_DREAM,
+    ids::VERSIONS_SWEEP,
 ];
 
 /// An env var this job reads at startup. It is a READOUT, never a switch: a
@@ -450,6 +474,26 @@ pub const CATALOG: &[Doc] = &[
         detail: Some("/api/debug/logs"),
     },
     Doc {
+        id: ids::GROUP_EXPIRY,
+        name: "Expiring group membership",
+        purpose: "Takes a worker out of a group when the membership the owner gave it expires (CC_TAG_EXPIRES), through the same groups edit the dashboard makes.",
+        env: NO_ENV,
+        pref: None,
+        detail: None,
+    },
+    Doc {
+        id: ids::APP_INSTANCES,
+        name: "Released Apps on a port",
+        purpose: "Keeps the serving version of each App amux released on a port running: every 10 seconds it starts one that stopped, on the same port, and ends versions no App or rollback needs. Without it a crashed App stays down.",
+        env: &[EnvControl {
+            var: "AMUX_APP_INSTANCES_SECS",
+            effect: "0 stops the check: a released App that stops stays stopped",
+            off: Some("0"),
+        }],
+        pref: None,
+        detail: Some("/api/app-cicd"),
+    },
+    Doc {
         id: ids::WORKTREE_HYGIENE,
         name: "Worker worktree hygiene",
         purpose: "Re-flags out-of-cone files that a sparse worker worktree shows as deleted, which otherwise refuse the worker's rebase.",
@@ -461,6 +505,14 @@ pub const CATALOG: &[Doc] = &[
         id: ids::PANE_SIZE,
         name: "Pane-size repair",
         purpose: "Restores a worker's tmux window width after a peek shrank it to the reader's viewport.",
+        env: NO_ENV,
+        pref: None,
+        detail: None,
+    },
+    Doc {
+        id: ids::TERMINAL_RECOVERY,
+        name: "Terminal recovery",
+        purpose: "Starts a worker again when its terminal's process ended without being closed, at most three times an hour.",
         env: NO_ENV,
         pref: None,
         detail: None,
@@ -560,6 +612,30 @@ pub const CATALOG: &[Doc] = &[
         detail: Some("/api/computer/status"),
     },
     Doc {
+        id: ids::IDLE_REAPER,
+        name: "Idle worker reaper",
+        purpose: "Opt-in: stops nothing until AMUX_IDLE_STOP_MIN is set for a worker, group or everywhere. Then stops workers idle past their limit, and the longest-idle ones first when the host is short of memory, keeping each conversation so the next start resumes it. Wakes an idle-stopped worker when a queued message comes due.",
+        env: &[
+            EnvControl {
+                var: "AMUX_IDLE_STOP_MIN",
+                effect: "minutes idle before a worker is stopped (default 0, never), per worker, group or everywhere; 30 is a reasonable value",
+                off: None, // 0 stops nothing, but messages still wake idle-stopped workers
+            },
+            EnvControl {
+                var: "AMUX_IDLE_STOP_MEM_PCT",
+                effect: "percent of memory the kernel cannot free at which idle workers are stopped early (default 90), only workers whose AMUX_IDLE_STOP_MIN is on; 0 disables this arm",
+                off: None,
+            },
+            EnvControl {
+                var: "AMUX_IDLE_STOP_PRESSURE_MIN",
+                effect: "minutes idle before a worker may be stopped early for memory (default 5)",
+                off: None,
+            },
+        ],
+        pref: None,
+        detail: Some("/api/idle-workers"),
+    },
+    Doc {
         id: ids::ZOMBIE_REAPER,
         name: "Orphan zombie reaper",
         purpose: "Reaps this server's zombie children that nobody waits on: children of a build it exec'd over (self-adoption keeps the pid), or a spawn that dropped its handle. Reaps only zombies seen on two ticks in a row. Logs verdict=orphan_zombies_reaped.",
@@ -656,6 +732,36 @@ pub const CATALOG: &[Doc] = &[
         env: NO_ENV,
         pref: None,
         detail: None,
+    },
+    Doc {
+        id: ids::PIPELINE_OPPORTUNITIES,
+        name: "Pipeline opportunities",
+        purpose: "Every hour, computes where CI/CD time or money can be cut from the land gate's receipts and GitHub's run lists (scripts/cicd_opportunities.py, no model), follows the work started on one to main, and measures what it saved. Idle on a server whose lands were never checked. Starts work by itself only when the owner turned that on.",
+        env: &[EnvControl { var: "AMUX_PIPELINE_OPPORTUNITIES_SECS", effect: "0 stops the hourly job; the last list stays and a person can still ask for a new one", off: Some("0") }],
+        pref: None,
+        detail: Some("/api/pipelines/opportunities"),
+    },
+    Doc {
+        id: ids::TOOLS_SYNC,
+        name: "Optional tools",
+        purpose: "With AMUX_TOOLS=1, installs and updates the Craft apps on this machine (scripts/tools/sync.py), two minutes after a start and then every six hours, one run at a time; the last run is in /health under `tools`.",
+        env: &[EnvControl {
+            var: "AMUX_TOOLS",
+            effect: "1 = install and update the apps; unset or 0 = the loop ticks and does nothing (the switch is read each tick, so no restart is needed)",
+            // The loop is spawned either way and checks the switch per tick,
+            // so no value stops the job from being spawned.
+            off: None,
+        }],
+        pref: None,
+        detail: Some("/health"),
+    },
+    Doc {
+        id: ids::SIGNATURES,
+        name: "Signatures",
+        purpose: "Finishes and seals documents everyone has signed, sends queued signing email, reminds signers and expires old requests, every minute. Does nothing until Signatures is first used.",
+        env: &[EnvControl { var: "AMUX_SIGNATURES_SECS", effect: "0 stops it: signed documents are then finished only when someone acts on one", off: Some("0") }],
+        pref: None,
+        detail: Some("/api/signatures"),
     },
     Doc {
         id: ids::TELEGRAM_POLL,
@@ -877,7 +983,7 @@ pub const CATALOG: &[Doc] = &[
     Doc {
         id: ids::GOAL_KEEPER,
         name: "Goal keeper",
-        purpose: "Continues a Claude worker whose owner-set /goal is not met (latest transcript goal_status met:false and the footer shows /goal active, or the goal was cleared by an error, or the worker's AMUX_GOAL_CHECK checker says not met) once it has been idle 2 minutes, because Claude Code's own goal loop does not survive a resume. At most one continue per 10 minutes; two continues with no tool call stop it for that goal until the goal changes or the owner writes. Reaches isolated workers as owner configuration (goal: guard). Each tick also runs the goal-loop guard's restore (AMUX-5277): a lane parked on a needsyou card gets `/goal <condition>` back once when the card leaves needsyou, and is never continued while parked.",
+        purpose: "Continues a Claude worker whose owner-set /goal is not met (latest transcript goal_status met:false and the footer shows /goal active, or the goal was cleared by an error, or the worker's AMUX_GOAL_CHECK checker says not met) once it has been idle 2 minutes, because Claude Code's own goal loop does not survive a resume. At most one continue per 10 minutes; two continues without progress stop it for that goal until the goal changes or someone writes to the worker (progress is an edit, commit, message or API write; for a goal with a checker, only the checker moving or a commit, land or push). Reaches isolated workers as owner configuration (goal: guard). Each tick also runs the goal-loop guard's restore (AMUX-5277): a lane parked on a needsyou card gets `/goal <condition>` back once when the card leaves needsyou, and is never continued while parked.",
         env: &[
             EnvControl { var: "AMUX_GOAL_KEEPER_SECS", effect: "0 disables the keeper", off: Some("0") },
             EnvControl { var: "AMUX_GOAL_CONTINUE", effect: "0 opts a worker, group or the fleet out (scoped)", off: None },
@@ -916,8 +1022,8 @@ pub const CATALOG: &[Doc] = &[
     Doc {
         id: ids::EMAIL_EVENTS,
         name: "Email events",
-        purpose: "Every 60 s, reads the last day of each connected Gmail inbox and writes each message that arrived since watching began as an email.received event (account, from, to, subject, snippet, thread_id, message_id), so an event subscription can wake a worker when a particular email lands. The first read of an account only records when watching began. Keyed per message, so a re-read never fires twice.",
-        env: &[EnvControl { var: "AMUX_EMAIL_EVENTS_SECS", effect: "seconds between inbox reads, default 60; 0 stops email events", off: Some("0") }],
+        purpose: "Every 15 s, lists the newest mail of the last day in each connected Gmail inbox (one list call) and reads only the messages it has not seen, writing each that arrived since watching began as an email.received event (account, from, to, subject, snippet, thread_id, message_id), so an event subscription can wake a worker when a particular email lands; when it wrote any, the CRM's capture runs at once, so a contact's reply reaches the CRM and stops their sequence in the same tick. The first read of an account only records when watching began. Keyed per message, so a re-read never fires twice.",
+        env: &[EnvControl { var: "AMUX_EMAIL_EVENTS_SECS", effect: "seconds between inbox reads, default 15; 0 stops email events", off: Some("0") }],
         pref: None,
         detail: Some("/api/subscriptions/catalog"),
     },
@@ -959,6 +1065,16 @@ pub const CATALOG: &[Doc] = &[
         ],
         pref: None,
         detail: None,
+    },
+    Doc {
+        id: ids::REQUEST_ROLLUP,
+        name: "Request rollup",
+        purpose: "Every hour, for each worker whose board is on, sorts the owner's requests of the last 7 days (the amux requests ledger, each request's card and the worker's hook reports) into moving, waiting and on what, and done, with when it was measured. No model call and nothing sent to a worker. Shown in a card's Request section and on Home's Work rows.",
+        env: &[
+            EnvControl { var: "AMUX_REQUEST_ROLLUP_EVERY_S", effect: "seconds between one worker's rollups, default 3600; 0 disables the rollup", off: Some("0") },
+        ],
+        pref: None,
+        detail: Some("/api/requests/rollup"),
     },
     Doc {
         id: ids::HOST_GUARD,
@@ -1119,6 +1235,47 @@ pub const CATALOG: &[Doc] = &[
         detail: Some("/api/converse/config"),
     },
     Doc {
+        id: ids::VERSIONS_SWEEP,
+        name: "Version store sweep",
+        purpose: "Daily upkeep of kept file versions under AMUX_HOME/objects: thins each history (every version for 30 days, then one a day for 6 months, then one a month; pinned versions and the newest are kept), deletes blobs no version names and temp files a killed writer left, after a grace period, and logs one verdict line with counts and bytes freed. Without it a crash between a blob and its row, or a replaced editor save, leaves bytes on disk nobody can reach.",
+        env: &[
+            EnvControl {
+                var: "AMUX_VERSIONS_SWEEP_SECS",
+                effect: "tick seconds (default 86400); 0 disables the job",
+                off: Some("0"),
+            },
+            EnvControl {
+                var: "AMUX_VERSIONS_KEEP_ALL_DAYS",
+                effect: "days every version is kept (default 30); scoped, so a worker or group can keep more",
+                off: None,
+            },
+            EnvControl {
+                var: "AMUX_VERSIONS_KEEP_DAILY_DAYS",
+                effect: "days one version per day is kept before one per month (default 182); scoped",
+                off: None,
+            },
+            EnvControl {
+                var: "AMUX_VERSIONS_ORPHAN_GRACE_S",
+                effect: "seconds an unnamed blob is left alone before it is deleted (default 3600), read on every tick",
+                off: None,
+            },
+        ],
+        pref: None,
+        detail: Some("/api/versions/stats"),
+    },
+    Doc {
+        id: ids::CONVERSE_SIDECARS,
+        name: "Converse sidecars",
+        purpose: "Stops the sidecars of a voice conversation nobody ended (a closed page, a crashed phone) after 15 minutes with no sign of life. A conversation that ends normally stops its own. Without it they keep running and using tokens.",
+        env: &[EnvControl {
+            var: "AMUX_CONVERSE_SIDECARS_SECS",
+            effect: "tick seconds (default 60); 0 disables the job",
+            off: Some("0"),
+        }],
+        pref: None,
+        detail: Some("/api/converse/config"),
+    },
+    Doc {
         id: ids::MEMORY_DREAM,
         name: "Memory curation",
         purpose: "Asks a running worker to rewrite its own amux memory when the file is over AMUX_MEMORY_DREAM_KB, changed since the last ask, and the last ask is a week old. Every launch loads the whole memory and the only other write verb appends, so without this memory only grows. The worker saves with `amux memory curate --stdin`, which keeps the prior version under memory/.history.",
@@ -1152,10 +1309,11 @@ pub const CATALOG: &[Doc] = &[
     Doc {
         id: ids::CAPTURE_RECONCILE,
         name: "Capture-card reconciliation",
-        purpose: "Closes an auto-captured intake card as done when a landed commit names its MSG id \
+        purpose: "Every minute: moves the card of the message a worker is working on to In Progress, and \
+                  closes an auto-captured intake card as done when a landed commit names its MSG id \
                   (evidence written onto the card), and tags capture cards still open 24h after \
                   capture as `unreconciled`. Board notes, turn-end text and cards marked done that \
-                  cite the MSG id close them immediately; this tick covers commits. AMUX-5238.",
+                  cite the MSG id close them immediately; this tick covers commits, and scans only when a repo's main moved. A worker whose board is off is skipped. AMUX-5238.",
         env: &[
             EnvControl {
                 var: "AMUX_CAPTURE_RECONCILE_TICK_S",
@@ -1169,7 +1327,7 @@ pub const CATALOG: &[Doc] = &[
             },
             EnvControl {
                 var: "AMUX_CAPTURE_RECONCILE",
-                effect: "scoped per lane; 0 stops closing and tagging that lane's capture cards",
+                effect: "scoped per lane; 0 stops following, closing and tagging that lane's capture cards",
                 off: None,
             },
         ],
@@ -1292,6 +1450,24 @@ pub const CATALOG: &[Doc] = &[
         detail: Some("/api/email/approvals"),
     },
     Doc {
+        id: ids::CONVERSATION_REMINDERS,
+        name: "Messages reminders",
+        purpose: "Every 20 seconds, takes each Messages reminder that has come due, marks its post unread for the person who set it, and sends a web push to that person's devices only, with a link to the post. Each reminder is claimed once, so it is never sent twice.",
+        env: &[EnvControl { var: "AMUX_CONVERSATION_REMINDERS_SECS", effect: "0 disables the job", off: Some("0") }],
+        pref: None,
+        detail: Some("/api/conversations/reminders"),
+    },
+    Doc {
+        id: ids::CONVERSATION_SCHEDULE,
+        name: "Scheduled messages and reminders",
+        purpose: "Every 10 seconds, posts each Messages post whose author scheduled it for a time that has come, \
+                  as that author and with their access now, and gives each reminder in Later that is due. A post is \
+                  marked sent in the transaction that writes it, so a restart neither loses nor repeats one.",
+        env: &[EnvControl { var: "AMUX_CONVERSATION_SCHEDULE_SECS", effect: "0 disables the job", off: Some("0") }],
+        pref: None,
+        detail: Some("/api/conversations/drafts"),
+    },
+    Doc {
         id: ids::OUTBOUND_SENDER,
         name: "Outbound WhatsApp, iMessage and SMS sender",
         purpose: "Every 15 seconds (and at once on an approval), sends each WhatsApp, iMessage or SMS message the owner approved in Outbound, at the time they scheduled, from the owner's own account; WhatsApp goes through the linked device, so a locked Mac does not stop it. A channel that cannot take it is retried each minute for a day; a send cut off by a restart is marked failed, never resent.",
@@ -1390,7 +1566,7 @@ fn reg() -> &'static Mutex<BTreeMap<String, Job>> {
     R.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// MANUAL TRIGGERS (AMUX-4046). Ethan: "make it so i can manually run a system
+/// MANUAL TRIGGERS (AMUX-4046). The owner: "make it so i can manually run a system
 /// schedule right then and there so that i can test it."
 ///
 /// A separate map rather than a field on `Job`, for one reason that matters:
@@ -1655,6 +1831,8 @@ where
 /// just because its future panicked. Do not include panic payloads in logs.
 pub(crate) async fn guard_job(id: &str, fut: impl std::future::Future<Output = ()>) -> bool {
     use futures::FutureExt;
+    // What a job writes is journaled as the job's (attribution.rs).
+    let fut = crate::db::interactions::ACTOR.scope(format!("system:{id}"), fut);
     if std::panic::AssertUnwindSafe(fut).catch_unwind().await.is_ok() { return true; }
     let mut failures = 1;
     if let Ok(mut m) = reg().lock() {
@@ -2062,7 +2240,7 @@ fn pref_json(state: &AppState, d: &Doc) -> Option<Value> {
 /// a status that can say STALLED.
 /// POST /api/system-jobs/{id}/run — tick a background job NOW (AMUX-4046).
 ///
-/// Ethan: "make it so i can manually run a system schedule right then and there
+/// The owner: "make it so i can manually run a system schedule right then and there
 /// so that i can test it." The section this serves is amux's own plumbing,
 /// which is deliberately not editable — no edit, no delete, because it is
 /// machinery the user cannot own. Running one is a different act: it changes

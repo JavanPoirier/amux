@@ -207,36 +207,40 @@ groups:
 }
 
 #[tokio::test]
-async fn phase_2_stanzas_are_reported_not_dropped() {
+async fn columns_and_global_are_applied_and_reported() {
     let (app, _store) = app("phase2");
-    // columns + global are the REMAINING phase-2 stanzas (schedules and files
-    // now apply). They must still be announced, never silently dropped.
+    // db96b2539 made columns and global real stanzas (they were phase-2 and only
+    // announced). A dry run reports what each would do, and a column still needs an id.
     let spec = r#"
 columns:
-  - name: review
+  - id: review
+    label: In Review
 global:
   AMUX_HELPER_MODEL: haiku
 "#;
     let (st, body) = apply(&app, spec, true).await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "{body}");
     let report = body["report"].as_array().unwrap();
-    let has = |kind: &str| {
-        report
-            .iter()
-            .any(|e| e["kind"] == kind && e["action"] == "not-yet-applied")
-    };
-    assert!(has("columns"), "columns stanza must be announced");
-    assert!(has("global"), "global stanza must be announced");
+    let has = |kind: &str| report.iter().any(|e| e["kind"] == kind && e["action"] != "error");
+    assert!(has("column"), "the column is reported: {body}");
+    assert!(has("global"), "the global key is reported: {body}");
+    let (st, _) = apply(&app, "columns:\n  - name: review\n", true).await;
+    assert_ne!(st, StatusCode::OK, "a column with no id is refused");
 }
 
 #[tokio::test]
 async fn files_are_seeded_idempotently_and_relative_paths_error() {
     let (app, _store) = app("files");
-    // An absolute path under the temp home so the test never writes outside it.
-    let doc = home().join("seed").join("welcome.md");
+    // A seeded file must sit in the `dir` of a worker the document declares,
+    // outside the amux home.
+    let work = tempfile::tempdir().unwrap();
+    let doc = work.path().join("seed").join("welcome.md");
     let doc_s = doc.to_string_lossy().to_string();
+    let undeclared = home().join("seed").join("nope.md");
     let yaml = format!(
-        "files:\n  - path: {doc_s}\n    content: |\n      hello vertical\n  - path: relative/nope.md\n    content: x\n"
+        "workers:\n  - name: env2977-files-lane\n    dir: {}\nfiles:\n  - path: {doc_s}\n    content: |\n      hello vertical\n  - path: relative/nope.md\n    content: x\n  - path: {}\n    content: x\n",
+        work.path().display(),
+        undeclared.display()
     );
 
     // Dry run: the absolute file reports create, the relative one errors, and
@@ -248,7 +252,7 @@ async fn files_are_seeded_idempotently_and_relative_paths_error() {
     assert_eq!(file_row["action"], "create");
     let rel_row = report
         .iter()
-        .find(|e| e["kind"] == "file" && e["action"] == "error")
+        .find(|e| e["kind"] == "file" && e["action"] == "error" && e["path"] == "relative/nope.md")
         .unwrap();
     assert!(rel_row["detail"].as_str().unwrap().contains("absolute"));
     assert!(!doc.exists(), "dry run must not write the file");
@@ -258,6 +262,7 @@ async fn files_are_seeded_idempotently_and_relative_paths_error() {
     assert_eq!(st, StatusCode::OK);
     let written = std::fs::read_to_string(&doc).expect("seed file written");
     assert_eq!(written, "hello vertical\n");
+    assert!(!undeclared.exists(), "a file outside the declared folder is not written");
 
     // Re-apply the same spec: the file reports unchanged.
     let (_, body) = apply(&app, &yaml, false).await;

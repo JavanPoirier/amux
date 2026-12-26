@@ -167,7 +167,8 @@ pub(crate) fn parse_qs(query: &str) -> Vec<(String, String)> {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'%' && i + 2 < bytes.len() {
-                if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                // `get`: the two bytes may cut a character in half ("%a\u{e9}").
+                if let Some(b) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
                     out.push(b);
                     i += 3;
                     continue;
@@ -346,6 +347,8 @@ const SENSITIVE_HOME: &[&str] = &[
     ".amux/playwright-auth",
     ".amux/vapid_private.pem",
     ".amux/match-password.txt",
+    ".amux/front-door-owner",
+    ".amux/owner-token",
 ];
 /// File names under `~/.amux` refused by prefix, because copies are made with
 /// suffixes (`amux.env.bak-...`, `server.env.save`).
@@ -375,8 +378,8 @@ const BLOCKED_SYSTEM_PREFIXES: &[&str] = &[
 /// Workers print paths relative to whatever root THEY think in — the vault
 /// root, the repo root — not necessarily their cwd. The dashboard's blind
 /// `cwd + rel` join turned `NYC/Events/Galas.md` printed from
-/// `/Users/ethan/Vault/NYC` into `.../Vault/NYC/NYC/Events/...` and the
-/// Files browser answered "not a directory" (Ethan's 08-22 screenshots).
+/// `/Users/owner/Vault/NYC` into `.../Vault/NYC/NYC/Events/...` and the
+/// Files browser answered "not a directory" (The owner's 08-22 screenshots).
 /// The server can do what the client cannot: CHECK. Candidates are cwd/rel
 /// and each ancestor/rel up to four levels; first that exists wins. Nothing
 /// existing returns the blind join with `exists:false` — the caller still
@@ -430,7 +433,7 @@ async fn resolve_rel(method: Method, RawQuery(q): RawQuery) -> Response {
             _ => {
                 // Not under the cwd or an ancestor: the elided path may start
                 // BELOW the cwd (`ff-capture/...FLOW-MAP.md` from
-                // customers/tubescience, where ff-capture is under parity/).
+                // customers/tailspin, where ff-capture is under parity/).
                 // Bounded breadth-first with resolve_rel_descend's skip list
                 // and limits.
                 let mut frontier = vec![PathBuf::from(cwd.trim_end_matches('/'))];
@@ -467,7 +470,7 @@ async fn resolve_rel(method: Method, RawQuery(q): RawQuery) -> Response {
             }
         }
     }
-    // AMUX-4661 (Ethan's screenshots, jobs.py "does not exist here"): the
+    // AMUX-4661 (The owner's screenshots, jobs.py "does not exist here"): the
     // ancestor walk above only ever climbs — it cannot find a session
     // registered at a SCAFFOLD directory one level above where the worker
     // actually works (dir=ai-for-smbs, real repo at
@@ -487,7 +490,7 @@ async fn resolve_rel(method: Method, RawQuery(q): RawQuery) -> Response {
             return Json(json!({ "resolved": s, "exists": true, "tried": tried })).into_response();
         }
     }
-    // SIBLING SUBTREES (Ethan, 2026-09-27, mxp-marketing): a worker in
+    // SIBLING SUBTREES (owner, 2026-09-27, mxp-marketing): a worker in
     // gtm/playbooks printed `nbcuni/nbcuni-story.mp4` relative to
     // gtm/launch-videos/prospect-videos, a directory it had named two lines
     // earlier. The ascent tries ancestor/rel and the descent searches below
@@ -517,7 +520,7 @@ async fn resolve_rel(method: Method, RawQuery(q): RawQuery) -> Response {
         }
     }
     // Git fallback: the file may exist on origin/main even though it is not
-    // on disk (shared checkout behind origin, graft-push workflows). Ethan's
+    // on disk (shared checkout behind origin, graft-push workflows). The owner's
     // screenshots 2026-09-16: gtm-engine committed a file, pushed it, and the
     // link said "does not exist here" because the mixpeek checkout was 4957
     // commits behind origin/main. The ancestor walk found the correct path but
@@ -853,9 +856,9 @@ pub(crate) fn segment_is_elided(seg: &str) -> bool {
 }
 
 /// Resolve a path a worker printed with part of a name elided, the way Claude
-/// Code shortens long paths (tubescience-parity, 2026-09-24:
-/// `customers/tubescience/parity/ff-capture/...FLOW-MAP.md` for
-/// `.../2026-09-24-FLAWLESS-FOOTAGE-FLOW-MAP.md`). An elided segment matches
+/// Code shortens long paths (tailspin-parity, 2026-09-24:
+/// `customers/tailspin/parity/ff-capture/...FLOW-MAP.md` for
+/// `.../2026-09-24-SAMPLE-FOOTAGE-FLOW-MAP.md`). An elided segment matches
 /// entries that start with the text before the marker and end with the text
 /// after it. Bases are the cwd, then its ancestors, nearest first. Returns the
 /// match when exactly one entry fits at the first base with any fit; several
@@ -921,7 +924,7 @@ pub(crate) fn resolve_rel_elided_at(
     Ok(None)
 }
 
-/// Normalise what a worker printed before resolving it (tubescience-parity's
+/// Normalise what a worker printed before resolving it (tailspin-parity's
 /// click test, 2026-09-24): `~/x` is the owner's home, and a LEADING pure
 /// ellipsis segment (`.../2026-09-24-FLOW-MAP.md`) means "somewhere below",
 /// so it is dropped and the rest is found by the ancestor walk and descent.
@@ -987,6 +990,15 @@ pub(crate) fn resolve_rel_candidates(
             break;
         }
     }
+    // NOTHING EXISTS YET: most often a file the worker says it is about to write
+    // ("When the results are in, I'll write research/mvs/community-stack/RESULTS-ROUND2.md",
+    // printed from /Users/owner/Dev/mixpeek/research). The blind cwd join doubled `research` into
+    // a folder that does not exist, and the viewer showed that path. The file will land in a folder
+    // that exists, so the first candidate whose parent exists is the honest guess (owner, 2026-12-15:
+    // "Often gets these paths wrong").
+    if let Some(guess) = tried.iter().find(|t| Path::new(t.as_str()).parent().is_some_and(exists)) {
+        return (guess.clone(), false, tried);
+    }
     (tried[0].clone(), false, tried)
 }
 
@@ -994,7 +1006,7 @@ pub(crate) fn resolve_rel_candidates(
 /// `/USERS/x` and `/System/Volumes/Data/Users/x` as `/Users/x`, and neither
 /// is a symlink, so `resolve_nonstrict` leaves both as they were and a
 /// comparison on the raw path misses them.
-fn fold_macos_path(p: &Path) -> String {
+pub(crate) fn fold_macos_path(p: &Path) -> String {
     let lower = p.to_string_lossy().to_lowercase();
     match lower.strip_prefix("/system/volumes/data/") {
         Some(rest) => format!("/{rest}"),
@@ -1009,6 +1021,38 @@ pub fn is_path_allowed(p: &Path) -> bool {
             "a file route was asked for a path on the sensitive list; refused");
     }
     allowed
+}
+
+/// `is_path_allowed` for an operation on the WHOLE tree at `p`: move, rename and
+/// delete act on everything under it, so a folder that holds a refused path is
+/// refused too. Checked on the named path alone, `~/.amux` could be moved aside
+/// and its credentials read at the new place (security review, 2026-12-18).
+pub fn is_tree_allowed(p: &Path) -> bool {
+    if !is_path_allowed(p) {
+        return false;
+    }
+    let root = fold_macos_path(&resolve_nonstrict(p));
+    let holds = format!("{}/", root.trim_end_matches('/'));
+    let home = fold_macos_path(&resolve_nonstrict(&home_dir()));
+    let home = home.trim_end_matches('/');
+    let inside = SENSITIVE_HOME.iter().map(|s| format!("{home}/{s}"))
+        .chain(SENSITIVE_AMUX_NAME_PREFIXES.iter().map(|n| format!("{home}/.amux/{n}")))
+        .chain(BLOCKED_SYSTEM_PATHS.iter().chain(BLOCKED_SYSTEM_PREFIXES).map(|s| s.to_lowercase()))
+        .any(|denied| denied.starts_with(&holds));
+    if inside {
+        tracing::warn!(target: "amux::fs", measured = true, n_considered = 1, verdict = "file_tree_refused",
+            "a move, rename or delete named a folder that holds a path on the sensitive list; refused");
+    }
+    !inside
+}
+
+/// ripgrep globs that keep it out of the refused paths. The filter on each result
+/// decides; these keep a search from even reading them, so neither its timing nor
+/// its counts answer a question about their contents.
+fn search_exclusions() -> Vec<String> {
+    SENSITIVE_HOME.iter().map(|s| format!("!**/{s}"))
+        .chain(SENSITIVE_AMUX_NAME_PREFIXES.iter().map(|n| format!("!**/.amux/{n}*")))
+        .collect()
 }
 
 fn path_allowed_folded(p: &Path) -> bool {
@@ -1172,7 +1216,7 @@ async fn mkdir(req: Request) -> Response {
 /// Only the server can answer this, and the client had been guessing. `app.js`
 /// tested `location.hostname !== 'localhost' && !== '127.0.0.1' && !endsWith('.local')`
 /// and called anything else REMOTE — so reaching your own desktop by its
-/// Tailscale name (`desktop.tail5ce8f5.ts.net`) classified as remote, and the
+/// Tailscale name (`desktop.tailnet-example.ts.net`) classified as remote, and the
 /// "open in Finder" button emitted `sftp://<host><path>`. Chrome handed that to
 /// whatever registered the scheme (VLC, here) and it failed; macOS Finder has no
 /// `sftp://` handler either, so that branch was broken for genuinely-remote too.
@@ -1253,7 +1297,7 @@ fn browser_is_on_this_machine_checked(
 /// address, which no hermetic test can produce from the real resolver — so a
 /// cell written against it would have had to assert something weaker than the
 /// bug. Injecting the lookup lets the test pin the ACTUAL scenario: peer
-/// 100.108.219.90 reaching `desktop.tail5ce8f5.ts.net`, which is the pair that
+/// 100.108.219.90 reaching `desktop.tailnet-example.ts.net`, which is the pair that
 /// classified as REMOTE and produced the `sftp://` link.
 fn browser_is_on_this_machine_with(
     peer: Option<std::net::IpAddr>,
@@ -1595,6 +1639,8 @@ pub(crate) fn sanitize_upload_name(filename: &str) -> String {
 }
 
 async fn upload(req: Request) -> Response {
+    let who = super::versions::actor(req.headers());
+    let who_did = super::doc_api::Who::from_headers(req.headers(), "upload");
     if req.method() != Method::POST {
         return not_found().await;
     }
@@ -1675,6 +1721,8 @@ async fn upload(req: Request) -> Response {
         // write itself is the chunked upload's writer, so the two paths
         // cannot disagree about atomicity or collision names.
         let on_existing = if overwrite {
+            super::versions::record_pre_image(&dest);
+            super::rt_y::expect_write(&dest, &part.data, &who_did, true);
             super::upload::OnExisting::Replace
         } else {
             super::upload::OnExisting::Suffix
@@ -1686,6 +1734,7 @@ async fn upload(req: Request) -> Response {
             Ok(p) => p,
             Err(e) => return j(500, json!({"error": e.to_string()})),
         };
+        super::versions::record_file(&dest, &who, "upload", None);
         let final_name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1720,7 +1769,7 @@ async fn rename(req: Request) -> Response {
         return j(400, json!({"error": "invalid name"}));
     }
     let src = resolve_nonstrict(&expanduser(&src_path));
-    if !is_path_allowed(&src) {
+    if !is_tree_allowed(&src) {
         return j(403, json!({"error": "access denied"}));
     }
     if !src.exists() {
@@ -1972,6 +2021,12 @@ pub(crate) async fn fs_search(
     for g in globs {
         cmd.args(["--glob", g]);
     }
+    // From /, so the globs see whole paths wherever the search starts. The iglobs
+    // are read after the caller's own globs, and the last match wins.
+    cmd.current_dir("/");
+    for g in search_exclusions() {
+        cmd.args(["--iglob", &g]);
+    }
     // -e marks the query as a PATTERN: without it a query starting with '-'
     // is re-read as a flag (the private-key-scan defect, py:21155).
     cmd.arg("-e").arg(q).arg("--").arg(&rp);
@@ -2002,6 +2057,7 @@ pub(crate) async fn fs_search(
     let mut results: Vec<Value> = Vec::new();
     let mut seen_files: std::collections::BTreeSet<String> = Default::default();
     let mut truncated = false;
+    let mut allowed: std::collections::HashMap<String, bool> = Default::default();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if results.len() as i64 >= cap {
             truncated = true;
@@ -2015,6 +2071,10 @@ pub(crate) async fn fs_search(
         }
         let d = ev.get("data").cloned().unwrap_or(json!({}));
         let pth = d["path"]["text"].as_str().unwrap_or("").to_string();
+        // Before it is counted: a count would say whether a refused file matches.
+        if !*allowed.entry(pth.clone()).or_insert_with(|| path_allowed_folded(Path::new(&pth))) {
+            continue;
+        }
         let txt = d["lines"]["text"]
             .as_str()
             .unwrap_or("")
@@ -2239,11 +2299,42 @@ fn retry_eintr<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<
     f()
 }
 
-pub async fn ls(
-    State(state): State<AppState>,
-    method: Method,
-    RawQuery(q): RawQuery,
-) -> Response {
+/// How long `/api/ls` waits for the folder read before answering anyway.
+///
+/// A read of a folder macOS guards (a network drive, Documents, Desktop) waits
+/// inside `opendir` until the owner answers the privacy prompt ON THE MAC. The
+/// owner often browses from another computer, where that prompt cannot be
+/// seen. Measured 2026-12-11: a Files click on the OrbStack network share at
+/// 13:48 held its request, and a tokio worker, for over three hours, and macOS
+/// raised the prompt a second time when sandboxd restarted at 16:39. A listing
+/// that is not back in this long answers 503 and says why.
+const LS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Folders whose read outlived `LS_READ_TIMEOUT` and has not returned yet.
+/// A repeat click on one answers at once instead of parking another blocking
+/// thread in the same syscall. Only a read that already timed out is listed:
+/// two ordinary listings of one folder in flight together both run.
+static LS_PENDING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
+
+const LS_PENDING_ERROR: &str = "This folder is waiting for permission on the Mac. macOS asks \
+    before anything opens a network drive or a protected folder; answer the prompt on the \
+    Mac's screen, then open the folder again.";
+
+fn ls_pending_body(p: &Path, waited_s: u64) -> Value {
+    tracing::warn!(
+        path = %p.display(),
+        waited_s,
+        verdict = "ls_read_blocked",
+        measured = true,
+        "ls: the folder read did not return; it is blocked inside one syscall, most likely \
+         on a macOS privacy prompt on the Mac's screen"
+    );
+    json!({"error": LS_PENDING_ERROR, "pending": true, "path": pystr(p)})
+}
+
+pub async fn ls(State(state): State<AppState>, method: Method, RawQuery(q): RawQuery) -> Response {
     if method != Method::GET {
         return not_found().await;
     }
@@ -2258,18 +2349,78 @@ pub async fn ls(
     if !is_path_allowed(&p) {
         return j(403, json!({"error": "access denied"}));
     }
-    if !p.is_dir() {
-        return j(400, json!({"error": "not a directory"}));
+    let opened = opened_in_dir(&state, &pystr(&p));
+    let dir = p.clone();
+    let work = move || ls_read_dir(&dir, show_hidden, include_titles, &opened);
+    let (status, body) = ls_bounded(p, LS_READ_TIMEOUT, work).await;
+    j(status, body)
+}
+
+/// Run the listing on a blocking thread and stop WAITING after `timeout`.
+/// The read itself cannot be interrupted mid-syscall; it finishes (or stays
+/// parked) on the blocking pool, and its folder stays in `LS_PENDING` until it
+/// does, so repeat clicks answer at once.
+async fn ls_bounded(
+    p: PathBuf,
+    timeout: std::time::Duration,
+    work: impl FnOnce() -> (u16, Value) + Send + 'static,
+) -> (u16, Value) {
+    let pending = || LS_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending().contains(&p) {
+        return (503, ls_pending_body(&p, 0));
     }
-    let rd = match retry_eintr(|| std::fs::read_dir(&p)) {
+    // `done` and the set change under the same lock, so a read that returns
+    // just as the wait expires never leaves its folder listed as blocked.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (dir, finished) = (p.clone(), done.clone());
+    let read = crate::db::interactions::spawn_blocking(move || {
+        let out = work();
+        let mut set = LS_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        set.remove(&dir);
+        out
+    });
+    match tokio::time::timeout(timeout, read).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(join_err)) => (500, json!({"error": join_err.to_string()})),
+        Err(_elapsed) => {
+            let mut set = pending();
+            if !done.load(std::sync::atomic::Ordering::SeqCst) {
+                set.insert(p.clone());
+            }
+            drop(set);
+            (503, ls_pending_body(&p, timeout.as_secs()))
+        }
+    }
+}
+
+/// The blocking half of `/api/ls`: every filesystem call the listing makes.
+fn ls_read_dir(
+    p: &Path,
+    show_hidden: bool,
+    include_titles: bool,
+    opened: &std::collections::HashMap<String, f64>,
+) -> (u16, Value) {
+    if !p.is_dir() {
+        // The error string is a contract (callers match it), so the reason is a
+        // field beside it: `exists:false` says nothing is at the path, which the
+        // Files view shows as a missing folder rather than "not a directory"
+        // (owner, 2026-12-21: a worker's folder that did not exist read as a file).
+        let exists = p.exists();
+        if !exists {
+            tracing::info!(target: "amux::fs", measured = true, n_considered = 1, verdict = "ls_path_missing",
+                "a folder listing asked for a path that does not exist");
+        }
+        return (400, json!({"error": "not a directory", "exists": exists}));
+    }
+    let rd = match retry_eintr(|| std::fs::read_dir(p)) {
         Ok(rd) => rd,
         // Python: PermissionError on iterdir → 403.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            return j(403, json!({"error": "permission denied"}))
+            return (403, json!({"error": "permission denied"}))
         }
-        Err(e) => return j(500, json!({"error": e.to_string()})),
+        Err(e) => return (500, json!({"error": e.to_string()})),
     };
-    let opened = opened_in_dir(&state, &pystr(&p));
     let mut items: Vec<(bool, String, String, std::fs::Metadata)> = rd
         .flatten()
         .filter_map(|e| {
@@ -2306,9 +2457,9 @@ pub async fn ls(
         })
         .collect();
     let parent = p.parent().filter(|par| *par != p).map(pystr);
-    j(
+    (
         200,
-        json!({"path": pystr(&p), "parent": parent, "entries": entries}),
+        json!({"path": pystr(p), "parent": parent, "entries": entries}),
     )
 }
 
@@ -2390,7 +2541,7 @@ async fn move_file(req: Request) -> Response {
     }
     let src = resolve_nonstrict(&expanduser(&src_path));
     let dest = resolve_nonstrict(&expanduser(&dest_path));
-    if !is_path_allowed(&src) || !is_path_allowed(&dest) {
+    if !is_tree_allowed(&src) || !is_path_allowed(&dest) {
         return j(403, json!({"error": "access denied"}));
     }
     if !src.exists() {
@@ -2554,7 +2705,8 @@ fn name_search_roots() -> Vec<PathBuf> {
         "src",
         "code",
         "Code",
-        "Documents",
+        // Not ~/Documents (or Desktop, Downloads): macOS asks the owner before
+        // anything lists them, and this runs per keystroke (macos_privacy).
         "repos",
     ] {
         let p = home.join(c);
@@ -2574,7 +2726,7 @@ fn name_search_roots() -> Vec<PathBuf> {
 /// (2026-09-04): the user knew the repo's NAME and not its path, typed it, got
 /// nothing, could not find it in Finder either, and said "I should be able to
 /// do this without you" — three minutes of a one-hour call spent hunting for a
-/// string the machine could have produced. Ethan's reply was "this is table
+/// string the machine could have produced. The owner's reply was "this is table
 /// stakes".
 ///
 /// Two extra sources are deliberately NOT here: the dirs of existing workers
@@ -2586,7 +2738,64 @@ fn name_search_roots() -> Vec<PathBuf> {
 /// was complete rather than letting a truncated scan read as "nothing matched"
 /// (ethos rule 4).
 fn dirs_matching_name(needle: &str, roots: &[PathBuf], limit: usize) -> (Vec<String>, bool) {
-    dirs_matching_name_budgeted(needle, roots, limit, SCAN_BUDGET, SCAN_TIME_BUDGET)
+    let guard = WalkGuard::new(home_dir());
+    let found = dirs_matching_name_budgeted(needle, roots, limit, SCAN_BUDGET, SCAN_TIME_BUDGET, &guard);
+    guard.report();
+    found
+}
+
+/// How many folders the name search stepped over because macOS guards them,
+/// since this process started. Read by the once-per-process INFO line below.
+static NAME_SEARCH_GUARDED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NAME_SEARCH_GUARD_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a walk the owner did not aim must not enter: folders macOS guards with
+/// a privacy prompt, other filesystems (an NFS or SMB mount under home), and
+/// symlinks (`~/Google Drive` points into CloudStorage). Before this the name
+/// search listed ~/Documents, ~/Downloads, ~/Desktop, Google Drive and the
+/// ~/OrbStack NFS mount on every keystroke in the new-worker folder field, and
+/// each was a macOS prompt naming amux-server-rs (2026-12-05).
+struct WalkGuard {
+    home: PathBuf,
+    mounts: std::collections::HashSet<PathBuf>,
+    skipped: std::cell::RefCell<Vec<PathBuf>>,
+}
+
+impl WalkGuard {
+    fn new(home: PathBuf) -> Self {
+        Self { home, mounts: crate::macos_privacy::mount_points(), skipped: Default::default() }
+    }
+
+    /// Why `p` must not be entered, if it must not. Called BEFORE any stat of
+    /// `p`: a stat of a network mount point is already a network-volume read.
+    fn refuse(&self, p: &std::path::Path) -> Option<&'static str> {
+        if crate::macos_privacy::guarded_root(p, &self.home).is_some() {
+            self.skipped.borrow_mut().push(p.to_path_buf());
+            return Some("macos_privacy");
+        }
+        if self.mounts.contains(p) {
+            self.skipped.borrow_mut().push(p.to_path_buf());
+            return Some("mount");
+        }
+        None
+    }
+
+    /// One INFO line per process the first time a search steps over a folder,
+    /// then a running count, so a walk that starts reading them again is a
+    /// missing line rather than a prompt on the owner's screen.
+    fn report(&self) {
+        use std::sync::atomic::Ordering;
+        let n = self.skipped.borrow().len() as u64;
+        if n == 0 {
+            return;
+        }
+        let total = NAME_SEARCH_GUARDED_SKIPS.fetch_add(n, Ordering::Relaxed) + n;
+        if !NAME_SEARCH_GUARD_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(target: "amux::fs", skipped = ?self.skipped.borrow(), total,
+                measured = true, n_considered = n, verdict = "name_search_guarded_skipped",
+                "directory name search stepped over folders macOS guards with a privacy prompt, and other mounts");
+        }
+    }
 }
 
 /// `dirs_matching_name` with the entry budget as an ARGUMENT.
@@ -2603,6 +2812,7 @@ fn dirs_matching_name_budgeted(
     limit: usize,
     mut budget: usize,
     time_budget: std::time::Duration,
+    guard: &WalkGuard,
 ) -> (Vec<String>, bool) {
     let started = std::time::Instant::now();
     let needle = needle.to_lowercase();
@@ -2610,7 +2820,7 @@ fn dirs_matching_name_budgeted(
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     // Breadth-first, so a match two levels down never waits behind a deep
     // subtree: the shallow candidates are the likely ones.
-    let mut frontier: Vec<PathBuf> = roots.to_vec();
+    let mut frontier: Vec<PathBuf> = roots.iter().filter(|r| guard.refuse(r).is_none()).cloned().collect();
     let mut depth = 0usize;
     while depth < 3 && !frontier.is_empty() && out.len() < limit {
         let mut next: Vec<PathBuf> = Vec::new();
@@ -2650,7 +2860,11 @@ fn dirs_matching_name_budgeted(
                                 .unwrap_or(false)
                         })
                         .take(limit.saturating_sub(out.len()))
-                        .filter(|i| i.is_dir() && is_path_allowed(i))
+                        .filter(|i| {
+                            guard.refuse(i).is_none()
+                                && std::fs::symlink_metadata(i).map(|m| m.is_dir()).unwrap_or(false)
+                                && is_path_allowed(i)
+                        })
                         .map(|i| format!("{}/", pystr(i))),
                 );
                 return (out, true);
@@ -2672,7 +2886,11 @@ fn dirs_matching_name_budgeted(
                 if name.starts_with('.') || SCAN_SKIP.contains(&lower.as_str()) {
                     continue;
                 }
-                if !item.is_dir() || !is_path_allowed(&item) {
+                if guard.refuse(&item).is_some() {
+                    continue;
+                }
+                // lstat, not stat: a symlink is not followed into wherever it points.
+                if !std::fs::symlink_metadata(&item).map(|m| m.is_dir()).unwrap_or(false) || !is_path_allowed(&item) {
                     continue;
                 }
                 if lower.contains(&needle) && seen.insert(item.clone()) {
@@ -2770,12 +2988,12 @@ mod name_search_tests {
         let roots = [d.path().to_path_buf()];
         // TRUNCATED: the scan gave up before it could have seen everything.
         let (hits, exhausted) =
-            dirs_matching_name_budgeted("zzzz", &roots, 10, 5, SCAN_TIME_BUDGET);
+            dirs_matching_name_budgeted("zzzz", &roots, 10, 5, SCAN_TIME_BUDGET, &WalkGuard::new(home_dir()));
         assert!(hits.is_empty());
         assert!(exhausted, "a scan that ran out of budget must say so");
         // COMPLETE: same tree, same query, budget that covers it.
         let (hits, exhausted) =
-            dirs_matching_name_budgeted("zzzz", &roots, 10, 6000, SCAN_TIME_BUDGET);
+            dirs_matching_name_budgeted("zzzz", &roots, 10, 6000, SCAN_TIME_BUDGET, &WalkGuard::new(home_dir()));
         assert!(hits.is_empty());
         assert!(
             !exhausted,
@@ -2949,7 +3167,7 @@ mod name_search_tests {
         let roots = name_search_roots();
         let t0 = std::time::Instant::now();
         let (hits, exhausted) =
-            dirs_matching_name_budgeted("amux", &roots, 10, SCAN_BUDGET, std::time::Duration::ZERO);
+            dirs_matching_name_budgeted("amux", &roots, 10, SCAN_BUDGET, std::time::Duration::ZERO, &WalkGuard::new(home_dir()));
         let ms = t0.elapsed().as_millis();
         assert!(
             exhausted,
@@ -2980,6 +3198,7 @@ mod name_search_tests {
                 10,
                 SCAN_BUDGET,
                 SCAN_TIME_BUDGET,
+                &WalkGuard::new(home_dir()),
             ));
         });
         match rx.recv_timeout(std::time::Duration::from_secs(20)) {
@@ -3005,6 +3224,83 @@ mod name_search_tests {
             roots.iter().all(|r| r.is_dir()),
             "a root that does not exist was kept: {roots:?}"
         );
+        let home = home_dir();
+        assert!(
+            roots.iter().all(|r| crate::macos_privacy::guarded_root(r, &home).is_none()),
+            "a root macOS guards with a privacy prompt would be listed per keystroke: {roots:?}"
+        );
+    }
+
+    /// The new-worker folder field ran this walk per keystroke over the real
+    /// home and listed ~/Documents, ~/Downloads and ~/Desktop, each a macOS
+    /// prompt naming amux-server-rs. A fake home stands in for the real one so
+    /// this test is not itself the prompt.
+    #[test]
+    fn the_walk_does_not_enter_folders_macos_guards() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        for p in ["Dev/amux-gtm", "Documents/amux-gtm-doc", "Downloads/x/amux-gtm-dl", "Desktop/amux-gtm-desk"] {
+            std::fs::create_dir_all(r.join(p)).unwrap();
+        }
+        let guard = WalkGuard::new(r.to_path_buf());
+        let (hits, _) =
+            dirs_matching_name_budgeted("amux-gtm", &[r.to_path_buf()], 10, SCAN_BUDGET, SCAN_TIME_BUDGET, &guard);
+        assert_eq!(hits, vec![format!("{}/", pystr(&r.join("Dev/amux-gtm")))], "only the unguarded match");
+        let skipped = guard.skipped.borrow().clone();
+        for g in ["Documents", "Downloads", "Desktop"] {
+            assert!(skipped.contains(&r.join(g)), "{g} was not stepped over: {skipped:?}");
+        }
+        // A guarded ROOT is not entered either.
+        let guard = WalkGuard::new(r.to_path_buf());
+        let (hits, _) = dirs_matching_name_budgeted(
+            "amux-gtm",
+            &[r.join("Documents")],
+            10,
+            SCAN_BUDGET,
+            SCAN_TIME_BUDGET,
+            &guard,
+        );
+        assert!(hits.is_empty(), "a guarded root was walked: {hits:?}");
+    }
+
+    /// `~/Google Drive` is a symlink into CloudStorage; following it read the
+    /// provider and could force downloads.
+    #[test]
+    fn the_walk_does_not_follow_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside.path().join("amux-gtm-linked")).unwrap();
+        std::fs::create_dir_all(d.path().join("Dev")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join("Dev/cloud")).unwrap();
+        let guard = WalkGuard::new(d.path().to_path_buf());
+        let (hits, _) = dirs_matching_name_budgeted(
+            "amux-gtm",
+            &[d.path().to_path_buf()],
+            10,
+            SCAN_BUDGET,
+            SCAN_TIME_BUDGET,
+            &guard,
+        );
+        assert!(hits.is_empty(), "the walk followed a symlink: {hits:?}");
+    }
+
+    /// A mount point (~/OrbStack is NFS) is refused before it is statted.
+    #[test]
+    fn the_walk_does_not_cross_into_a_mount() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("Mnt/amux-gtm-net")).unwrap();
+        let mut guard = WalkGuard::new(d.path().to_path_buf());
+        guard.mounts.insert(d.path().join("Mnt"));
+        let (hits, _) = dirs_matching_name_budgeted(
+            "amux-gtm",
+            &[d.path().to_path_buf()],
+            10,
+            SCAN_BUDGET,
+            SCAN_TIME_BUDGET,
+            &guard,
+        );
+        assert!(hits.is_empty(), "the walk crossed into a mount: {hits:?}");
+        assert_eq!(guard.skipped.borrow().clone(), vec![d.path().join("Mnt")]);
     }
 }
 
@@ -3152,6 +3448,7 @@ async fn delete_path(req: Request) -> Response {
     if req.method() != Method::DELETE {
         return not_found().await;
     }
+    let who = super::versions::actor(req.headers());
     let bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
         Ok(b) => b,
         Err(e) => return j(500, json!({"error": e.to_string()})),
@@ -3165,19 +3462,27 @@ async fn delete_path(req: Request) -> Response {
         return j(400, json!({"error": "missing 'path'"}));
     }
     let target = resolve_nonstrict(&expanduser(&target_path));
-    if !is_path_allowed(&target) {
+    if !is_tree_allowed(&target) {
         return j(403, json!({"error": "access denied"}));
     }
     if !target.exists() {
         return j(404, json!({"error": "not found"}));
     }
+    // Keep the content before it is removed, so a delete can be undone from
+    // History (docs/design/universal-versioning.md).
+    let (kept, not_kept) = if target.is_dir() {
+        super::versions::record_dir_delete(&target, &who)
+    } else {
+        (usize::from(super::versions::record_delete(&target, &who)), 0)
+    };
     let res = if target.is_dir() {
         std::fs::remove_dir_all(&target)
     } else {
         std::fs::remove_file(&target)
     };
     match res {
-        Ok(()) => j(200, json!({"ok": true, "deleted": pystr(&target)})),
+        Ok(()) => j(200, json!({"ok": true, "deleted": pystr(&target),
+                                "versions_kept": kept, "versions_not_kept": not_kept})),
         Err(e) => j(500, json!({"error": e.to_string()})),
     }
 }
@@ -3188,6 +3493,83 @@ async fn delete_path(req: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
+
+    /// A folder read that waits on a macOS privacy prompt nobody can see
+    /// (the owner browsing from another computer) answered after 3 hours
+    /// (2026-12-11). The listing now answers within its timeout, a repeat
+    /// click answers at once without a second blocked read, and the folder
+    /// lists normally once the read returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listing_blocked_on_a_privacy_prompt_answers_instead_of_hanging() {
+        use serde_json::json;
+        use std::time::Duration;
+        // Two ordinary listings of one folder in flight together both run.
+        let busy = std::path::PathBuf::from("/nonexistent/ls-bounded-busy");
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(150));
+            (200, json!({}))
+        };
+        let (a, b) = tokio::join!(
+            super::ls_bounded(busy.clone(), Duration::from_secs(5), slow),
+            super::ls_bounded(busy.clone(), Duration::from_secs(5), slow)
+        );
+        assert_eq!((a.0, b.0), (200, 200), "a listing still in progress is not a blocked one");
+
+        let dir = std::path::PathBuf::from("/nonexistent/ls-bounded-test");
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        // Held until `release` is sent or dropped; a panic below drops it, so
+        // a failing run never leaves the read parked.
+        let first = super::ls_bounded(dir.clone(), Duration::from_millis(200), move || {
+            held.recv().ok();
+            (200, json!({"entries": []}))
+        });
+        let (status, body) = tokio::time::timeout(Duration::from_secs(3), first)
+            .await
+            .expect("the listing must answer while its read is still blocked");
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["pending"], true);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("permission on the Mac"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let second = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran = second.clone();
+        let (status, _) = super::ls_bounded(dir.clone(), Duration::from_secs(5), move || {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            (200, json!({}))
+        })
+        .await;
+        assert_eq!(
+            status, 503,
+            "a repeat click while the read is stuck answers at once"
+        );
+        assert!(
+            !second.load(std::sync::atomic::Ordering::SeqCst),
+            "no second blocked read"
+        );
+
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (status, _) =
+                super::ls_bounded(dir.clone(), Duration::from_secs(5), || (200, json!({}))).await;
+            if status == 200 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the folder never left pending"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 
     #[test]
     fn a_sensitive_path_is_refused_however_macos_spells_it() {
@@ -3211,6 +3593,48 @@ mod tests {
             assert!(super::is_path_allowed(std::path::Path::new(&p)), "{p} was refused");
         }
     }
+    /// Security review, 2026-12-18: a search started above a refused folder read
+    /// the files inside it. Not listed, not counted, whatever glob is asked for.
+    #[tokio::test]
+    async fn a_search_never_reads_a_refused_file() {
+        if super::rg_bin().is_none() {
+            eprintln!("not run: ripgrep is not installed");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        for f in [".ssh/id", ".amux/server.env.bak", "ok/a.txt"] {
+            let p = t.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "needle-x\n").unwrap();
+        }
+        let root = t.path().to_string_lossy().to_string();
+        for globs in [vec![], vec!["**/*".to_string()], vec!["**/.ssh/**".to_string(), "**/*.bak".to_string(), "*.txt".to_string()]] {
+            let r = super::fs_search(&root, "needle-x", 0, true, "smart", true, &globs).await;
+            assert_eq!(r["matches"], 1, "{globs:?}: {r:?}");
+            assert_eq!(r["files"], 1);
+            assert!(r["results"][0]["path"].as_str().unwrap().ends_with("ok/a.txt"), "{r:?}");
+        }
+        let inside = t.path().join(".amux").to_string_lossy().to_string();
+        assert_eq!(super::fs_search(&inside, "needle-x", 0, true, "smart", true, &[]).await["matches"], 0);
+    }
+
+    /// Security review, 2026-12-18: the folder that holds the credentials is not
+    /// moved, renamed or deleted, nor any folder above it.
+    #[test]
+    fn a_folder_that_holds_a_refused_path_is_refused_whole() {
+        let h = super::home_dir().to_string_lossy().to_string();
+        for p in [format!("{h}/.amux"), format!("{}/.AMUX/", h.to_uppercase()), format!("{h}/Dev/../.amux"), format!("{h}/.config"),
+                  h.clone(), "/".into(), "/etc".into(), "/private/etc".into(), format!("{h}/.ssh"), format!("{h}/.amux/gmail-tokens/x"),
+                  format!("{h}/.amux/front-door-owner")] {
+            assert!(!super::is_tree_allowed(std::path::Path::new(&p)), "{p} was allowed");
+        }
+        for p in [format!("{h}/.amux/tmp"), format!("{h}/.amux/notes/a.md"), format!("{h}/Dev/amux"), "/tmp/x".into(), format!("{h}/.amuxed")] {
+            assert!(super::is_tree_allowed(std::path::Path::new(&p)), "{p} was refused");
+        }
+        // Browsing the folder itself still works; its refused entries do not open.
+        assert!(super::is_path_allowed(std::path::Path::new(&format!("{h}/.amux"))));
+    }
+
     #[test]
     fn printed_paths_are_normalised_before_resolving() {
         assert_eq!(normalize_printed_rel("~/.amux/x.sh", Some("/Users/e")), "/Users/e/.amux/x.sh");
@@ -3221,23 +3645,40 @@ mod tests {
     }
 
     #[test]
+    fn a_not_yet_written_file_resolves_into_the_folder_that_exists_not_a_doubled_one() {
+        // Printed from <repo>/research as a repo-relative path to a file not written yet.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join("research/mvs/community-stack")).unwrap();
+        let cwd = repo.join("research");
+        let exists = |p: &Path| p.exists();
+        let (resolved, found, tried) =
+            resolve_rel_candidates(&cwd.display().to_string(), "research/mvs/community-stack/RESULTS-ROUND2.md", &exists);
+        assert!(!found);
+        assert_eq!(resolved, repo.join("research/mvs/community-stack/RESULTS-ROUND2.md").display().to_string(), "{tried:?}");
+        // CONTROL: with no existing folder anywhere, the cwd join stays the answer.
+        let (blind, _, _) = resolve_rel_candidates(&cwd.display().to_string(), "nowhere/at/all.md", &exists);
+        assert_eq!(blind, cwd.join("nowhere/at/all.md").display().to_string());
+    }
+
+    #[test]
     fn an_elided_path_resolves_to_its_one_file_from_a_repo_ancestor() {
         let tree: std::collections::HashMap<&str, Vec<&str>> = [
-            ("/r/customers/tubescience/parity/ff-capture", vec!["2026-09-24-FLAWLESS-FOOTAGE-FLOW-MAP.md", "notes.md", "endpoint_inventory.json"]),
+            ("/r/customers/tailspin/parity/ff-capture", vec!["2026-09-24-SAMPLE-FOOTAGE-FLOW-MAP.md", "notes.md", "endpoint_inventory.json"]),
         ].into_iter().collect();
         let names = |d: &Path| tree.get(d.to_str().unwrap()).map(|v| v.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
         let exists = |p: &Path| {
             let s = p.to_str().unwrap();
-            s == "/r/customers" || s == "/r/customers/tubescience" || s == "/r/customers/tubescience/parity" || s == "/r/customers/tubescience/parity/ff-capture"
+            s == "/r/customers" || s == "/r/customers/tailspin" || s == "/r/customers/tailspin/parity" || s == "/r/customers/tailspin/parity/ff-capture"
                 || tree.values().flatten().any(|n| s.ends_with(&format!("/{n}")))
         };
-        let got = resolve_rel_elided("/r/customers/tubescience", "customers/tubescience/parity/ff-capture/...FLOW-MAP.md", &names, &exists);
-        assert_eq!(got, Ok(Some(PathBuf::from("/r/customers/tubescience/parity/ff-capture/2026-09-24-FLAWLESS-FOOTAGE-FLOW-MAP.md"))));
+        let got = resolve_rel_elided("/r/customers/tailspin", "customers/tailspin/parity/ff-capture/...FLOW-MAP.md", &names, &exists);
+        assert_eq!(got, Ok(Some(PathBuf::from("/r/customers/tailspin/parity/ff-capture/2026-09-24-SAMPLE-FOOTAGE-FLOW-MAP.md"))));
         // The unicode ellipsis works the same way.
-        let got = resolve_rel_elided("/r/customers/tubescience", "parity/ff-capture/2026-09-24\u{2026}MAP.md", &names, &exists);
+        let got = resolve_rel_elided("/r/customers/tailspin", "parity/ff-capture/2026-09-24\u{2026}MAP.md", &names, &exists);
         assert!(matches!(got, Ok(Some(_))), "{got:?}");
         // Several fits are reported, never guessed between.
-        assert!(matches!(resolve_rel_elided("/r/customers/tubescience", "parity/ff-capture/....md", &names, &exists), Err(v) if v.len() == 2));
+        assert!(matches!(resolve_rel_elided("/r/customers/tailspin", "parity/ff-capture/....md", &names, &exists), Err(v) if v.len() == 2));
         // `..` is navigation, not elision.
         assert_eq!(resolve_rel_elided("/r", "../x/y.md", &names, &exists), Ok(None));
     }
@@ -3345,6 +3786,22 @@ mod tests {
     // ---- last opened (the "Opened" column) ----
 
     #[tokio::test]
+    async fn a_missing_folder_says_it_does_not_exist_and_a_file_says_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        let app = Router::new().route("/api/ls", any(ls)).with_state(state());
+        let q = |p: std::path::PathBuf| format!("/api/ls?path={}", p.to_string_lossy());
+        let (st, v) = call(&app, "GET", &q(d.join("gone")), None, vec![]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"], "not a directory", "callers match this string");
+        assert_eq!(v["exists"], false, "nothing is there: {v}");
+        let (st, v) = call(&app, "GET", &q(d.join("a.txt")), None, vec![]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["exists"], true, "a file is there: {v}");
+    }
+
+    #[tokio::test]
     async fn an_opened_file_carries_its_time_in_the_listing_and_others_stay_null() {
         let dir = tempfile::tempdir().unwrap();
         let d = std::fs::canonicalize(dir.path()).unwrap();
@@ -3374,46 +3831,46 @@ mod tests {
 
     // ---- output-path resolution (AMUX-3511) ----
 
-    /// Rebuilt from Ethan's 08-22 screenshots: worker in /Users/ethan/Vault/NYC
+    /// Rebuilt from the owner's 08-22 screenshots: worker in /Users/owner/Vault/NYC
     /// printed vault-root-relative links (NYC/Events/Galas.md); the blind join
     /// produced .../Vault/NYC/NYC/Events and "not a directory". The ancestor
     /// walk must find the real file one level up — and must NOT walk when the
     /// cwd-join already exists (a genuine NYC/NYC nesting stays reachable).
     #[test]
     fn output_path_resolution_walks_ancestors_only_when_the_cwd_join_is_absent() {
-        let vault = "/Users/ethan/Vault";
-        let cwd = "/Users/ethan/Vault/NYC";
+        let vault = "/Users/owner/Vault";
+        let cwd = "/Users/owner/Vault/NYC";
         // The specimen: only the vault-rooted spelling exists.
-        let exists = |p: &Path| p == Path::new("/Users/ethan/Vault/NYC/Events/Galas.md");
+        let exists = |p: &Path| p == Path::new("/Users/owner/Vault/NYC/Events/Galas.md");
         let (resolved, ok, tried) = resolve_rel_candidates(cwd, "NYC/Events/Galas.md", &exists);
         assert!(ok);
         assert_eq!(resolved, format!("{vault}/NYC/Events/Galas.md"));
         assert_eq!(
-            tried[0], "/Users/ethan/Vault/NYC/NYC/Events/Galas.md",
+            tried[0], "/Users/owner/Vault/NYC/NYC/Events/Galas.md",
             "the blind join was ruled out first"
         );
 
         // CONTROL — a genuinely nested NYC/NYC: the cwd join exists and WINS;
         // walking anyway would hijack real nesting.
         let both = |p: &Path| {
-            p == Path::new("/Users/ethan/Vault/NYC/NYC/Events/Galas.md")
-                || p == Path::new("/Users/ethan/Vault/NYC/Events/Galas.md")
+            p == Path::new("/Users/owner/Vault/NYC/NYC/Events/Galas.md")
+                || p == Path::new("/Users/owner/Vault/NYC/Events/Galas.md")
         };
         let (resolved, ok, _) = resolve_rel_candidates(cwd, "NYC/Events/Galas.md", &both);
         assert!(ok);
-        assert_eq!(resolved, "/Users/ethan/Vault/NYC/NYC/Events/Galas.md");
+        assert_eq!(resolved, "/Users/owner/Vault/NYC/NYC/Events/Galas.md");
 
         // Plain cwd-relative (./ included) resolves at level zero.
-        let plain = |p: &Path| p == Path::new("/Users/ethan/Vault/NYC/Events/x.md");
+        let plain = |p: &Path| p == Path::new("/Users/owner/Vault/NYC/Events/x.md");
         let (r, ok, _) = resolve_rel_candidates(cwd, "./Events/x.md", &plain);
         assert!(ok);
-        assert_eq!(r, "/Users/ethan/Vault/NYC/Events/x.md");
+        assert_eq!(r, "/Users/owner/Vault/NYC/Events/x.md");
 
         // Nothing exists anywhere: the blind join comes back, honestly flagged,
         // with the whole walk on the record.
         let (r, ok, tried) = resolve_rel_candidates(cwd, "no/such.md", &|_| false);
         assert!(!ok);
-        assert_eq!(r, "/Users/ethan/Vault/NYC/no/such.md");
+        assert_eq!(r, "/Users/owner/Vault/NYC/no/such.md");
         assert!(
             tried.len() >= 4,
             "the ancestor walk must have actually walked: {tried:?}"
@@ -3435,11 +3892,11 @@ mod tests {
     /// findable at all.
     #[test]
     fn a_leading_slash_that_does_not_exist_literally_falls_through_to_the_ancestor_walk() {
-        let cwd = "/Users/ethan/Dev/mixpeek/homepage";
+        let cwd = "/Users/owner/Dev/mixpeek/homepage";
         // Only the cwd-relative, slash-stripped spelling exists — the literal
         // filesystem-root interpretation never does, and never will.
         let exists = |p: &Path| {
-            p == Path::new("/Users/ethan/Dev/mixpeek/homepage/public/templates/ux-session-analysis/session.webp")
+            p == Path::new("/Users/owner/Dev/mixpeek/homepage/public/templates/ux-session-analysis/session.webp")
         };
         let (resolved, ok, tried) = resolve_rel_candidates(
             cwd,
@@ -3452,7 +3909,7 @@ mod tests {
         );
         assert_eq!(
             resolved,
-            "/Users/ethan/Dev/mixpeek/homepage/public/templates/ux-session-analysis/session.webp"
+            "/Users/owner/Dev/mixpeek/homepage/public/templates/ux-session-analysis/session.webp"
         );
         assert_eq!(
             tried[0], "/public/templates/ux-session-analysis/session.webp",
@@ -3478,7 +3935,7 @@ mod tests {
     /// AMUX-4661: the mirror-image case the ancestor walk cannot reach by
     /// construction — a session registered at a SCAFFOLD directory
     /// (ai-for-smbs) one level above where the worker actually works
-    /// (ai-for-smbs/smb-workspace). Rebuilt from Ethan's screenshots: the
+    /// (ai-for-smbs/smb-workspace). Rebuilt from the owner's screenshots: the
     /// file overlay said jobs.py "does not exist here" for a file the same
     /// terminal pane had just shown being edited.
     /// mxp-marketing, 2026-09-27: the cwd is gtm/playbooks and the file is in
@@ -3541,7 +3998,7 @@ mod tests {
 
     #[test]
     fn descend_finds_a_nested_workspace_the_ascent_cannot_reach() {
-        let root = Path::new("/Users/ethan/Dev/ai-for-smbs");
+        let root = Path::new("/Users/owner/Dev/ai-for-smbs");
         let real = root.join("smb-workspace/backend/connectors/jobs.py");
         let exists = |p: &Path| p == real;
         let list_dirs = |d: &Path| -> Vec<PathBuf> {
@@ -4058,10 +4515,10 @@ mod open_native_locality_tests {
         s.parse().unwrap()
     }
 
-    /// THE INCIDENT, 2026-08-28. Ethan opened a folder from the dashboard he
-    /// reaches at `desktop.tail5ce8f5.ts.net` — his OWN machine — and got
+    /// THE INCIDENT, 2026-08-28. The owner opened a folder from the dashboard he
+    /// reaches at `desktop.tailnet-example.ts.net` — his OWN machine — and got
     /// "Open VLC?" followed by "VLC is unable to open the MRL
-    /// 'sftp://desktop.tail5ce8f5.ts.net/Users/ethan/Dev/mixpeek/research/...'".
+    /// 'sftp://desktop.tailnet-example.ts.net/Users/owner/Dev/mixpeek/research/...'".
     ///
     /// The old client-side test was `hostname !== 'localhost' && !== '127.0.0.1'
     /// && !endsWith('.local')`, so a Tailscale name classified as REMOTE on a
@@ -4103,7 +4560,7 @@ mod open_native_locality_tests {
     #[test]
     fn a_tailscale_name_for_your_own_machine_is_local_and_another_node_is_not() {
         let own = ip("100.108.219.90"); // this host's tailnet address
-        let host = Some("desktop.tail5ce8f5.ts.net:8824");
+        let host = Some("desktop.tailnet-example.ts.net:8824");
         let dns = |_h: &str| vec![own];
 
         assert!(
@@ -4136,18 +4593,18 @@ mod open_native_locality_tests {
         // HTTP/1.1: authority in the Host header, URI is origin-form.
         let h1 = HttpRequest::builder()
             .uri("/api/fs/open")
-            .header("host", "desktop.tail5ce8f5.ts.net:8824")
+            .header("host", "desktop.tailnet-example.ts.net:8824")
             .body(axum::body::Body::empty())
             .unwrap();
         assert_eq!(
             super::request_authority(&h1).as_deref(),
-            Some("desktop.tail5ce8f5.ts.net:8824"),
+            Some("desktop.tailnet-example.ts.net:8824"),
             "HTTP/1.1 puts it in the Host header"
         );
 
         // HTTP/2: no Host header at all; :authority lands on the URI.
         let h2 = HttpRequest::builder()
-            .uri("https://desktop.tail5ce8f5.ts.net:8824/api/fs/open")
+            .uri("https://desktop.tailnet-example.ts.net:8824/api/fs/open")
             .body(axum::body::Body::empty())
             .unwrap();
         assert!(
@@ -4156,7 +4613,7 @@ mod open_native_locality_tests {
         );
         assert_eq!(
             super::request_authority(&h2).as_deref(),
-            Some("desktop.tail5ce8f5.ts.net:8824"),
+            Some("desktop.tailnet-example.ts.net:8824"),
             "h2 carries it as :authority on the URI — reading the header alone refuses \
              every browser request as remote"
         );
@@ -4222,12 +4679,12 @@ mod open_native_locality_tests {
         };
         assert!(browser_is_on_this_machine_with(
             Some(own),
-            Some("desktop.tail5ce8f5.ts.net:8824"),
+            Some("desktop.tailnet-example.ts.net:8824"),
             spy
         ));
         assert_eq!(
             seen.borrow().as_str(),
-            "desktop.tail5ce8f5.ts.net",
+            "desktop.tailnet-example.ts.net",
             "port stripped"
         );
         assert!(browser_is_on_this_machine_with(

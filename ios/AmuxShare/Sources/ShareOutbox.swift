@@ -1,6 +1,6 @@
 import Foundation
 
-/// SHARE OUTBOX (Ethan, 2026-10-03: "make the send do the same offline queue
+/// SHARE OUTBOX (owner, 2026-10-03: "make the send do the same offline queue
 /// thing"). The dashboard composer writes a send to a durable outbox before it
 /// talks to the network; the share sheet now does the same.
 ///
@@ -134,6 +134,9 @@ final class ShareOutbox {
                 return false
             }
         }
+        // Not signed in for the share sheet yet: opening the app fixes it, and
+        // the app drains the outbox once it is open, so keep the share.
+        if case AmuxClient.ClientError.signIn = error { return true }
         if case let AmuxClient.ClientError.http(code, _) = error {
             return code >= 500 || code == 408 || code == 429
         }

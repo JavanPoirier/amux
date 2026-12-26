@@ -31,6 +31,7 @@ CHAOS_SCENARIOS=(
   e2e/chaos/auto-resume-handoff-recovery.mjs auto-resume-handoff
   e2e/chaos/conversation-recycle-recovery.mjs conversation-recycle
   e2e/chaos/maintenance-recovery.mjs maintenance
+  e2e/chaos/messages-beside-restart.mjs messages-beside
   e2e/chaos/native-launch.mjs native-launch
   e2e/chaos/observed-edits-identity-recovery.mjs observed-edits
   e2e/chaos/scheduler-dispatch-recovery.mjs scheduler-dispatch
@@ -61,6 +62,8 @@ CHAOS_SCENARIOS=(
   e2e/chaos/land-startup-recovery.mjs land-startup
   e2e/chaos/land-red-recovery.mjs land-red
   e2e/chaos/sessions-snapshot-restart.mjs sessions-snapshot
+  e2e/chaos/versions-recovery.mjs versions-recovery
+  e2e/chaos/server-down-workers.mjs server-down-workers
 )
 CHAOS_JOBS="${AMUX_CHAOS_JOBS:-$(n=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2); echo $(( n > 4 ? 4 : n )))}"
 chaos_pids=(); chaos_names=(); chaos_failed=()

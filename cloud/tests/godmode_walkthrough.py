@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """God-mode walkthrough: sign in as hello@amux.io and evidence every customer env.
 
-WHY THIS EXISTS. Ethan's gate for `verified` on the cloud environment cards is not
+WHY THIS EXISTS. The owner's gate for `verified` on the cloud environment cards is not
 "the API says the workers are there" — it is a PEER signing into god mode, moving
 between every customer environment, and confirming the workers exist with LOGS and
 FILES that demonstrate the workflow. This script does the tedious half (auth, org
@@ -25,7 +25,7 @@ file contains NO secrets — see docs/credentials.md.
 
 USAGE
   python3 cloud/tests/godmode_walkthrough.py            # all three customers
-  python3 cloud/tests/godmode_walkthrough.py org_xxx    # one org
+  python3 cloud/tests/godmode_walkthrough.py org_0000000000000000    # one org
 """
 import json
 import os
@@ -47,11 +47,29 @@ UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 # org": 60 orgs exist and 56 are personal workspaces belonging to individual
 # signups. Walking those would be reading strangers' workspaces to test our own
 # demo, which is not ours to do (ethos rule 8).
-CUSTOMERS = {
-    "org_18f676d91310d02f": "Wexus Group — AR Reconciliation",
-    "org_37aa24eb89c1d97a": "Capital Express (jacob@)",
-    "org_02699c9c2866c5cf": "Capital Express — Terry (terry@)",
-}
+#
+# The ids are real customer orgs, so they live OUTSIDE this public repo, in a
+# local JSON file: $AMUX_CLOUD_TEST_ORGS, default ~/.amux/cloud-test-orgs.json,
+# shaped {"customers": {"org_0000000000000000": "label"},
+#         "known_orgs": {"plan-stem": "org_0000000000000000"}}.
+# Absent file: both maps are empty and the walkthrough says so.
+TEST_ORGS_PATH = os.path.expanduser(os.environ.get("AMUX_CLOUD_TEST_ORGS") or "~/.amux/cloud-test-orgs.json")
+
+
+def load_test_orgs():
+    """The local org map, or {} when the file is absent or unreadable."""
+    try:
+        with open(TEST_ORGS_PATH) as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print(f"WARN: {TEST_ORGS_PATH} unreadable ({e}); no customer orgs loaded", file=sys.stderr)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+CUSTOMERS = dict(load_test_orgs().get("customers") or {})
 
 _CTX = ssl.create_default_context()
 _CTX.check_hostname = False
@@ -89,7 +107,7 @@ def sign_in():
     INSTANCE-level config, not per-user MFA. Plain username/password is reachable
     by a Clerk config change; this path does not need it either way.
     """
-    # hello@amux.io is the god-mode identity Ethan named, so mint the ticket for
+    # hello@amux.io is the god-mode identity the owner named, so mint the ticket for
     # THAT user rather than the pre-existing qa-godmode account. Both are in
     # ADMIN_EMAILS and either would work; using the named one keeps the evidence
     # this rig produces attributable to the account a reviewer expects to see.
@@ -214,7 +232,7 @@ def walk(cookie, org, label):
             print(f"    [{'ON ' if s.get('enabled') else 'off'}] {(s.get('title') or '')[:42]:44s}"
                   f" -> {s.get('session','?')}")
 
-    # BOARD ISSUES. Ethan named this dimension explicitly — "board issues all have
+    # BOARD ISSUES. The owner named this dimension explicitly — "board issues all have
     # intuitive named" — and the rig did not report it at all, so the one instrument
     # a reviewer uses to satisfy that gate criterion could not express it. A gate whose
     # evidence cannot be produced is the ethos rule-4 shape: the reviewer would have had
@@ -226,7 +244,7 @@ def walk(cookie, org, label):
     # pasted prompt is the specific failure mode seen on the local board (AMUX-2474),
     # and flagging it tells the reviewer where to look without deciding for them.
     # NO archived filter. The first version asked for archived=0 and reported
-    # "0 open issues" for Capital Express (jacob@) — which has SEVEN, all archived
+    # "0 open issues" for Woodgrove (jacob@) — which has SEVEN, all archived
     # and all still in `todo`, including QA scaffolding ("Reply with exactly:
     # QUOTA-OK"). That is the ethos rule-1 trap in its purest form: a view that
     # does not share the predicate of the thing it claims to describe, reporting
@@ -268,12 +286,19 @@ def walk(cookie, org, label):
     # /api/fs/list, not /api/files — the latter does not exist and 404s, which
     # reads as "no files" rather than "wrong endpoint". A reviewer would have
     # taken that as evidence the workflow produced nothing.
-    # Try each env's own layout. Wexus keeps its workbooks in /root/wexus while
-    # the Capital Express envs use /root/demo — assuming one path reports a
-    # populated environment as empty, which is the worst direction for a demo
-    # review: it reads as "the workflow produced nothing".
+    # Try each env's own layout. A plan seeds its workbooks under /root/<plan stem>
+    # (cloud/plans/northpeak.json uses /root/northpeak) or under /root/demo.
+    # Assuming one path reports a populated environment as empty, which is the
+    # worst direction for a demo review: it reads as "the workflow produced
+    # nothing". The stem comes from the local org label, so no customer name
+    # lives in this repo.
+    _stem = re.sub(r"[^a-z0-9]+", "-", str(label).lower()).strip("-")
+    # "Northpeak (demo)" slugs to northpeak-demo; the plan seeds /root/northpeak,
+    # so the label's first word is tried too.
+    _first = _stem.split("-")[0]
+    _cands = ["/root/demo"] + [f"/root/{x}" for x in dict.fromkeys((_stem, _first)) if x] + ["/root"]
     st, files = 0, None
-    for _cand in ("/root/demo", "/root/wexus", "/root"):
+    for _cand in _cands:
         st, files = get(cookie, f"/api/fs/list?path={_cand}", org)
         if isinstance(files, dict) and any(isinstance(files.get(k), list)
                                            for k in ("entries", "files", "items", "list")):
@@ -288,6 +313,9 @@ def walk(cookie, org, label):
                 ents = files[k]
                 break
     if ents is not None:
+        if demo_dir == "/root":
+            print("\n  WARNING: no workspace folder found (tried "
+                  + ", ".join(_cands[:-1]) + "); /root below is the system root, not workflow output")
         print(f"\n  FILES in {demo_dir}: {len(ents)} — the workflow's inputs and outputs")
         for f in ents[:14]:
             nm = f.get("name") if isinstance(f, dict) else str(f)
@@ -299,6 +327,8 @@ def walk(cookie, org, label):
 
 def main():
     targets = {a: CUSTOMERS.get(a, a) for a in sys.argv[1:]} or CUSTOMERS
+    if not targets:
+        raise SystemExit(f"no customer orgs: {TEST_ORGS_PATH} is absent or has no \"customers\"; pass org ids as arguments")
     print("GOD-MODE WALKTHROUGH — hello@amux.io")
     print("This prints EVIDENCE. It does not decide whether the evidence is sufficient.\n")
     cookie = sign_in()

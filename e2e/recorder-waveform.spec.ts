@@ -13,7 +13,8 @@ import { test, expect, Page } from './fixtures';
 declare function switchView(view: string): void;
 
 // The tone microphone needs audio to start without a gesture (the page recorder test).
-test.use({ launchOptions: { args: ['--autoplay-policy=no-user-gesture-required'] } });
+// --mute-audio as in playwright.config.ts: this option replaces the config's args.
+test.use({ launchOptions: { args: ['--autoplay-policy=no-user-gesture-required', ...(process.env.AMUX_E2E_AUDIO === '1' ? [] : ['--mute-audio'])] } });
 // Chromium only, as in recorder.spec.ts: the autoplay flag is a Chromium switch,
 // and WebKit refuses to launch with it ("browserType.launch: Target page,
 // context or browser has been closed"), which turned main's ios-safari shard red
@@ -130,7 +131,7 @@ test.describe('the page recorder', () => {
     const n0 = await bars(page); await page.waitForTimeout(400);
     expect(await page.evaluate(() => (window as any).eval('_recWave.levels.length'))).toBeLessThanOrEqual(Math.min(56, n0 + 8));
     await page.screenshot({ path: test.info().outputPath('recorder-wave-page.png') });
-    await page.locator('#recorder-btn').click();
+    await page.locator('#rec-stop').click();
     await expect(page.locator('#recorder-btn')).toHaveAttribute('aria-pressed', 'false');
     await expect.poll(() => bars(page)).toBe(0);
     expect(seen.some(b => b.verdict === 'started')).toBe(true);

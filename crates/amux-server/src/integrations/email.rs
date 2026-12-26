@@ -29,7 +29,7 @@
 //! All HTTP goes through the [`HttpTransport`] trait so tests mock the wire
 //! and never touch the network.
 
-use super::oauth_store;
+use super::{google_grant, oauth_store};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -154,17 +154,17 @@ pub fn sig_html_to_text(sig_html: &str) -> String {
     if sig_html.is_empty() {
         return String::new();
     }
-    // `<br` PLUS ANY ATTRIBUTES (Ethan, 2026-08-24: "formatting wasn't
+    // `<br` PLUS ANY ATTRIBUTES (owner, 2026-08-24: "formatting wasn't
     // retained"). This was `<\s*br\s*/?>`, which matches `<br>` and `<br/>` and
     // NOT `<br style="...">` — and Gmail's signature editor puts an inline style
     // on every single break. Unmatched, they fell through to the generic
     // `<[^>]+>` stripper below and were DELETED, so every line break in a real
     // signature silently vanished.
     //
-    // What the recipient saw, from the primis reply of that evening, read back
+    // What the recipient saw, from the wingtip reply of that evening, read back
     // off the SENT message rather than reasoned about:
     //
-    //   Ethan Steininger
+    //   Alex Owner
     //   Founder & CEO @ Mixpeek LinkedInSchedule time with me
     //   915 Broadway, Suite 1200
     //
@@ -268,6 +268,15 @@ fn push_addr(out: &mut Vec<String>, token: &str) {
 }
 
 /// Percent-encode a query-string value (RFC 3986 unreserved set kept).
+/// A Gmail API error worth one more try: a 5xx, a 429, or a dropped
+/// connection. A 4xx other than 429 is an answer, not an outage.
+fn gmail_error_is_transient(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    ["gmail api 5", "gmail api 429", "timed out", "timeout", "error sending request", "connection", "reset by peer", "broken pipe"]
+        .iter()
+        .any(|m| l.contains(m))
+}
+
 pub fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -281,9 +290,18 @@ pub fn urlencode(s: &str) -> String {
     out
 }
 
+/// A header value on one line: every control character (CR and LF above all)
+/// becomes a space. A value with a line break in it would end the header and
+/// start a new one, so a caller who sets a subject or a recipient could add
+/// Bcc: or any other header to the message.
+pub fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 /// RFC 2047 encoded-word for non-ASCII header values (what Python's email
 /// lib does implicitly for Subject etc.). ASCII passes through verbatim.
 pub fn encode_header_value(s: &str) -> String {
+    let s = &one_line(s);
     if s.is_ascii() {
         s.to_string()
     } else {
@@ -311,7 +329,7 @@ pub fn format_from(display: &str, addr: &str) -> String {
 }
 
 /// The display name in a From header value, when its address is `account`:
-/// `"Ethan Steininger" <ethan@mixpeek.com>` gives `Ethan Steininger`. None for
+/// `"Alex Owner" <owner@mixpeek.com>` gives `Alex Owner`. None for
 /// a bare address, another address, or an RFC 2047 encoded name.
 pub fn display_name_of(from: &str, account: &str) -> Option<String> {
     let (name, rest) = from.rsplit_once('<')?;
@@ -405,20 +423,20 @@ pub fn build_rfc822(spec: &MimeSpec) -> String {
             "Content-Type: multipart/alternative; boundary=\"{inner}\""
         ));
     }
-    lines.push(format!("To: {}", spec.to));
-    lines.push(format!("From: {}", spec.from));
+    lines.push(format!("To: {}", one_line(spec.to)));
+    lines.push(format!("From: {}", one_line(spec.from)));
     lines.push(format!("Subject: {}", encode_header_value(spec.subject)));
     if !spec.cc.is_empty() {
-        lines.push(format!("Cc: {}", spec.cc));
+        lines.push(format!("Cc: {}", one_line(spec.cc)));
     }
     if !spec.in_reply_to.is_empty() {
-        lines.push(format!("In-Reply-To: {}", spec.in_reply_to));
+        lines.push(format!("In-Reply-To: {}", one_line(spec.in_reply_to)));
         let refs = if spec.references.is_empty() {
             spec.in_reply_to
         } else {
             spec.references
         };
-        lines.push(format!("References: {refs}"));
+        lines.push(format!("References: {}", one_line(refs)));
     }
     for (k, v) in spec.extra_headers {
         if !k.is_empty() && !k.contains(['\r', '\n', ':']) && !v.contains(['\r', '\n']) {
@@ -473,10 +491,10 @@ pub fn build_rfc822(spec: &MimeSpec) -> String {
 /// `(plain_full, html_full, signature_included)`.
 pub fn compose_bodies(body: &str, sig_html: &str) -> (String, String, bool) {
     // BOTH `<br>` AND `white-space:pre-wrap`, and the combination is the fix
-    // (Ethan, 2026-08-25, with a rendered screenshot).
+    // (owner, 2026-08-25, with a rendered screenshot).
     //
     // `pre-wrap` ALONE was not enough, and the proof is inside one delivered
-    // message. The welcome email to siripuru.v@media.net went out with a correct
+    // message. The welcome email to v.reddy@example.com went out with a correct
     // MIME — 11 blank-line breaks in text/plain, `pre-wrap` plus raw newlines in
     // the HTML, both verified by reading the SENT message back. It rendered as a
     // wall of text, breaks lost mid-sentence ("adtech-platform-docs You work in
@@ -526,7 +544,7 @@ pub struct ReplyPlan {
 }
 
 /// The caller's own `cc` merged into a reply's computed one (gtm-engine,
-/// 2026-10-11: `{"cc":"ethan@mixpeek.com"}` on a reply was silently dropped,
+/// 2026-10-11: `{"cc":"owner@mixpeek.com"}` on a reply was silently dropped,
 /// because the plan always set cc from the thread alone). Order kept, no
 /// duplicates (case-insensitive), and nobody already in To is copied again.
 pub fn merge_reply_cc(computed: &str, extra: &str, to: &str) -> String {
@@ -632,8 +650,8 @@ pub fn derive_reply_plan(
         } else {
             raw_from.join(", ")
         };
-        // A thread whose only party IS the sending account (ethan@ wrote to
-        // ethan@) left nobody, so the opt-in the refusal recommends could
+        // A thread whose only party IS the sending account (owner@ wrote to
+        // owner@) left nobody, so the opt-in the refusal recommends could
         // never succeed (amux connector e2e, 2026-10-08). With the explicit
         // opt-in, the self-test replies to the account itself.
         if to_addr.is_empty() {
@@ -720,6 +738,34 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<(u16, Value), String> {
         Err("post_form_basic not implemented by this transport".into())
     }
+    /// POST JSON to a Mixpeek API, which picks the namespace from the
+    /// `X-Namespace` header (`integrations/mixpeek.rs`). Defaulted to an error
+    /// like `post_raw`, so an older mock fails the caller loudly.
+    async fn post_json_ns(
+        &self,
+        _url: &str,
+        _bearer: Option<&str>,
+        _namespace: &str,
+        _body: &Value,
+    ) -> Result<(u16, Value), String> {
+        Err("post_json_ns not implemented by this transport".into())
+    }
+    /// GET bytes, one HTTP range at a time: a photo's or a video's own file.
+    async fn get_range(&self, _url: &str, _range: Option<&str>) -> Result<RangeReply, String> {
+        Err("get_range not implemented by this transport".into())
+    }
+}
+
+/// One answer of `get_range`: the headers a player needs, and the bytes as
+/// they arrive. Never collected here: a video is gigabytes, and an instance
+/// may send all of it whatever range was asked.
+#[derive(Debug, Default)]
+pub struct RangeReply {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub content_range: Option<String>,
+    pub content_length: Option<String>,
+    pub body: axum::body::Body,
 }
 
 /// Production transport (reqwest, 30s timeout — the Python side bounds each
@@ -813,6 +859,35 @@ impl HttpTransport for ReqwestTransport {
         let status = res.status().as_u16();
         let text = res.text().await.map_err(|e| e.to_string())?;
         Ok((status, text))
+    }
+    async fn post_json_ns(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+        namespace: &str,
+        body: &Value,
+    ) -> Result<(u16, Value), String> {
+        // Mixpeek's search can take over a minute to answer after a quiet spell
+        // (measured 2026-12-25), and its answer is worth the wait.
+        let mut req = self.client.post(url).header("X-Namespace", namespace).json(body).timeout(std::time::Duration::from_secs(120));
+        if let Some(t) = bearer {
+            req = req.bearer_auth(t);
+        }
+        to_pair(req.send().await.map_err(|e| e.to_string())?).await
+    }
+    async fn get_range(&self, url: &str, range: Option<&str>) -> Result<RangeReply, String> {
+        let mut req = self.client.get(url);
+        if let Some(r) = range {
+            req = req.header("range", r);
+        }
+        let res = req.send().await.map_err(|e| e.to_string())?;
+        let head = |n: &str| res.headers().get(n).and_then(|h| h.to_str().ok()).map(str::to_string);
+        let (status, content_type) = (res.status().as_u16(), head("content-type"));
+        let (content_range, content_length) = (head("content-range"), head("content-length"));
+        let chunks = futures::stream::try_unfold(res, |mut res| async move {
+            Ok::<_, reqwest::Error>(res.chunk().await?.map(|c| (c, res)))
+        });
+        Ok(RangeReply { status, content_type, content_range, content_length, body: axum::body::Body::from_stream(chunks) })
     }
     async fn post_json_with_header(
         &self,
@@ -947,6 +1022,9 @@ pub fn connected_accounts_in(home: &Path) -> Vec<String> {
                 .then(|| p.file_stem()?.to_str().map(String::from))
                 .flatten()
         })
+        // A YouTube brand channel has no mailbox; its grant must never be
+        // read, sent from or health-probed as one.
+        .filter(|a| !oauth_store::is_youtube_brand(a))
         .collect();
     out.sort();
     out
@@ -972,6 +1050,9 @@ pub fn connected_accounts_by_freshness_in(home: &Path) -> Vec<String> {
                 return None;
             }
             let stem = p.file_stem()?.to_str()?.to_string();
+            if oauth_store::is_youtube_brand(&stem) {
+                return None;
+            }
             let mtime = p.metadata().ok().and_then(|m| m.modified().ok());
             Some((mtime.unwrap_or(std::time::UNIX_EPOCH), stem))
         })
@@ -1122,14 +1203,23 @@ impl GmailClient {
         let refresh = tf
             .refresh_token
             .ok_or_else(|| "not_connected (no refresh_token stored)".to_string())?;
+        // A grant Google already rejected is tried once an hour, not on every
+        // read (AF-1742: the events reader asked every minute for 22 days).
+        let now = crate::config::now_f64();
+        if let google_grant::Gate::Skip { since, next_probe_in } =
+            google_grant::before_refresh(&self.home, account, &refresh, now)
+        {
+            return Err(google_grant::parked_error(account, since, next_probe_in, now));
+        }
         let form = vec![
             ("grant_type".into(), "refresh_token".into()),
-            ("refresh_token".into(), refresh),
+            ("refresh_token".into(), refresh.clone()),
             ("client_id".into(), tf.client_id.clone()),
             ("client_secret".into(), tf.client_secret.clone()),
         ];
         let (status, body) = self.http.post_form(&tf.token_uri, &form).await?;
         if status >= 400 {
+            google_grant::refresh_failed(&self.home, account, &refresh, status, &body, now);
             return Err(format!("token refresh failed ({status}): {body}"));
         }
         // Legacy client config may supply these fields; preserve all other
@@ -1143,6 +1233,7 @@ impl GmailClient {
         let access = updated["token"].as_str().unwrap().to_string();
         oauth_store::persist_refresh(&self.home, "google", account, &path, &document, updated)
             .map_err(|e| e.to_string())?;
+        google_grant::refresh_ok(&self.home, account, &refresh, &body, now);
         Ok(access)
     }
 
@@ -1336,7 +1427,7 @@ impl GmailClient {
         out
     }
 
-    async fn list_ids(
+    pub(crate) async fn list_ids(
         &self,
         account: &str,
         q: &str,
@@ -1381,8 +1472,8 @@ impl GmailClient {
     /// The name on mail this account sent from Gmail itself. Gmail leaves the
     /// primary address's send-as `displayName` empty and fills in the Google
     /// Account name only in its own UI, which this token cannot read. Measured
-    /// 2026-11-09 on ethan@mixpeek.com: an empty displayName, and "Ethan
-    /// Steininger <ethan@mixpeek.com>" on every message sent from Gmail.
+    /// 2026-11-09 on owner@mixpeek.com: an empty displayName, and "The owner
+    /// Owner <owner@mixpeek.com>" on every message sent from Gmail.
     /// "" when no recent sent message names the sender; only a completed
     /// lookup is cached, so a failed one is retried on the next send.
     async fn sender_name(&self, account: &str) -> String {
@@ -1490,7 +1581,7 @@ impl GmailClient {
     ) -> Result<Value, String> {
         // The send-as entry carries both the signature and the display name.
         // Without the name the From header is the bare address, and recipients
-        // see "ethan@mixpeek.com" with a blank avatar instead of the person.
+        // see "owner@mixpeek.com" with a blank avatar instead of the person.
         let send_as = if include_signature {
             self.send_as(account).await
         } else {
@@ -1550,6 +1641,11 @@ impl GmailClient {
         }))
     }
 
+    /// Send a message built elsewhere, exactly as it is (Signatures' own mail).
+    pub async fn send_raw(&self, account: &str, rfc822: &[u8]) -> Result<(), String> {
+        self.api(account, "POST", &format!("{GMAIL_BASE}/messages/send"), Some(&json!({ "raw": base64url(rfc822) }))).await.map(|_| ())
+    }
+
     /// Python `_gmail_find_message_by_rfc822`: indexed `rfc822msgid:` lookup
     /// -> metadata resource (or None).
     /// Where a message carrying `token` sits in `account`'s mailbox: its Gmail
@@ -1574,6 +1670,38 @@ impl GmailClient {
     }
 
     pub async fn find_message_by_rfc822(&self, account: &str, rfc822_id: &str) -> Option<Value> {
+        self.find_message_by_rfc822_r(account, rfc822_id).await.ok().flatten()
+    }
+
+    /// `find_message_by_rfc822` that tells a failed lookup from a missing
+    /// message: Ok(None) is "Gmail answered and has no such message", Err is
+    /// "Gmail did not answer". A transient failure (5xx, 429, a dropped
+    /// connection) is retried twice. 2026-12-09 18:10-18:19Z: Gmail answered
+    /// 502 25 times, and three releases of an owner-approved reply said
+    /// "message not found in any connected account" while the message existed.
+    pub async fn find_message_by_rfc822_r(&self, account: &str, rfc822_id: &str) -> Result<Option<Value>, String> {
+        let mut last = String::new();
+        for attempt in 0..3u64 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(800 * attempt)).await;
+            }
+            match self.find_message_by_rfc822_once(account, rfc822_id).await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let transient = gmail_error_is_transient(&e);
+                    tracing::warn!(account, attempt, transient, error = %e.chars().take(200).collect::<String>(),
+                        verdict = "email_rfc822_lookup_failed", "a message-id lookup failed at Gmail");
+                    last = e;
+                    if !transient {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    async fn find_message_by_rfc822_once(&self, account: &str, rfc822_id: &str) -> Result<Option<Value>, String> {
         let rid = rfc822_id
             .trim()
             .trim_start_matches('<')
@@ -1584,15 +1712,17 @@ impl GmailClient {
             // (2026-10-16: every Claude sign-in link filed as spam was unreadable,
             // and account rotation stalled the fleet for 80 minutes).
             .list_ids(account, &format!("rfc822msgid:{rid} in:anywhere"), 1, None)
-            .await
-            .ok()?;
-        let mid = list
-            .get("messages")?
-            .as_array()?
-            .first()?
-            .get("id")?
-            .as_str()?
-            .to_string();
+            .await?;
+        let Some(mid) = list
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return Ok(None);
+        };
         let url = self.metadata_url(
             &mid,
             &[
@@ -1605,13 +1735,13 @@ impl GmailClient {
                 "In-Reply-To",
             ],
         );
-        self.api(account, "GET", &url, None).await.ok()
+        self.api(account, "GET", &url, None).await.map(Some)
     }
 
     /// Fetch ONE message with `format=full` and return its FULL parsed body (not
     /// the snippet) plus the attachment list. The read-one endpoint reused the
     /// LIST path (metadata + `snippet`), so bodies were truncated and attachments
-    /// invisible (AMUX-3354, autodesk).
+    /// invisible (AMUX-3354, proseware).
     pub async fn get_message_full(&self, account: &str, gmail_id: &str) -> Result<Value, String> {
         let url = format!("{GMAIL_BASE}/messages/{}?format=full", urlencode(gmail_id));
         let full = self.api(account, "GET", &url, None).await?;
@@ -1642,7 +1772,7 @@ impl GmailClient {
     }
 
     /// Put each attachment on disk and say where (`path`), so a worker can open
-    /// an image or PDF directly (Ethan, 2026-09-25: "amux is having trouble
+    /// an image or PDF directly (owner, 2026-09-25: "amux is having trouble
     /// seeing attached images in an email"). The list alone named an
     /// attachmentId behind a second endpoint, and the server log showed no
     /// worker ever fetching one: an agent sees an image only as a file it can
@@ -1715,7 +1845,7 @@ impl GmailClient {
     }
 
     /// Download one attachment's raw bytes by its Gmail `attachmentId` (from
-    /// `get_message_full`'s attachments list) — AMUX-3354/autodesk.
+    /// `get_message_full`'s attachments list) — AMUX-3354/proseware.
     pub async fn get_attachment(
         &self,
         account: &str,
@@ -1804,6 +1934,16 @@ impl GmailClient {
     /// Python `_gmail_get_thread`: full thread with decoded bodies; every
     /// unread message in it is marked read (python's read-on-open behavior,
     /// best-effort — a failed modify never fails the read).
+    /// The RFC 5322 Message-IDs of a thread's messages, oldest first, read
+    /// with format=metadata so nothing about the thread changes (get_thread
+    /// marks unread mail read). A follow-up sets In-Reply-To and References
+    /// from them, which is how the RECIPIENT's mail threads it: a Gmail
+    /// threadId threads only the sender's own mailbox.
+    pub async fn thread_message_ids(&self, account: &str, thread_id: &str) -> Result<Vec<String>, String> {
+        let url = format!("{GMAIL_BASE}/threads/{}?format=metadata&metadataHeaders=Message-ID", urlencode(thread_id));
+        Ok(message_ids_of(&self.api(account, "GET", &url, None).await?))
+    }
+
     pub async fn get_thread(&self, account: &str, thread_id: &str) -> Value {
         let url = format!("{GMAIL_BASE}/threads/{}?format=full", urlencode(thread_id));
         let thread = match self.api(account, "GET", &url, None).await {
@@ -1844,6 +1984,13 @@ impl GmailClient {
                 "unread": lids.contains(&"UNREAD"),
                 "labels": lids,
                 "internal_date": internal_date(msg),
+                // Files on the message, for the Email tab's reader. `_data`
+                // (a small part's inline bytes) is dropped: the reader fetches
+                // by attachment_id, and the bytes would bloat every thread.
+                "attachments": collect_attachments(&payload).into_iter().map(|mut a| {
+                    if let Some(o) = a.as_object_mut() { o.remove("_data"); }
+                    a
+                }).collect::<Vec<_>>(),
             }));
         }
         for uid in unread_ids {
@@ -2035,23 +2182,37 @@ impl GmailClient {
         attachments: &[Attachment],
         extra_cc: &str,
     ) -> Result<Value, String> {
-        let mut orig = self
-            .find_message_by_rfc822(account, rfc822_message_id)
-            .await;
+        let mut failed: Option<String> = None;
+        let mut orig = match self.find_message_by_rfc822_r(account, rfc822_message_id).await {
+            Ok(v) => v,
+            Err(e) => {
+                failed = Some(e);
+                None
+            }
+        };
         let mut thread_account = account.to_string();
         if orig.is_none() {
             for acct in self.connected_accounts() {
                 if acct == account {
                     continue;
                 }
-                if let Some(found) = self.find_message_by_rfc822(&acct, rfc822_message_id).await {
-                    orig = Some(found);
-                    thread_account = acct;
-                    break;
+                match self.find_message_by_rfc822_r(&acct, rfc822_message_id).await {
+                    Ok(Some(found)) => {
+                        orig = Some(found);
+                        thread_account = acct;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => failed = failed.or(Some(e)),
                 }
             }
         }
         let Some(orig) = orig else {
+            // A lookup that failed is not a missing message: say which, so a
+            // caller retries a Gmail outage instead of doubting the id.
+            if let Some(e) = failed {
+                return Err(format!("could not look up the message at Gmail (it may exist; retry): {e}"));
+            }
             return Err("message not found in any connected account — check message_id".into());
         };
         let headers = header_map(&orig);
@@ -2170,6 +2331,20 @@ impl GmailClient {
         }
         let truncated = page_token.is_some() && ids.len() >= want;
         ids.truncate(want);
+        let out = self.summaries(account, &ids).await;
+        // AF-704: `page_token` here is whatever the loop's LAST list_ids call
+        // returned — None once Gmail has no more pages, Some(...) exactly
+        // when `truncated` is also true. Publishing it beside `truncated`
+        // gives a caller the one thing needed to walk a window in slices
+        // instead of hitting the same 500-cap on every retry.
+        Ok(json!({ "messages": out, "truncated": truncated, "next_page_token": page_token }))
+    }
+
+    /// The inbox summary of each listed message (`[{id}]` as `list_ids`
+    /// returns them), in list order; a message whose metadata could not be
+    /// read is left out and logged. `inbox_messages` and the email.received
+    /// watcher (which reads only the ids it has not seen) share it.
+    pub(crate) async fn summaries(&self, account: &str, ids: &[Value]) -> Vec<Value> {
         // AMUX-3337: per-message metadata fetches run with BOUNDED CONCURRENCY,
         // not serially. The serial loop was the latency engine behind the
         // 28s/53s/95s inbox reads the SLA tick ate every 4 hours: N messages
@@ -2252,12 +2427,7 @@ impl GmailClient {
                     || matches!(hv("precedence").trim().to_ascii_lowercase().as_str(), "bulk" | "list" | "junk"),
             }));
         }
-        // AF-704: `page_token` here is whatever the loop's LAST list_ids call
-        // returned — None once Gmail has no more pages, Some(...) exactly
-        // when `truncated` is also true. Publishing it beside `truncated`
-        // gives a caller the one thing needed to walk a window in slices
-        // instead of hitting the same 500-cap on every retry.
-        Ok(json!({ "messages": out, "truncated": truncated, "next_page_token": page_token }))
+        out
     }
 
     /// Python `_gmail_latest_matching`: resolve "the latest message
@@ -2330,6 +2500,21 @@ fn header_map(msg: &Value) -> HashMap<String, String> {
 
 /// Same map from a bare PAYLOAD object (a thread's per-message payloads have
 /// no `/payload` prefix — `header_map` above reads a full message resource).
+/// The Message-ID header of each message in a Gmail thread resource, in order.
+pub fn message_ids_of(thread: &Value) -> Vec<String> {
+    thread
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|ms| {
+            ms.iter()
+                .filter_map(|m| header_map_of(m.get("payload").unwrap_or(&Value::Null)).get("message-id").cloned())
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn header_map_of(payload: &Value) -> HashMap<String, String> {
     let mut out = HashMap::new();
     if let Some(hs) = payload.get("headers").and_then(Value::as_array) {
@@ -2410,7 +2595,7 @@ pub fn attachment_kind(mime: &str, size: i64, inline: bool) -> &'static str {
 /// a non-empty `filename`). Each entry names the filename, mime type, size and
 /// the Gmail `attachmentId` (fetchable at
 /// `/messages/{id}/attachments/{attachmentId}`). Used by the read-one endpoint
-/// (AMUX-3354/autodesk): a snippet-only read hid attachments entirely.
+/// (AMUX-3354/proseware): a snippet-only read hid attachments entirely.
 pub fn collect_attachments(payload: &Value) -> Vec<Value> {
     fn header(node: &Value, name: &str) -> String {
         node.get("headers")
@@ -2432,7 +2617,7 @@ pub fn collect_attachments(payload: &Value) -> Vec<Value> {
         if !filename.is_empty() {
             // `filename` is set on INLINE images too (signature logos, cid: images
             // in the HTML), so "has a filename" is not "is a real attachment"
-            // (autodesk, AMUX-3354: 9 of 13 parts were one repeated inline logo).
+            // (proseware, AMUX-3354: 9 of 13 parts were one repeated inline logo).
             // Inline iff Content-Disposition says so, or it is absent but the part
             // carries a Content-ID the HTML body references.
             let disp = header(node, "Content-Disposition").to_lowercase();
@@ -2444,7 +2629,7 @@ pub fn collect_attachments(payload: &Value) -> Vec<Value> {
                 "size": node.pointer("/body/size").and_then(Value::as_i64).unwrap_or(0),
                 "attachment_id": node.pointer("/body/attachmentId").and_then(Value::as_str).unwrap_or(""),
                 "inline": inline,
-                // INLINE IS NOT "IGNORE" (Ethan, 2026-09-25: a customer's
+                // INLINE IS NOT "IGNORE" (owner, 2026-09-25: a customer's
                 // iPhone email carried 9 wheel photos, all inline, and a
                 // worker said it had no images). Phones send photos inline;
                 // what is noise is a small signature graphic. `kind` says which
@@ -2489,6 +2674,20 @@ pub fn email_log(home: &Path, mut record: Value) {
         if let Some(t) = crate::api::trace::current() {
             record["trace_id"] = json!(t.trace_id);
             record["span_id"] = json!(t.span_id);
+        }
+    }
+    // Who was behind the request, where they were, and whether the owner's
+    // credential came through a worker (api/attribution.rs). The address stays
+    // in the ledger: workers read this log.
+    if let Some(w) = crate::api::attribution::current() {
+        if let Some(d) = w.client.as_ref().map(|c| c.device.as_str()).filter(|d| !d.is_empty()) {
+            record["client"] = json!({ "device": d });
+        }
+        record["by_verified"] = json!(w.principal.actor != "anonymous");
+        if w.principal.actor == "owner" {
+            if let Some(c) = &w.principal.claimed {
+                record["decided_through"] = json!(c);
+            }
         }
     }
     let mut write = || -> std::io::Result<()> {
@@ -2625,6 +2824,24 @@ pub fn read_email_log(home: &Path, days: i64, limit: usize, session_filter: &str
 
 #[cfg(test)]
 mod tests {
+    /// mxp-brand-a-day, 12-08: a pool follow-up landed in its own thread at
+    /// the recipient. The thread's Message-IDs, oldest first, are what its
+    /// In-Reply-To and References are built from.
+    #[test]
+    fn a_threads_message_ids_are_read_oldest_first_and_blanks_dropped() {
+        let t = serde_json::json!({"messages": [
+            {"payload": {"headers": [{"name": "Message-ID", "value": " <a1@mail.gmail.com> "}]}},
+            {"payload": {"headers": [{"name": "Subject", "value": "Re: x"}]}},
+            {"payload": {"headers": [{"name": "message-id", "value": "<b2@mail.gmail.com>"}]}}
+        ]});
+        assert_eq!(super::message_ids_of(&t), vec!["<a1@mail.gmail.com>".to_string(), "<b2@mail.gmail.com>".to_string()]);
+        assert!(super::message_ids_of(&serde_json::json!({"error": "x"})).is_empty());
+        let raw = super::build_rfc822(&super::MimeSpec { from: "a@x.io", to: "b@y.io", cc: "", subject: "Re: x",
+            in_reply_to: "<b2@mail.gmail.com>", references: "<a1@mail.gmail.com> <b2@mail.gmail.com>",
+            plain: "hi", html: "", boundary: "bnd", attachments: &[], extra_headers: &[] });
+        assert!(raw.contains("In-Reply-To: <b2@mail.gmail.com>") && raw.contains("References: <a1@mail.gmail.com> <b2@mail.gmail.com>"), "{raw}");
+    }
+
     use super::*;
 
     /// AF-538. The four arms measured over the live store, 500 rows / 90 days:
@@ -2767,13 +2984,13 @@ mod tests {
         let tok = dir.path().join("gmail-tokens");
         std::fs::create_dir_all(&tok).unwrap();
         for a in [
-            "esteininger21@gmail.com",
-            "ethan@mixpeek.com",
+            "home@example.com",
+            "owner@mixpeek.com",
             "info@mixpeek.com",
         ] {
             std::fs::write(tok.join(format!("{a}.json")), "{}").unwrap();
         }
-        // touch -t [[CC]YY]MMDDhhmm: esteininger21 stale (Jul), ethan newest (Aug 16).
+        // touch -t [[CC]YY]MMDDhhmm: home stale (Jul), owner newest (Aug 16).
         let set = |name: &str, stamp: &str| {
             std::process::Command::new("touch")
                 .args([
@@ -2784,19 +3001,19 @@ mod tests {
                 .status()
                 .unwrap();
         };
-        set("esteininger21@gmail.com", "202607160000");
+        set("home@example.com", "202607160000");
         set("info@mixpeek.com", "202608150000");
-        set("ethan@mixpeek.com", "202608161200");
+        set("owner@mixpeek.com", "202608161200");
 
         let order = connected_accounts_by_freshness_in(dir.path());
         assert_eq!(
             order.first().map(String::as_str),
-            Some("ethan@mixpeek.com"),
+            Some("owner@mixpeek.com"),
             "newest first: {order:?}"
         );
         assert_eq!(
             order.last().map(String::as_str),
-            Some("esteininger21@gmail.com"),
+            Some("home@example.com"),
             "stale last: {order:?}"
         );
         // The incident, made explicit: first-alphabetical IS the dead account, and
@@ -2805,7 +3022,7 @@ mod tests {
         alpha.sort();
         assert_eq!(
             alpha.first().map(String::as_str),
-            Some("esteininger21@gmail.com")
+            Some("home@example.com")
         );
         assert_ne!(
             order.first(),
@@ -2850,16 +3067,16 @@ mod tests {
         assert_eq!(sig_html_to_text(sig), "Ethan\nFounder, Mixpeek\nethan&co");
         assert_eq!(sig_html_to_text(""), "");
 
-        // THE REAL SIGNATURE, not a convenient one (Ethan, 2026-08-24:
+        // THE REAL SIGNATURE, not a convenient one (owner, 2026-08-24:
         // "formatting wasn't retained"). Lifted from the sent MIME of the
-        // primis reply — Gmail's editor puts an inline style on EVERY break,
+        // wingtip reply — Gmail's editor puts an inline style on EVERY break,
         // and the old `<\s*br\s*/?>` matched none of them, so they fell through
         // to the tag stripper and were deleted.
         //
         // The bare-`<br>` fixture above passed the whole time. It is convenient
         // precisely because it lacks the property that made the incident.
         let real = concat!(
-            r#"Ethan Steininger<br>Founder &amp; CEO @ "#,
+            r#"Alex Owner<br>Founder &amp; CEO @ "#,
             r#"<a href="https://mixpeek.com/" style="font-size:13px">Mixpeek</a> "#,
             r#"<br style="color:rgb(213,218,222);font-size:13px">"#,
             r#"<br style="color:rgb(213,218,222);font-size:13px">"#,
@@ -2883,7 +3100,7 @@ mod tests {
         // correct and which `lines()` counts. The code was right and the
         // expectation was wrong, so the expectation moved.
         assert_eq!(
-            txt, "Ethan Steininger\nFounder & CEO @ Mixpeek\n\nLinkedIn\nSchedule time with me",
+            txt, "Alex Owner\nFounder & CEO @ Mixpeek\n\nLinkedIn\nSchedule time with me",
             "the whole point is the shape, so assert the shape: {txt:?}"
         );
 
@@ -2901,15 +3118,15 @@ mod tests {
     #[test]
     fn address_parsing_handles_quoted_names_and_lists() {
         assert_eq!(
-            parse_addresses(r#""Howard, Mark" <mhoward@lucihub.com>, jane@x.co, Bob <bob@y.z>"#),
-            vec!["mhoward@lucihub.com", "jane@x.co", "bob@y.z"]
+            parse_addresses(r#""Howard, Mark" <mhoward@example.com>, jane@x.co, Bob <bob@y.z>"#),
+            vec!["mhoward@example.com", "jane@x.co", "bob@y.z"]
         );
         assert_eq!(parse_addresses(""), Vec::<String>::new());
     }
 
-    /// Structure must survive a client that strips CSS (Ethan, 2026-08-25).
+    /// Structure must survive a client that strips CSS (owner, 2026-08-25).
     ///
-    /// THE SPECIMEN: the welcome email to siripuru.v@media.net rendered as a
+    /// THE SPECIMEN: the welcome email to v.reddy@example.com rendered as a
     /// wall of text — "adtech-platform-docs You work in adtech", breaks lost
     /// mid-sentence — while its MIME was correct: 11 blank-line breaks in
     /// text/plain and `pre-wrap` with raw newlines in the HTML, both read back
@@ -2957,7 +3174,7 @@ mod tests {
         let (plain, html, inc) = compose_bodies("hi <b>\nline2", "<b>Sig</b>");
         assert_eq!(plain, "hi <b>\nline2\n\nSig");
         // pre-wrap AND `<br>`, with the newline REPLACED rather than kept
-        // (Ethan, 2026-08-25). This cell used to demand the opposite — "newline
+        // (owner, 2026-08-25). This cell used to demand the opposite — "newline
         // preserved, not <br>-ified" — and that was a reasonable reading of the
         // 2026-08-13 evidence, which was about `white-space:normal` collapsing
         // indentation. It was overturned by a rendered screenshot: a message
@@ -3085,7 +3302,7 @@ mod tests {
         );
     }
 
-    /// Ethan, 2026-09-25: workers could not see images in emails. Reading a
+    /// The owner, 2026-09-25: workers could not see images in emails. Reading a
     /// message now puts each attachment on disk with a `path` a worker can open,
     /// including small parts Gmail embeds with no attachmentId.
     #[tokio::test]
@@ -3217,7 +3434,7 @@ mod tests {
     fn inline_phone_photos_are_content_and_small_logos_are_signature() {
         // John Goodman's iPhone email: 9 inline JPEG photos, ~150 KB each.
         assert_eq!(attachment_kind("image/jpeg", 157_757, true), "content");
-        // The Nissan Outlook spacer: an 823-byte inline JPEG.
+        // The Fourthcoffee Outlook spacer: an 823-byte inline JPEG.
         assert_eq!(attachment_kind("image/jpeg", 823, true), "signature");
         assert_eq!(attachment_kind("application/pdf", 900, true), "content");
         assert_eq!(
@@ -3313,6 +3530,8 @@ mod tests {
     #[test]
     fn non_ascii_subject_is_rfc2047_encoded() {
         assert_eq!(encode_header_value("plain"), "plain");
+        assert_eq!(encode_header_value("a\r\nBcc: x@y.z"), "a  Bcc: x@y.z");
+        assert_eq!(one_line("x@y.z\nBcc: q@r.s"), "x@y.z Bcc: q@r.s");
         let enc = encode_header_value("héllo");
         assert!(
             enc.starts_with("=?utf-8?b?") && enc.ends_with("?="),
@@ -3786,11 +4005,34 @@ mod tests {
         assert!(err.contains("invalid_grant"), "{err}");
     }
 
+    /// AF-1742: the events reader asked Google every minute for a grant it had
+    /// already rejected. The second read inside the hour must not call Google.
+    #[tokio::test]
+    async fn a_rejected_grant_is_not_refreshed_again_within_the_hour() {
+        let home = temp_home_with_token("acct@example.com", false);
+        let http = MockHttp::new(vec![
+            ("FORM", "oauth2.googleapis.com/token", 400,
+                json!({ "error": "invalid_grant", "error_description": "Bad Request" })),
+            ("FORM", "oauth2.googleapis.com/token", 400,
+                json!({ "error": "invalid_grant", "error_description": "Bad Request" })),
+        ]);
+        let client = GmailClient::new(http.clone(), home.path().to_path_buf());
+        let first = client.access_token("acct@example.com", None).await.unwrap_err();
+        assert!(first.starts_with("token refresh failed (400)"), "{first}");
+        let second = client.access_token("acct@example.com", None).await.unwrap_err();
+        assert!(second.starts_with(google_grant::PARKED_PREFIX) && second.contains("invalid_grant"), "{second}");
+        let forms = http.calls.lock().unwrap().iter().filter(|(m, _, _)| m == "FORM").count();
+        assert_eq!(forms, 1, "the parked grant was presented to Google again");
+        let rec = google_grant::public_record(home.path(), "acct@example.com", crate::config::now_f64());
+        assert_eq!(rec["last_refresh_error"]["error_description"], json!("Bad Request"));
+        assert!(rec["parked_since"].is_number(), "{rec}");
+    }
+
     #[test]
     fn from_header_names_the_sender_and_falls_back_to_the_address() {
         assert_eq!(
-            format_from("Ethan Steininger", "ethan@mixpeek.com"),
-            "\"Ethan Steininger\" <ethan@mixpeek.com>"
+            format_from("Alex Owner", "owner@mixpeek.com"),
+            "\"Alex Owner\" <owner@mixpeek.com>"
         );
         assert_eq!(format_from("", "a@b.c"), "a@b.c");
         assert_eq!(format_from("  \r\n ", "a@b.c"), "a@b.c");
@@ -3810,25 +4052,25 @@ mod tests {
 
     #[test]
     fn display_name_comes_from_a_named_from_for_this_account_only() {
-        let a = "ethan@mixpeek.com";
+        let a = "owner@mixpeek.com";
         assert_eq!(
-            display_name_of("Ethan Steininger <ethan@mixpeek.com>", a).as_deref(),
-            Some("Ethan Steininger")
+            display_name_of("Alex Owner <owner@mixpeek.com>", a).as_deref(),
+            Some("Alex Owner")
         );
         assert_eq!(
-            display_name_of("\"Ethan \\\"E\\\" S\" <Ethan@Mixpeek.com>", a).as_deref(),
-            Some("Ethan \"E\" S")
+            display_name_of("\"The owner \\\"E\\\" S\" <Owner@Mixpeek.com>", a).as_deref(),
+            Some("The owner \"E\" S")
         );
-        assert_eq!(display_name_of("ethan@mixpeek.com", a), None);
+        assert_eq!(display_name_of("owner@mixpeek.com", a), None);
         assert_eq!(display_name_of("Someone <other@x.com>", a), None);
-        assert_eq!(display_name_of("\"\" <ethan@mixpeek.com>", a), None);
+        assert_eq!(display_name_of("\"\" <owner@mixpeek.com>", a), None);
         assert_eq!(
-            display_name_of("=?utf-8?b?WiI=?= <ethan@mixpeek.com>", a),
+            display_name_of("=?utf-8?b?WiI=?= <owner@mixpeek.com>", a),
             None
         );
     }
 
-    /// The live specimen (2026-11-09): ethan@mixpeek.com's send-as entry has
+    /// The live specimen (2026-11-09): owner@mixpeek.com's send-as entry has
     /// an empty displayName, so the first fix still sent a bare From. The
     /// name comes from the account's own Gmail-sent mail, looked up once.
     #[tokio::test]
@@ -4041,8 +4283,8 @@ mod tests {
     #[test]
     fn a_callers_reply_cc_is_merged_not_dropped() {
         assert_eq!(
-            merge_reply_cc("", "ethan@mixpeek.com", "p@customer.com"),
-            "ethan@mixpeek.com"
+            merge_reply_cc("", "owner@mixpeek.com", "p@customer.com"),
+            "owner@mixpeek.com"
         );
         assert_eq!(
             merge_reply_cc("a@x.com", "b@y.com, A@x.com", "p@customer.com"),
@@ -4093,11 +4335,11 @@ mod tests {
                 false,
                 false,
                 &[],
-                "ethan@mixpeek.com",
+                "owner@mixpeek.com",
             )
             .await
             .unwrap();
-        assert_eq!(res["cc"], json!("ethan@mixpeek.com"));
+        assert_eq!(res["cc"], json!("owner@mixpeek.com"));
         let calls = http.calls.lock().unwrap();
         let (_, _, body) = calls
             .iter()
@@ -4107,7 +4349,7 @@ mod tests {
             base64url_decode(body.as_ref().unwrap()["raw"].as_str().unwrap()).unwrap(),
         )
         .unwrap();
-        assert!(decoded.contains("Cc: ethan@mixpeek.com\r\n"), "{decoded}");
+        assert!(decoded.contains("Cc: owner@mixpeek.com\r\n"), "{decoded}");
     }
 
     #[tokio::test]
@@ -4160,6 +4402,24 @@ mod tests {
             err,
             "message not found in any connected account — check message_id"
         );
+    }
+
+    // 2026-12-09 18:10-18:19Z: Gmail answered 502 and three releases of an
+    // approved reply said the parent was "not found". A failed lookup is
+    // reported as one, so the caller retries instead of doubting the id.
+    #[tokio::test]
+    async fn reply_send_reports_a_failed_lookup_as_a_failure_not_a_missing_message() {
+        let home = temp_home_with_token("acct@example.com", true);
+        let http = MockHttp::new(vec![("GET", "q=rfc822msgid", 502, json!({ "error": "bad gateway" }))]);
+        let client = GmailClient::new(http, home.path().to_path_buf());
+        let err = client
+            .reply_send("acct@example.com", "<CAPK+uBso@mail.gmail.com>", "b", false, false, false, &[])
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("could not look up the message at Gmail"), "{err}");
+        assert!(!err.contains("not found in any connected account"), "{err}");
+        assert!(gmail_error_is_transient("gmail api 502 after retries: x"));
+        assert!(!gmail_error_is_transient("gmail api 404: nope"));
     }
 
     #[tokio::test]
@@ -4554,6 +4814,17 @@ mod tests {
         );
         assert!(connected_accounts_in(&dir.path().join("missing")).is_empty());
     }
+
+    #[test]
+    fn a_youtube_brand_channel_is_not_a_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("gmail-tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        std::fs::write(tokens.join("a@x.com.json"), "{}").unwrap();
+        std::fs::write(tokens.join("mixpeek@youtube.brand.json"), "{}").unwrap();
+        assert_eq!(connected_accounts_in(dir.path()), vec!["a@x.com"]);
+        assert_eq!(connected_accounts_by_freshness_in(dir.path()), vec!["a@x.com"]);
+    }
 }
 
 /// AMUX-4833: the quota backoff must fire on the shape Gmail actually sends.
@@ -4653,3 +4924,7 @@ mod gmail_rate_limit_tests {
         assert!(!GmailClient::should_retry_upstream(403, &forbidden, 0));
     }
 }
+
+/// The Email tab's conversation view and thread writes (Gmail's shape).
+#[path = "gmail_mailbox.rs"]
+pub mod mailbox;

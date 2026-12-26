@@ -9,7 +9,7 @@ import { test, expect } from '@playwright/test';
 // menu it is guarding. sw-offline-notice.spec.ts owns the worker's real behaviour.
 test.use({ serviceWorkers: 'block' });
 
-// Ethan, 2026-08-13: "I still can't view the tabs when I click the box which was
+// The owner, 2026-08-13: "I still can't view the tabs when I click the box which was
 // historically a drop-down list of all the tabs." The ⊞ button (#peek-tab-customize)
 // opens #peek-tab-customizer-menu — the show/hide/reorder list of every worker tab.
 // A bottom-sheet fix shipped the same day and he still could not see it, so this
@@ -121,7 +121,7 @@ test('the customizer button is reachable without scrolling the tab strip', async
 
 // THE GLOBAL customizer, which the test above does NOT cover. There are three
 // menus sharing the .tab-customizer-menu class (index.html:499, :1948, :2199)
-// and the peek one is only the second. Ethan's words — "a drop-down list of ALL
+// and the peek one is only the second. The owner's words — "a drop-down list of ALL
 // the tabs" — describe the main nav (Sessions/Board/Cost/.../Terminal/MCP)
 // better than the per-worker one, and the mobile bottom-sheet fix was written
 // against a CSS comment that names the global menu as the clipped case:
@@ -182,7 +182,7 @@ test('the GLOBAL tab customizer opens and its rows are visible on screen', async
   await page.screenshot({ path: `../test-results/tabcust-global-${info.project.name}.png` });
 });
 
-// DASHBOARD ZOOM (Ethan, 2026-09-26: "i click this it doesnt appear"). The
+// DASHBOARD ZOOM (owner, 2026-09-26: "i click this it doesnt appear"). The
 // desktop zoom setting puts CSS `zoom` on <html>, and an inline left/top on the
 // fixed menu is multiplied by it while the button's rect is not. At 120% the
 // menu drew at x=1333 in a 1280px window, which is exactly what his
@@ -213,3 +213,28 @@ for (const zoom of [90, 120, 150]) {
     expect(Math.abs(mt - g.b[3]), `menu not directly under ⊞: ${JSON.stringify(g)}`).toBeLessThan(12);
   });
 }
+
+// The owner, 2026-12-12: "add an X to these tab list drop downs on home and worker
+// details page". Both lists close from their own X, and reopen from the ⊞ after.
+test('an X closes the worker tab list and the home tab list', async ({ page }) => {
+  await openPeek(page);
+  const peekMenu = page.locator('#peek-tab-customizer-menu');
+  await page.locator('#peek-tab-customize').click();
+  await expect(peekMenu).toBeVisible();
+  await peekMenu.getByRole('button', { name: 'Close tab list' }).click();
+  await expect(peekMenu, 'the X left the worker tab list open').toBeHidden();
+  await page.locator('#peek-tab-customize').click();
+  await expect(peekMenu, 'the ⊞ did not reopen the list after the X').toBeVisible();
+  await peekMenu.getByRole('button', { name: 'Close tab list' }).click();
+  await expect(peekMenu).toBeHidden();
+
+  await page.evaluate(() => (window as any).closePeek && (window as any).closePeek());
+  const homeBtn = page.locator('.tab-customize-wrap > .tab-customize-btn');
+  const homeMenu = page.locator('#tab-customizer-menu');
+  await homeBtn.click();
+  await expect(homeMenu).toBeVisible();
+  await homeMenu.getByRole('button', { name: 'Close tab list' }).click();
+  await expect(homeMenu, 'the X left the home tab list open').toBeHidden();
+  await homeBtn.click();
+  await expect(homeMenu, 'the ⊞ did not reopen the list after the X').toBeVisible();
+});

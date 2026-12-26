@@ -13,7 +13,7 @@
 //!   reasoning is about VISIBILITY and it is sound; the conclusion does not
 //!   follow, because `human` is not the only visible bucket. That default
 //!   silently attributed 355 machine-generated `pickup` nudges to a person, and
-//!   Ethan caught it from a screenshot rather than from anything here. Unknown
+//!   The owner caught it from a screenshot rather than from anything here. Unknown
 //!   types now read as `unknown`: just as visible, and honest about what it
 //!   does not know. Kept as a note rather than deleted, because a stale
 //!   rationale is what made the default look considered.
@@ -39,7 +39,7 @@ use super::AppState;
 use crate::db::{PendingEvent, WriteOutcome};
 use amux_core::revision::{EntityType, MutationKind};
 use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -279,7 +279,7 @@ fn collapse_space(s: &str) -> String {
 }
 
 /// Find `message` in a Claude Code transcript and return what the worker said
-/// by the end of that turn (MSG-103434, Ethan, 2026-11-02: "wgat was the answer
+/// by the end of that turn (MSG-103434, the owner, 2026-11-02: "wgat was the answer
 /// to this MSG-103328"). The turn's FIRST `end_turn` is the boundary, because
 /// the last text in the file can be anything: MSG-103328's answer was followed
 /// by a run of "Still unmet. I'm waiting on your decision." from /goal.
@@ -335,6 +335,120 @@ fn reply_in_transcript(
     out
 }
 
+/// The answer to a message sent beside the worker. A Chat tab or Converse
+/// exchange is in that lane's `chat.message` events, a spoken turn in its
+/// conversation's own log. A sidecar's answer is only on its screen, which is
+/// said rather than answered from the worker's transcript.
+fn reply_beside(conn: &rusqlite::Connection, worker: &str, mtype: &str, text: &str, ts: f64, meta: Option<&str>) -> Value {
+    let meta: Value = meta.and_then(|m| serde_json::from_str(m).ok()).unwrap_or(Value::Null);
+    let answer = |found: bool, said: &str, considered: usize| json!({
+        "measured": true, "n_considered": considered, "found": found, "text": said,
+        "ended": if said.is_empty() { "" } else { "end_turn" },
+    });
+    if mtype == "sidecar" {
+        let name = meta["sidecar"].as_str().unwrap_or("sidecar");
+        return json!({"measured": false, "n_considered": 0,
+            "why_unmeasured": format!("sidecar '{name}' answers on its own screen; open it in {worker}'s Sidecars tab")});
+    }
+    if let Some(id) = meta["converse"].as_str() {
+        let turns = super::converse::turns_of(worker, id);
+        let Some(at) = turns.iter().position(|t| t["role"] == "user" && super::session_verbs::redact_secrets(t["text"].as_str().unwrap_or("")) == text) else {
+            return answer(false, "", turns.len());
+        };
+        let said = turns[at + 1..].iter().take_while(|t| t["role"] != "user")
+            .filter_map(|t| t["text"].as_str()).collect::<Vec<_>>().join("\n\n");
+        return answer(true, &said, turns.len());
+    }
+    let lane = if mtype == "converse" { super::chat_worker::converse_key(worker) } else { super::chat_worker::companion_key(worker) };
+    let events = super::chat_worker::read_messages_since(conn, &lane, ts / 1000.0 - 120.0, 400);
+    let Some(turn) = events.iter().find(|m| m["role"] == "user" && super::session_verbs::redact_secrets(m["text"].as_str().unwrap_or("")) == text)
+        .and_then(|m| m["turn_id"].as_str()) else {
+        return answer(false, "", events.len());
+    };
+    let said = events.iter().find(|m| m["role"] == "assistant" && m["turn_id"] == json!(turn));
+    answer(true, said.and_then(|m| m["text"].as_str()).unwrap_or("").trim(), events.len())
+}
+
+/// A message the owner sent beside a worker, for its Messages history.
+pub(crate) struct Beside {
+    pub ts_ms: i64,
+    pub text: String,
+    /// "converse" or "sidecar" ([`CHAT_TYPES`]).
+    pub mtype: &'static str,
+    /// The sender's identity header; empty for the owner.
+    pub origin: String,
+    pub client_meta: Value,
+    /// Skip a message already in the history because the text was also sent to
+    /// a chat lane, which recorded it: any row of this type within this many
+    /// milliseconds that starts with it.
+    pub unless_sent_within_ms: Option<i64>,
+}
+
+/// Record messages sent beside `worker`. A row is identified by (worker, type,
+/// time, text), so saving the same conversation again, before or after a server
+/// restart, adds nothing. Unlike a delivery to the worker itself this mints no
+/// card and does not change whom the worker acts for: it never received them.
+/// Returns the row ids added.
+pub(crate) async fn record_beside(state: &AppState, worker: &str, rows: Vec<Beside>) -> Result<Vec<i64>, String> {
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
+    let considered = rows.len();
+    let src = super::instruction_provenance::current();
+    let added = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let (added_w, session) = (added.clone(), worker.to_string());
+    let wrote = state.store.write_async(move |conn| {
+        let mut ids = Vec::new();
+        for r in &rows {
+            let text = super::session_verbs::redact_secrets(&r.text);
+            let seen: bool = match r.unless_sent_within_ms {
+                Some(w) => conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cmd_history WHERE session=?1 AND ts BETWEEN ?2 AND ?3 AND type=?4 AND substr(text,1,length(?5))=?5)",
+                    rusqlite::params![session, r.ts_ms - w, r.ts_ms + w, r.mtype, text], |x| x.get(0))?,
+                None => conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cmd_history WHERE session=?1 AND ts=?2 AND type=?3 AND text=?4)",
+                    rusqlite::params![session, r.ts_ms, r.mtype, text], |x| x.get(0))?,
+            };
+            if seen {
+                continue;
+            }
+            let pv = super::instruction_provenance::classify(if r.origin.is_empty() { r.mtype } else { "session" }, &r.origin, &src);
+            conn.execute(
+                "INSERT INTO cmd_history (text, type, session, ts, origin, delivery, delivered_at, capture_pending, client_meta, source_kind, source_ref, relayed_from) \
+                 VALUES (?1,?2,?3,?4,?5,'direct',?4,0,?6,?7,?8,?9)",
+                rusqlite::params![text, r.mtype, session, r.ts_ms, r.origin, r.client_meta.to_string(), pv.kind, pv.reference, pv.relayed_from],
+            )?;
+            ids.push(conn.last_insert_rowid());
+        }
+        let events = ids.iter().map(|id| crate::db::PendingEvent {
+            entity_type: amux_core::revision::EntityType::Message,
+            entity_id: format!("MSG-{id}"),
+            mutation: amux_core::revision::MutationKind::Created,
+            payload: None,
+        }).collect::<Vec<_>>();
+        let applied = !ids.is_empty();
+        if let Ok(mut a) = added_w.lock() {
+            *a = ids;
+        }
+        Ok(crate::db::WriteOutcome { applied, events })
+    }).await;
+    let ids = added.lock().map(|a| a.clone()).unwrap_or_default();
+    match wrote {
+        Ok(_) => {
+            if !ids.is_empty() {
+                tracing::info!(session = %worker, added = ids.len(), measured = true, n_considered = considered,
+                    verdict = "beside_message_recorded", "messages sent beside the worker are in its Messages history");
+            }
+            Ok(ids)
+        }
+        Err(e) => {
+            tracing::warn!(session = %worker, error = %e, measured = true, n_considered = considered,
+                verdict = "beside_message_unrecorded", "messages sent beside the worker did not reach its Messages history");
+            Err(e.to_string())
+        }
+    }
+}
+
 /// GET /api/history/{id}/reply: what the worker answered, so "answered in chat"
 /// can be read without scrolling a terminal. It reads the transcript, which can
 /// be hundreds of MB, so it is its own route rather than part of the lookup
@@ -344,24 +458,60 @@ async fn message_reply(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
     const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
-    let raw = id.trim().trim_start_matches("MSG-").trim_start_matches("msg-").trim();
+    // A steer answers with its queue id (`steer-<ulid>`), and a caller holding
+    // only that asked here and got a 400 (Muse, 2026-12-09, AF-1719). The
+    // queue id names the Messages row it was linked to (cmd_history.queue_id),
+    // so resolve it; until a row carries it, say so rather than refuse.
+    let trimmed = id.trim();
+    let resolved: Option<String> = if trimmed.starts_with("steer-") {
+        let (store, qid) = (state.store.clone(), trimmed.to_string());
+        let row = crate::db::interactions::spawn_blocking(move || -> anyhow::Result<Option<(i64, String)>> {
+            use rusqlite::OptionalExtension;
+            let conn = store.read()?;
+            Ok(conn
+                .query_row("SELECT id, session FROM cmd_history WHERE queue_id=?1 ORDER BY id LIMIT 1", [&qid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?)
+        })
+        .await;
+        match row {
+            Ok(Ok(Some((rid, _)))) => Some(rid.to_string()),
+            Ok(Ok(None)) => {
+                tracing::info!(queue_id = %trimmed, measured = false, n_considered = 0, verdict = "message_reply_steer_unrecorded",
+                    "message reply: a steer id with no linked Messages row");
+                return Json(json!({ "id": trimmed, "found": false, "pending": true, "measured": false, "n_considered": 0,
+                    "why_unmeasured": format!("no Messages row carries queue id {trimmed} yet; a steer is recorded when it is accepted, so this id was refused, cleared, or predates that") })).into_response();
+            }
+            Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+        }
+    } else {
+        None
+    };
+    let raw = resolved.as_deref().unwrap_or(trimmed).trim_start_matches("MSG-").trim_start_matches("msg-").trim();
     let Ok(nid) = raw.parse::<i64>() else {
         return err(
             StatusCode::BAD_REQUEST,
-            json!({ "error": format!("'{id}' is not a message id — expected MSG-<number> or a number") }),
+            json!({ "error": format!("'{id}' is not a message id — expected MSG-<number>, a number, or a steer-<id>") }),
         );
     };
     let store = state.store.clone();
     let joined = crate::db::interactions::spawn_blocking(move || -> anyhow::Result<Option<Value>> {
-        let row: Option<(String, String, f64)> = {
-            let conn = store.read()?;
-            conn.query_row("SELECT text, session, ts FROM cmd_history WHERE id=?1", [nid], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        let conn = store.read()?;
+        let row: Option<(String, String, f64, String, Option<String>)> = conn
+            .query_row("SELECT text, session, ts, type, client_meta FROM cmd_history WHERE id=?1", [nid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
-            .ok()
-        };
-        let Some((text, session, ts)) = row else { return Ok(None) };
+            .ok();
+        let Some((text, session, ts, mtype, meta)) = row else { return Ok(None) };
         let base = json!({ "id": nid, "session": session });
+        // A message sent beside the worker was not answered in its transcript.
+        if CHAT_TYPES.contains(&mtype.as_str()) {
+            let mut v = reply_beside(&conn, &session, &mtype, &text, ts, meta.as_deref());
+            v["id"] = json!(nid);
+            v["session"] = json!(session);
+            return Ok(Some(v));
+        }
+        drop(conn);
         let unmeasured = |why: String| {
             let mut v = base.clone();
             v["measured"] = json!(false);
@@ -409,7 +559,7 @@ async fn message_reply(
 /// GET /api/history/{id} — look up ONE message by its id, accepting either a
 /// bare integer or the `MSG-<id>` form the UI shows and people paste.
 ///
-/// Ethan 2026-08-13: "msg api isn't obvious to workers" — a worker told to look
+/// The owner 2026-08-13: "msg api isn't obvious to workers" — a worker told to look
 /// at MSG-28003 had NO endpoint to fetch it. The `MSG-<n>` id it sees is a
 /// `cmd_history` ROW id with a display prefix, and this is the lookup that
 /// matches what the id actually is. (`/api/messages/{id}` read a different
@@ -467,6 +617,8 @@ async fn get_history_item(
                 // A row the restart reconciler resolved as INTERRUPTED carries a
                 // stamp but no delivery (MSG-69352 read "delivered" this way).
                 let interrupted = hist_row.as_ref().and_then(|(_, o)| o.as_deref()).is_some_and(|o| o.starts_with("interrupted"));
+                // Removed, or dropped as out of date: stamped, never delivered.
+                let voided = hist_row.as_ref().and_then(|(_, o)| o.clone()).filter(|o| o.starts_with("void:"));
                 let hist: Option<Option<f64>> = hist_row.map(|(t, _)| t);
                 if waiting {
                     d["delivered"] = json!("waiting in queue");
@@ -475,6 +627,10 @@ async fn get_history_item(
                 } else if interrupted {
                     d["delivered"] = json!("interrupted");
                     d["delivered_source"] = json!(format!("steering_history row {qid} — the server restarted mid-delivery and could not confirm it landed"));
+                    d["queued"] = json!(false);
+                } else if let Some(why) = voided {
+                    d["delivered"] = json!("removed");
+                    d["delivered_source"] = json!(format!("steering_history row {qid}: {why}; it never reached the worker"));
                     d["queued"] = json!(false);
                 } else if let Some(Some(t)) = hist {
                     d["delivered"] = json!("delivered");
@@ -606,8 +762,9 @@ fn ev(id: &str, mutation: MutationKind) -> PendingEvent {
 
 // ---- kind derivation (_MSG_KINDS / _msg_kind / _msg_is_queued) -------------
 
-const MSG_KINDS: [&str; 7] = [
+const MSG_KINDS: [&str; 8] = [
     "human",
+    "mcp",
     "chat",
     "session",
     "schedule",
@@ -655,9 +812,15 @@ pub(crate) const AMUX_TYPES: [&str; 2] = ["system", "pickup"];
 /// one line above it.
 pub(crate) const UNSTAMPED_TYPES: [&str; 1] = ["raw-tmux-fallback"];
 
+/// Messages sent beside the worker rather than into its terminal: its Chat tab,
+/// a Converse conversation, and a named sidecar. One kind, so one filter finds
+/// them; the stored type (and a sidecar's `client_meta.sidecar`) says which.
+/// `converse` rows read "Unclassified" until 2026-12-17.
+pub(crate) const CHAT_TYPES: [&str; 3] = ["chat", "converse", "sidecar"];
+
 /// Canonical kind for a stored type.
 ///
-/// THE UNKNOWN ARM IS THE POINT (AMUX-3737). Ethan: "youre confusing human vs
+/// THE UNKNOWN ARM IS THE POINT (AMUX-3737). The owner: "youre confusing human vs
 /// session messages", over a screenshot of `[amux] You went idle holding
 /// RC-53...` wearing a blue `Human` badge. That row already carried
 /// `origin: board-drive` and `type: pickup`; the classifier read TYPE, did not
@@ -687,9 +850,13 @@ pub(crate) fn msg_kind(mtype: &str) -> &'static str {
         // A message typed into a worker's Chat tab (chat_worker::companion_route
         // records it as type "chat"). Its own kind, so the Messages tab can
         // show and filter Chat apart from the terminal; it read "Unclassified"
-        // until 2026-10-14 (Ethan: "make sure chat messages are captured and
+        // until 2026-10-14 (owner: "make sure chat messages are captured and
         // searchable in messages and they're classified as chat").
-        "chat" => "chat",
+        _ if CHAT_TYPES.contains(&t.as_str()) => "chat",
+        // An MCP client (Muse, ChatGPT, an IDE) driving amux with the owner's
+        // credential (mcp_lineage.rs). Its own kind, never `human`: the owner
+        // did not type it (owner, 2026-12-09).
+        "mcp" => "mcp",
         // Machine-authored. `pickup` is board-drive's auto-pickup prompt.
         _ if AMUX_TYPES.contains(&t.as_str()) => "amux",
         _ if UNSTAMPED_TYPES.contains(&t.as_str()) => "unstamped",
@@ -700,7 +867,7 @@ pub(crate) fn msg_kind(mtype: &str) -> &'static str {
 
 /// WHO SENT a message, as one SQL expression over the stored row.
 ///
-/// Ethan, 2026-10-11: "messages list should also show WHO sent it not just
+/// The owner, 2026-10-11: "messages list should also show WHO sent it not just
 /// that its human". The kind says Human; the person was never on screen.
 ///
 /// NOTHING NEW IS RECORDED HERE, because the send path already stamps it.
@@ -724,10 +891,14 @@ pub(crate) fn sender_sql() -> String {
         "(CASE \
            WHEN COALESCE(origin,'')='' THEN CASE \
              WHEN COALESCE(type,'') IN ({human}) THEN 'owner' \
+             WHEN COALESCE(type,'') IN ('converse','sidecar') THEN 'owner' \
              WHEN COALESCE(type,'') IN ({amux}) THEN 'harness' \
              ELSE 'unknown' END \
            WHEN origin LIKE 'member:%' THEN substr(origin, 8) \
+           WHEN COALESCE(type,'')='mcp' AND origin LIKE 'mcp:%' THEN substr(origin, 5) || ' via MCP' \
+           WHEN COALESCE(type,'')='mcp' AND origin LIKE 'converse:%' THEN 'owner via Converse (' || substr(origin, 10) || ')' \
            WHEN COALESCE(type,'')='chat' AND origin='chat-companion' THEN 'owner' \
+           WHEN COALESCE(type,'')='converse' AND origin='converse-sidecar' THEN 'owner' \
            WHEN COALESCE(type,'')='schedule' AND origin LIKE '[SCHED-%]%' AND instr(origin, ']')>2 \
              THEN substr(origin, 2, instr(origin, ']')-2) \
            ELSE origin END)",
@@ -782,6 +953,7 @@ fn kind_predicate(raw: Option<&str>, params: &mut Vec<rusqlite::types::Value>) -
             "human" => ors.push(inlist(&HUMAN_TYPES, params)),
             "amux" => ors.push(inlist(&AMUX_TYPES, params)),
             "unstamped" => ors.push(inlist(&UNSTAMPED_TYPES, params)),
+            "chat" => ors.push(inlist(&CHAT_TYPES, params)),
             // Anything this build does not classify. Selecting it is how
             // you FIND the types nobody taught msg_kind about, which is
             // the whole reason `unknown` exists as a kind.
@@ -790,7 +962,8 @@ fn kind_predicate(raw: Option<&str>, params: &mut Vec<rusqlite::types::Value>) -
                     .iter()
                     .chain(AMUX_TYPES.iter())
                     .chain(UNSTAMPED_TYPES.iter())
-                    .chain(["session", "schedule", "chat"].iter())
+                    .chain(CHAT_TYPES.iter())
+                    .chain(["session", "schedule", "mcp"].iter())
                     .copied()
                     .collect();
                 ors.push(format!("NOT {}", inlist(&known, params)));
@@ -1087,7 +1260,7 @@ async fn list_history(State(state): State<AppState>, Query(p): Query<ListParams>
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
             // Which workers' messages: `session` and `group` each take a
-            // comma-separated list, and together they are a union (Ethan,
+            // comma-separated list, and together they are a union (owner,
             // 2026-10-25: "multiselect/search for workers + groups" in the
             // Messages tab). None = every worker.
             let scope = message_scope(&amux_home(), p.session.as_deref(), p.group.as_deref());
@@ -1316,7 +1489,7 @@ async fn list_history(State(state): State<AppState>, Query(p): Query<ListParams>
             if let Some(pred) = kind_predicate(p.kind.as_deref(), &mut params) {
                 where_cl.push(pred);
             }
-            // WHO SENT IT (Ethan, 2026-10-11). Exact match on the same
+            // WHO SENT IT (owner, 2026-10-11). Exact match on the same
             // expression the row's `sender` field is read from.
             let sender_f = p.sender.as_deref().unwrap_or("").trim().to_string();
             if !sender_f.is_empty() {
@@ -1448,6 +1621,11 @@ struct MessageCardLink {
     session: String,
     card_id: String,
     reason: String,
+    /// Move a misfiled link: the card the message is linked to now. The move
+    /// happens only when it still is; both cards' logs record it with the
+    /// reason (AF-1969: intake had folded unrelated requests onto one card).
+    #[serde(default)]
+    replaces: Option<String>,
 }
 
 async fn link_card(
@@ -1489,6 +1667,7 @@ async fn link_card(
         reason.clone(),
         actor.clone(),
     );
+    let replaces = body.replaces.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned);
     let reply = Arc::new(Mutex::new(None));
     let reply_w = reply.clone();
     let result=state.store.write_async(move |conn| {
@@ -1499,8 +1678,31 @@ async fn link_card(
             None => (StatusCode::NOT_FOUND,json!({"error":"message not found","message_id":nid})),
             Some((actual,_)) if actual!=expected_session =>
                 (StatusCode::CONFLICT,json!({"error":"message session does not match the reviewed request","message_id":nid})),
+            Some((_,Some(existing))) if existing!=target && replaces.as_deref()==Some(existing.as_str()) => match bs::get_issue(conn,&target)? {
+                None => (StatusCode::NOT_FOUND,json!({"error":"card not found","card_id":target})),
+                Some(card) if card.archived!=0 =>
+                    (StatusCode::CONFLICT,json!({"error":"card must be unarchived; reconcile archived work through the board first","card_id":target})),
+                Some(mut card) => {
+                    conn.execute("UPDATE cmd_history SET card_id=?1,capture_pending=0 WHERE id=?2 AND card_id=?3",rusqlite::params![target,nid,existing])?;
+                    let by = if who.is_empty() {"api"} else {&who};
+                    let now = chrono::Local::now().format("%H:%M").to_string();
+                    card.log=Some(bs::append_log(card.log.as_deref(),&now,&format!("Original MSG-{nid} moved here from {existing} by {by}: {why}")));
+                    card.updated=chrono::Utc::now().timestamp(); card.rev+=1; card.version+=1;
+                    bs::save_patched(conn,&mut card)?;
+                    events.push(PendingEvent {entity_type:EntityType::Task,entity_id:card.id.clone(),mutation:MutationKind::Updated,payload:Some(card.snapshot())});
+                    if let Some(mut old) = bs::get_issue(conn,&existing)? {
+                        old.log=Some(bs::append_log(old.log.as_deref(),&now,&format!("MSG-{nid} moved to {target} by {by}: {why}")));
+                        old.updated=chrono::Utc::now().timestamp(); old.rev+=1; old.version+=1;
+                        bs::save_patched(conn,&mut old)?;
+                        events.push(PendingEvent {entity_type:EntityType::Task,entity_id:old.id.clone(),mutation:MutationKind::Updated,payload:Some(old.snapshot())});
+                    }
+                    events.push(ev(&nid.to_string(),MutationKind::Updated));
+                    tracing::info!(message_id=nid,from=%existing,to=%target,measured=true,n_considered=1,verdict="message_card_moved","a misfiled message link was moved to its own card");
+                    (StatusCode::OK,json!({"message_id":nid,"card_id":target,"moved_from":existing,"changed":true,"applied":true,"command_resent":false}))
+                }
+            },
             Some((_,Some(existing))) if existing!=target =>
-                (StatusCode::CONFLICT,json!({"error":"message already has a different card; reconcile that existing work first","message_id":nid,"card_id":existing})),
+                (StatusCode::CONFLICT,json!({"error":"message already has a different card; pass replaces with that card to move a misfiled link, or reconcile that existing work first","message_id":nid,"card_id":existing})),
             Some((_,Some(existing))) =>
                 (StatusCode::OK,json!({"message_id":nid,"card_id":existing,"changed":false,"applied":false,"command_resent":false})),
             Some((_,None)) => match bs::get_issue(conn,&target)? {
@@ -1560,7 +1762,7 @@ fn ts_or_now(v: Option<&Value>) -> i64 {
     js_int(v).unwrap_or_else(now_ms)
 }
 
-async fn append_history(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn append_history(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let text = body
         .get("text")
         .and_then(Value::as_str)
@@ -1588,6 +1790,36 @@ async fn append_history(State(state): State<AppState>, Json(body): Json<Value>) 
         .chars()
         .take(80)
         .collect();
+    // Pushed by an MCP client through this server's hop: its row, not the owner's.
+    let (htype, origin) = super::mcp_lineage::history_stamp(&htype, origin);
+    // A row of type `user` with no origin is how the owner's own messages are
+    // stored, and readers (the accountability sweep among them) act on it as
+    // the owner's word. Only the owner writes one; a worker's row carries the
+    // worker as its origin, whatever the body says.
+    let (htype, origin) = if super::standing_approvals::is_owner_request(&headers) {
+        (htype, origin)
+    } else {
+        if htype == "user" {
+            tracing::warn!(target: "amux::auth", measured = true, n_considered = 1, verdict = "history_user_row_refused",
+                caller = %super::session_verbs::hdr_worker(&headers), session = %session,
+                "a caller that is not the owner tried to add a history row of type user; refused");
+            return err(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "only the owner adds a row of type user", "code": "owner_only" }),
+            );
+        }
+        let worker = super::session_verbs::hdr_worker(&headers);
+        let origin = if !worker.is_empty() {
+            worker
+        } else if origin.trim().is_empty() {
+            "unproven-caller".to_string()
+        } else {
+            // Kept for the reader, marked so it never passes for a worker's
+            // verified name.
+            format!("unproven-caller: {origin}").chars().take(80).collect()
+        };
+        (htype, origin)
+    };
     let (text, hits) = redact_secrets(&text);
     if hits > 0 {
         tracing::info!(
@@ -2032,6 +2264,33 @@ mod tests {
         );
     }
 
+    /// AF-1969: a message intake folded onto an unrelated card moves to its
+    /// own card only when the caller names the card it is on now.
+    #[tokio::test]
+    async fn a_misfiled_link_moves_only_when_the_current_card_is_named() {
+        let (app, state, _dir) = app_with_state();
+        state.store.write(|conn| {
+            conn.execute("INSERT INTO cmd_history(id,text,type,session,ts,card_id) VALUES (1,'build the complaints feature','user','w',1000,'OLD-1')",[])?;
+            for id in ["OLD-1","NEW-1"] {
+                conn.execute("INSERT INTO issues(id,title,desc,status,session,creator,created,updated,owner_type,type) VALUES (?1,'t','d','todo','w','test',1,1,'agent','code')",[id])?;
+            }
+            Ok(WriteOutcome {applied:true,events:vec![]})
+        }).unwrap();
+        let (status, body) = send(&app, "PUT", "/api/history/1/card", Some(json!({"session":"w","card_id":"NEW-1","reason":"misfiled"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "without replaces a linked message stays put: {body}");
+        let (status, body) = send(&app, "PUT", "/api/history/1/card", Some(json!({"session":"w","card_id":"NEW-1","reason":"misfiled","replaces":"OTHER-9"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "naming the wrong current card moves nothing: {body}");
+        let (status, body) = send(&app, "PUT", "/api/history/1/card", Some(json!({"session":"w","card_id":"NEW-1","reason":"intake folded it onto OLD-1","replaces":"OLD-1"}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["moved_from"], "OLD-1");
+        let conn = state.store.read().unwrap();
+        let card: String = conn.query_row("SELECT card_id FROM cmd_history WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(card, "NEW-1");
+        let log = |id: &str| conn.query_row("SELECT log FROM issues WHERE id=?1", [id], |r| r.get::<_, String>(0)).unwrap();
+        assert!(log("NEW-1").contains("moved here from OLD-1"), "{}", log("NEW-1"));
+        assert!(log("OLD-1").contains("MSG-1 moved to NEW-1"), "{}", log("OLD-1"));
+    }
+
     #[tokio::test]
     async fn explicit_card_link_refuses_mistargeting_and_rolls_back_on_failure() {
         let (app, state, _dir) = app_with_state();
@@ -2393,7 +2652,7 @@ mod tests {
         assert_eq!(seen, 7, "5 seeded + 2 unclassified, each counted once");
     }
 
-    /// AMUX-3737. Ethan: "youre confusing human vs session messages", over a
+    /// AMUX-3737. The owner: "youre confusing human vs session messages", over a
     /// screenshot of `[amux] You went idle holding RC-53...` wearing a blue
     /// `Human` badge.
     ///
@@ -2422,7 +2681,9 @@ mod tests {
         // verified) and not `amux` (a person probably did type it).
         assert_eq!(msg_kind("raw-tmux-fallback"), "unstamped");
         assert_eq!(msg_kind("chat"), "chat", "a Chat tab message is its own kind, not Unclassified");
-        // THE SPECIMEN: the type on MSG-33250, the row in Ethan's screenshot.
+        assert_eq!(msg_kind("converse"), "chat", "so is a Converse one");
+        assert_eq!(msg_kind("sidecar"), "chat", "and a sidecar's");
+        // THE SPECIMEN: the type on MSG-33250, the row in the owner's screenshot.
         assert_eq!(
             msg_kind("pickup"),
             "amux",
@@ -2814,7 +3075,7 @@ mod tests {
         assert_eq!(texts(&mini), vec!["from the mac mini"]);
     }
 
-    /// WHO SENT IT (Ethan, 2026-10-11): each row names its sender, `?sender=`
+    /// WHO SENT IT (owner, 2026-10-11): each row names its sender, `?sender=`
     /// narrows to one, and the facet lists every sender with its count, all
     /// from the one `sender_sql` expression.
     #[tokio::test]
@@ -2892,8 +3153,8 @@ mod tests {
         state
             .store
             .write_async(|conn| {
-                conn.execute("INSERT INTO org_members (id,email,name,role,joined_at) VALUES ('m1','ethan@mixpeek.com','Ethan','member',1)", [])?;
-                conn.execute("INSERT INTO cmd_history (text, type, session, ts, origin) VALUES ('page send','user','w',1000,'member:ethan@mixpeek.com')", [])?;
+                conn.execute("INSERT INTO org_members (id,email,name,role,joined_at) VALUES ('m1','owner@mixpeek.com','Owner','member',1)", [])?;
+                conn.execute("INSERT INTO cmd_history (text, type, session, ts, origin) VALUES ('page send','user','w',1000,'member:owner@mixpeek.com')", [])?;
                 conn.execute("INSERT INTO cmd_history (text, type, session, ts, origin) VALUES ('typed in pane','user','w',1001,'pane')", [])?;
                 Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
             })
@@ -2902,14 +3163,14 @@ mod tests {
         let (_, all) = send(&app, "GET", "/api/history", None).await;
         let rows = all.as_array().unwrap();
         let page = rows.iter().find(|r| r["text"] == "page send").expect("page send row");
-        assert_eq!(page["author_key"], json!("person:ethan@mixpeek.com"));
-        assert_eq!(page["author_name"], json!("Ethan"));
+        assert_eq!(page["author_key"], json!("person:owner@mixpeek.com"));
+        assert_eq!(page["author_name"], json!("Owner"));
         assert_eq!(page["author_verdict"], json!("person"));
         let pane = rows.iter().find(|r| r["text"] == "typed in pane").expect("pane row");
         assert_eq!(pane["author_verdict"], json!("unresolved"), "an unknown stamp says so");
         let id = page["id"].as_i64().unwrap();
         let (_, one) = send(&app, "GET", &format!("/api/history/{id}"), None).await;
-        assert_eq!(one["author_key"], json!("person:ethan@mixpeek.com"), "the single lookup agrees");
+        assert_eq!(one["author_key"], json!("person:owner@mixpeek.com"), "the single lookup agrees");
     }
 
     /// The filter's options come from the DATA, so the UI can only offer a
@@ -2996,6 +3257,62 @@ mod tests {
             total_for(app.clone(), "/api/history?sessions=1").await,
             None
         );
+    }
+
+    /// MCP lineage (owner, 2026-12-09: "make sure these services have lineage
+    /// so that they appear correctly in messages ... rather than assuming
+    /// they're all human"). A row the MCP server's hop pushed, and a send its
+    /// call delivered, are the client's own kind with its name; a plain request
+    /// that forges the via header is still the owner's. The hop headers come
+    /// from `hop_headers`, the function discover.rs's loopback call uses, so
+    /// dropping the via there turns the first assertion back to `human`.
+    #[tokio::test]
+    async fn an_mcp_clients_message_is_its_own_kind_and_a_forged_via_is_not() {
+        use crate::api::mcp_lineage;
+        let (router, state, _dir) = app_with_state();
+        let app = router.layer(axum::middleware::from_fn(mcp_lineage::layer));
+        let sid = mcp_lineage::register(&json!({"clientInfo": {"name": "lineage-test", "version": "1"}}), &axum::http::HeaderMap::new());
+        let mut caller = axum::http::HeaderMap::new();
+        caller.insert(mcp_lineage::SESSION_HEADER, sid.parse().unwrap());
+        let push = |hdrs: Vec<(String, String)>, text: &'static str| {
+            let app = app.clone();
+            async move {
+                let mut b = Request::builder().method("POST").uri("/api/history").header("content-type", "application/json");
+                for (k, v) in hdrs {
+                    b = b.header(k, v);
+                }
+                let res = app.oneshot(b.body(Body::from(json!({"text": text, "session": "w"}).to_string())).unwrap()).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+            }
+        };
+        push(mcp_lineage::hop_headers(&caller), "through the mcp hop").await;
+        push(vec![(mcp_lineage::VIA_HEADER.into(), "mcp:Muse".into())], "forged via").await;
+        push(vec![], "plain owner").await;
+        // The send recorder itself, run as the hop's request runs it.
+        let row = mcp_lineage::scoped("lineage-test".into(), crate::api::session_verbs::cmd_hist_record_with_id(
+            &state, "w", "sent by the client", "user", "", true, crate::api::session_verbs::DeliveryMeta::direct(),
+        )).await;
+        assert!(row > 0);
+
+        let (_, rows) = send(&app, "GET", "/api/history?session=w", None).await;
+        let by = |t: &str| rows.as_array().unwrap().iter().find(|r| r["text"] == json!(t)).cloned().unwrap_or(Value::Null);
+        for t in ["through the mcp hop", "sent by the client"] {
+            let r = by(t);
+            assert_eq!((r["kind"].as_str(), r["origin"].as_str()), (Some("mcp"), Some("mcp:lineage-test")), "{t}: {r}");
+            assert_eq!(r["sender"], json!("lineage-test via MCP"), "{t}: {r}");
+            assert_eq!(r["author_name"], json!("lineage-test via MCP"), "{t}: {r}");
+        }
+        for t in ["forged via", "plain owner"] {
+            assert_eq!(by(t)["kind"], json!("human"), "{t}: a forged via is the owner's, as before");
+        }
+        let (_, counts) = send(&app, "GET", "/api/history?counts=1&session=w", None).await;
+        assert_eq!((counts["human"].as_i64(), counts["mcp"].as_i64(), counts["all"].as_i64()), (Some(2), Some(2), Some(4)), "{counts}");
+        let (_, only) = send(&app, "GET", "/api/history?kind=mcp&session=w", None).await;
+        assert_eq!(only.as_array().unwrap().len(), 2, "{only}");
+        let (_, humans) = send(&app, "GET", "/api/history?kind=human&session=w", None).await;
+        assert_eq!(humans.as_array().unwrap().len(), 2, "{humans}");
+        let (_, unknown) = send(&app, "GET", "/api/history?kind=unknown&session=w", None).await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0, "mcp is a known kind: {unknown}");
     }
 
     #[tokio::test]
@@ -3314,7 +3631,7 @@ mod tests {
 
     /// AMUX-4590. The linked-cards join must look children up through
     /// idx_issues_epic. Without it the plan scans every issue once per message
-    /// card, which cost 9.8 s on a 500-row page and 30 to 99 s on Ethan's phone.
+    /// card, which cost 9.8 s on a 500-row page and 30 to 99 s on the owner's phone.
     #[tokio::test]
     async fn linked_cards_lineage_uses_the_epic_index_instead_of_scanning_issues() {
         let (_app, state, _dir) = app_with_state();

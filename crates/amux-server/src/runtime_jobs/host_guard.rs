@@ -30,6 +30,21 @@
 //!    reversible and costs the work nothing but speed. Killing stays a human
 //!    decision (ethos rule 8); the endpoint lists every candidate so the owner
 //!    can decide.
+//! 4. **The server keeps a CPU reserve.** Every process under a worker's pane
+//!    runs at nice `AMUX_WORKER_NICE` (default 5), always, while the server,
+//!    Tailscale and macOS's own services stay at 0. Nice only matters when the
+//!    CPU is contended, so a quiet machine loses nothing, and a saturated one
+//!    still answers the dashboard and the remote link. Measured 2026-12-18 to
+//!    12-19: load up to 156 on 28 cores with 1304 processes at nice 0, and
+//!    `/api/sessions` from a Tailscale client took up to 120s, which reads as
+//!    "cannot connect". The runaway rule above only caught processes that had
+//!    averaged most of a core for 15 minutes; rustc and test runs are shorter
+//!    and were never caught. A pane's root keeps the value, so what it starts
+//!    later inherits it; the 30s tick catches anything started at 0.
+//!
+//! 5. **Process starts are counted.** A machine can lose whole cores to
+//!    starting processes too short for `ps` to show. [`super::process_starts`]
+//!    counts them each tick and names the scripts behind them.
 //!
 //! `GET /api/metrics/host/pressure` serves the latest sample.
 
@@ -59,6 +74,11 @@ fn runaway_avg_cores() -> f64 { env_f64("AMUX_RUNAWAY_AVG_CORES", 0.8) }
 /// Nice value a runaway is lowered to. `AMUX_RUNAWAY_RENICE=0` reports only.
 fn renice_enabled() -> bool { std::env::var("AMUX_RUNAWAY_RENICE").map(|v| v.trim() != "0").unwrap_or(true) }
 const RENICE_TO: i32 = 10;
+/// Nice value every worker pane's processes are held at, so the server keeps
+/// the CPU when the machine is saturated. `AMUX_WORKER_NICE=0` turns it off.
+fn worker_nice() -> i32 {
+    std::env::var("AMUX_WORKER_NICE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5).clamp(0, 20)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -145,9 +165,44 @@ pub struct HostPressure {
     /// Who is using the CPU and memory: workers, and where the rest is.
     /// None when `ps` did not run this tick.
     pub utilization: Option<Utilization>,
+    /// The largest processes by memory footprint, every kind, resampled every
+    /// `AMUX_FOOTPRINT_SAMPLE_SECS`. None when `ps` did not run this tick.
+    pub memory: Option<MemoryHolders>,
     /// Automated ticks skipped because the host was critical, by loop, since boot.
     pub deferred: BTreeMap<String, u64>,
+    /// This tick's CPU reserve for the server (rule 4). None when `ps` did not run.
+    pub reserve: Option<Reserve>,
+    /// Processes started a second, and what starts them (process_starts.rs).
+    /// None when it could not be counted this tick.
+    pub process_starts: Option<super::process_starts::ProcessStarts>,
+    /// CPU, disk and network rates, and who waited for a CPU (host_profile.rs).
+    /// None when `ps` did not run this tick.
+    pub profile: Option<super::host_profile::Profile>,
     pub sampled_at: i64,
+}
+
+/// One tick of the server's CPU reserve: worker pane processes held at `nice`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Reserve {
+    /// The value worker processes are held at; 0 means the reserve is off.
+    pub nice: i32,
+    /// Processes under a worker pane this tick.
+    pub n_considered: usize,
+    /// Lowered this tick (they were below `nice`).
+    pub lowered: usize,
+    /// Could not be lowered (another user's process, or it exited first).
+    pub failed: usize,
+    /// One failure's reason, so a sweep can tell EPERM from a race.
+    pub first_error: Option<String>,
+}
+
+#[cfg(test)]
+pub(crate) fn blank_pressure() -> HostPressure {
+    HostPressure {
+        level: Level::Ok, reasons: vec![], readings: Readings::default(), measured: true, why_unmeasured: None, n_considered: 0,
+        runaways: vec![], utilization: None, memory: None, deferred: BTreeMap::new(), reserve: None, process_starts: None,
+        profile: None, sampled_at: 0,
+    }
 }
 
 #[cfg(not(test))]
@@ -171,8 +226,9 @@ fn slot() -> &'static RwLock<Option<HostPressure>> {
 pub fn set_level_for_test(level: Option<Level>) {
     *slot().write().unwrap() = level.map(|level| HostPressure {
         level, reasons: vec!["test pressure".into()], readings: Readings::default(), measured: true,
-        why_unmeasured: None, n_considered: 0, runaways: vec![], utilization: None, deferred: BTreeMap::new(),
-        sampled_at: chrono::Utc::now().timestamp(),
+        why_unmeasured: None, n_considered: 0, runaways: vec![], utilization: None, memory: None, deferred: BTreeMap::new(),
+        reserve: None, process_starts: None,
+ profile: None, sampled_at: chrono::Utc::now().timestamp(),
     });
 }
 
@@ -200,6 +256,11 @@ pub fn critical_now() -> Option<String> {
     let p = slot().read().ok().and_then(|g| g.clone())?;
     let now = chrono::Utc::now().timestamp();
     (p.measured && p.level == Level::Critical && now - p.sampled_at <= 180).then(|| p.reasons.join("; "))
+}
+
+/// Free space on the amux home volume, from the last sample.
+pub fn disk_free_gb() -> Option<f64> {
+    slot().read().ok().and_then(|g| g.clone())?.readings.disk_free_gb
 }
 
 /// Should an AUTOMATED loop start new work right now? False only while
@@ -380,9 +441,9 @@ pub fn parse_ps(text: &str) -> Vec<Proc> {
 }
 
 /// Agent CLIs are the worker itself, not a tool it ran; never reniced.
-fn is_agent_cli(comm: &str) -> bool {
+pub(super) fn is_agent_cli(comm: &str) -> bool {
     let base = comm.rsplit('/').next().unwrap_or(comm);
-    matches!(base, "claude" | "codex" | "gemini" | "opencode" | "muse" | "grok" | "tmux" | "amux-server-rs" | "amux-server")
+    matches!(base, "claude" | "codex" | "gemini" | "opencode" | "muse" | "grok" | "tmux" | "amux-server-rs" | "amux-server" | "amux-tool-runner")
 }
 
 /// Worker tool processes that meet the runaway bar. `panes` maps a pane's
@@ -529,41 +590,61 @@ pub fn is_service_manager(comm: &str) -> bool {
     matches!(comm.rsplit('/').next().unwrap_or(comm), "systemd" | "launchd")
 }
 
+/// Walk up from `pid` to a worker pane (`Ok(worker)`) or the topmost ancestor
+/// below pid 1 (`Err(root)`). Shared by the CPU attribution and the memory
+/// holders, so a process is charged to the same owner in both tables.
+fn owner_of(by_pid: &HashMap<u32, &Proc>, panes: &HashMap<u32, String>, self_pid: u32, pid: u32) -> Result<String, u32> {
+    let (mut cur, mut top) = (pid, pid);
+    for _ in 0..64 {
+        if let Some(w) = panes.get(&cur) {
+            return Ok(w.clone());
+        }
+        match by_pid.get(&cur) {
+            // The server is a boundary too: each job it runs (a shell
+            // schedule, a shell run, a probe) is its own tree, so a lane's
+            // watch script does not read as the server's CPU (mixpeek-dev,
+            // 2026-11-29: 327% and 462% charged to amux-server-rs while its
+            // own threads used 12% to 37% of a core).
+            Some(p) if p.ppid > 1
+                && p.ppid != cur
+                && p.ppid != self_pid
+                && !by_pid.get(&p.ppid).is_some_and(|pp| is_service_manager(&pp.comm)) =>
+            {
+                top = cur;
+                cur = p.ppid;
+            }
+            Some(_) => return Err(cur),
+            None => return Err(top),
+        }
+    }
+    Err(cur)
+}
+
+/// The kind of tree `root` heads. `comm` is the root's executable path.
+fn tree_kind(by_pid: &HashMap<u32, &Proc>, root: u32, comm: &str, self_pid: u32) -> &'static str {
+    if root != self_pid && by_pid.get(&root).is_some_and(|r| r.ppid == self_pid) {
+        "amux_job"
+    } else {
+        root_kind(comm, root, self_pid)
+    }
+}
+
 /// Charge every process to a worker pane or a root tree. Pure, so the
 /// attribution is testable without a machine.
 pub fn utilization(procs: &[Proc], panes: &HashMap<u32, String>, ncpu: usize, self_pid: u32) -> Utilization {
     let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
-    // Walk up to a pane (worker) or the topmost ancestor below pid 1.
-    let owner = |pid: u32| -> Result<String, u32> {
-        let (mut cur, mut top) = (pid, pid);
-        for _ in 0..64 {
-            if let Some(w) = panes.get(&cur) {
-                return Ok(w.clone());
-            }
-            match by_pid.get(&cur) {
-                // The server is a boundary too: each job it runs (a shell
-                // schedule, a shell run, a probe) is its own tree, so a lane's
-                // watch script does not read as the server's CPU (mixpeek-dev,
-                // 2026-11-29: 327% and 462% charged to amux-server-rs while its
-                // own threads used 12% to 37% of a core).
-                Some(p) if p.ppid > 1
-                    && p.ppid != cur
-                    && p.ppid != self_pid
-                    && !by_pid.get(&p.ppid).is_some_and(|pp| is_service_manager(&pp.comm)) =>
-                {
-                    top = cur;
-                    cur = p.ppid;
-                }
-                Some(_) => return Err(cur),
-                None => return Err(top),
-            }
-        }
-        Err(cur)
-    };
+    let owner = |pid: u32| owner_of(&by_pid, panes, self_pid, pid);
     let mut workers: HashMap<String, WorkerUse> = HashMap::new();
     let mut roots: HashMap<u32, OtherUse> = HashMap::new();
     let mut total = 0.0;
     for p in procs {
+        // The sampler's own `ps`, a child of this server, is a few ms old when it
+        // reads itself, so Linux's %cpu (cputime over lifetime) puts it at 100 to
+        // 400% (mixpeek-dev, 2026-12-05: every sample showed a new ps pid as an
+        // amux_job on a box the guard already read as critical). It is not load.
+        if p.ppid == self_pid && p.comm.rsplit('/').next() == Some("ps") {
+            continue;
+        }
         total += p.pcpu;
         let rss = p.rss_kb as f64 / 1024.0;
         match owner(p.pid) {
@@ -576,11 +657,7 @@ pub fn utilization(procs: &[Proc], panes: &HashMap<u32, String>, ncpu: usize, se
             Err(root) => {
                 let comm = by_pid.get(&root).map(|r| r.comm.as_str()).unwrap_or(p.comm.as_str());
                 let e = roots.entry(root).or_insert_with(|| OtherUse {
-                    kind: if root != self_pid && by_pid.get(&root).is_some_and(|r| r.ppid == self_pid) {
-                        "amux_job".to_string()
-                    } else {
-                        root_kind(comm, root, self_pid).to_string()
-                    },
+                    kind: tree_kind(&by_pid, root, comm, self_pid).to_string(),
                     root_pid: root,
                     command: comm.chars().take(160).collect(),
                     cpu_percent: 0.0,
@@ -643,8 +720,20 @@ pub fn utilization(procs: &[Proc], panes: &HashMap<u32, String>, ncpu: usize, se
 /// runaway check and the utilization. None when `ps` did not run.
 fn sample_procs() -> Option<(Vec<Proc>, HashMap<u32, String>)> {
     let ps = run("ps", PS_ARGS)?;
-    let panes = run("tmux", &["list-panes", "-a", "-F", "#{session_name} #{pane_pid}"]).map(|s| parse_panes(&s)).unwrap_or_default();
-    Some((parse_ps(&ps), panes))
+    let mut panes = run("tmux", &["list-panes", "-a", "-F", "#{session_name} #{pane_pid}"]).map(|s| parse_panes(&s)).unwrap_or_default();
+    let procs = parse_ps(&ps);
+    add_tool_hosts(&mut panes, &procs);
+    Some((procs, panes))
+}
+
+/// A worker's commands run under its tool host ([`crate::tool_host`]), not under
+/// its pane, so the host counts as one more root of that worker.
+fn add_tool_hosts(panes: &mut HashMap<u32, String>, procs: &[Proc]) {
+    if panes.is_empty() {
+        return; // no pane map: nothing here is attributed to workers
+    }
+    let is_host = |pid: u32| procs.iter().any(|p| p.pid == pid && crate::tool_host::is_runner(&p.comm));
+    panes.extend(crate::tool_host::host_pids(&crate::config::amux_home(), is_host));
 }
 
 /// A sample at most `max_age_s` old: the tick's when fresh, else a new one.
@@ -662,6 +751,356 @@ pub fn utilization_fresh(max_age_s: i64) -> Option<Utilization> {
     Some(u)
 }
 
+// ---- memory holders (by footprint) -------------------------------------------
+//
+// AF-1683 / mixpeek/amux#505. From 2026-11-27 the Mac's swap sat at 97 to 98%
+// for four days and the resources boundary refused 156 heavy commands. The
+// holder was macOS's own fseventsd: 74 GB of footprint, 65 GB of it compressed
+// or swapped, about 9.5 GB resident. Every amux table ranked memory by `ps`
+// RSS, so it read as "large but not the problem", and the first diagnosis sent
+// to the owner was "too many workers". Footprint (`top`'s MEM column, the
+// kernel's phys_footprint, the number Activity Monitor shows) includes the
+// compressed and swapped pages that RSS leaves out, so the holders here are
+// ranked by it and each row carries both.
+
+/// Seconds between footprint samples. One `top -l 1` costs about a second of
+/// system CPU on a 1400-process Mac, so it runs every few ticks, not every tick.
+fn footprint_every_secs() -> i64 { env_f64("AMUX_FOOTPRINT_SAMPLE_SECS", 120.0) as i64 }
+/// A non-worker process holding at least this share of RAM by footprint...
+pub fn hog_share() -> f64 { env_f64("AMUX_MEMORY_HOG_SHARE", 0.25) }
+/// ...for at least this long fails `host.no_process_hoards_memory`.
+pub fn hog_secs() -> i64 { env_f64("AMUX_MEMORY_HOG_SECS", 3600.0) as i64 }
+/// A cleared hog stays listed this long so its incident heals by name.
+const CLEARED_KEEP_S: i64 = 7200;
+/// Holders published per sample.
+const HOLDERS_KEEP: usize = 10;
+
+/// One process, ranked by footprint.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MemoryHolder {
+    pub pid: u32,
+    /// Executable base name.
+    pub name: String,
+    /// Executable path, from `ps`.
+    pub command: String,
+    /// `worker` | `amux_server` | `amux_job` | `system` | `apps` | `vm` | `detached`
+    pub kind: String,
+    /// The worker whose pane it runs under, when `kind` is `worker`.
+    pub worker: Option<String>,
+    /// Resident plus compressed plus swapped: what Activity Monitor shows.
+    pub footprint_mb: f64,
+    /// `ps` RSS. Footprint minus this is what is compressed or swapped out.
+    pub resident_mb: f64,
+    /// macOS: top's CMPRS. Linux: VmSwap.
+    pub compressed_mb: f64,
+    pub share_of_ram: f64,
+    /// Seconds this process has held at least `hog_share` of RAM; None below it.
+    pub held_over_share_s: Option<i64>,
+}
+
+/// A process that held over the share for the window and is now gone or under it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ClearedHolder {
+    pub key: String,
+    pub cleared_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MemoryHolders {
+    pub measured: bool,
+    pub why_unmeasured: Option<String>,
+    /// Processes whose footprint was read this sample.
+    pub n_considered: usize,
+    /// `top` (macOS) or `/proc` (Linux).
+    pub source: String,
+    pub ram_total_mb: Option<f64>,
+    /// Largest footprint first, every kind including the system.
+    pub holders: Vec<MemoryHolder>,
+    /// One sentence naming the largest holder: what the resources boundary prints.
+    pub largest: Option<String>,
+    /// Non-worker processes over `hog_share` of RAM for `hog_secs` or more.
+    pub hogs: Vec<MemoryHolder>,
+    pub cleared: Vec<ClearedHolder>,
+    pub hog_share: f64,
+    pub hog_secs: i64,
+    pub sample_ms: u64,
+    pub sampled_at: i64,
+}
+
+/// What a kind is, in the words a refusal uses.
+pub fn kind_phrase(kind: &str, worker: Option<&str>) -> String {
+    match kind {
+        "worker" => format!("worker {}", worker.unwrap_or("?")),
+        "amux_server" => "the amux server".into(),
+        "amux_job" => "a job the amux server runs".into(),
+        "system" => "the system, not a worker".into(),
+        "apps" => "an app the owner runs, not a worker".into(),
+        "vm" => "a virtual machine".into(),
+        _ => "a detached process no worker owns".into(),
+    }
+}
+
+/// The incident key for one holder: name and pid, so a restarted daemon is a new incident.
+pub fn holder_key(h: &MemoryHolder) -> String {
+    format!("{}:{}", h.name, h.pid)
+}
+
+fn gb(mb: f64) -> String {
+    format!("{:.1} GB", mb / 1024.0)
+}
+
+/// The sentence the boundary prints. Pure.
+pub fn largest_sentence(h: &MemoryHolder) -> String {
+    let off = (h.footprint_mb - h.resident_mb).max(0.0);
+    format!(
+        "Largest memory holder: {} (pid {}, {}) with a {} footprint, {} of it compressed or swapped, {} resident ({:.0}% of RAM).",
+        h.name, h.pid, kind_phrase(&h.kind, h.worker.as_deref()), gb(h.footprint_mb), gb(off), gb(h.resident_mb), 100.0 * h.share_of_ram
+    )
+}
+
+/// `top -l 1 -o mem -stats pid,mem,cmprs,command` rows: (pid, footprint MiB, compressed MiB).
+/// MEM is phys_footprint, which already includes the compressed pages, so the
+/// two are never added. Pure.
+pub fn parse_top_footprint(text: &str) -> Vec<(u32, f64, f64)> {
+    let mib = |f: &str| top_size_mib(f.trim_end_matches(['+', '-']));
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 4 {
+                return None;
+            }
+            let pid = f[0].trim_end_matches('*').parse().ok()?;
+            Some((pid, mib(f[1])?, mib(f[2])?))
+        })
+        .collect()
+}
+
+/// `1684M`, `74G`, `582K`, `0B` -> MiB.
+fn top_size_mib(f: &str) -> Option<f64> {
+    let (num, mult) = match f.chars().last()? {
+        'B' => (&f[..f.len() - 1], 1.0 / 1048576.0),
+        'K' => (&f[..f.len() - 1], 1.0 / 1024.0),
+        'M' => (&f[..f.len() - 1], 1.0),
+        'G' => (&f[..f.len() - 1], 1024.0),
+        'T' => (&f[..f.len() - 1], 1048576.0),
+        _ => return None,
+    };
+    num.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v * mult)
+}
+
+/// Linux `/proc/<pid>/status`: (VmRSS + VmSwap, VmSwap) in MiB.
+pub fn parse_proc_status_footprint(status: &str) -> Option<(f64, f64)> {
+    let kb = |k: &str| status.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<f64>().ok());
+    let rss = kb("VmRSS:")?;
+    let swap = kb("VmSwap:").unwrap_or(0.0);
+    Some(((rss + swap) / 1024.0, swap / 1024.0))
+}
+
+/// Rank `foot` (pid, footprint MiB, compressed MiB) and charge each process to
+/// its owner from the same `ps` + panes the CPU table uses. Pure.
+pub fn rank_holders(foot: &[(u32, f64, f64)], procs: &[Proc], panes: &HashMap<u32, String>, self_pid: u32, ram_total_mb: Option<f64>) -> Vec<MemoryHolder> {
+    let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut out: Vec<MemoryHolder> = foot
+        .iter()
+        .map(|&(pid, fp, cmp)| {
+            let me = by_pid.get(&pid);
+            let command = me.map(|p| p.comm.clone()).unwrap_or_default();
+            let (kind, worker) = match owner_of(&by_pid, panes, self_pid, pid) {
+                Ok(w) => ("worker", Some(w)),
+                Err(root) => {
+                    let comm = by_pid.get(&root).map(|r| r.comm.as_str()).unwrap_or(command.as_str());
+                    (tree_kind(&by_pid, root, comm, self_pid), None)
+                }
+            };
+            let round = |x: f64| (x * 10.0).round() / 10.0;
+            MemoryHolder {
+                pid,
+                name: command.rsplit('/').next().unwrap_or("").chars().take(60).collect::<String>(),
+                command: command.chars().take(160).collect(),
+                kind: kind.to_string(),
+                worker,
+                footprint_mb: round(fp),
+                resident_mb: round(me.map(|p| p.rss_kb as f64 / 1024.0).unwrap_or(0.0)),
+                compressed_mb: round(cmp),
+                share_of_ram: ram_total_mb.filter(|t| *t > 0.0).map(|t| ((fp / t) * 1000.0).round() / 1000.0).unwrap_or(0.0),
+                held_over_share_s: None,
+            }
+        })
+        .filter(|h| !h.name.is_empty() || h.footprint_mb > 0.0)
+        .collect();
+    for h in &mut out {
+        if h.name.is_empty() {
+            h.name = format!("pid {}", h.pid);
+        }
+    }
+    out.sort_by(|a, b| b.footprint_mb.partial_cmp(&a.footprint_mb).unwrap_or(std::cmp::Ordering::Equal).then(a.pid.cmp(&b.pid)));
+    out
+}
+
+/// Since when each non-worker holder has been over `share` of RAM, keyed by
+/// [`holder_key`], and which held ones cleared. Sets `held_over_share_s`;
+/// returns (hogs held for `secs` or more, newly over the share, newly held
+/// past `secs`, newly cleared). `streaks` maps a key to (since, reported held);
+/// it and `cleared` are what the caller keeps between samples.
+pub type Streaks = HashMap<String, (i64, bool)>;
+pub fn track_hogs(
+    holders: &mut [MemoryHolder],
+    streaks: &mut Streaks,
+    cleared: &mut Vec<ClearedHolder>,
+    now: i64,
+    share: f64,
+    secs: i64,
+) -> (Vec<MemoryHolder>, Vec<MemoryHolder>, Vec<MemoryHolder>, Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let (mut hogs, mut fresh, mut held) = (Vec::new(), Vec::new(), Vec::new());
+    for h in holders.iter_mut() {
+        if h.kind == "worker" || h.share_of_ram < share {
+            continue;
+        }
+        let key = holder_key(h);
+        let entry = streaks.entry(key.clone()).or_insert_with(|| {
+            fresh.push(h.clone());
+            (now, false)
+        });
+        let since = entry.0;
+        h.held_over_share_s = Some(now - since);
+        seen.insert(key.clone());
+        if now - since >= secs {
+            if !entry.1 {
+                entry.1 = true;
+                held.push(h.clone());
+            }
+            cleared.retain(|c| c.key != key);
+            hogs.push(h.clone());
+        }
+    }
+    let mut gone = Vec::new();
+    streaks.retain(|k, (_, was_held)| {
+        let keep = seen.contains(k);
+        if !keep && *was_held {
+            gone.push(k.clone());
+        }
+        keep
+    });
+    for k in &gone {
+        cleared.push(ClearedHolder { key: k.clone(), cleared_at: now });
+    }
+    cleared.retain(|c| now - c.cleared_at <= CLEARED_KEEP_S);
+    (hogs, fresh, held, gone)
+}
+
+fn ram_total_mb() -> Option<f64> {
+    run("sysctl", &["-n", "hw.memsize"])
+        .and_then(|s| s.trim().parse::<f64>().ok().map(|b| b / 1048576.0))
+        .or_else(|| {
+            let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+            let kb: f64 = m.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
+            Some(kb / 1024.0)
+        })
+}
+
+/// Footprint per process: `top` on macOS (the largest 20 by MEM), `/proc` on Linux.
+/// (pid, footprint MiB, compressed or swapped MiB) per process.
+type Footprints = Vec<(u32, f64, f64)>;
+
+fn sample_footprints(procs: &[Proc]) -> Result<(Footprints, &'static str), String> {
+    if cfg!(target_os = "macos") {
+        let out = run("top", &["-l", "1", "-n", "20", "-o", "mem", "-stats", "pid,mem,cmprs,command"])
+            .ok_or_else(|| "top did not run".to_string())?;
+        let rows = parse_top_footprint(&out);
+        if rows.is_empty() {
+            return Err("top returned no parseable process rows".into());
+        }
+        Ok((rows, "top"))
+    } else {
+        let rows: Vec<_> = procs
+            .iter()
+            .filter_map(|p| {
+                let s = std::fs::read_to_string(format!("/proc/{}/status", p.pid)).ok()?;
+                let (fp, sw) = parse_proc_status_footprint(&s)?;
+                Some((p.pid, fp, sw))
+            })
+            .collect();
+        if rows.is_empty() {
+            return Err("no /proc/<pid>/status could be read".into());
+        }
+        Ok((rows, "proc"))
+    }
+}
+
+type HogState = (Streaks, Vec<ClearedHolder>, Option<MemoryHolders>);
+
+fn hog_state() -> &'static Mutex<HogState> {
+    static S: OnceLock<Mutex<HogState>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new((HashMap::new(), Vec::new(), None)))
+}
+
+/// The latest footprint sample, resampled when older than
+/// `AMUX_FOOTPRINT_SAMPLE_SECS`. Blocking; call from the tick's blocking task.
+fn memory_holders_tick(procs: &[Proc], panes: &HashMap<u32, String>, self_pid: u32) -> Option<MemoryHolders> {
+    let now = chrono::Utc::now().timestamp();
+    let mut st = hog_state().lock().ok()?;
+    if let Some(m) = &st.2 {
+        if now - m.sampled_at < footprint_every_secs() {
+            return Some(m.clone());
+        }
+    }
+    let t = std::time::Instant::now();
+    let ram = ram_total_mb();
+    let (share, secs) = (hog_share(), hog_secs());
+    let snap = match sample_footprints(procs) {
+        Ok((rows, source)) => {
+            let mut holders = rank_holders(&rows, procs, panes, self_pid, ram);
+            let n = holders.len();
+            let (streaks, cleared, _) = &mut *st;
+            let (hogs, fresh, held, gone) = track_hogs(&mut holders, streaks, cleared, now, share, secs);
+            for h in &fresh {
+                tracing::warn!(target: "amux::host_guard", verdict = "memory_holder_over_share", pid = h.pid, name = %h.name,
+                    kind = %h.kind, footprint_mb = h.footprint_mb, resident_mb = h.resident_mb, share_of_ram = h.share_of_ram,
+                    measured = true, n_considered = n,
+                    "{} (pid {}, {}) holds {:.0}% of RAM by footprint ({} footprint, {} resident)",
+                    h.name, h.pid, kind_phrase(&h.kind, h.worker.as_deref()), 100.0 * h.share_of_ram, gb(h.footprint_mb), gb(h.resident_mb));
+            }
+            for h in &held {
+                tracing::warn!(target: "amux::host_guard", verdict = "memory_holder_held", pid = h.pid, name = %h.name,
+                    kind = %h.kind, footprint_mb = h.footprint_mb, share_of_ram = h.share_of_ram, held_s = h.held_over_share_s,
+                    measured = true, n_considered = n, "{} has held over {:.0}% of RAM for {}s", h.name, 100.0 * share, secs);
+            }
+            for k in &gone {
+                tracing::info!(target: "amux::host_guard", verdict = "memory_holder_cleared", key = %k, measured = true,
+                    n_considered = n, "{k} no longer holds over {:.0}% of RAM", 100.0 * share);
+            }
+            holders.truncate(HOLDERS_KEEP);
+            MemoryHolders {
+                measured: true,
+                why_unmeasured: if ram.is_none() { Some("total RAM unread, so share_of_ram is 0 and no hog can be judged".into()) } else { None },
+                n_considered: n,
+                source: source.into(),
+                ram_total_mb: ram,
+                largest: holders.first().map(largest_sentence),
+                holders,
+                hogs,
+                cleared: st.1.clone(),
+                hog_share: share,
+                hog_secs: secs,
+                sample_ms: t.elapsed().as_millis() as u64,
+                sampled_at: now,
+            }
+        }
+        Err(why) => {
+            tracing::warn!(target: "amux::host_guard", verdict = "memory_holders_unmeasured", why = %why, measured = false,
+                n_considered = 0, "process footprints could not be read, so no memory holder can be named");
+            MemoryHolders {
+                measured: false, why_unmeasured: Some(why), n_considered: 0, source: String::new(), ram_total_mb: ram,
+                holders: vec![], largest: None, hogs: vec![], cleared: st.1.clone(), hog_share: share, hog_secs: secs,
+                sample_ms: t.elapsed().as_millis() as u64, sampled_at: now,
+            }
+        }
+    };
+    st.2 = Some(snap.clone());
+    Some(snap)
+}
+
 fn renice(pid: u32) -> Result<(), String> {
     let out = std::process::Command::new("renice")
         .args(["-n", &RENICE_TO.to_string(), "-p", &pid.to_string()])
@@ -672,6 +1111,88 @@ fn renice(pid: u32) -> Result<(), String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(120).collect())
     }
+}
+
+/// Processes under a worker pane (pane roots included) running above `to`,
+/// with how many pane processes were considered. Agent CLIs are included: the
+/// reserve is about the server outranking the fleet, not about one tool.
+/// Never this server, a secondary amux server, or tmux. Pure.
+pub fn reserve_targets(procs: &[Proc], panes: &HashMap<u32, String>, to: impl Fn(&str) -> i32, self_pid: u32) -> (Vec<(u32, i32)>, usize) {
+    let parent: HashMap<u32, u32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
+    let under_pane = |mut pid: u32| -> Option<&String> {
+        for _ in 0..64 {
+            if let Some(w) = panes.get(&pid) {
+                return Some(w);
+            }
+            match parent.get(&pid) {
+                Some(&pp) if pp > 1 => pid = pp,
+                _ => return None,
+            }
+        }
+        None
+    };
+    let mut considered = 0;
+    let mut out = Vec::new();
+    for p in procs {
+        if p.pid == self_pid {
+            continue;
+        }
+        let Some(worker) = under_pane(p.pid) else { continue };
+        let base = p.comm.rsplit('/').next().unwrap_or(&p.comm);
+        // A tool host stays at nice 0: a child can only be started at or below
+        // its host's priority, and `high` means 0.
+        if base.starts_with("amux-server") || base == "tmux" || crate::tool_host::is_runner(base) {
+            continue;
+        }
+        considered += 1;
+        let to = to(worker);
+        if p.nice < to {
+            out.push((p.pid, to));
+        }
+    }
+    (out, considered)
+}
+
+fn set_nice(pid: u32, to: i32) -> Result<(), String> {
+    // SAFETY: setpriority only changes another process's scheduling priority;
+    // it reads and writes no memory of ours. Raising nice needs no privilege.
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, to) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) }
+}
+
+fn keep_reserve(procs: &[Proc], panes: &HashMap<u32, String>) -> Option<Reserve> {
+    let to = worker_nice();
+    if panes.is_empty() {
+        return None;
+    }
+    if to == 0 {
+        return Some(Reserve { nice: 0, n_considered: 0, lowered: 0, failed: 0, first_error: None });
+    }
+    // A worker set to `high` priority (AMUX_WORKER_PRIORITY) keeps nice 0.
+    let home = crate::config::amux_home();
+    let per: HashMap<&str, i32> = panes.values().map(|w| (w.as_str(), crate::tool_host::priority_of(&home, w).nice(to))).collect();
+    let (targets, considered) = reserve_targets(procs, panes, |w| per.get(w).copied().unwrap_or(to), std::process::id());
+    let (mut lowered, mut failed, mut first_error) = (0, 0, None);
+    for (pid, to) in targets {
+        match set_nice(pid, to) {
+            Ok(()) => lowered += 1,
+            Err(e) => {
+                failed += 1;
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if lowered > 0 {
+        tracing::info!(target: "amux::host_guard", verdict = "host_reserve_lowered", nice = to, lowered, failed,
+            measured = true, n_considered = considered,
+            "held {lowered} worker process(es) at nice {to} so the server keeps the CPU under load");
+    }
+    if failed > 0 {
+        tracing::warn!(target: "amux::host_guard", verdict = "host_reserve_failed", nice = to, failed,
+            error = first_error.as_deref().unwrap_or(""), measured = true, n_considered = considered,
+            "could not lower {failed} worker process(es) to nice {to}");
+    }
+    Some(Reserve { nice: to, n_considered: considered, lowered, failed, first_error })
 }
 
 fn check_runaways(level: Level, procs: &[Proc], panes: &HashMap<u32, String>) -> (Vec<Runaway>, usize) {
@@ -739,23 +1260,27 @@ fn log_heavy_jobs(u: &Utilization) {
 
 async fn tick() {
     let prev = slot().read().ok().and_then(|g| g.as_ref().map(|p| p.level));
-    let (readings, (level, reasons), (runaways, considered), utilization) = tokio::task::spawn_blocking(|| {
+    let (readings, (level, reasons), (runaways, considered), utilization, memory, reserve, process_starts, profile) = tokio::task::spawn_blocking(|| {
         let r = sample_readings();
         let c = classify(&r);
         let t = std::time::Instant::now();
-        let (rw, u) = match sample_procs() {
+        let (rw, u, m, res, starts, prof) = match sample_procs() {
             Some((procs, panes)) => {
                 let rw = check_runaways(c.0, &procs, &panes);
+                let res = keep_reserve(&procs, &panes);
                 let mut u = utilization(&procs, &panes, r.ncpu, std::process::id());
                 u.sample_ms = t.elapsed().as_millis() as u64;
-                (rw, Some(u))
+                let m = memory_holders_tick(&procs, &panes, std::process::id());
+                let starts = super::process_starts::sample(&procs, &panes);
+                let prof = super::host_profile::sample(&procs, &panes);
+                (rw, Some(u), m, res, starts, Some(prof))
             }
-            None => ((vec![], 0), None),
+            None => ((vec![], 0), None, None, None, None, None),
         };
-        (r, c, rw, u)
+        (r, c, rw, u, m, res, starts, prof)
     })
     .await
-    .unwrap_or_else(|_| (Readings::default(), (Level::Ok, vec![]), (vec![], 0), None));
+    .unwrap_or_else(|_| (Readings::default(), (Level::Ok, vec![]), (vec![], 0), None, None, None, None, None));
     // The sample is what `amux resources` serves, so a slow one is the thing a
     // worker waits on at the worst moment (it took 71s per request before the
     // tick cached it, 2026-10-17).
@@ -769,6 +1294,12 @@ async fn tick() {
     }
     if let Some(u) = &utilization {
         log_heavy_jobs(u);
+    }
+    if let Some(s) = &process_starts {
+        super::process_starts::log(s);
+    }
+    if let Some(p) = &profile {
+        super::host_profile::log(p);
     }
     let measured = readings.load5.is_some() || readings.mem_level.is_some() || readings.disk_free_gb.is_some();
     let missing = missing_probes(&readings);
@@ -789,6 +1320,7 @@ async fn tick() {
                 reasons = %reasons.join("; "), measured = true, n_considered = 3,
                 top_unattributed_pid = top.map(|o| o.top_pid), top_unattributed_command = top.map(|o| o.top_command.as_str()),
                 top_unattributed_cpu = top.map(|o| o.top_cpu_percent), top_unattributed_root = top.map(|o| o.command.as_str()),
+                largest_memory_holder = memory.as_ref().and_then(|m| m.largest.as_deref()),
                 "host pressure {from} -> {}", level.as_str());
         } else {
             tracing::info!(target: "amux::host_guard", verdict = "host_pressure_changed", from, to = level.as_str(),
@@ -810,7 +1342,11 @@ async fn tick() {
         n_considered: considered,
         runaways,
         utilization,
+        memory,
         deferred: BTreeMap::new(),
+        reserve,
+        process_starts,
+        profile,
         sampled_at: chrono::Utc::now().timestamp(),
     };
     if let Ok(mut g) = slot().write() {
@@ -853,6 +1389,9 @@ mod tests {
         for x in &runaways {
             println!("  {} pid {} {:.2} cores {}s nice {} [{}] {}", x.worker, x.pid, x.avg_cores, x.elapsed_s, x.nice, x.action, x.command);
         }
+        let m = memory_holders_tick(&procs, &panes, std::process::id()).expect("a footprint sample");
+        println!("memory {}", serde_json::to_string(&serde_json::json!({"memory": m})).unwrap_or_default());
+        assert!(m.measured, "footprints read on a real host: {:?}", m.why_unmeasured);
         assert!(r.load5.is_some() && r.disk_free_gb.is_some(), "probes must read on a real host");
         assert!(runaways.iter().all(|x| x.action != "reniced"), "an ok-level check must never renice");
     }
@@ -908,6 +1447,64 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].0.as_str(), found[0].1.pid), ("mixpeek-homepage-claude", 300));
         assert_eq!(considered, 3);
+    }
+
+    #[test]
+    fn the_reserve_lowers_every_pane_process_below_the_worker_nice_and_nothing_else() {
+        // A pane (root 200) with the agent, a short rustc (the class the
+        // runaway rule never caught), one already at 10 and one already at 5;
+        // a secondary amux server and a tmux started from the pane; the tmux
+        // server; this server (900) and its child; a Docker VM; Tailscale.
+        let ps = "\
+  100     1   0:01.00   02:00:00  0  2048   0.1 /usr/local/bin/tmux
+  200   100   5:00.00   02:00:00  0  1024   0.0 -bash
+  201   200  30:00.00   02:00:00  0 409600 12.0 claude
+  202   201   0:20.00   00:00:20  0  4096 400.0 rustc
+  203   201   9:00.00   01:00:00 10  4096  99.0 grep
+  204   201   0:01.00   00:10:00  5   512   0.0 sleep
+  205   201   0:01.00   00:10:00  0  9000   3.0 /Users/x/.local/bin/amux-server-rs
+  206   201   0:01.00   00:10:00  0   900   0.0 tmux
+  900     1  90:00.00   05:00:00  0 990000 85.0 /Users/x/.local/bin/amux-server-rs
+  901   900   0:00.10   00:00:01  0   512   1.0 git
+  400     1 9000:00.00  03-00:00:00 0 8388608 250.0 VirtualMachine
+  500     1   9:00.00   03-00:00:00 0 20000   5.0 io.tailscale.ipn.macsys.network-extension
+";
+        let procs = parse_ps(ps);
+        assert_eq!(procs.len(), 12);
+        let panes = parse_panes("amux-w 200\n");
+        let (mut got, considered) = reserve_targets(&procs, &panes, |_| 5, 900);
+        got.sort();
+        assert_eq!(pids(&got), vec![200, 201, 202], "the pane root, the agent and the short rustc; not the ones already at or below 5");
+        assert_eq!(considered, 5, "200..204: the nested amux server and tmux are not counted");
+        // A higher reserve reaches the process at 5, never the one at 10.
+        let (mut got, _) = reserve_targets(&procs, &panes, |_| 8, 900);
+        got.sort();
+        assert_eq!(pids(&got), vec![200, 201, 202, 204]);
+        // No panes, nothing to lower: the server, its jobs, VMs and Tailscale are never touched.
+        assert_eq!(reserve_targets(&procs, &HashMap::new(), |_| 5, 900), (vec![], 0));
+    }
+
+    fn pids(got: &[(u32, i32)]) -> Vec<u32> {
+        got.iter().map(|g| g.0).collect()
+    }
+
+    /// A worker's commands run under its tool host, a child of launchd. They are
+    /// that worker's, at its own priority, and the host itself is left at 0 so
+    /// `high` can mean 0.
+    #[test]
+    fn a_tool_hosts_processes_are_its_workers_and_keep_that_workers_priority() {
+        let procs = parse_ps(
+            "200 1 0:01 01:00 0 10 0.0 bash\n300 1 0:01 01:00 0 10 0.0 /h/bin/amux-tool-runner\n\
+             301 300 0:01 01:00 0 10 50.0 rustc\n400 1 0:01 01:00 0 10 0.0 amux-tool-runner\n\
+             401 400 0:01 01:00 0 10 9.0 python\n500 1 0:01 01:00 0 10 0.0 rustc\n");
+        let panes = HashMap::from([(200, "slow".to_string()), (300, "slow".into()), (400, "fast".into())]);
+        let (mut got, considered) = reserve_targets(&procs, &panes, |w| if w == "fast" { 0 } else { 5 }, 900);
+        got.sort();
+        assert_eq!((got, considered), (vec![(200, 5), (301, 5)], 3));
+        let u = utilization(&procs, &panes, 4, 1);
+        let cpu = |n: &str| u.workers.iter().find(|w| w.name == n).map(|w| w.cpu_percent);
+        assert_eq!((cpu("slow"), cpu("fast")), (Some(50.0), Some(9.0)));
+        assert!(!u.top_unattributed.iter().any(|o| [300, 400].contains(&o.root_pid)), "a host is not a detached tree");
     }
 
     #[test]
@@ -967,7 +1564,9 @@ mod tests {
         let procs = parse_ps(ps);
         let u = utilization(&procs, &HashMap::new(), 16, 900);
         assert_eq!(u.by_kind["amux_server"], 40.0, "the server carries only its own CPU: {:?}", u.top_unattributed);
-        assert_eq!(u.by_kind["amux_job"], 620.0);
+        assert_eq!(u.by_kind["amux_job"], 320.0, "the sampler's own ps (pid 930, 300%) is not a job");
+        assert!(!u.top_unattributed.iter().any(|o| o.root_pid == 930), "the sampler's ps is not listed");
+        assert_eq!(u.cpu_percent_total, 360.0, "nor counted in the machine total");
         let job = u.top_unattributed.iter().find(|o| o.root_pid == 910).expect("the shell run is its own row");
         assert_eq!((job.kind.as_str(), job.n_processes, job.top_pid, job.top_command.as_str()), ("amux_job", 2, 911, "/usr/bin/python3"));
         assert!(u.top_unattributed.iter().any(|o| o.root_pid == 920 && o.kind == "amux_job"), "a probe is a job too");
@@ -1014,8 +1613,9 @@ mod tests {
         let set = |level: Level, measured: bool, age: i64| {
             *slot().write().unwrap() = Some(HostPressure {
                 level, reasons: vec!["test".into()], readings: Readings::default(), measured,
-                why_unmeasured: None, n_considered: 0, runaways: vec![], utilization: None, deferred: BTreeMap::new(),
-                sampled_at: now - age,
+                why_unmeasured: None, n_considered: 0, runaways: vec![], utilization: None, memory: None, deferred: BTreeMap::new(),
+                reserve: None, process_starts: None,
+ profile: None, sampled_at: now - age,
             });
         };
         set(Level::Strained, true, 0);
@@ -1029,5 +1629,70 @@ mod tests {
         assert!(current().unwrap().deferred.get("t-loop").copied().unwrap_or(0) >= 1, "a deferral is counted");
         *slot().write().unwrap() = None;
         assert!(admit_automation("t-loop"), "no sample admits");
+    }
+
+    /// AF-1683 (#505): the fseventsd specimen. A system daemon at 74 GB of
+    /// footprint and 9.5 GB resident must rank above a worker's 12 GB rustc (more resident than it),
+    /// be charged to the system, and be named with both numbers.
+    fn fseventsd_box() -> (Vec<Proc>, HashMap<u32, String>, String) {
+        let p = |pid: u32, ppid: u32, rss_kb: u64, comm: &str| Proc { pid, ppid, cpu_s: 0.0, elapsed_s: 9999.0, nice: 0, rss_kb, pcpu: 0.0, comm: comm.into() };
+        let procs = vec![
+            p(1, 0, 1000, "/sbin/launchd"),
+            p(412, 1, 9_728 * 1024, "/usr/sbin/fseventsd"),
+            p(700, 1, 2_000, "/bin/zsh"),
+            p(701, 700, 12_000 * 1024, "/Users/x/.rustup/toolchains/stable/bin/rustc"),
+            p(900, 1, 3_000 * 1024, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ];
+        let panes: HashMap<u32, String> = [(700, "builder".to_string())].into();
+        let top = "Processes: 1395 total\nPhysMem: 77G used\n\nPID    MEM   CMPRS COMMAND\n412    74G   65G   fseventsd\n701    12000M 0B   rustc\n900    3000M+ 12M-  Google Chrome\n";
+        (procs, panes, top.to_string())
+    }
+
+    #[test]
+    fn memory_holders_rank_by_footprint_and_name_the_system_daemon() {
+        let (procs, panes, top) = fseventsd_box();
+        let rows = parse_top_footprint(&top);
+        assert_eq!(rows.len(), 3, "header and summary lines are skipped: {rows:?}");
+        assert_eq!(rows[0], (412, 74.0 * 1024.0, 65.0 * 1024.0), "MEM is the footprint; CMPRS is inside it, never added");
+        assert_eq!(rows[2].0, 900, "a +/- delta suffix still parses");
+        let h = rank_holders(&rows, &procs, &panes, 4242, Some(96.0 * 1024.0));
+        assert_eq!(h[0].name, "fseventsd");
+        assert_eq!((h[0].kind.as_str(), h[0].worker.as_deref()), ("system", None));
+        assert_eq!((h[0].footprint_mb, h[0].resident_mb), (75776.0, 9728.0), "footprint beside resident");
+        assert_eq!((h[1].kind.as_str(), h[1].worker.as_deref()), ("worker", Some("builder")), "a worker's tool is the worker's");
+        assert_eq!(h[2].kind, "apps");
+        let line = largest_sentence(&h[0]);
+        assert!(line.contains("fseventsd (pid 412, the system, not a worker)") && line.contains("74.0 GB footprint")
+            && line.contains("64.5 GB of it compressed or swapped") && line.contains("9.5 GB resident") && line.contains("77% of RAM"), "{line}");
+    }
+
+    #[test]
+    fn a_non_worker_over_the_share_is_a_hog_only_after_the_window_and_clears_by_name() {
+        let (procs, panes, top) = fseventsd_box();
+        let rows = parse_top_footprint(&top);
+        let ram = Some(96.0 * 1024.0);
+        let (mut streaks, mut cleared) = (Streaks::new(), Vec::new());
+        let mut h = rank_holders(&rows, &procs, &panes, 4242, ram);
+        let (hogs, fresh, held, gone) = track_hogs(&mut h, &mut streaks, &mut cleared, 1000, 0.25, 3600);
+        assert!(hogs.is_empty() && held.is_empty() && gone.is_empty());
+        assert_eq!(fresh.iter().map(|x| x.pid).collect::<Vec<_>>(), vec![412], "only the non-worker over 25% starts a streak");
+        let mut h = rank_holders(&rows, &procs, &panes, 4242, ram);
+        let (hogs, fresh, held, _) = track_hogs(&mut h, &mut streaks, &mut cleared, 4600, 0.25, 3600);
+        assert_eq!((hogs.len(), held.len(), fresh.len()), (1, 1, 0));
+        assert_eq!(hogs[0].held_over_share_s, Some(3600));
+        let mut h = rank_holders(&rows, &procs, &panes, 4242, ram);
+        let (hogs, _, held, _) = track_hogs(&mut h, &mut streaks, &mut cleared, 4700, 0.25, 3600);
+        assert_eq!((hogs.len(), held.len()), (1, 0), "held is reported once, on the crossing");
+        // A worker holding the same share is never a hog: shedding it is the boundary's job.
+        let mut w = rank_holders(&[(701, 80_000.0, 0.0)], &procs, &panes, 4242, ram);
+        let (hogs, fresh, _, _) = track_hogs(&mut w, &mut Streaks::new(), &mut Vec::new(), 1000, 0.25, 0);
+        assert!(hogs.is_empty() && fresh.is_empty());
+        // The daemon restarts: its key leaves the sample, and the clear is named.
+        let mut h = rank_holders(&rows[1..], &procs, &panes, 4242, ram);
+        let (hogs, _, _, gone) = track_hogs(&mut h, &mut streaks, &mut cleared, 4800, 0.25, 3600);
+        assert!(hogs.is_empty());
+        assert_eq!(gone, vec!["fseventsd:412".to_string()]);
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(parse_proc_status_footprint("VmRSS:\t  2048 kB\nVmSwap:\t 1024 kB\n"), Some((3.0, 1.0)));
     }
 }

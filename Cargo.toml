@@ -5,7 +5,9 @@ members = [
     "crates/amux-server",
     "crates/amux-cli",
     "crates/amux-dashboard",
+    "crates/rmux",
 ]
+exclude = ["crates/rmux/vendor"]
 
 # Workspace-wide dependency versions: every crate inherits from here so the
 # whole system agrees on one version of each concern (RR-0001).
@@ -22,6 +24,8 @@ serde = { version = "1", features = ["derive"] }
 # `invariants::checks::f64_survives_json_roundtrip` fails loudly if this is
 # ever dropped, because a Cargo feature is otherwise invisible at runtime.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# Yjs CRDT (Rust port), the merge layer realtime rooms carry (api/rt_y.rs).
+yrs = "0.28"
 # Keep Tokio's feature set explicit. `full` enables Tokio's optional `parking_lot`
 # parker; on macOS debug branch servers we measured that path panicking inside
 # `parking_lot_core::thread_parker::unix` and taking the whole UI offline as a
@@ -30,7 +34,7 @@ tokio = { version = "1", features = ["fs", "io-util", "io-std", "macros", "net",
 axum = { version = "0.8", features = ["http2", "ws"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rusqlite = { version = "0.42", features = ["bundled", "functions", "limits", "fallible_uint"] }
+rusqlite = { version = "0.42", features = ["bundled", "functions", "hooks", "limits", "fallible_uint", "backup", "serialize"] }
 r2d2 = "0.8"
 thiserror = "2"
 anyhow = "1"
@@ -104,7 +108,8 @@ futures = "0.3"
 # protocol speaks JSON-RPC over a LOCAL ws:// endpoint — no TLS features
 # needed, and screenshot payloads (multi-MB base64 text frames) ride
 # tungstenite's default 64MB message cap.
-tokio-tungstenite = "0.24"
+# rustls: the Converse sideband attaches to OpenAI over wss (converse_sideband.rs).
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 
 [workspace.package]
 version = "0.1.0"

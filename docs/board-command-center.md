@@ -5,7 +5,7 @@ lens on it, not a new surface. They all solve the same problem from a different 
 *I sent work to a worker — what happened to it?* None is batch-specific; each is a
 standing view you can open any time.
 
-**Org model (Ethan's framing, and it is exactly the primitives):** groups = teams ·
+**Org model (The owner's framing, and it is exactly the primitives):** groups = teams ·
 workers = employees · the board = shared work · gates = the review pipeline. Left→right
 on the board is increasing confidence — a card moves right only as it clears review
 (peer review inside the group, CI/CD, prod verification). The further right, the more
@@ -33,7 +33,7 @@ review." Build this first.
 The views above expose the problem; this is the *engine* problem underneath, and it is the
 "still not there" you are seeing. Measured 2026-08-12:
 
-- **tubescience: 51 backlog · 0 todo · 0 doing** — a full queue and nothing moving.
+- **tailspin: 51 backlog · 0 todo · 0 doing** — a full queue and nothing moving.
 - **backend: 220 backlog · 5 todo · 1 doing · 18 review · 10 done** — the drive works the
   5 todos while 220 sit.
 

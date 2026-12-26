@@ -56,7 +56,24 @@ jobs:
       # the same reason; panics keep file:line without it.
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_STRIP: symbols
+      CARGO_PROFILE_TEST_STRIP: symbols
     steps:
+      # A workspace test build compiles amux-server's library and its test
+      # harness side by side, near 9 GB each, on a 16 GB runner: the compile
+      # was killed with exit 143 (run 50245389106). Swap as in rust.yml, and
+      # the harness built first so only one of the two runs at a time.
+      - name: Free runner disk for the swap file and the test binaries
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          echo "free after cleanup: $(df -BG --output=avail / | tail -1 | tr -d ' ')"
+      - name: Add swap for the test-binary links
+        run: |
+          sudo fallocate -l 16G /swap-test-build
+          sudo chmod 600 /swap-test-build
+          sudo mkswap /swap-test-build >/dev/null
+          sudo swapon /swap-test-build
+          free -m
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with: { components: clippy }
@@ -64,6 +81,9 @@ jobs:
 
       - name: clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build the library test harnesses first
+        run: cargo test --no-run --workspace --lib
 
       - name: cargo test (workspace)
         run: cargo test --workspace
@@ -141,7 +161,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
-        with: { node-version: '22' }
+        # 22.24.0 drops fresh `localhost` connections made by Playwright's API
+        # client ("socket hang up"); e2e/playwright.config.ts says how.
+        with: { node-version: '22.23.5' }
       - name: Install Playwright
         run: |
           npm ci --ignore-scripts 2>/dev/null || npm install
@@ -288,10 +310,13 @@ jobs:
           PID=$(boot); for _ in $(seq 1 60); do curl -sk --max-time 2 https://localhost:18955/health >/dev/null 2>&1 && break; sleep 0.5; done; kill $PID || true; sleep 1
           sqlite3 $WORK/amux.db "INSERT INTO issues (id,title,desc,status,creator,created,updated,log) VALUES ('MIG-1','t','d','todo','x',1,1,'\`09:00\` created');"
           sqlite3 $WORK/amux.db "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;" > $WORK/before.txt
-          BEFORE_ROWS=$(sqlite3 $WORK/amux.db "SELECT COUNT(*) FROM issues;")
+          # Count the seeded row, not the table: the server's own detectors file
+          # cards at boot (disk, system jobs), so a whole-table count moves with the
+          # runner's disk and load and fails a re-open that lost nothing.
+          BEFORE_ROWS=$(sqlite3 $WORK/amux.db "SELECT COUNT(*) FROM issues WHERE id='MIG-1';")
           PID=$(boot); for _ in $(seq 1 60); do curl -sk --max-time 2 https://localhost:18955/health >/dev/null 2>&1 && break; sleep 0.5; done; kill $PID || true; sleep 1
           sqlite3 $WORK/amux.db "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;" > $WORK/after.txt
-          AFTER_ROWS=$(sqlite3 $WORK/amux.db "SELECT COUNT(*) FROM issues;")
+          AFTER_ROWS=$(sqlite3 $WORK/amux.db "SELECT COUNT(*) FROM issues WHERE id='MIG-1';")
           diff $WORK/before.txt $WORK/after.txt || { echo "FAIL: re-opening changed the table set (migrations must be additive only)"; exit 1; }
           [ "$BEFORE_ROWS" = "$AFTER_ROWS" ] || { echo "FAIL: issues row count changed $BEFORE_ROWS -> $AFTER_ROWS across a re-open"; exit 1; }
           # And the derived index must survive the round trip rather than

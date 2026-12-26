@@ -13,6 +13,17 @@
 //! progressively, not all at once at the end. With two tracks the lines are
 //! labelled You (microphone) and Them (the computer's sound).
 //!
+//! **Words as they are said** (owner, 2026-12-21, MSG-160399). Where the app
+//! has an on-device recognizer (desktop/amux-livescribe-core.swift) it posts
+//! what it hears to the same `/live` route, within a second. A settled line is
+//! kept in `live.json` under its id, highest `rev` wins. An unsettled one lives
+//! in memory only and is replaced or dropped. Both go out on `/api/events` as
+//! `{"type":"recording_live"}`, and `GET .../live` carries the same lines for a
+//! page that is polling. The app says which stretches of each track are
+//! settled (`covered`); the windows below, and the finished transcript, only
+//! transcribe what nobody covered, so a recognizer that dies leaves a hole
+//! that is filled and no line that is there twice.
+//!
 //! **Meeting notes** (opt-in, `recordings_notes`). Once a transcript is done,
 //! the helper model (`AMUX_HELPER_MODEL`, `lookup::helper_answer`) merges it
 //! with the notes typed into the Record tab during the meeting into
@@ -26,10 +37,14 @@
 //! the Record tab), and a short summary is posted in each matched group's
 //! Messages channel as the Recorder, with no @mention, so nobody is woken.
 //!
-//! Verdicts: recording_live_transcribed, recording_live_failed,
+//! Verdicts: recording_live_stream_started, recording_live_stream_stalled,
+//! recording_live_transcribed, recording_live_failed,
 //! recording_transcript_from_live, recording_notes_written,
 //! recording_notes_failed, recording_filed_with_workers.
 
+use super::recording_blocks as blocks;
+use super::recording_sound as sound;
+use super::recording_stream::{self as stream, covered_of, update_live};
 use super::recordings::{self, Plan, Segment, Transcriber};
 use super::AppState;
 use axum::extract::{Path as AxPath, State};
@@ -44,21 +59,25 @@ use std::time::{Duration, Instant};
 pub(crate) const PREF_LIVE: &str = "recordings_live";
 pub(crate) const PREF_NOTES: &str = "recordings_notes";
 pub(crate) const PREF_ORGANIZE: &str = "recordings_organize";
-/// A track's new audio is transcribed once this much has arrived. 15 s: the
-/// words land about 20 s after they are said (a 30 s window had the first line
-/// 44 s in, after a 33 s meeting had ended).
-const LIVE_WINDOW_MS: i64 = 15_000;
+/// A track's new audio is transcribed once this much has arrived: every piece
+/// the app sends (10 s), as it lands. 15 s waited for a second piece (owner,
+/// 2026-12-25: "I need to see a stream"). A window ends in a pause, so a short
+/// one cuts no word, and no audio is sent twice.
+const LIVE_WINDOW_MS: i64 = 8_000;
 /// A shorter run is transcribed anyway once nothing new arrived for this long
 /// (a pause, a stop), so the live log never trails the audio by more.
 const LIVE_IDLE_MS: i64 = 12_000;
+/// The words after the last pause of a window wait this long for the rest of
+/// their sentence. Longer than a 10 s piece takes to be recorded and arrive.
+const LIVE_TAIL_MS: i64 = 25_000;
 /// One window never takes more than this much audio, so a backlog (the
 /// server was down mid-meeting) drains in bounded steps.
 const LIVE_MAX_MS: i64 = 120_000;
 /// A failed window waits this long before it is tried again.
 const LIVE_RETRY_MS: i64 = 60_000;
-const LIVE_FILE: &str = "live.json";
-const LIVE_MD: &str = "live.md";
-const NOTES_FILE: &str = "notes.md";
+pub(crate) const LIVE_FILE: &str = "live.json";
+pub(crate) const LIVE_MD: &str = "live.md";
+pub(crate) const NOTES_FILE: &str = "notes.md";
 const SEND_TO_FILE: &str = "send_to.json";
 const MAX_NOTES_ATTEMPTS: i64 = 3;
 const MAX_USER_NOTES: usize = 200_000;
@@ -66,10 +85,12 @@ const MAX_USER_NOTES: usize = 200_000;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/options", get(get_options).post(post_options))
-        .route("/sessions/{id}/live", get(get_live))
+        .route("/sessions/{id}/live", get(get_live).post(stream::post_live).layer(axum::extract::DefaultBodyLimit::max(stream::MAX_BODY)))
         .route("/sessions/{id}/notes", put(put_notes))
         .route("/sessions/{id}/send-to", put(put_session_send_to))
         .route("/{id}/notes", post(write_notes_now))
+        .route("/{id}/ask", post(super::recording_ask::post_ask))
+        .route("/{id}/words", get(super::recording_ask::get_words))
         .route("/{id}/send", post(send_now))
         .route("/{id}/edit", patch(edit_recording))
 }
@@ -164,7 +185,8 @@ async fn post_options(State(state): State<AppState>, Json(b): Json<Value>) -> Re
 /// would use on this host.
 pub(crate) enum ClipEngine {
     Local { ffmpeg: PathBuf, tr: Transcriber },
-    Gemini { ffmpeg: Option<PathBuf>, key: String, vocab: String },
+    /// The cloud engines the Recordings setting allows, in order (api/stt.rs).
+    Cloud { ffmpeg: Option<PathBuf>, chain: Vec<super::stt::Cloud>, vocab: String },
 }
 
 impl ClipEngine {
@@ -174,10 +196,11 @@ impl ClipEngine {
         match engine {
             Engine::Unavailable(why) => Err(why),
             Engine::Local => local.map(|(ffmpeg, tr)| ClipEngine::Local { ffmpeg, tr }),
-            Engine::Gemini => {
-                let (key, vocab) = plan.gemini.clone().ok_or("no Gemini key")?;
-                Ok(ClipEngine::Gemini { ffmpeg: super::file_viewer::find_bin("ffmpeg"), key, vocab })
-            }
+            Engine::Cloud => Ok(ClipEngine::Cloud {
+                ffmpeg: super::file_viewer::find_bin("ffmpeg"),
+                chain: plan.cloud.clone(),
+                vocab: plan.vocab.clone(),
+            }),
         }
     }
     fn name(&self) -> (&'static str, String) {
@@ -186,20 +209,31 @@ impl ClipEngine {
                 "whisper.cpp",
                 tr.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
             ),
-            ClipEngine::Gemini { .. } => ("gemini", super::dictation::dictation_model()),
+            ClipEngine::Cloud { chain, .. } => {
+                chain.first().map(|c| (c.provider.id(), c.model.clone())).unwrap_or(("none", String::new()))
+            }
+        }
+    }
+    /// The engines after the first, for sound the first one heard nothing in.
+    fn second(&self) -> Option<ClipEngine> {
+        match self {
+            ClipEngine::Cloud { ffmpeg, chain, vocab } if chain.len() > 1 => {
+                Some(ClipEngine::Cloud { ffmpeg: ffmpeg.clone(), chain: chain[1..].to_vec(), vocab: vocab.clone() })
+            }
+            _ => None,
         }
     }
     fn ffmpeg(&self) -> Option<&Path> {
         match self {
             ClipEngine::Local { ffmpeg, .. } => Some(ffmpeg),
-            ClipEngine::Gemini { ffmpeg, .. } => ffmpeg.as_deref(),
+            ClipEngine::Cloud { ffmpeg, .. } => ffmpeg.as_deref(),
         }
     }
 }
 
-/// Transcribe `input` from `from_s` (seconds into it) to the end. Segment
-/// times are milliseconds from `from_s`.
-pub(crate) fn transcribe_clip(eng: &ClipEngine, input: &Path, from_s: f64, work: &Path) -> Result<Vec<Segment>, String> {
+/// Transcribe `input` from `from_s` (seconds into it), for `for_s` seconds or
+/// to the end. Segment times are milliseconds from `from_s`.
+pub(crate) fn transcribe_clip(eng: &ClipEngine, input: &Path, from_s: f64, for_s: Option<f64>, work: &Path) -> Result<Vec<Segment>, String> {
     let ff = eng.ffmpeg().ok_or("ffmpeg is needed for live transcription")?;
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-i"].iter().map(|s| s.to_string()).collect();
     a.push(input.display().to_string());
@@ -207,6 +241,11 @@ pub(crate) fn transcribe_clip(eng: &ClipEngine, input: &Path, from_s: f64, work:
         // After -i: accurate on streams with no index (a WebM prefix).
         a.push("-ss".into());
         a.push(format!("{from_s:.3}"));
+    }
+    if let Some(t) = for_s {
+        // With -ss after -i, -to is a time in the input, so the clip is `t` long.
+        a.push("-to".into());
+        a.push(format!("{:.3}", from_s + t));
     }
     match eng {
         ClipEngine::Local { tr, .. } => {
@@ -226,23 +265,15 @@ pub(crate) fn transcribe_clip(eng: &ClipEngine, input: &Path, from_s: f64, work:
             let v: Value = serde_json::from_slice(&raw).map_err(|e| format!("whisper-cli JSON is unreadable: {e}"))?;
             Ok(recordings::parse_whisper_json(&v))
         }
-        ClipEngine::Gemini { key, vocab, .. } => {
+        ClipEngine::Cloud { chain, vocab, .. } => {
             let mp3 = work.join("clip.mp3");
             a.extend(["-ac", "1", "-ar", "16000", "-b:a", "32k"].iter().map(|s| s.to_string()));
             a.push(mp3.display().to_string());
             recordings::run_bounded(ff, &a, Duration::from_secs(300))?;
             let bytes = std::fs::read(&mp3).map_err(|e| e.to_string())?;
             let dur_ms = (bytes.len() as i64 * 8 * 1000) / 32_000;
-            let mut prompt = String::from(
-                "Transcribe this audio verbatim, in the language spoken. Output only the transcript text: \
-                 no commentary, headings or timestamps. If nobody speaks, output nothing.",
-            );
-            if !vocab.is_empty() {
-                prompt.push('\n');
-                prompt.push_str(vocab);
-            }
-            let text = recordings::block_on(super::transcription::gemini_transcribe(key, "audio/mpeg", &bytes, &prompt, 120))?;
-            let text = text.trim().to_string();
+            let heard = recordings::block_on(super::stt::transcribe_chain(super::stt::Use::Recordings, chain, "audio/mpeg", &bytes, vocab, 120))?;
+            let text = heard.text.trim().to_string();
             Ok(if text.is_empty() { vec![] } else { vec![Segment { from_ms: 0, to_ms: dur_ms, text }] })
         }
     }
@@ -250,53 +281,84 @@ pub(crate) fn transcribe_clip(eng: &ClipEngine, input: &Path, from_s: f64, work:
 
 // ---- live transcription ----------------------------------------------------------
 
-fn read_json(p: &Path) -> Option<Value> {
+pub(crate) fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(p).ok()?).ok()
 }
 
-fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = p.with_file_name(format!(".{}.tmp", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, p)
 }
 
-fn seg_json(s: &Segment) -> Value {
-    json!({"from_ms": s.from_ms, "to_ms": s.to_ms, "text": s.text})
-}
-
-fn segs_of(v: &Value) -> Vec<Segment> {
-    v.as_array().map(|a| a.iter().filter_map(|s| Some(Segment {
-        from_ms: s["from_ms"].as_i64()?, to_ms: s["to_ms"].as_i64().unwrap_or(0), text: s["text"].as_str()?.to_string(),
-    })).collect()).unwrap_or_default()
-}
-
-fn speaker(track: &str) -> &'static str {
+pub(crate) fn speaker(track: &str) -> &'static str {
     if track == "system" { "Them" } else { "You" }
 }
 
-/// Every track's segments on one timeline; labelled by speaker when there is
-/// more than one track.
-pub(crate) fn merged(tracks: &Map<String, Value>, field: &str) -> Vec<Segment> {
-    let labelled = tracks.len() > 1;
-    let mut all: Vec<Segment> = tracks.iter().flat_map(|(t, v)| {
-        // A window with no words (a quiet room) is not a line: a meeting with
-        // a silent microphone filed fifteen "[mm:ss] You" lines (2026-11-08).
-        segs_of(&v[field]).into_iter().filter(|s| !s.text.trim().is_empty()).map(move |mut s| {
-            if labelled {
-                s.text = format!("{}: {}", speaker(t), s.text);
-            }
-            s
-        })
-    }).collect();
-    all.sort_by_key(|s| s.from_ms);
-    all
+/// Who said a line: the name the notetaker saw speaking, else the track's side.
+pub(crate) fn who(s: &Value) -> &str {
+    s["who"].as_str().filter(|w| !w.is_empty()).unwrap_or_else(|| speaker(s["track"].as_str().unwrap_or("")))
 }
 
-fn render_live(m: &Value, live: &Value) -> String {
+/// A cut shorter than this goes with its neighbour: a word is not a turn.
+const MIN_TURN_MS: i64 = 700;
+
+/// `stretches` cut where the speaker changes, each piece with its speaker.
+/// `turns` is `[[from_ms, to_ms, name], ...]` (notetaker.rs). The cut falls
+/// halfway through the silence between two people. Without turns a stretch
+/// comes back whole, with no name.
+pub(crate) fn by_turn(stretches: &[(i64, i64)], turns: &Value) -> Vec<(i64, i64, String)> {
+    let mut ts: Vec<(i64, i64, &str)> = turns.as_array().into_iter().flatten()
+        .filter_map(|t| Some((t[0].as_i64()?, t[1].as_i64()?, t[2].as_str()?))).filter(|t| t.1 - t.0 >= MIN_TURN_MS).collect();
+    ts.sort_by_key(|t| t.0);
+    let mut out = Vec::new();
+    for &(a, b) in stretches {
+        let mut at = a;
+        let mut last: Option<(i64, &str)> = None;
+        for &(from, to, name) in ts.iter().filter(|t| t.1 > a && t.0 < b) {
+            if let Some((end, was)) = last.filter(|l| l.1 != name) {
+                let cut = if from > end { (from + end) / 2 } else { from };
+                if cut - at >= MIN_TURN_MS && b - cut >= MIN_TURN_MS {
+                    out.push((at, cut, was.to_string()));
+                    at = cut;
+                }
+            }
+            last = Some((to, name));
+        }
+        out.push((at, b, last.map(|l| l.1.to_string()).unwrap_or_default()));
+    }
+    out
+}
+
+/// Every track's lines on one timeline, as they are read in a file: labelled by
+/// speaker when there is more than one track, and without the microphone lines
+/// that only repeat the call's sound (recording_stream.rs).
+pub(crate) fn merged(tracks: &Map<String, Value>) -> Vec<Segment> {
+    let all = stream::lines(tracks);
+    let shown: Vec<Value> = all.into_iter().filter(|s| s["echo"] != true).collect();
+    labelled(&shown, tracks.len() > 1).iter().filter_map(|s| Some(Segment {
+        from_ms: s["from_ms"].as_i64()?, to_ms: s["to_ms"].as_i64().unwrap_or(0), text: s["text"].as_str()?.to_string(),
+    })).collect()
+}
+
+/// Lines as the finished transcript keeps them: `text` with the speaker in
+/// front for anyone reading the file, and `said`, the words alone, for the page.
+fn labelled(lines: &[Value], two_sides: bool) -> Vec<Value> {
+    lines.iter().map(|s| {
+        let mut s = s.clone();
+        if two_sides || s["who"].is_string() {
+            s["said"] = s["text"].clone();
+            s["text"] = json!(format!("{}: {}", who(&s), s["text"].as_str().unwrap_or("")));
+        }
+        s
+    }).collect()
+}
+
+pub(crate) fn render_live(m: &Value, live: &Value) -> String {
     let mut s = format!("# Live transcript\n\nRecording {} (started {}). Updated as the meeting goes; the finished transcript replaces it.\n\n",
         m["id"].as_str().unwrap_or(""), m["started_at"].as_i64().unwrap_or(0));
     let tracks = live["tracks"].as_object().cloned().unwrap_or_default();
-    let segs = merged(&tracks, "segments");
+    let segs = merged(&tracks);
     if segs.is_empty() {
         s.push_str("(nothing transcribed yet)\n");
     }
@@ -337,30 +399,48 @@ pub(crate) fn live_tick_in(dir: &Path, eng: &ClipEngine, now: i64, budget: Durat
             continue;
         }
         let tracks: Vec<String> = m["tracks"].as_array().cloned().unwrap_or_default().iter()
-            .filter_map(|t| t.as_str().map(str::to_string)).collect();
+            .filter_map(|t| t.as_str().map(str::to_string))
+            // The picture has no words, and `speaker` would call it You.
+            .filter(|t| t != super::recording_sessions::VIDEO).collect();
         let started = m["started_at"].as_i64().unwrap_or(0);
-        let mut live = read_live(&sdir);
-        let mut changed = false;
+        let live = read_live(&sdir);
         for t in &tracks {
             let st = live["tracks"][t].clone();
             if st["retry_at"].as_i64().is_some_and(|r| r > now) {
                 continue;
             }
-            let next = st["next_seq"].as_u64().unwrap_or(0);
+            let mut next = st["next_seq"].as_u64().unwrap_or(0);
             let chunks = track_chunks(&m, t);
+            let covered = covered_of(&st);
+            let streamed = stream::streamed(&st);
+            if let Some(c) = chunks.last() { stream::note_stall(&sdir, &m, t, &st, c.1 + c.2 - started, now); }
+            // Pieces the app's recognizer covered need nothing from here.
+            let done_already = |c: &(u64, i64, i64)| streamed && c.2 > 0 && covered.holes(c.1 - started, c.1 - started + c.2).is_empty();
+            let before = next;
+            while chunks.iter().any(|c| c.0 == next && done_already(c)) {
+                next += 1;
+            }
+            // While the app is sending, a stretch is its to settle for a while.
+            let streaming = stream::streaming(&st, now);
             // The contiguous run from `next`: a hole stops it until filled.
             let mut run: Vec<(u64, i64, i64)> = Vec::new();
             let mut total = 0;
             for (want, c) in (next..).zip(chunks.iter().filter(|c| c.0 >= next)) {
-                if c.0 != want || total >= LIVE_MAX_MS {
+                if c.0 != want || total >= LIVE_MAX_MS || done_already(c) || (streaming && now - (c.1 + c.2) < stream::YIELD_MS) {
                     break;
                 }
                 total += c.2.max(0);
                 run.push(*c);
             }
+            if next != before {
+                update_live(&sdir, &m, |l| l["tracks"][t]["next_seq"] = json!(next));
+            }
             let Some(last) = run.last().copied() else { continue };
             let last_end = last.1 + last.2;
-            if total < LIVE_WINDOW_MS && now - last_end < LIVE_IDLE_MS {
+            // A piece whose first words went with the window before it.
+            let begun = !streamed && covered.has(run[0].1 - started);
+            let total = if begun { covered.holes(run[0].1 - started, last_end - started).iter().map(|h| h.1 - h.0).sum() } else { total };
+            if total < LIVE_WINDOW_MS && now - last_end < if begun { LIVE_TAIL_MS } else { LIVE_IDLE_MS } {
                 continue;
             }
             let work = match tempfile::tempdir() { Ok(w) => w, Err(_) => continue };
@@ -386,36 +466,72 @@ pub(crate) fn live_tick_in(dir: &Path, eng: &ClipEngine, now: i64, budget: Durat
                 (p, from as f64 / 1000.0, from)
             };
             let tw = Instant::now();
-            match transcribe_clip(eng, &input, from_s, work.path()) {
+            // `level` is on the input's clock, `shift` behind the recording's.
+            let shift = offset_ms - (from_s * 1000.0) as i64;
+            let level = eng.ffmpeg().and_then(|ff| sound::measure(ff, &input, work.path()));
+            // A window ends in a pause, not in the middle of a word; what comes
+            // after it is heard with the next one. Words the app settles are
+            // cut by the app.
+            let (begin, end) = (run[0].1 - started, last_end - started);
+            let first = covered.holes(begin, end).first().map_or(begin, |h| h.0);
+            let end = match level.as_ref().filter(|_| !streamed && now - last_end < LIVE_TAIL_MS).and_then(|l| l.pause_in(first - shift, end - shift)) {
+                Some(p) if end - (p + shift) >= 1_000 => p + shift,
+                _ => end,
+            };
+            // Only what nobody covered, and only where there is sound: an
+            // engine given silence makes words up, or is paid to say nothing.
+            let holes = covered.holes(begin, end);
+            let quiet = |a: i64, b: i64| level.as_ref().is_some_and(|l| l.within(a - shift, b - shift) == 0);
+            let mut got: Result<Vec<Value>, String> = Ok(Vec::new());
+            for (a, b, name) in by_turn(&holes, &st["turns"]).into_iter().filter(|h| !quiet(h.0, h.1)) {
+                let whole = a <= offset_ms && b >= last_end - started;
+                let at = if whole { offset_ms } else { a };
+                let secs = if whole { None } else { Some((b - a) as f64 / 1000.0) };
+                match transcribe_clip(eng, &input, from_s + (at - offset_ms) as f64 / 1000.0, secs, work.path()) {
+                    Ok(segs) => { if let Ok(v) = got.as_mut() { v.extend(stream::said_by(stream::own_segments(t, segs, at), &name)); } }
+                    Err(e) => { got = Err(e); break; }
+                }
+            }
+            match got {
                 Ok(segs) => {
-                    let mut all = live["tracks"][t]["segments"].as_array().cloned().unwrap_or_default();
                     let n = segs.len();
-                    for s in segs {
-                        all.push(seg_json(&Segment { from_ms: s.from_ms + offset_ms, to_ms: s.to_ms + offset_ms, text: s.text }));
-                    }
-                    live["tracks"][t] = json!({"next_seq": last.0 + 1, "through_ms": last_end - started, "segments": all,
-                        "windows": st["windows"].as_i64().unwrap_or(0) + 1});
-                    changed = true;
+                    let mut shown = Vec::new();
+                    update_live(&sdir, &m, |live| {
+                        let tr = &mut live["tracks"][t];
+                        // The app may have settled some of it while this ran: its words win.
+                        let mut cov = covered_of(tr);
+                        let theirs = cov.clone();
+                        let had = stream::streamed(tr);
+                        let mut all = tr["segments"].as_array().cloned().unwrap_or_default();
+                        for x in segs {
+                            if !(had && theirs.has(stream::mid(&x))) { shown.push(x.clone()); all.push(x); }
+                        }
+                        tr["segments"] = json!(all);
+                        if had {
+                            for &(a, b) in &holes { cov.add(a, b); }
+                            tr["covered"] = cov.json();
+                        }
+                        tr["next_seq"] = json!(run.iter().find(|c| c.1 + c.2 - started > end).map_or(last.0 + 1, |c| c.0));
+                        tr["through_ms"] = json!(end);
+                        tr["windows"] = json!(tr["windows"].as_i64().unwrap_or(0) + 1);
+                        if let Some(o) = tr.as_object_mut() { o.remove("error"); o.remove("retry_at"); }
+                        if !had { live["engine"] = json!(eng.name().0); }
+                    });
+                    stream::announce(m["id"].as_str().unwrap_or(""), t, &shown);
                     done += 1;
-                    tracing::info!(id = m["id"].as_str().unwrap_or(""), track = %t, window_ms = total, segments = n,
+                    tracing::info!(id = m["id"].as_str().unwrap_or(""), track = %t, window_ms = total, holes = holes.len(), segments = n,
                         secs = tw.elapsed().as_secs_f64(), measured = true, n_considered = run.len(),
                         verdict = "recording_live_transcribed", "recordings: live transcript advanced");
                 }
                 Err(e) => {
-                    live["tracks"][t] = json!({"next_seq": next, "through_ms": st["through_ms"], "segments": st["segments"],
-                        "windows": st["windows"], "error": e, "retry_at": now + LIVE_RETRY_MS});
-                    changed = true;
-                    tracing::warn!(id = m["id"].as_str().unwrap_or(""), track = %t, error = %live["tracks"][t]["error"],
+                    tracing::warn!(id = m["id"].as_str().unwrap_or(""), track = %t, error = %e,
                         measured = true, n_considered = run.len(), verdict = "recording_live_failed",
                         "recordings: a live window could not be transcribed; it is retried, and the finished transcript covers it either way");
+                    update_live(&sdir, &m, |live| {
+                        live["tracks"][t]["error"] = json!(e);
+                        live["tracks"][t]["retry_at"] = json!(now + LIVE_RETRY_MS);
+                    });
                 }
-            }
-        }
-        if changed {
-            live["updated_at"] = json!(now_ms());
-            live["engine"] = json!(eng.name().0);
-            if write_atomic(&sdir.join(LIVE_FILE), &serde_json::to_vec_pretty(&live).unwrap_or_default()).is_ok() {
-                let _ = write_atomic(&sdir.join(LIVE_MD), render_live(&m, &live).as_bytes());
             }
         }
     }
@@ -477,6 +593,9 @@ pub(crate) fn session_extras(sdir: &Path) -> Map<String, Value> {
     if live["tracks"].as_object().is_some_and(|t| !t.is_empty()) {
         out.insert("live".into(), live);
     }
+    let asks = super::recording_ask::asks_of(sdir);
+    if asks.as_array().is_some_and(|a| !a.is_empty()) { out.insert("asks".into(), asks); }
+    if let Some(id) = sdir.file_name().and_then(|n| n.to_str()) { stream::forget(id); }
     if let Ok(n) = std::fs::read_to_string(sdir.join(NOTES_FILE)) {
         if !n.trim().is_empty() {
             out.insert("user_notes".into(), json!(n));
@@ -485,58 +604,138 @@ pub(crate) fn session_extras(sdir: &Path) -> Map<String, Value> {
     out
 }
 
-/// The finished transcript of a recording that was transcribed live: the
-/// live pieces plus each track's untranscribed tail. None when it has none.
-pub(crate) fn transcribe_with_live(dir: &Path, sidecar: &Value, eng: &ClipEngine) -> Option<Result<Value, String>> {
+/// What of a filed recording nobody transcribed while it ran, by track. The
+/// silence that fills a pause or a gap is not a hole: whisper writes words
+/// into silence.
+fn owed_stretches(sidecar: &Value, track: &str, v: &Value) -> Vec<(i64, i64)> {
+    let mut cov = covered_of(v);
+    if stream::streamed(v) {
+        for g in sidecar["session"]["gaps"].as_array().into_iter().flatten().filter(|g| g["track"] == track) {
+            let at = g["at_ms"].as_i64().unwrap_or(0);
+            cov.add(at, at + g["dur_ms"].as_i64().unwrap_or(0));
+        }
+    }
+    cov.holes(0, sidecar["dur_ms"].as_i64().unwrap_or(0))
+}
+
+/// The app's recognizer covered all of it, so it needs no engine here.
+pub(crate) fn needs_no_engine(sidecar: &Value) -> bool {
+    sidecar["live"]["tracks"].as_object().is_some_and(|t| !t.is_empty()
+        && t.iter().all(|(k, v)| stream::streamed(v) && owed_stretches(sidecar, k, v).is_empty()))
+}
+
+/// The finished transcript of a recording that was transcribed live: the live
+/// pieces plus what they lack, which is every stretch nobody transcribed and
+/// every stretch with sound in it and no words (recording_sound.rs). `fresh`
+/// on the transcript state (Transcribe again) starts from the audio instead.
+/// None when it was not transcribed live, or needs an engine this host lacks.
+pub(crate) fn transcribe_with_live(dir: &Path, sidecar: &Value, eng: Option<&ClipEngine>) -> Option<Result<Value, String>> {
     let live_tracks = sidecar["live"]["tracks"].as_object()?.clone();
-    if !live_tracks.values().any(|v| v["segments"].as_array().is_some_and(|a| !a.is_empty()) || v["through_ms"].as_i64().unwrap_or(0) > 0) {
+    if !live_tracks.values().any(|v| v["segments"].as_array().is_some_and(|a| !a.is_empty()) || v["through_ms"].as_i64().unwrap_or(0) > 0
+        || stream::streamed(v) || v["turns"].is_array()) {
         return None;
     }
     let t0 = Instant::now();
     let dur = sidecar["dur_ms"].as_i64().unwrap_or(0);
+    let fresh = sidecar["transcript"]["fresh"] == true;
+    // The last try keeps the words there are and says what is missing.
+    let last_try = !fresh && sidecar["transcript"]["attempts"].as_i64().unwrap_or(0) + 1 >= recordings::MAX_TRANSCRIBE_ATTEMPTS;
+    let ffmpeg = eng.and_then(|e| e.ffmpeg().map(Path::to_path_buf)).or_else(|| super::file_viewer::find_bin("ffmpeg"));
+    let second = eng.and_then(ClipEngine::second);
     let track_files = sidecar["session"]["track_files"].as_object().cloned().unwrap_or_default();
     let mut tracks = live_tracks.clone();
-    let mut tails = 0;
+    let (mut filled, mut sound_ms, mut found_ms, mut measured) = (0, 0, 0, 0);
+    let mut unheard: Vec<Value> = Vec::new();
+    let mut why: Option<String> = None;
     for (t, v) in live_tracks.iter() {
-        let through = v["through_ms"].as_i64().unwrap_or(0);
-        if dur - through <= 1000 {
-            continue;
-        }
-        let file = track_files.get(t).and_then(Value::as_str).or(sidecar["file"].as_str());
-        let Some(file) = file else { continue };
+        let mut all = if fresh { vec![] } else { v["segments"].as_array().cloned().unwrap_or_default() };
+        let owed = if fresh { vec![(0, dur)] } else { owed_stretches(sidecar, t, v) };
+        let Some(input) = track_files.get(t).and_then(Value::as_str).or(sidecar["file"].as_str()).map(|f| dir.join(f)) else { continue };
+        if !owed.is_empty() && eng.is_none() { return None; }
         let work = match tempfile::tempdir() { Ok(w) => w, Err(e) => return Some(Err(e.to_string())) };
-        match transcribe_clip(eng, &dir.join(file), through as f64 / 1000.0, work.path()) {
-            Ok(segs) => {
-                let mut all = v["segments"].as_array().cloned().unwrap_or_default();
-                all.extend(segs.iter().map(|s| seg_json(&Segment { from_ms: s.from_ms + through, to_ms: s.to_ms + through, text: s.text.clone() })));
-                tracks.insert(t.clone(), json!({"segments": all, "through_ms": dur}));
-                tails += 1;
+        let level = ffmpeg.as_deref().and_then(|ff| sound::measure(ff, &input, work.path()));
+        let mut want = stream::Ranges::default();
+        let wordless = level.as_ref().map(|l| l.unheard(&spans(&all), dur)).unwrap_or_default();
+        for &(a, b) in owed.iter().chain(&wordless) { want.add(a, b); }
+        for (a, b, name) in by_turn(&want.list(), &v["turns"]) {
+            let Some(eng) = eng else { continue };
+            for (a, b) in level.as_ref().map_or_else(|| vec![(a, b)], |l| l.clips(a, b)) {
+                let hear = |e: &ClipEngine| transcribe_clip(e, &input, a as f64 / 1000.0, Some((b - a) as f64 / 1000.0), work.path());
+                let mut got = hear(eng);
+                // Sound and no words: ask another engine before believing it.
+                // If that one cannot answer, the first one's answer stands.
+                if got.as_ref().is_ok_and(Vec::is_empty) && level.as_ref().is_some_and(|l| l.within(a, b) >= sound::OWED_MS) {
+                    if let Some(Ok(more)) = second.as_ref().map(hear) { got = Ok(more); }
+                }
+                match got {
+                    Ok(segs) => {
+                        if !segs.is_empty() { found_ms += b - a; }
+                        all.extend(stream::said_by(stream::own_segments(t, segs, a), &name));
+                        filled += 1;
+                    }
+                    Err(e) if last_try && live_tracks.values().any(|v| !spans(v["segments"].as_array().map_or(&[][..], Vec::as_slice)).is_empty()) => why = Some(e),
+                    Err(e) => return Some(Err(format!("the {t} track from {} s, which has no words yet: {e}", a / 1000))),
+                }
             }
-            Err(e) => return Some(Err(format!("the {t} tail after the live transcript: {e}"))),
         }
+        if let Some(l) = &level {
+            measured += 1;
+            sound_ms += l.within(0, dur);
+            unheard.extend(l.unheard(&spans(&all), dur).into_iter()
+                .map(|(a, b)| json!({"track": t, "from_ms": a, "to_ms": b, "sound_ms": l.within(a, b)})));
+        }
+        tracks[t]["segments"] = json!(all);
     }
-    let segs = merged(&tracks, "segments");
-    let (engine, model) = eng.name();
-    let t = recordings::write_transcript_pub(dir, sidecar, &segs, engine, &model, Value::Null, t0);
-    if t.is_ok() {
-        tracing::info!(id = sidecar["id"].as_str().unwrap_or(""), segments = segs.len(), tails, measured = true,
-            n_considered = live_tracks.len(), verdict = "recording_transcript_from_live",
-            "recordings: the finished transcript is the live pieces plus the untranscribed tail");
+    let unheard_ms: i64 = unheard.iter().filter_map(|u| u["sound_ms"].as_i64()).sum();
+    let segs = merged(&tracks);
+    let (engine, model) = eng.map(ClipEngine::name).unwrap_or(("", String::new()));
+    let engine = stream::engines(&tracks, engine);
+    let mut res = recordings::write_transcript_pub(dir, sidecar, &segs, &engine, if engine == "apple-speech" { "" } else { &model }, Value::Null, t0);
+    if let Ok(v) = res.as_mut() {
+        // The page's copy: every line with its id and track, and the ones that
+        // only repeat the call marked in place of left out.
+        let lines = stream::lines(&tracks);
+        let hidden = lines.iter().filter(|s| s["echo"] == true).count();
+        if let Some(p) = v["segments_file"].as_str().map(|f| dir.join(f)) {
+            if let Some(mut j) = read_json(&p) {
+                j["segments"] = json!(labelled(&lines, tracks.len() > 1));
+                if let Err(e) = write_atomic(&p, &serde_json::to_vec_pretty(&j).unwrap_or_default()) { return Some(Err(e.to_string())); }
+            }
+        }
+        if hidden > 0 { v["echo_lines"] = json!(hidden); }
+        // How the words stand against the sound, for the page and for anyone asking.
+        v["checked"] = json!({"measured": measured == live_tracks.len(), "sound_ms": sound_ms, "found_ms": found_ms,
+            "unheard_ms": unheard_ms, "unheard": unheard, "why": why});
+        tracing::info!(id = sidecar["id"].as_str().unwrap_or(""), segments = segs.len(), tails = filled, echo_lines = hidden, fresh,
+            sound_ms, found_ms, unheard_ms, p50_ms = sidecar["live"]["stream"]["p50_ms"].as_i64(), p95_ms = sidecar["live"]["stream"]["p95_ms"].as_i64(),
+            measured = measured == live_tracks.len(), n_considered = live_tracks.len(), verdict = "recording_transcript_from_live",
+            "recordings: the finished transcript is the live pieces plus every stretch that had sound and no words");
+        v["live"] = json!(!fresh);
     }
-    Some(t.map(|mut v| { v["live"] = json!(true); v }))
+    Some(res)
+}
+
+/// The time each line with words in it takes up.
+fn spans(lines: &[Value]) -> Vec<(i64, i64)> {
+    lines.iter().filter(|s| s["text"].as_str().is_some_and(|t| !t.trim().is_empty()))
+        .filter_map(|s| Some((s["from_ms"].as_i64()?, s["to_ms"].as_i64()?))).collect()
 }
 
 // ---- routes for the Record tab -----------------------------------------------------
 
 async fn get_live(State(state): State<AppState>, AxPath(id): AxPath<String>) -> Response {
     let dir = match recordings::folder(&state).await { Ok(d) => d, Err(r) => return r };
+    let dir = super::recording_sessions::opened_in(dir, &id);
     let sdir = super::recording_sessions::session_dir(&dir, &id);
     if sdir.is_dir() {
         let live = read_live(&sdir);
         let tracks = live["tracks"].as_object().cloned().unwrap_or_default();
-        let segs: Vec<Value> = merged(&tracks, "segments").iter().map(seg_json).collect();
+        let mut segs = stream::lines(&tracks);
+        // The unsettled words too: a page that is polling sees what the others do.
+        segs.extend(stream::partials(&id));
+        let streaming = tracks.values().any(|t| stream::streaming(t, now_ms()));
         let errors: Vec<Value> = tracks.iter().filter_map(|(t, v)| v["error"].as_str().map(|e| json!({"track": t, "error": e}))).collect();
-        return Json(json!({"id": id, "state": "recording", "segments": segs, "errors": errors,
+        return Json(json!({"id": id, "state": "recording", "segments": segs, "errors": errors, "streaming": streaming, "stream": live["stream"], "asks": super::recording_ask::asks_of(&sdir), "tracks": tracks.keys().collect::<Vec<_>>(),
             "through_ms": tracks.values().filter_map(|v| v["through_ms"].as_i64()).min(), "updated_at": live["updated_at"],
             "measured": true, "n_considered": segs.len()})).into_response();
     }
@@ -544,7 +743,7 @@ async fn get_live(State(state): State<AppState>, AxPath(id): AxPath<String>) -> 
     match recordings::find_sidecar_pub(&dir, &id) {
         Some((_, v)) => {
             let tracks = v["live"]["tracks"].as_object().cloned().unwrap_or_default();
-            let segs: Vec<Value> = merged(&tracks, "segments").iter().map(seg_json).collect();
+            let segs = stream::lines(&tracks);
             Json(json!({"id": id, "state": "filed", "segments": segs, "transcript": v["transcript"], "measured": true,
                 "n_considered": segs.len()})).into_response()
         }
@@ -558,6 +757,7 @@ async fn put_notes(State(state): State<AppState>, AxPath(id): AxPath<String>, bo
         return err(StatusCode::PAYLOAD_TOO_LARGE, "notes are at most 200 KB");
     }
     let dir = match recordings::folder(&state).await { Ok(d) => d, Err(r) => return r };
+    let dir = super::recording_sessions::opened_in(dir, &id);
     let sdir = super::recording_sessions::session_dir(&dir, &id);
     if !sdir.join("manifest.json").is_file() {
         // Filed already: the notes go on the sidecar, and owed notes are rewritten with them.
@@ -602,6 +802,7 @@ fn parse_workers(b: &Value) -> Result<Vec<(String, String)>, String> {
 /// Tag workers on a recording in progress: they receive it once it is transcribed.
 async fn put_session_send_to(State(state): State<AppState>, AxPath(id): AxPath<String>, Json(b): Json<Value>) -> Response {
     let dir = match recordings::folder(&state).await { Ok(d) => d, Err(r) => return r };
+    let dir = super::recording_sessions::opened_in(dir, &id);
     let sdir = super::recording_sessions::session_dir(&dir, &id);
     let list = if b["workers"].as_array().is_some_and(|a| a.is_empty()) { Ok(vec![]) } else { parse_workers(&b) };
     let list = match list { Ok(l) => l, Err(e) => return err(StatusCode::BAD_REQUEST, e) };
@@ -637,13 +838,36 @@ async fn edit_recording(State(state): State<AppState>, AxPath(id): AxPath<String
     let Some((p, _)) = recordings::find_sidecar_pub(&dir, &id) else { return err(StatusCode::NOT_FOUND, "no recording with that id") };
     let title = b["title"].as_str().map(|t| t.trim().chars().take(200).collect::<String>());
     let done = b["action_done"].as_object().and_then(|o| Some((o.get("index")?.as_u64()? as usize, o.get("done")?.as_bool()?)));
-    if title.is_none() && done.is_none() {
-        return err(StatusCode::BAD_REQUEST, "send title, or action_done {index, done}");
+    let block = b["block"].as_object().and_then(|o| Some((o.get("id")?.as_str()?.to_string(), o.get("text")?.as_str()?.to_string())));
+    // Who the other side is ("" goes back to the calendar's), and the shape of the notes ("" lets the helper pick).
+    let them = b["them"].as_str().map(|t| t.trim().chars().take(80).collect::<String>());
+    let format = b["format"].as_str().map(str::to_string);
+    if format.as_deref().is_some_and(|f| !f.is_empty() && !super::recording_insights::FORMATS.iter().any(|x| x.0 == f)) {
+        return err(StatusCode::BAD_REQUEST, "no notes format with that id");
     }
-    match recordings::update_sidecar(&p, |s| {
+    if title.is_none() && done.is_none() && block.is_none() && them.is_none() && format.is_none() {
+        return err(StatusCode::BAD_REQUEST, "send title, them, format, action_done {index, done}, or block {id, text}");
+    }
+    let mut refused = None;
+    let res = recordings::update_sidecar(&p, |s| {
+        if let Some((id, text)) = &block { refused = blocks::edit(&mut s["notes"]["blocks"], id, text).err(); }
         if let Some(t) = &title { s["title"] = json!(t); }
+        if let Some(t) = &them { s["them"] = json!(t); }
+        if let Some(f) = &format { s["format"] = json!(f); }
         if let Some((i, d)) = done { if s["notes"]["action_items"][i].is_object() { s["notes"]["action_items"][i]["done"] = json!(d); } }
-    }) {
+    });
+    if let Some(e) = refused {
+        return err(StatusCode::BAD_REQUEST, e);
+    }
+    // The notes file workers read says what the page says.
+    if let (Some(_), Ok(v)) = (&block, &res) {
+        let n = &v["notes"];
+        if let Some(md) = n["md"].as_str() {
+            let text = notes_md(v, n["title"].as_str().unwrap_or("Meeting"), n, n["action_items"].as_array().map(Vec::as_slice).unwrap_or(&[]), "");
+            if let Err(e) = write_atomic(&dir.join(md), text.as_bytes()) { return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()); }
+        }
+    }
+    match res {
         Ok(v) => Json(json!({"ok": true, "title": v["title"], "notes": v["notes"]})).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -657,7 +881,10 @@ async fn write_notes_now(State(state): State<AppState>, AxPath(id): AxPath<Strin
         return err(StatusCode::CONFLICT, "the transcript is not done yet; notes follow it");
     }
     let organize = state.store.read().map(|c| options(&c).organize).unwrap_or(false);
-    let _ = recordings::update_sidecar(&p, |s| { s["notes"] = json!({"status": "pending", "organize": organize, "asked": true}); });
+    let _ = recordings::update_sidecar(&p, |s| { 
+        let kept = blocks::yours(&s["notes"]);
+        s["notes"] = json!({"status": "pending", "organize": organize, "asked": true, "kept": kept});
+    });
     notes_pass(&state, &dir).await;
     match recordings::find_sidecar_pub(&dir, &id) {
         Some((_, v)) => Json(json!({"ok": v["notes"]["status"] == "done", "notes": v["notes"], "about": v["about"]})).into_response(),
@@ -683,17 +910,19 @@ fn notes_owed(v: &Value) -> bool {
     }
 }
 
-fn transcript_segments(dir: &Path, v: &Value) -> Vec<Segment> {
+/// The finished transcript's lines, without the ones that only repeat the call.
+pub(crate) fn transcript_lines(dir: &Path, v: &Value) -> Vec<Value> {
     v["transcript"]["segments_file"].as_str()
         .and_then(|f| read_json(&dir.join(f)))
-        .map(|j| segs_of(&j["segments"]))
-        .unwrap_or_default()
+        .and_then(|j| j["segments"].as_array().cloned())
+        .unwrap_or_default().into_iter().filter(|s| s["echo"] != true && s["text"].is_string()).collect()
 }
 
-fn transcript_text(dir: &Path, v: &Value) -> String {
-    transcript_segments(dir, v).iter().map(|s| {
-        let sec = s.from_ms / 1000;
-        format!("[{}:{:02}] {}", sec / 60, sec % 60, s.text)
+/// The transcript as the helper reads it: each line with its id and time.
+fn transcript_text(lines: &[Value]) -> String {
+    lines.iter().map(|s| {
+        let sec = s["from_ms"].as_i64().unwrap_or(0) / 1000;
+        format!("{}[{}:{:02}] {}", s["id"].as_str().map(|i| format!("[{i}] ")).unwrap_or_default(), sec / 60, sec % 60, s["text"].as_str().unwrap_or(""))
     }).collect::<Vec<_>>().join("\n")
 }
 
@@ -711,17 +940,22 @@ pub(crate) fn mentioned_workers(text: &str, names: &[String]) -> Vec<String> {
     out
 }
 
-fn prompt_for(transcript: &str, user_notes: &str, meeting: &Value, fleet: &[(String, Vec<String>, String)]) -> String {
+fn prompt_for(transcript: &str, user_notes: &str, meeting: &Value, format: &str, fleet: &[(String, Vec<String>, String)]) -> String {
     let mut p = String::from(
-        "You turn a meeting recording into notes. Below is the transcript (lines may start with You: or Them:, \
-         the two sides of a call), the calendar event it matched if any, and the notes the person typed during \
+        "You turn a meeting recording into notes. Below is the transcript (each line starts with its [id]; You: and Them: are \
+         the two sides of a call, or a line starts with the name of who said it), the calendar event it matched if any, and the notes the person typed during \
          it. Write notes the way a careful colleague would: what the meeting was about, what was decided, who \
          will do what. Use the typed notes as the spine and fill them in from the transcript; never invent \
-         anything the transcript does not say.\n\nAnswer with ONE JSON object and nothing else:\n\
+         anything the transcript does not say.\n\n\
+         The notes are a list of blocks, each a heading or one short bullet. Put every typed line in as a bullet of its \
+         own, word for word, with its number in note_line, and add bullets of your own under it. For each bullet, src \
+         lists the ids of the transcript lines it comes from. Chapters are the parts of the meeting in order, three to eight \
+         of them, fewer for a short one, each with two to four short points saying what was said in it; topics are at most eight names or subjects someone would search for.\n\nAnswer with ONE JSON object and nothing else:\n\
          {\"title\": \"<a short title for the meeting>\", \"summary\": \"<two to four sentences>\", \
-         \"key_points\": [\"...\"], \"notes_md\": \"<the notes, markdown, with headings>\", \"decisions\": [\"...\"], \
+         \"key_points\": [\"...\"], \"blocks\": [{\"kind\": \"heading|bullet\", \"text\": \"...\", \"note_line\": <number or null>, \"src\": [\"<line id>\"]}], \"decisions\": [\"...\"], \
+         \"chapters\": [{\"title\": \"<two to six words>\", \"src\": \"<id of the line it starts at>\", \"points\": [\"<one short line>\"]}], \"topics\": [\"<one to three words>\"], \
          \"action_items\": [{\"text\": \"...\", \"owner\": \"<a person's name, or empty>\"}], \
-         \"workers\": [\"<worker name>\"], \"groups\": [\"<group name>\"], \"why\": \"<one sentence>\"}\n\n\
+         \"format\": \"<id>\", \"workers\": [\"<worker name>\"], \"groups\": [\"<group name>\"], \"why\": \"<one sentence>\"}\n\n\
          For workers and groups, choose ONLY names from the fleet list below, and only those this meeting is \
          actually about (they are suggested to the person, who decides); an empty list is a fine answer.\n\n\
          Fleet (name | groups | what it does):\n",
@@ -732,15 +966,21 @@ fn prompt_for(transcript: &str, user_notes: &str, meeting: &Value, fleet: &[(Str
     if meeting.is_object() {
         p.push_str(&format!("\nCalendar event: {}\n", meeting));
     }
+    if let Some(n) = meeting["with"].as_str() {
+        p.push_str(&format!("\nThem: is one person, {n}. Use that name in the notes, never \"Them\".\n"));
+    }
+    p.push_str(&format!("\n{}\n", super::recording_insights::format_ask(format)));
     p.push_str("\nTyped notes:\n");
-    p.push_str(if user_notes.trim().is_empty() { "(none)" } else { user_notes });
+    let typed = blocks::typed_lines(user_notes);
+    if typed.is_empty() { p.push_str("(none)"); }
+    for (i, t) in typed.iter().enumerate() { p.push_str(&format!("{i}: {}\n", t.text)); }
     p.push_str("\n\nTranscript:\n");
     p.push_str(transcript);
     p
 }
 
 /// The first JSON object in a model's answer.
-fn parse_answer(s: &str) -> Option<Value> {
+pub(crate) fn parse_answer(s: &str) -> Option<Value> {
     let a = s.find('{')?;
     let b = s.rfind('}')?;
     serde_json::from_str(&s[a..=b]).ok()
@@ -775,7 +1015,18 @@ fn notes_md(sidecar: &Value, title: &str, a: &Value, items: &[Value], user_notes
         for k in kp { s.push_str(&format!("- {k}\n")); }
         s.push('\n');
     }
-    if let Some(n) = a["notes_md"].as_str() { s.push_str(n.trim()); s.push_str("\n\n"); }
+    let ch = a["chapters"].as_array().filter(|c| !c.is_empty());
+    if let Some(ch) = ch {
+        s.push_str("## Chapters\n\n");
+        for c in ch {
+            let sec = c["at_ms"].as_i64().unwrap_or(0) / 1000;
+            s.push_str(&format!("- {}:{:02} {}\n", sec / 60, sec % 60, c["title"].as_str().unwrap_or("")));
+            for p in strings(&c["points"]) { s.push_str(&format!("  - {p}\n")); }
+        }
+        s.push('\n');
+    }
+    let own = blocks::markdown(&a["blocks"]);
+    if !own.is_empty() { s.push_str(&own); s.push('\n'); } else if let Some(n) = a["notes_md"].as_str() { s.push_str(n.trim()); s.push_str("\n\n"); }
     let dec = strings(&a["decisions"]);
     if !dec.is_empty() {
         s.push_str("## Decisions\n\n");
@@ -790,7 +1041,8 @@ fn notes_md(sidecar: &Value, title: &str, a: &Value, items: &[Value], user_notes
         }
         s.push('\n');
     }
-    if !user_notes.trim().is_empty() {
+    // Blocks hold every typed line already.
+    if own.is_empty() && !user_notes.trim().is_empty() {
         s.push_str("## Your notes, as typed\n\n");
         s.push_str(user_notes.trim());
         s.push('\n');
@@ -824,10 +1076,11 @@ pub(crate) async fn meeting_for(state: &AppState, start_ms: i64, end_ms: i64) ->
     for ev in g {
         if ev["all_day"] == true || ev["status"] == "cancelled" { continue; }
         let attendees: Vec<String> = ev["attendees"].as_array().map(|a| a.iter().filter_map(|x| {
-            x.as_str().map(str::to_string).or_else(|| x["display_name"].as_str().or(x["email"].as_str()).map(str::to_string))
+            x.as_str().map(str::to_string).or_else(|| x["displayName"].as_str().or(x["display_name"].as_str()).or(x["email"].as_str()).map(str::to_string))
         }).collect()).unwrap_or_default();
         cands.push(json!({"source": "google", "id": ev["event_id"], "title": ev["title"], "start": ev["start_time"], "end": ev["end_time"],
             "location": ev["location"], "meeting_url": ev["meeting_url"], "organizer": ev["organizer"], "attendees": attendees,
+            "with": super::recording_insights::only_other(&ev["attendees"]),
             "calendar": ev["calendar_name"], "html_link": ev["html_link"]}));
     }
     let dur = (end_ms - start_ms).max(1);
@@ -868,7 +1121,8 @@ async fn write_notes_one(state: &AppState, dir: &Path, path: &Path, v: &Value, f
     let attempts = v["notes"]["attempts"].as_i64().unwrap_or(0) + 1;
     let organize = v["notes"]["organize"].as_bool().unwrap_or(false);
     let user_notes = v["user_notes"].as_str().unwrap_or("").to_string();
-    let transcript = transcript_text(dir, v);
+    let lines = transcript_lines(dir, v);
+    let transcript = transcript_text(&lines);
     // The calendar first: its title and people name the meeting in the notes.
     let start = v["started_at"].as_i64().unwrap_or(0);
     let meeting = if v["meeting"].is_object() { v["meeting"].clone() } else {
@@ -881,13 +1135,16 @@ async fn write_notes_one(state: &AppState, dir: &Path, path: &Path, v: &Value, f
         });
         return false;
     }
+    // A name somebody typed for the other side wins over the calendar's.
+    let mut asked = meeting.clone();
+    if let Some(n) = v["them"].as_str().filter(|n| !n.is_empty()) { asked["with"] = json!(n); }
     let t0 = Instant::now();
-    let answer = super::lookup::helper_answer(&prompt_for(&transcript, &user_notes, &meeting, fleet)).await;
+    let answer = super::lookup::helper_answer(&prompt_for(&transcript, &user_notes, &asked, v["format"].as_str().unwrap_or(""), fleet)).await;
     let parsed = match answer {
         Ok((model, text)) => parse_answer(&text).map(|a| (model, a)).ok_or_else(|| format!("the helper's answer was not JSON: {}", text.chars().take(200).collect::<String>())),
         Err((_, e)) => Err(e),
     };
-    let (model, a) = match parsed {
+    let (model, mut a) = match parsed {
         Ok(x) => x,
         Err(e) => {
             tracing::warn!(id, attempts, error = %e, measured = true, n_considered = 1, verdict = "recording_notes_failed",
@@ -903,6 +1160,12 @@ async fn write_notes_one(state: &AppState, dir: &Path, path: &Path, v: &Value, f
         .or_else(|| meeting["title"].as_str().filter(|t| !t.is_empty()).map(str::to_string))
         .or_else(|| a["title"].as_str().map(str::to_string)).unwrap_or_else(|| "Meeting".into());
     let items = action_items(&a);
+    let kept = blocks::yours(&v["notes"]);
+    if a["blocks"].as_array().is_some_and(|b| !b.is_empty()) || !kept.is_empty() {
+        a["blocks"] = json!(blocks::checked(&a["blocks"], &blocks::typed_lines(&user_notes), &lines, &kept));
+    }
+    a["chapters"] = json!(super::recording_insights::chapters(&a["chapters"], &lines));
+    let topics: Vec<String> = strings(&a["topics"]).into_iter().take(8).collect();
     let mut sc = v.clone();
     if meeting.is_object() { sc["meeting"] = meeting.clone(); }
     let base = v["file"].as_str().and_then(|f| f.rsplit_once('.')).map(|(b, _)| b.to_string()).unwrap_or_else(|| id.clone());
@@ -921,8 +1184,9 @@ async fn write_notes_one(state: &AppState, dir: &Path, path: &Path, v: &Value, f
     let summary = a["summary"].as_str().unwrap_or("").to_string();
     let about = json!({"title": title, "summary": summary, "workers": workers, "groups": gs, "why": a["why"], "filed": organize});
     let _ = recordings::update_sidecar(path, |s| {
-        s["notes"] = json!({"status": "done", "md": md_name, "title": title, "summary": summary, "key_points": strings(&a["key_points"]),
-            "decisions": strings(&a["decisions"]), "action_items": items, "model": model, "attempts": attempts,
+        s["notes"] = json!({"status": "done", "md": md_name, "title": title, "summary": summary, "key_points": strings(&a["key_points"]), "blocks": a["blocks"],
+            "chapters": a["chapters"], "topics": topics, "decisions": strings(&a["decisions"]), "action_items": items, "model": model, "attempts": attempts,
+            "format": super::recording_insights::format_id(&a["format"]),
             "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0, "finished_at": now_ms()});
         s["about"] = about.clone();
         if meeting.is_object() { s["meeting"] = meeting.clone(); }
@@ -957,7 +1221,7 @@ fn send_text(dir: &Path, v: &Value, instructions: &str) -> String {
     if let Some(m) = v["meeting"]["title"].as_str() {
         s.push_str(&format!("Calendar event: {m}{}\n", v["meeting"]["meeting_url"].as_str().map(|u| format!(" ({u})")).unwrap_or_default()));
     }
-    if let Some(p) = abs(v["file"].as_str()) { s.push_str(&format!("Audio: {p}\n")); }
+    if let Some(p) = abs(v["file"].as_str()) { s.push_str(&format!("{}: {p}\n", if v["media"] == "video" { "Video with sound" } else { "Audio" })); }
     for (t, f) in v["session"]["track_files"].as_object().cloned().unwrap_or_default() {
         if let Some(p) = abs(f.as_str()) { s.push_str(&format!("Audio, {} only: {p}\n", if t == "system" { "the other side" } else { "the microphone" })); }
     }
@@ -1049,11 +1313,30 @@ mod tests {
                                  {"from_ms": 9000, "to_ms": 9500, "text": "bye"}]},
             "system": {"segments": [{"from_ms": 4000, "to_ms": 6000, "text": "hi there"}, {"from_ms": 6000, "to_ms": 8000, "text": ""}]},
         });
-        let m = merged(tracks.as_object().unwrap(), "segments");
+        let m = merged(tracks.as_object().unwrap());
         let texts: Vec<&str> = m.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(texts, ["You: hello", "Them: hi there", "You: bye"], "a window with no words is no line");
         let one = json!({"mic": {"segments": [{"from_ms": 0, "to_ms": 1, "text": "solo"}]}});
-        assert_eq!(merged(one.as_object().unwrap(), "segments")[0].text, "solo", "one track has no labels");
+        assert_eq!(merged(one.as_object().unwrap())[0].text, "solo", "one track has no labels");
+    }
+
+    #[test]
+    fn the_picture_of_a_meeting_is_never_transcribed() {
+        let d = tempfile::tempdir().unwrap();
+        let sdir = d.path().join(".sessions/sess-live");
+        for t in ["mic", "video"] {
+            std::fs::create_dir_all(sdir.join(t)).unwrap();
+            std::fs::write(sdir.join(t).join("00000000.chunk"), b"x").unwrap();
+        }
+        let piece = json!({"0": {"start_ms": 1000, "dur_ms": 20_000}});
+        std::fs::write(sdir.join("manifest.json"), json!({"id": "sess-live", "state": "open", "started_at": 1000, "chunk_kind": "segment",
+            "tracks": ["mic", "video"], "chunks": {"mic": piece, "video": piece}}).to_string()).unwrap();
+        // An engine that cannot run marks every track it was asked to read.
+        let eng = ClipEngine::Cloud { ffmpeg: None, chain: Vec::new(), vocab: String::new() };
+        live_tick_in(d.path(), &eng, 100_000, Duration::from_secs(5));
+        let live = read_live(&sdir);
+        assert!(live["tracks"]["mic"]["error"].is_string(), "the sound was read: {live}");
+        assert!(live["tracks"].get("video").is_none(), "the picture was not: {live}");
     }
 
     #[test]
@@ -1079,10 +1362,11 @@ mod tests {
     #[test]
     fn the_prompt_lists_only_the_fleet_and_says_to_choose_from_it() {
         let fleet = vec![("amux".to_string(), vec!["amux".to_string()], "Builds amux".to_string())];
-        let p = prompt_for("[0:00] You: we need the board fixed", "", &json!({"title": "Sync", "attendees": ["Ann"]}), &fleet);
+        let p = prompt_for("[0:00] You: we need the board fixed", "", &json!({"title": "Sync", "attendees": ["Ann"], "with": "Ann"}), "standup", &fleet);
+        assert!(p.contains("Them: is one person, Ann") && p.contains("Standup notes"));
         assert!(p.contains("- amux | amux | Builds amux") && p.contains("choose ONLY names from the fleet list"));
         assert!(p.contains("Calendar event:") && p.contains("Ann"));
-        assert!(!prompt_for("x", "", &Value::Null, &fleet).contains("Calendar event:"));
+        assert!(!prompt_for("x", "", &Value::Null, "", &fleet).contains("Calendar event:"));
     }
 
     #[test]
@@ -1106,10 +1390,157 @@ mod tests {
 
     #[test]
     fn action_items_read_in_either_shape() {
-        let a = json!({"action_items": ["call Ann", {"text": "ship it", "owner": "Ethan"}, 3]});
+        let a = json!({"action_items": ["call Ann", {"text": "ship it", "owner": "Owner"}, 3]});
         let i = action_items(&a);
         assert_eq!(i.len(), 2);
-        assert_eq!(i[1]["owner"], "Ethan");
+        assert_eq!(i[1]["owner"], "Owner");
         assert_eq!(i[0]["done"], false);
+    }
+
+    /// A stand-in engine: it notes each stretch it was asked for and hears two words.
+    fn fake_engine(d: &Path) -> (ClipEngine, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = d.join("asked.log");
+        let write = |name: &str, body: String| {
+            let p = d.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let ffmpeg = write("ff", format!("#!/bin/sh\ncase \"$*\" in *'-f s16le'*) for o; do :; done; cp '{}' \"$o\"; exit;; esac\nss=0; t=end\nwhile [ $# -gt 1 ]; do case $1 in -ss) ss=$2;; -to) t=$(awk -v a=$2 -v b=$ss 'BEGIN{{printf \"%.3f\", a-b}}');; esac; shift; done\necho \"$ss $t\" >> '{}'\n: > \"$1\"\n", d.join("level.s16").display(), log.display()));
+        let bin = write("wh", "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -of ] && of=$2; shift; done\necho '{\"transcription\":[{\"offsets\":{\"from\":0,\"to\":800},\"text\":\" server words\"}]}' > \"$of.json\"\n".into());
+        (ClipEngine::Local { ffmpeg, tr: Transcriber { bin, model: d.join("ggml-small.bin"), threads: 1 } }, log)
+    }
+
+    #[test]
+    fn the_finished_transcript_fills_only_the_stretches_nobody_heard() {
+        let d = tempfile::tempdir().unwrap();
+        let (eng, log) = fake_engine(d.path());
+        std::fs::write(d.path().join("a-mic.m4a"), b"x").unwrap();
+        let mut side = json!({"id": "a", "file": "a.m4a", "started_at": "2026-12-21T10:00:00", "dur_ms": 60_000,
+            "session": {"track_files": {"mic": "a-mic.m4a"}, "gaps": [{"track": "mic", "at_ms": 30_000, "dur_ms": 10_000}]},
+            "live": {"tracks": {"mic": {"stream_at": 1, "covered": [[0, 12_000], [20_000, 30_000], [40_000, 60_000]],
+                "segments": [{"id": "mic-0-1", "rev": 1, "from_ms": 500, "to_ms": 4000, "text": "app words"}]}}}});
+        assert!(!needs_no_engine(&side));
+        let v = transcribe_with_live(d.path(), &side, Some(&eng)).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "12.000 8.000\n", "one hole, and the pause is not one");
+        let j = read_json(&d.path().join(v["segments_file"].as_str().unwrap())).unwrap();
+        let got: Vec<(&str, &str, i64)> = j["segments"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap(), s["track"].as_str().unwrap(), s["from_ms"].as_i64().unwrap())).collect();
+        assert_eq!(got, [("mic-0-1", "mic", 500), ("w-mic-12000", "mic", 12_000)]);
+        assert_eq!(v["engine"], "apple-speech, whisper.cpp");
+        // Heard to the end by the app: nothing to run, engine or none.
+        side["live"]["tracks"]["mic"]["covered"] = json!([[0, 30_000], [40_000, 60_000]]);
+        assert!(needs_no_engine(&side));
+        let v = transcribe_with_live(d.path(), &side, None).unwrap().unwrap();
+        assert_eq!(v["engine"], "apple-speech");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    }
+
+    /// Sound for the stand-in ffmpeg: (seconds, loud) runs at 8 kHz.
+    fn set_level(d: &Path, runs: &[(usize, bool)]) {
+        let pcm: Vec<u8> = runs.iter().flat_map(|&(s, on)| vec![if on { 3_000i16 } else { 0 }; s * 8_000]).flat_map(i16::to_le_bytes).collect();
+        std::fs::write(d.join("level.s16"), pcm).unwrap();
+    }
+
+    /// The 27-minute call of 2026-12-24: the app's recognizer said it had
+    /// covered the other side to the end, with no words after 3:21.
+    #[test]
+    fn sound_the_app_called_covered_with_no_words_is_transcribed_when_filed() {
+        let d = tempfile::tempdir().unwrap();
+        let (eng, log) = fake_engine(d.path());
+        std::fs::write(d.path().join("c.system.m4a"), b"x").unwrap();
+        set_level(d.path(), &[(10, true), (20, false), (20, true), (10, false)]);
+        let mut side = json!({"id": "c", "file": "c.m4a", "started_at": 0, "dur_ms": 60_000,
+            "session": {"track_files": {"system": "c.system.m4a"}, "gaps": []},
+            "live": {"tracks": {"system": {"stream_at": 1, "covered": [[0, 60_000]],
+                "segments": [{"id": "system-0-1", "rev": 1, "from_ms": 0, "to_ms": 10_000, "text": "app words"}]}}}});
+        let v = transcribe_with_live(d.path(), &side, Some(&eng)).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "29.800 20.400\n", "the sound, and none of the silence");
+        assert_eq!(v["checked"]["sound_ms"], 30_000);
+        assert_eq!(v["checked"]["found_ms"], 20_400);
+        // The stand-in's line is 0.8 s long, so most of that sound still has no words, and the transcript says so.
+        assert_eq!(v["checked"]["unheard"][0]["track"], "system");
+        assert!(v["checked"]["unheard_ms"].as_i64().unwrap() > 18_000, "{v}");
+        // Transcribe again starts from the audio: the app's words are not kept.
+        side["transcript"] = json!({"status": "pending", "fresh": true});
+        let v = transcribe_with_live(d.path(), &side, Some(&eng)).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().skip(1).collect::<Vec<_>>(), ["0 10.200", "29.800 20.400"]);
+        assert_eq!((v["engine"].as_str(), v["live"].as_bool()), (Some("whisper.cpp"), Some(false)));
+    }
+
+    #[test]
+    fn an_engine_that_is_down_does_not_cost_the_words_there_are() {
+        let d = tempfile::tempdir().unwrap();
+        let (ok, _) = fake_engine(d.path());
+        let ff = ok.ffmpeg().unwrap().to_path_buf();
+        let down = ClipEngine::Cloud { ffmpeg: Some(ff), chain: Vec::new(), vocab: String::new() };
+        std::fs::write(d.path().join("e.m4a"), b"x").unwrap();
+        set_level(d.path(), &[(30, true)]);
+        let mut side = json!({"id": "e", "file": "e.m4a", "started_at": 0, "dur_ms": 30_000, "transcript": {"attempts": 0},
+            "live": {"tracks": {"mic": {"through_ms": 30_000, "segments": [{"from_ms": 0, "to_ms": 10_000, "text": "kept", "by": "server"}]}}}});
+        assert!(transcribe_with_live(d.path(), &side, Some(&down)).unwrap().is_err(), "tried again first");
+        side["transcript"]["attempts"] = json!(2);
+        let v = transcribe_with_live(d.path(), &side, Some(&down)).unwrap().unwrap();
+        assert_eq!(v["words"], 1);
+        assert_eq!(v["checked"]["unheard_ms"], 20_000);
+        assert!(v["checked"]["why"].is_string());
+    }
+
+    #[test]
+    fn a_live_window_ends_in_a_pause_and_silence_is_sent_to_nobody() {
+        let d = tempfile::tempdir().unwrap();
+        let (eng, log) = fake_engine(d.path());
+        let sdir = super::super::recording_sessions::session_dir(d.path(), "live-cut");
+        std::fs::create_dir_all(sdir.join("mic")).unwrap();
+        let t0 = 1_793_000_000_000i64;
+        let chunks: Map<String, Value> = (0..2).map(|i| {
+            std::fs::write(sdir.join("mic").join(format!("{i:08}.chunk")), b"x").unwrap();
+            (i.to_string(), json!({"start_ms": t0 + i * 10_000, "dur_ms": 10_000}))
+        }).collect();
+        std::fs::write(sdir.join("manifest.json"), json!({"id": "live-cut", "state": "open", "started_at": t0, "tracks": ["mic"], "chunk_kind": "segment", "chunks": {"mic": chunks}}).to_string()).unwrap();
+        // Speech, a pause from 14 to 16 s, and the start of the next sentence.
+        set_level(d.path(), &[(14, true), (2, false), (4, true)]);
+        assert_eq!(live_tick_in(d.path(), &eng, t0 + 21_000, Duration::from_secs(60)), 1);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "0 15.000\n");
+        let live = read_live(&sdir);
+        assert_eq!((live["tracks"]["mic"]["through_ms"].as_i64(), live["tracks"]["mic"]["next_seq"].as_i64()), (Some(15_000), Some(1)));
+        assert_eq!(live_tick_in(d.path(), &eng, t0 + 35_000, Duration::from_secs(60)), 0, "it waits for the rest of the sentence");
+        // Nothing more came: the rest is heard from where the window ended.
+        set_level(d.path(), &[(10, true)]);
+        assert_eq!(live_tick_in(d.path(), &eng, t0 + 50_000, Duration::from_secs(60)), 1);
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().last(), Some("5.000 5.000"));
+        assert_eq!(read_live(&sdir)["tracks"]["mic"]["next_seq"], 2);
+        // A silent track asks no engine and is still finished with.
+        update_live(&sdir, &json!({"id": "live-cut", "started_at": t0}), |l| l["tracks"] = json!({})).unwrap();
+        set_level(d.path(), &[(20, false)]);
+        assert_eq!(live_tick_in(d.path(), &eng, t0 + 90_000, Duration::from_secs(60)), 1);
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2, "no call for silence");
+        assert_eq!(read_live(&sdir)["tracks"]["mic"]["through_ms"], 20_000);
+    }
+
+    #[test]
+    fn a_live_pass_leaves_the_app_its_time_and_then_transcribes_only_its_hole() {
+        let d = tempfile::tempdir().unwrap();
+        let (eng, log) = fake_engine(d.path());
+        let sdir = super::super::recording_sessions::session_dir(d.path(), "live-hole");
+        std::fs::create_dir_all(sdir.join("mic")).unwrap();
+        let t0 = 1_793_000_000_000i64;
+        let chunks: Map<String, Value> = (0..4).map(|i| {
+            std::fs::write(sdir.join("mic").join(format!("{i:08}.chunk")), b"x").unwrap();
+            (i.to_string(), json!({"start_ms": t0 + i * 10_000, "dur_ms": 10_000}))
+        }).collect();
+        std::fs::write(sdir.join("manifest.json"), json!({"id": "live-hole", "state": "open", "started_at": t0, "tracks": ["mic"], "chunk_kind": "segment", "chunks": {"mic": chunks}}).to_string()).unwrap();
+        // The app settled the first 12 s and is still sending.
+        stream::take(d.path(), "live-hole", &json!({"covered": {"mic": [[0, 12_000]]},
+            "segments": [{"id": "mic-0-1", "rev": 1, "track": "mic", "from_ms": 0, "to_ms": 3000, "text": "app words", "final": true}]}), t0 + 40_000).unwrap();
+        assert_eq!(live_tick_in(d.path(), &eng, t0 + 41_000, Duration::from_secs(60)), 0, "the app still has time to settle these");
+        // It went quiet.
+        assert_eq!(live_tick_in(d.path(), &eng, t0 + 80_000, Duration::from_secs(60)), 1);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "2.000 28.000\n", "from 12 s, inside the piece that starts at 10 s");
+        let live = read_live(&sdir);
+        assert_eq!(live["tracks"]["mic"]["covered"], json!([[0, 40_000]]));
+        assert!(live["tracks"]["mic"]["stalled"].is_i64(), "the stall is recorded");
+        assert_eq!(live["tracks"]["mic"]["segments"].as_array().unwrap().len(), 2);
+        assert_eq!(live_tick_in(d.path(), &eng, t0 + 200_000, Duration::from_secs(60)), 0, "nothing is transcribed twice");
     }
 }

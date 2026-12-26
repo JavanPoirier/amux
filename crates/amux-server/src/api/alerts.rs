@@ -110,8 +110,8 @@ impl AlertChannels for RealChannels {
         // Try connected accounts NEWEST-TOKEN-FIRST until one actually sends. A
         // stale account whose refresh_token is dead (invalid_grant) must not
         // silently win: during a live cloud outage the fire alarm reached NOBODY
-        // because it picked the first-ALPHABETICAL account (esteininger21@gmail.com,
-        // token dead) while ethan@mixpeek.com was fresh and sending fine moments
+        // because it picked the first-ALPHABETICAL account (personal@example.com,
+        // token dead) while owner@mixpeek.com was fresh and sending fine moments
         // later (amux-cloud, 2026-08-16). Trying each in turn means the alarm
         // delivers if ANY connected account can, not just if the first one can.
         let accounts = crate::integrations::email::connected_accounts_by_freshness_in(gc.home());
@@ -350,7 +350,7 @@ async fn send_sms(phone: &str, text: &str) -> (bool, String) {
 pub(crate) fn imessage_wall_reason() -> &'static str {
     "imessage timed out (-1712, a HANG not a denial): the AppleEvent is attributed to the \
      launchd-rooted tmux server, which has no Automation entry to grant and no session to \
-     prompt in. Two things that DO work: set TWILIO_* creds, or have Ethan trigger a send \
+     prompt in. Two things that DO work: set TWILIO_* creds, or have the owner trigger a send \
      while he is at the Mac so the consent prompt can surface (AF-553)"
 }
 
@@ -485,7 +485,7 @@ fn guard_state_from_ledger(
     msg: &str,
 ) -> (Vec<f64>, Option<f64>) {
     let Ok(mut stmt) = conn.prepare(
-        "SELECT ts FROM owner_alerts WHERE claimed=?1 AND message=?2 ORDER BY ts DESC LIMIT 64",
+        "SELECT ts FROM owner_alerts WHERE (CASE WHEN COALESCE(origin,'')<>'' THEN origin ELSE claimed END)=?1 AND message=?2 ORDER BY ts DESC LIMIT 64",
     ) else {
         return (vec![], None);
     };
@@ -500,7 +500,7 @@ fn guard_state_from_ledger(
 }
 
 /// The same alert, reworded only by numbers or a re-notify clause. 2026-10-07
-/// (Ethan: "look at all the alerts amux has sent ... if not necessary fix"):
+/// (owner: "look at all the alerts amux has sent ... if not necessary fix"):
 /// the MVS restore canary paged hourly with "5 missing ... (checked 140)",
 /// then "4 missing ...", and the homepage canary re-paged every 61 min with
 /// "RE-NOTIFY: same condition, still unresolved after 61 min". Each differed
@@ -531,7 +531,7 @@ fn repeat_sent_within(conn: &rusqlite::Connection, session: &str, msg: &str, now
     }
     let shape = alert_shape(msg);
     let mut stmt = conn.prepare(
-        "SELECT ts, message FROM owner_alerts WHERE claimed=?1 AND COALESCE(deduped,0)=0 AND ts >= ?2 ORDER BY ts DESC LIMIT 200",
+        "SELECT ts, message FROM owner_alerts WHERE (CASE WHEN COALESCE(origin,'')<>'' THEN origin ELSE claimed END)=?1 AND COALESCE(deduped,0)=0 AND ts >= ?2 ORDER BY ts DESC LIMIT 200",
     ).ok()?;
     let rows: Vec<(f64, String)> = stmt
         .query_map(rusqlite::params![session, now - window_s], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?)))
@@ -630,11 +630,19 @@ fn sms_gate(home: &std::path::Path) -> (bool, Option<&'static str>) {
     (true, None)
 }
 
-async fn get_config() -> Response {
+async fn get_config(headers: HeaderMap) -> Response {
     let home = amux_home();
     let (sms_deliverable, sms_blocked) = sms_gate(&home);
+    // The owner's phone number is the owner's to read; anyone else sees whether
+    // one is set.
+    let phone = effective_env(&home, "AMUX_OWNER_PHONE").unwrap_or_default();
+    let phone = if crate::api::standing_approvals::is_owner_request(&headers) || phone.is_empty() {
+        phone
+    } else {
+        "(set)".to_string()
+    };
     Json(json!({
-        "phone": effective_env(&home, "AMUX_OWNER_PHONE").unwrap_or_default(),
+        "phone": phone,
         "push": effective_env(&home, "AMUX_URGENT_PUSH").unwrap_or_else(|| "1".into()) != "0",
         // `sms` stays the raw TOGGLE (existing consumers render it as the
         // setting); deliverability is its own field because they genuinely
@@ -647,12 +655,27 @@ async fn get_config() -> Response {
     .into_response()
 }
 
-async fn patch_config(body: Option<Json<Value>>) -> Response {
+async fn patch_config(headers: HeaderMap, body: Option<Json<Value>>) -> Response {
+    // Where the owner's urgent pages go, and whether they go at all, is the
+    // owner's setting: a worker that could change it could text any number
+    // through the owner's account or silence the alarms.
+    if !crate::api::standing_approvals::is_owner_request(&headers) {
+        return err(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "owner_only: only the owner changes where urgent alerts go", "code": "owner_only" }),
+        );
+    }
     let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let home = amux_home();
     // Python: each key applied only when PRESENT in the body (`"phone" in body`).
     if let Some(v) = body.get("phone") {
         let phone = v.as_str().unwrap_or("").trim().to_string();
+        if !phone.is_empty() && !valid_phone(&phone) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "phone must be +<country code><number>, 8 to 15 digits", "code": "bad_phone" }),
+            );
+        }
         if let Err(e) = set_server_env_key(&home, "AMUX_OWNER_PHONE", &phone) {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -672,6 +695,12 @@ async fn patch_config(body: Option<Json<Value>>) -> Response {
         }
     }
     Json(json!({ "ok": true })).into_response()
+}
+
+/// An E.164 number: a plus and 8 to 15 digits.
+fn valid_phone(p: &str) -> bool {
+    p.strip_prefix('+')
+        .is_some_and(|d| (8..=15).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 // ---- POST /api/alert/owner --------------------------------------------------
@@ -751,6 +780,23 @@ async fn post_owner(
         .unwrap_or("")
         .to_string();
     let origin = truncate(&hdr_worker(&headers), 64);
+    // `session` goes into the email subject and the text the owner reads, and
+    // `reason` into the page body. A line break in either could add headers to
+    // the email or forge log lines, and a claimed name that is not a worker
+    // name is not a lane at all.
+    if (!session.is_empty() && !crate::api::session_verbs::valid_session_name(&session))
+        || session.chars().any(char::is_control)
+        || reason.chars().any(|c| c.is_control() && c != '\n')
+    {
+        return err(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "session must be a worker name and reason may not hold control characters", "code": "bad_alert_fields", "sent": false }),
+        );
+    }
+    // Dedupe and the repeat check key on who sent the page. A verified origin
+    // is that; the body's claim is only used when there is none, so a worker
+    // cannot silence another lane's page by sending one under its name.
+    let dedupe_who = if origin.is_empty() { session.clone() } else { origin.clone() };
 
     // Junk-message rejection (the 38-SMS night): flags and empty strings are
     // never legitimate pages; refuse loudly instead of texting the owner.
@@ -811,7 +857,7 @@ async fn post_owner(
     }
 
     // STANDING APPROVALS (AMUX-5270), before the dedupe guard and before any
-    // channel. On 2026-09-27 two escalations paged Ethan for things he had
+    // channel. On 2026-09-27 two escalations paged the owner for things he had
     // already approved: a canary's paid lifecycle probe (approved the day
     // before as gs-4 decision #7, visible only in gs-4's terminal) and a WAL
     // reconciliation with both lineages preserved. "this shouldn't need my
@@ -895,7 +941,7 @@ async fn post_owner(
 
     let key = {
         let mut h = sha2::Sha256::new();
-        h.update(format!("{session}|{msg}"));
+        h.update(format!("{dedupe_who}|{msg}"));
         hex::encode(h.finalize())[..16].to_string()
     };
     let now = now_f64();
@@ -904,7 +950,7 @@ async fn post_owner(
     // in-memory maps stay the hot path; the ledger is what lets the guard
     // survive the auto-builder swapping the binary underneath it.
     let (ledger_hist, ledger_last) = match state.store.read() {
-        Ok(conn) => guard_state_from_ledger(&conn, &session, &msg),
+        Ok(conn) => guard_state_from_ledger(&conn, &dedupe_who, &msg),
         Err(_) => (vec![], None),
     };
     // `simulate_history: N` (dry-run only) — synthesise N prior in-window
@@ -928,7 +974,7 @@ async fn post_owner(
         _ => ledger_hist,
     };
     let repeat_last = match state.store.read() {
-        Ok(conn) => repeat_sent_within(&conn, &session, &msg, now, alert_repeat_s()),
+        Ok(conn) => repeat_sent_within(&conn, &dedupe_who, &msg, now, alert_repeat_s()),
         Err(_) => None,
     };
     if let Some(prev) = repeat_last {
@@ -973,7 +1019,7 @@ async fn post_owner(
     };
 
     // DRY RUN (MF-427). Verifying a storm guard used to require FIRING the
-    // channel, which reaches Ethan's phone by push AND iMessage — and because a
+    // channel, which reaches the owner's phone by push AND iMessage — and because a
     // storm needs a sustained burst to reproduce, an honest test meant paging
     // him repeatedly. mixpeek-frustrations correctly refused to make that trade
     // and stopped. This runs the identical decision against the identical state
@@ -1045,7 +1091,7 @@ async fn post_owner(
 
     let home = amux_home();
     let mut out_channels = Map::new();
-    // A link that opens the worker that raised the alarm (Ethan, 2026-10-26:
+    // A link that opens the worker that raised the alarm (owner, 2026-10-26:
     // "i need to be able to direct click these and it opens up the worker").
     // The text is read on the phone, where only an https link opens amux, so
     // the SMS carries that; the email adds the Mac app's amux:// link.
@@ -1135,7 +1181,7 @@ async fn post_owner(
     // destination is "whichever connected account was refreshed most
     // recently" — so the SAME alert class lands in different inboxes over
     // time, and nothing anywhere said so. Measured over 7 days: 9 pages to
-    // info@, 5 to a PERSONAL gmail, 1 to ethan@, which is most of why the
+    // info@, 5 to a PERSONAL gmail, 1 to owner@, which is most of why the
     // fire alarm felt like noise. The fallback stays (an alarm with no
     // configured address must still reach someone) but it is no longer
     // silent: the channels map carries the destination and the reason, and
@@ -1613,7 +1659,7 @@ mod tests {
                 fyis: Mutex::new(vec![]),
                 push_result: Ok(()),
                 sms_result: (true, "imessage".into()),
-                email_result: (true, "email via ethan@example.com".into()),
+                email_result: (true, "email via owner@example.com".into()),
             })
         }
     }
@@ -1780,7 +1826,7 @@ mod tests {
         // THE FAILURE MESSAGE MUST NAME THE HOME IT ACTUALLY READ (AMUX-3719).
         //
         // Observed failing once in 4 full-suite runs on 2026-08-25 with
-        // `email: "email via ethan@example.com -> pinned@example.com
+        // `email: "email via owner@example.com -> pinned@example.com
         // [AMUX_OWNER_EMAIL]"` — a value that can only come from ANOTHER test's
         // fixture home (a_pinned_owner_email_is_used_and_reported_as_pinned
         // writes that pin into its own tempdir). Not reproducible: passes alone,
@@ -2014,7 +2060,7 @@ mod tests {
         let _guard = test_env::set_home(dir.path());
         // No push subs, no phone — the incident. But a connected Gmail account:
         std::fs::create_dir_all(dir.path().join("gmail-tokens")).unwrap();
-        std::fs::write(dir.path().join("gmail-tokens/ethan@example.com.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("gmail-tokens/owner@example.com.json"), "{}").unwrap();
         set_server_env_key(dir.path(), "AMUX_URGENT_PUSH", "0").unwrap();
         let mock = MockChannels::ok();
         let app = app(mock.clone());
@@ -2037,10 +2083,10 @@ mod tests {
         );
         // AMUX-3524: an UNPINNED destination must SAY it is unpinned and name
         // the inbox it chose. Silence here is what let one alert class scatter
-        // across three of Ethan's inboxes for a week unnoticed.
+        // across three of the owner's inboxes for a week unnoticed.
         let ch = v["channels"]["email"].as_str().unwrap_or_default();
         assert!(
-            ch.contains("ethan@example.com"),
+            ch.contains("owner@example.com"),
             "the channel must name the destination: {ch}"
         );
         assert!(
@@ -2051,7 +2097,7 @@ mod tests {
         let emails = mock.emails.lock().unwrap().clone();
         assert_eq!(emails.len(), 1, "exactly one email attempt");
         assert_eq!(
-            emails[0].0, "ethan@example.com",
+            emails[0].0, "owner@example.com",
             "owner email defaults to the connected account"
         );
     }
@@ -2101,7 +2147,7 @@ mod tests {
 
     /// A FIRE ALARM MUST NOT REPORT SUCCESS HAVING REACHED NOBODY (AMUX-2938).
     ///
-    /// Measured on the live machine 2026-08-11, while Ethan was asking whether
+    /// Measured on the live machine 2026-08-11, while the owner was asking whether
     /// the urgent path works: `push_subscriptions` held 0 rows and a real
     /// POST /api/alert/owner answered `{"channels":{"push":"sent"}}`. `send_all`
     /// returns an empty vec with no subscribers, which fell through every
@@ -2256,7 +2302,7 @@ mod tests {
         let h1 = "Homepage DOWN from outside. (uptime canary exit 1)";
         let h2 = "Homepage DOWN from outside.    RE-NOTIFY: same condition, still unresolved after 61 min. (uptime canary exit 1)";
         assert_eq!(alert_shape(h1), alert_shape(h2));
-        assert_ne!(alert_shape(a), alert_shape("TubeScience search down since 14:10Z"));
+        assert_ne!(alert_shape(a), alert_shape("Tailspin search down since 14:10Z"));
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE owner_alerts (id INTEGER PRIMARY KEY, ts REAL, origin TEXT, claimed TEXT, message TEXT, reason TEXT, channels TEXT, deduped INTEGER)").unwrap();
         // The live table stores ts as INTEGER seconds; the fixture must too.

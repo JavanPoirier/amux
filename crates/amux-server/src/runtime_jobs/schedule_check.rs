@@ -1,5 +1,5 @@
 //! Pass/fail schedules: a schedule may carry a pass condition, and a sweep
-//! re-runs a failing one until the condition holds (Ethan, 2026-10-26: "a sweep
+//! re-runs a failing one until the condition holds (owner, 2026-10-26: "a sweep
 //! that goes through all of the failed scheduled tasks and reconciles them until
 //! they pass ... there should be a condition that's specified and easy to
 //! measure").
@@ -149,7 +149,11 @@ pub async fn run_check(check: &str, owner: &str) -> CheckResult {
 /// Run `check` as `owner` for at most `secs`. `with_token` also gives it the
 /// owner's worker run token, the environment a shell schedule run gets.
 pub async fn run_bounded(check: &str, owner: &str, secs: u64, with_token: bool) -> CheckResult {
-    let mut cmd = super::scheduler::shell_schedule_command(check);
+    let inside = match crate::api::customer_isolation::server_command(owner, check, None) {
+        Ok(c) => c,
+        Err(why) => return CheckResult { verdict: Verdict::Unrunnable, exit_code: None, timed_out: false, tail: why },
+    };
+    let mut cmd = super::scheduler::shell_schedule_command(&inside);
     if owner.is_empty() {
         cmd.env_remove("AMUX_SESSION");
     } else {

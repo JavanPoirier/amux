@@ -440,8 +440,15 @@ pub(crate) fn pick(conn: &rusqlite::Connection, touch: &str) -> Result<Option<St
     if pool.is_empty() {
         return Ok(None);
     }
-    if !current.is_empty() && pool.contains(&current) {
-        return Ok(Some(current));
+    // A PIN IS NOT A THREAD (owner, 12-09: "staggered mailbox rotation, but in
+    // the same thread"). Drafting can pin a touch to an inbox before anyone has
+    // written to the person; SEQ-33's 51 first emails all sat pinned to one
+    // inbox that way, over its 3% bounce line, so nothing rotated. Thread
+    // continuity is kept_mailbox below: the inbox that already wrote to this
+    // person. A pin without that is re-picked here, and says so.
+    if !current.is_empty() && kept_mailbox(conn, touch).is_none() {
+        tracing::info!(target: "amux::crm", touch = %touch, pinned = %current, measured = true, n_considered = 1,
+            verdict = "crm_mailbox_stale_pin_repicked", "a touch pinned to an inbox that never wrote to this person is rotated at approval");
     }
     // A PERSON KEEPS ONE MAILBOX (owner, 11-30, MSG-121582): the one that last
     // wrote to them, or the one an RB2B ledger row named (Instantly already
@@ -483,6 +490,44 @@ pub(crate) fn pick(conn: &rusqlite::Connection, touch: &str) -> Result<Option<St
         Some((_, a)) => Ok(Some(a)),
         None => Err(format!("no mailbox in this sequence's pool can send now: {}", why.join("; "))),
     }
+}
+
+/// The inbox a one-off email is offered from: the one that already writes to
+/// this person, else the one its worker's last one-off email went from. None
+/// asks the owner to pick. Only an account in `options` is offered.
+pub(crate) fn one_off_from(conn: &rusqlite::Connection, touch: &str, options: &[String]) -> Option<String> {
+    let last = || {
+        conn.query_row(
+            "SELECT d.mailbox FROM crm_touches d JOIN crm_touches t ON t.id=?1 WHERE d.status='done' AND d.channel='email' AND d.mailbox<>'' \
+             AND COALESCE(d.sequence,'')='' AND d.assignee=t.assignee AND d.deleted IS NULL ORDER BY d.done_at DESC LIMIT 1",
+            [touch], |r| r.get::<_, String>(0)).ok()
+    };
+    kept_mailbox(conn, touch).filter(|m| options.contains(m))
+        .or_else(|| last().filter(|m| options.contains(m)))
+        .or_else(|| match options { [only] => Some(only.clone()), _ => None })
+}
+
+/// Record the inbox the owner picked for a one-off email, so the CRM sends it
+/// itself (runtime_jobs/crm_sender.rs). Err is (code, why).
+pub(crate) fn choose_one_off(conn: &rusqlite::Connection, touch: &str, from: &str) -> rusqlite::Result<Result<(), (&'static str, String)>> {
+    let row: Option<(String, String)> = conn
+        .query_row("SELECT channel, COALESCE(sequence,'') FROM crm_touches WHERE id=?1 AND deleted IS NULL AND status IN ('planned','drafted')", [touch], |r| Ok((r.get(0)?, r.get(1)?)))
+        .ok();
+    let Some((channel, seq)) = row else { return Ok(Ok(())) };   // approve_in says why
+    if channel != "email" || !seq.is_empty() {
+        return Ok(Err(("crm_from_not_one_off", "the sending address can be picked only for an email outside a sequence; a sequence sends from its own inboxes".into())));
+    }
+    if !connected(from) {
+        return Ok(Err(("crm_from_not_connected", format!("{from} is not a connected Google account"))));
+    }
+    conn.execute("UPDATE crm_touches SET mailbox=?2 WHERE id=?1", rusqlite::params![touch, from])?;
+    if let Some(why) = subject_refusal(conn, touch) {
+        conn.execute("UPDATE crm_touches SET mailbox='' WHERE id=?1", [touch])?;
+        return Ok(Err(("crm_email_no_subject", why)));
+    }
+    tracing::info!(target: "amux::crm", touch = %touch, mailbox = %from, measured = true, n_considered = 1,
+        verdict = "crm_one_off_from_chosen", "the owner picked the address a one-off email goes from; the CRM sends it");
+    Ok(Ok(()))
 }
 
 /// The mailbox a touch's person keeps: the last one that sent them a touch, or
@@ -544,6 +589,15 @@ fn pool(conn: &rusqlite::Connection) -> rusqlite::Result<Value> {
         let bounced: i64 = conn.query_row(
             "SELECT COUNT(DISTINCT t.contact_id) FROM crm_touches t JOIN crm_contacts c ON c.id=t.contact_id WHERE t.mailbox=?1 AND t.status='done' \
              AND c.bounced_at IS NOT NULL AND c.bounced_at>=t.done_at", [&addr], |r| r.get(0)).unwrap_or(0);
+        // THE RATE THE PAUSE RULE USES (mxp-brand-a-day, 12-10): the card showed
+        // the all-time rate (runmixpeek 0.055, 3 of 55, all before 12-09) beside
+        // record_bounce's 7-day rule, which read 0 of 9, and a lane asked for a
+        // hold the rail correctly was not applying.
+        let sent_7d: i64 = conn.query_row("SELECT COUNT(*) FROM crm_touches WHERE mailbox=?1 AND status='done' AND done_at>=?2 AND deleted IS NULL",
+            rusqlite::params![&addr, week], |r| r.get(0)).unwrap_or(0);
+        let bounced_7d: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT t.contact_id) FROM crm_touches t JOIN crm_contacts c ON c.id=t.contact_id WHERE t.mailbox=?1 AND t.status='done' \
+             AND t.done_at>=?2 AND c.bounced_at IS NOT NULL AND c.bounced_at>=t.done_at", rusqlite::params![&addr, week], |r| r.get(0)).unwrap_or(0);
         let replied: i64 = conn.query_row(
             "SELECT COUNT(DISTINCT t.contact_id) FROM crm_touches t WHERE t.mailbox=?1 AND t.status='done' \
              AND EXISTS (SELECT 1 FROM crm_interactions i WHERE i.contact_id=t.contact_id AND i.direction='in' AND i.created>=t.done_at)", [&addr], |r| r.get(0)).unwrap_or(0);
@@ -563,7 +617,10 @@ fn pool(conn: &rusqlite::Connection) -> rusqlite::Result<Value> {
         m["sent_today"] = json!(sends_since(conn, &addr, day));
         m["sent_7d"] = json!(sends_since(conn, &addr, week));
         m["sent_total"] = json!(sent_total);
-        m["bounce_rate"] = rate(bounced);
+        m["bounce_rate"] = if sent_7d == 0 { Value::Null } else { json!((bounced_7d as f64 / sent_7d as f64 * 1000.0).round() / 1000.0) };
+        m["bounce_window"] = json!("7d");
+        m["bounced_7d"] = json!(bounced_7d);
+        m["bounce_rate_all_time"] = rate(bounced);
         m["reply_rate"] = rate(replied);
         m["warmup_ends"] = json!(warmup_ends(&started, days));
         m["connected"] = json!(connected(&addr));
@@ -787,6 +844,29 @@ mod tests {
         let (_, p) = call(&app, "GET", "/mailboxes", &OWNER, None).await;
         assert_eq!((by(&p, "b@try.io")["sent_today"].as_i64(), p["health"]["sends_left_today"].as_i64(), p["measured"].as_bool()), (Some(2), Some(0), Some(true)));
         assert_eq!((p["health"]["reserve_target"].as_i64(), p["health"]["reserve_short"].as_i64()), (Some(1), Some(0)), "20% of 4 inboxes is 1 in reserve, and d@other.io is");
+    }
+
+    #[test]
+    fn a_stale_pin_rotates_and_a_person_keeps_the_inbox_that_wrote_to_them() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrate::apply_all(&mut conn).unwrap();
+        conn.execute("INSERT INTO crm_sequences (id,name,created,updated,mailboxes) VALUES ('S','s',1,1,'[\"a@try.io\",\"b@try.io\"]')", []).unwrap();
+        for a in ["a@try.io", "b@try.io"] {
+            conn.execute("INSERT INTO crm_mailboxes (address,domain,status,daily_cap,warmup_started,warmup_days,created,updated) VALUES (?1,'try.io','active',20,'',0,1,1)", [a]).unwrap();
+        }
+        let now = super::super::crm_accounts::now_secs();
+        // a@ already sent twice today to other people, so b@ is the least used.
+        for (id, c) in [("x1", "o1"), ("x2", "o2")] {
+            conn.execute("INSERT INTO crm_touches (id,contact_id,channel,action,status,sequence,mailbox,done_at,created,updated) VALUES (?1,?2,'email','email','done','S','a@try.io',?3,?3,?3)",
+                rusqlite::params![id, c, now]).unwrap();
+        }
+        // A first email pinned to a@ at draft time, to someone nobody has written to.
+        conn.execute("INSERT INTO crm_touches (id,contact_id,channel,action,status,sequence,mailbox,created,updated) VALUES ('t1','new','email','email','drafted','S','a@try.io',1,1)", []).unwrap();
+        assert_eq!(pick(&conn, "t1").unwrap().as_deref(), Some("b@try.io"), "a pin with no thread behind it rotates");
+        // A follow-up to someone a@ already wrote to stays with a@.
+        conn.execute("INSERT INTO crm_touches (id,contact_id,channel,action,status,sequence,mailbox,done_at,created,updated) VALUES ('f0','old','email','email','done','S','a@try.io',?1,?1,?1)", [now]).unwrap();
+        conn.execute("INSERT INTO crm_touches (id,contact_id,channel,action,status,sequence,mailbox,created,updated) VALUES ('f1','old','email','followup','drafted','S','',1,1)", []).unwrap();
+        assert_eq!(pick(&conn, "f1").unwrap().as_deref(), Some("a@try.io"), "the inbox that wrote to them, for the same thread");
     }
 
     #[test]

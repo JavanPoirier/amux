@@ -420,34 +420,144 @@ extension AppDelegate {
     }
 
     func rebuildLayoutsMenu() {
-        layoutsMenu.removeAllItems()
+        fillLayoutsMenu(layoutsMenu, source: "window_menu")
+    }
+
+    /// The Workspaces menu: Save, Freeze, every saved workspace (the open one
+    /// checked) and Manage. The Window menu's copy is rebuilt as it opens and the
+    /// Dock's is built fresh each right-click, so a workspace saved on another Mac
+    /// shows without a restart (owner, 2026-12-23).
+    func fillLayoutsMenu(_ menu: NSMenu, source: String) {
+        menu.removeAllItems()
         let save = NSMenuItem(title: "Save Workspace…", action: #selector(saveLayoutPrompt(_:)), keyEquivalent: "s")
         save.keyEquivalentModifierMask = [.command, .option]
         save.target = self
-        layoutsMenu.addItem(save)
+        menu.addItem(save)
         let freeze = NSMenuItem(title: "Freeze Workspace", action: #selector(toggleFreeze(_:)), keyEquivalent: "f")
         freeze.keyEquivalentModifierMask = [.command, .option]
         freeze.target = self
         freeze.state = isFrozen ? .on : .off
         freeze.toolTip = "Lock this workspace's tabs, names and workers. Windows, panes and zoom still resize."
-        layoutsMenu.addItem(freeze)
-        let layouts = loadConfig().layouts ?? []
-        if !layouts.isEmpty { layoutsMenu.addItem(.separator()) }
-        let active = loadConfig().activeWorkspace
-        for (i, l) in layouts.enumerated() {
+        menu.addItem(freeze)
+        let c = loadConfig()
+        let layouts = c.layouts ?? []
+        if !layouts.isEmpty { menu.addItem(.separator()) }
+        let rows = workspaceRows(layouts.map { $0.name }, active: c.activeWorkspace)
+        for (i, (l, row)) in zip(layouts, rows).enumerated() {
             // ⌃⌘1 to ⌃⌘9 switch to the first nine.
-            let item = NSMenuItem(title: l.name, action: #selector(openLayoutItem(_:)), keyEquivalent: i < 9 ? String(i + 1) : "")
+            let item = NSMenuItem(title: row.title, action: #selector(switchWorkspaceItem(_:)), keyEquivalent: i < 9 ? String(i + 1) : "")
             item.keyEquivalentModifierMask = [.control, .command]
-            item.representedObject = l.name
+            item.representedObject = ["name": row.value, "source": source]
             item.target = self
-            item.state = l.name == active ? .on : .off
+            item.state = row.checked ? .on : .off
             item.toolTip = workspaceSummary(l)
-            layoutsMenu.addItem(item)
+            menu.addItem(item)
         }
-        layoutsMenu.addItem(.separator())
+        menu.addItem(.separator())
         let manage = NSMenuItem(title: "Manage Workspaces…", action: #selector(showSettings(_:)), keyEquivalent: "")
         manage.target = self
-        layoutsMenu.addItem(manage)
+        menu.addItem(manage)
+        if menu === layoutsMenu { layoutsMenuSignature = workspacesMenuSignature(c) }
+    }
+
+    /// What the Workspaces menu shows; it is rebuilt only when this changes, since
+    /// AppKit also asks a menu to update while it matches a key equivalent.
+    func workspacesMenuSignature(_ c: Config) -> String {
+        ((c.layouts ?? []).map { $0.name } + ["|", c.activeWorkspace ?? "", isFrozen ? "frozen" : ""]).joined(separator: "\u{1f}")
+    }
+
+    @objc func switchWorkspaceItem(_ sender: NSMenuItem) {
+        let d = sender.representedObject as? [String: String] ?? [:]
+        let name = d["name"] ?? sender.title
+        var source = d["source"] ?? "window_menu"
+        if source == "window_menu", NSApp.currentEvent?.type == .keyDown { source = "shortcut" }
+        let from = loadConfig().activeWorkspace ?? "unsaved"
+        NSLog("amux-desktop: verdict=workspace_switch source=%@ target=%@ from=%@", source, name, from)
+        openLayout(named: name)
+    }
+
+    // ── Connections (owner, 2026-12-23) ──
+    // A connection is a saved amux server (Config.connections), added by File >
+    // Connect to Server… and removed on that page. Choosing one here does what
+    // choosing it on that page does: the window in front loads that server
+    // (connect(to:in:)), and it becomes the default for new windows.
+
+    /// The Connection menu: every saved server, the one the window in front shows
+    /// checked, one that did not answer the last probe greyed out with the reason,
+    /// then Manage Connections… (the connect page, where they are added and removed).
+    func fillConnectionsMenu(_ menu: NSMenu, source: String) {
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+        let c = loadConfig()
+        let current = keyPage?.serverOrigin?.absoluteString ?? serverURL?.absoluteString
+        let rows = connectionRows(c.connections.map { (name: $0.name, url: $0.url) }, current: current,
+                                  unreachable: connectionUnreachable)
+        if rows.isEmpty {
+            let none = NSMenuItem(title: "No Saved Connections", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            menu.addItem(none)
+        }
+        for row in rows {
+            let item = NSMenuItem(title: row.title, action: #selector(switchConnectionItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ["url": row.value, "source": source]
+            item.state = row.checked ? .on : .off
+            item.isEnabled = row.enabled
+            item.toolTip = row.toolTip
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let manage = NSMenuItem(title: "Manage Connections…", action: #selector(showConnect(_:)), keyEquivalent: "")
+        manage.target = self
+        menu.addItem(manage)
+    }
+
+    /// Ask every saved server's /health, 3 s each, at most every 15 s. Any HTTP
+    /// answer counts as reachable; `done` runs on the main thread with the result
+    /// in connectionUnreachable (at once, from the last probe, inside the 15 s; not
+    /// at all while a probe runs, whose own `done` will redraw).
+    func probeConnections(_ done: @escaping () -> Void) {
+        if connectionsProbing { return }
+        let conns = loadConfig().connections
+        guard !conns.isEmpty, Date().timeIntervalSince(connectionsProbedAt) > 15 else { done(); return }
+        connectionsProbing = true
+        let session = URLSession(configuration: .ephemeral, delegate: ServerTrustDelegate(), delegateQueue: nil)
+        let group = DispatchGroup()
+        var found: [String: String] = [:]
+        var probed = 0
+        for conn in conns {
+            guard let key = switchServerKey(conn.url), let u = URL(string: normalized(conn.url) + "/health") else { continue }
+            probed += 1
+            group.enter()
+            session.dataTask(with: URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)) { _, resp, err in
+                let why = unreachableReason(urlErrorCode: (err as NSError?)?.code, httpStatus: (resp as? HTTPURLResponse)?.statusCode)
+                DispatchQueue.main.async {
+                    if let w = why { found[key] = w }
+                    group.leave()
+                }
+            }.resume()
+        }
+        group.notify(queue: .main) { [weak self] in
+            session.finishTasksAndInvalidate()
+            guard let self = self else { return }
+            self.connectionUnreachable = found
+            self.connectionsProbedAt = Date()
+            self.connectionsProbing = false
+            dlog("verdict=connections_probed measured=1 n_probed=\(probed) unreachable=\(found.count) \(found.map { "\($0.key)=\($0.value.replacingOccurrences(of: " ", with: "_"))" }.sorted().joined(separator: ","))")
+            done()
+        }
+    }
+
+    @objc func switchConnectionItem(_ sender: NSMenuItem) {
+        guard let d = sender.representedObject as? [String: String], let url = d["url"] else { return }
+        let source = d["source"] ?? "window_menu"
+        if frozen("connection_switch") { return }
+        let target = keyPage ?? controllers.first { $0.window?.isVisible == true } ?? openWindow(url: nil, frame: nil)
+        let from = target.serverOrigin?.absoluteString ?? "none"
+        NSLog("amux-desktop: verdict=connection_switch source=%@ target=%@ from=%@", source, url, from)
+        connect(to: url, in: target)
+        activateApp()
+        target.window?.makeKeyAndOrderFront(nil)
     }
 
     /// Each window by its tab names and where it sits: "mixpeek-general, Board
@@ -527,7 +637,17 @@ extension AppDelegate {
 // fallback when there is no server, it cannot be reached, or it predates the mode.
 final class SettingsWindowController: NSWindowController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     weak var app: AppDelegate?
-    let webView: WKWebView
+    /// The page on show.
+    private(set) var webView: WKWebView
+    /// The server's Settings loading out of sight (owner, 2026-12-12: "its slow
+    /// to open and buggy to open"). The window opens at once on the app's own
+    /// page, and this takes its place the moment it is ready, so Settings never
+    /// shows an empty window while the whole dashboard loads (over 30 s on a
+    /// loaded Mac). Logs: verdict=settings_window_swapped ms=.
+    private var loading: WKWebView?
+    private var loadingServer: URL?
+    private var loadingSince = Date()
+    private let container = NSView()
     /// The server whose Settings this window shows; nil while it shows the app's own page.
     private(set) var server: URL?
     /// The app's own page even with a server (a test of its buttons).
@@ -535,28 +655,80 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
 
     init(app: AppDelegate) {
         self.app = app
-        let cfg = WKWebViewConfiguration()
-        // The dashboard windows' store: the same sign-in.
-        cfg.websiteDataStore = .default()
-        cfg.applicationNameForUserAgent = "Amux-Desktop/2.0"
-        webView = WKWebView(frame: .zero, configuration: cfg)
-        QuietTestCopy.keepRendering(webView)
+        webView = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 720),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
         w.title = "Settings"
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 480, height: 420)
-        w.contentView = webView
+        w.backgroundColor = .windowBackgroundColor
+        w.contentView = container
         w.center()
         w.setFrameAutosaveName("amuxSettings")
         super.init(window: w)
+        webView = makeWebView()
+        show(webView)
+    }
 
+    private func makeWebView() -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        // The dashboard windows' store: the same sign-in.
+        cfg.websiteDataStore = .default()
+        cfg.applicationNameForUserAgent = "Amux-Desktop/2.0"
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxSettings")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxNotifyPrefs")
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.setValue(false, forKey: "drawsBackground")
+        // The page's zoom row (app.js _zoomShare): + and − (amuxZoom) and Reset
+        // (amuxZoomAll) reach the tabs of the window Settings belongs to. With
+        // neither registered here the page's postMessage threw, its catch hid
+        // it, and only the Settings window itself changed (2026-12-09).
+        cfg.userContentController.add(WeakScriptHandler(self), name: "amuxZoom")
+        cfg.userContentController.add(WeakScriptHandler(self), name: "amuxZoomAll")
+        let v = WKWebView(frame: container.bounds, configuration: cfg)
+        QuietTestCopy.keepRendering(v)
+        v.autoresizingMask = [.width, .height]
+        v.navigationDelegate = self
+        v.uiDelegate = self
+        v.setValue(false, forKey: "drawsBackground")
+        return v
+    }
+
+    /// `v` fills the window, on top.
+    private func show(_ v: WKWebView) {
+        v.frame = container.bounds
+        if v.superview !== container { container.addSubview(v) }
+        else { container.addSubview(v, positioned: .above, relativeTo: nil) }
+    }
+
+    /// The server's page loaded and answered as Settings: it takes the window.
+    private func swapIn(_ v: WKWebView) {
+        let old = webView
+        webView = v
+        server = loadingServer
+        loading = nil
+        show(v)
+        if old !== v { retire(old) }
+        dlog("verdict=settings_window_swapped ms=\(Int(Date().timeIntervalSince(loadingSince) * 1000))")
+    }
+
+    /// A view this window no longer uses: it stops, and nothing it does later reaches us.
+    private func retire(_ v: WKWebView) {
+        v.stopLoading()
+        v.navigationDelegate = nil
+        v.uiDelegate = nil
+        v.removeFromSuperview()
+    }
+
+    /// Only the view on show and the one loading may report (land review F1/F2).
+    private func current(_ v: WKWebView) -> Bool { v === webView || v === loading }
+
+    private func dropLoading(_ why: String) {
+        guard let v = loading else { return }
+        loading = nil
+        loadingServer = nil
+        retire(v)
+        dlog("verdict=settings_window_shown source=app reason=\(why)")
+        runAfterLoad()
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -578,6 +750,25 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
     /// Run once the page has loaded (a test click must not land on the page a reload is replacing).
     var afterLoad: [() -> Void] = []
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard current(webView) else { return }
+        if webView === loading {
+            webView.evaluateJavaScript("typeof _settingsWindowMode === 'function' && _settingsWindowMode()") { [weak self] r, _ in
+                guard let self = self, webView === self.loading else { return }
+                if (r as? Bool) == true {
+                    self.swapIn(webView)
+                    dlog("verdict=settings_window_shown source=server")
+                    self.app?.tellMacSettings(webView)
+                    self.app?.tellNotifications(webView)
+                    self.app?.settingsZoomSync(webView)
+                    self.runAfterLoad()
+                } else {
+                    self.dropLoading("server_has_no_settings_window")
+                }
+            }
+            return
+        }
+        // The app's own page, shown while the server's loads: test hooks wait for the server's.
+        if loading != nil { return }
         if server != nil {
             // An older server's dashboard has no Settings-only mode: it would
             // show a whole second amux here.
@@ -585,6 +776,8 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
                 guard let self = self else { return }
                 if (r as? Bool) == true {
                     dlog("verdict=settings_window_shown source=server")
+                    // Its zoom row starts at the level of the window it belongs to.
+                    self.app?.settingsZoomSync(webView)
                     self.runAfterLoad()
                 } else {
                     self.fallBack("server_has_no_settings_window")
@@ -602,22 +795,26 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        loadFailed(error)
+        loadFailed(error, in: webView)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        loadFailed(error)
+        loadFailed(error, in: webView)
     }
 
     /// A load another load replaced (-999) or our own cancel of a link out
     /// (WebKit 102) is not a failure: the page that replaced it reports itself.
-    private func loadFailed(_ error: Error) {
+    private func loadFailed(_ error: Error, in v: WKWebView) {
+        guard current(v) else { return }
         let e = error as NSError
         if e.code == NSURLErrorCancelled || (e.domain == "WebKitErrorDomain" && e.code == 102) { return }
+        if v === loading { dropLoading("load_failed error=\(e.code)"); return }
         if server != nil { fallBack("load_failed error=\(e.code)") }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard current(webView) else { return }
+        if webView === loading { dropLoading("process_gone"); return }
         dlog("verdict=settings_window_process_gone")
         server = nil
         reload()
@@ -639,26 +836,38 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
             if server == base, isSettingsPage(webView.url) {
                 app.tellMacSettings(webView)
                 app.tellNotifications(webView)
+                app.settingsZoomSync(webView)
                 runAfterLoad()
                 return
             }
-            server = base
-            webView.load(URLRequest(url: url))
+            // Already loading this server's page: it swaps in when ready.
+            if loading != nil, loadingServer == base { return }
+            // Open at once on the app's own page; the server's loads beneath it.
+            if server == nil, webView.url == nil || !(webView.url.map(isSettingsPage) ?? false) {
+                webView.loadHTMLString(settingsHTML(app), baseURL: nil)
+            }
+            if let old = loading { retire(old) }
+            let v = makeWebView()
+            loading = v
+            loadingServer = base
+            loadingSince = Date()
+            container.addSubview(v, positioned: .below, relativeTo: webView)
+            v.load(URLRequest(url: url))
+            dlog("verdict=settings_window_loading_server")
             return
         }
+        if let v = loading { loading = nil; loadingServer = nil; retire(v) }
         server = nil
         webView.loadHTMLString(settingsHTML(app), baseURL: nil)
     }
 
     func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
                  completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let host = challenge.protectionSpace.host
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           isLocalHost(host) || host == app?.serverURL?.host,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
+        // Any certificate only from a local host; the configured server's
+        // name is not enough, since a spoofed name is exactly the attack and
+        // these windows carry the owner's session cookies.
+        answerServerTrust(challenge, surface: "webkit") { d, c in
+            DispatchQueue.main.async { completionHandler(d, c) }
         }
     }
 
@@ -689,6 +898,12 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
             let c = app.keyController ?? app.controllers.first(where: { app.isServerURL($0.webView.url ?? url) })
             if let c = c { c.webView.load(URLRequest(url: url)); c.window?.makeKeyAndOrderFront(nil) } else { _ = app.openWindow(url: url, frame: nil) }
             activateApp()
+        } else if app.isSigninURL(url), let c = app.keyController ?? app.controllers.first, app.browserSigninWanted() {
+            // The server's sign-in proxy: sign in through the browser and hand
+            // the session back (amux-handoff.swift), not a browser tab that
+            // leaves the app signed out.
+            dlog("verdict=settings_window_link to=browser_signin")
+            app.signinWithBrowser(from: c)
         } else {
             dlog("verdict=settings_window_link to=browser")
             NSWorkspace.shared.open(url)
@@ -696,6 +911,11 @@ final class SettingsWindowController: NSWindowController, WKScriptMessageHandler
     }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "amuxZoom" || message.name == "amuxZoomAll" {
+            guard let app = app, server != nil, isSettingsPage(webView.url), let n = message.body as? NSNumber else { return }
+            app.zoomFromSettings(level: n.intValue, reset: message.name == "amuxZoomAll")
+            return
+        }
         guard let app = app, let m = message.body as? [String: Any] else { return }
         // A server page speaks only from that server; the app's own page from about:blank.
         if server != nil, !isSettingsPage(webView.url) { return }
@@ -797,6 +1017,7 @@ extension AppDelegate {
             saveConfig(cfg)
             config = cfg
             dlog("verdict=settings_limit_set name=\(name) value=\(v.map { String($0) } ?? "default")")
+        case "dictation": GlobalDictation.shared.setMacSetting(name, m["value"])
         case "update-check": Updater.shared.check(); return
         case "update-install": Updater.shared.install(); return
         default:
@@ -848,6 +1069,7 @@ extension AppDelegate {
                 "snapToGrid": c.snapToGrid ?? true,
                 "zoomAllWindows": c.zoomAllWindows ?? true,
             ],
+            "dictation": GlobalDictation.shared.macSettings(),
             "computerUseNow": MacComputer.shared.stateLine,
             "openAtLoginNow": openAtLoginStatus,
             "spacesCanMove": Spaces.canMove,
@@ -929,8 +1151,8 @@ func settingsHTML(_ app: AppDelegate) -> String {
     return """
     <!DOCTYPE html><html><head><meta charset="utf-8">
     <style>
-      :root { color-scheme: light dark; --bg:#f6f8fa; --card:#fff; --text:#1f2328; --dim:#59636e; --border:#d1d9e0; --accent:#0969da; --danger:#cf222e; }
-      @media (prefers-color-scheme: dark) { :root { --bg:#0d1117; --card:#161b22; --text:#e6edf3; --dim:#8b949e; --border:#30363d; --accent:#2f81f7; --danger:#f85149; } }
+      :root { color-scheme: light dark; --bg:#ffffff; --card:#f8fafc; --text:#0f172a; --dim:#64748b; --border:#e2e8f0; --accent:#1d4fd7; --danger:#dc2828; }
+      @media (prefers-color-scheme: dark) { :root { --bg:#2a2d32; --card:#2f3237; --text:#dfe3ec; --dim:#a9acb2; --border:#43464c; --accent:#436ee5; --danger:#ef4343; } }
       * { box-sizing: border-box; }
       body { margin:0; padding:24px; font: 13px -apple-system, BlinkMacSystemFont, sans-serif; background:var(--bg); color:var(--text); }
       h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); margin: 22px 0 8px; }

@@ -5,6 +5,7 @@
 # reapplies a cap every tick to running containers that have none. Each cell
 # fails if its guard is removed (ethos rule 7).
 set -euo pipefail
+. "$(dirname "$0")/mac-cleanup-test-env.sh"
 HERE=$(cd "$(dirname "$0")" && pwd)
 TICK="$HERE/mac-cleanup-tick.sh"
 FIX=$(mktemp -d)                      # never a fixed name: /tmp is shared by every lane

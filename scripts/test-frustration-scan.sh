@@ -4,7 +4,7 @@
 # WHY THIS EXISTS. The detector fired on `gap < 60s AND similarity > 0.98` with no
 # session check, so ONE INSTRUCTION FANNED TO TWO LANES read as a delivery defect.
 # Measured on the real store 2026-08-23: ids 31157/31158, identical text 12s apart,
-# to nissan and autodesk. The finding text told the reader "this is a DELIVERY
+# to fourthcoffee and proseware. The finding text told the reader "this is a DELIVERY
 # defect, not frustration: check send_dedup" — a confident wrong answer about a bug
 # that does not exist, which is worse than silence because it is actionable and the
 # action is wasted.
@@ -44,8 +44,8 @@ c.execute("CREATE TABLE cmd_history (id INTEGER PRIMARY KEY, text TEXT, type TEX
           "session TEXT, ts INTEGER, origin TEXT, card_id TEXT, delivery TEXT)")
 rows = [
     # A: SAME text, 12s apart, DIFFERENT sessions -> a fan-out, not a defect.
-    (1, "do them all nothing needed for me.", "user", "nissan",   now - 600_000,      "", "", "direct"),
-    (2, "do them all nothing needed for me.", "user", "autodesk", now - 588_000,      "", "", "direct"),
+    (1, "do them all nothing needed for me.", "user", "fourthcoffee",   now - 600_000,      "", "", "direct"),
+    (2, "do them all nothing needed for me.", "user", "proseware", now - 588_000,      "", "", "direct"),
     # B: SAME text, 8s apart, SAME session -> a real double-delivery candidate.
     (3, "test it with all the gsuite shit for a b and c", "user", "amux", now - 500_000, "", "", "direct"),
     (4, "test it with all the gsuite shit for a b and c", "user", "amux", now - 492_000, "", "", "direct"),
@@ -56,15 +56,15 @@ rows = [
     # cell asserting exactly the right property sat green through it because its
     # fixture could not reach the code that was wrong.
     (5, "whats the status?", "user", "random",      now - 112_000_000, "", "", "direct"),
-    (6, "whats the status?", "user", "tubescience", now -   1_000_000, "", "", "direct"),
+    (6, "whats the status?", "user", "tailspin", now -   1_000_000, "", "", "direct"),
     # D: SAME text, 31 hours apart, SAME session -> a genuine repeat, and it must
     # survive. Without this, deleting the repeat branch entirely passes cell C.
     (7, "make me a table of all the outstanding items", "user", "ts", now - 112_000_000, "", "", "direct"),
     (8, "make me a table of all the outstanding items", "user", "ts", now -   1_000_000, "", "", "direct"),
     # E: a CONTINUATION 9s later — "and <more work>". Not a chase. The reprompt
-    # kind means "a lane went quiet or a delivery did not land"; this is Ethan
+    # kind means "a lane went quiet or a delivery did not land"; this is the owner
     # finishing one thought in two messages. Two real specimens on 2026-08-25
-    # (gtm-ticker 9s, primis 8s) both scored as reprompts under `and\?*`.
+    # (gtm-ticker 9s, wingtip 8s) both scored as reprompts under `and\?*`.
     (9,  "yes make the first touch land on contextual ad matching", "user", "gt", now - 600_000, "", "", "direct"),
     (10, "and send the email with the ns",                          "user", "gt", now - 591_000, "", "", "direct"),
     # F: a BARE prod 9s later — "and?" IS a chase and must still be caught, or
@@ -74,7 +74,7 @@ rows = [
     # G: two DIFFERENT asks that both forward the SAME long email (AF-255). Plain
     # jaccard scored the QUOTE, not the ask, so these read as a repeated request
     # at 0.70-1.00. Live specimen 2026-08-26: three forwards of one contributor
-    # email, Ethan's own words "do what u think is best", "did you apply these
+    # email, the owner's own words "do what u think is best", "did you apply these
     # suggestions", "do we have these captured" — the top TWO candidates of the
     # run, at scores 15 and 12.
     (13, "do what u think is best u have full autonomy\n\n" + QUOTE, "user", "af", now - 300_000, "", "", "direct"),
@@ -85,12 +85,12 @@ rows = [
     (15, "whats the status on this\n\n" + QUOTE, "user", "hh", now - 300_000, "", "", "direct"),
     (16, "whats the status on this\n\n" + QUOTE, "user", "hh", now - 200_000, "", "", "direct"),
     # I: a pasted MEETING TRANSCRIPT. Its markers are spoken by participants, not
-    # by Ethan. Scored 13 on 2026-08-26 — the second-highest candidate of the run
+    # by the owner. Scored 13 on 2026-08-26 — the second-highest candidate of the run
     # — on still/again/i-said/already/you-didnt/no-response, none of them his.
-    (17, "Meeting Title: Sync\nMeeting participants: Ethan, Dan\n"
+    (17, "Meeting Title: Sync\nMeeting participants: The owner, Dan\n"
          "Dan: i said this already and you didnt do it, still no response, again",
          "user", "tt", now - 150_000, "", "", "direct"),
-    # J: the SAME marker words, written by ETHAN, must still score. Without this,
+    # J: the SAME marker words, written by OWNER, must still score. Without this,
     # stripping everything passes cell I by scoring nothing.
     (18, "this still doesnt work and i said already you didnt fix it",
          "user", "jj", now - 140_000, "", "", "direct"),
@@ -159,7 +159,7 @@ fi
 
 # Cell C: a cross-session pair with a LARGE gap must not be reported either.
 # This is the specimen from the 2026-08-24 sweep: id 31240 to `random` and id
-# 31973 to `tubescience`, both "whats the status?", 31.4h apart, reported as
+# 31973 to `tailspin`, both "whats the status?", 31.4h apart, reported as
 # `random` repeating itself with jaccard 1.00 — the top-scoring candidate of the
 # run, and a lane that had never repeated anything.
 if echo "$OUT" | python3 -c '
@@ -239,15 +239,15 @@ else
   echo "$OUT" | head -40 | sed 's/^/       /'
 fi
 
-# Cell I: markers inside a pasted transcript are not Ethan's.
+# Cell I: markers inside a pasted transcript are not the owner's.
 if echo "$OUT" | python3 -c '
 import json,sys
 d=json.load(sys.stdin)
 ids={m["id"] for f in d["findings"] for m in f["messages"]}
 sys.exit(0 if 17 not in ids else 1)'; then
-  ok "I: markers spoken by MEETING PARTICIPANTS are not scored as Ethan's"
+  ok "I: markers spoken by MEETING PARTICIPANTS are not scored as the owner's"
 else
-  bad "I: a pasted transcript was scored as Ethan's frustration"
+  bad "I: a pasted transcript was scored as the owner's frustration"
   echo "$OUT" | head -40 | sed 's/^/       /'
 fi
 
@@ -257,7 +257,7 @@ import json,sys
 d=json.load(sys.stdin)
 ids={m["id"] for f in d["findings"] for m in f["messages"]}
 sys.exit(0 if 18 in ids else 1)'; then
-  ok "J: the SAME marker words written by ETHAN still score (cell I did not hollow it out)"
+  ok "J: the SAME marker words written by OWNER still score (cell I did not hollow it out)"
 else
   bad "J: marker detection is now inert — stripping went too far"
   echo "$OUT" | head -40 | sed 's/^/       /'

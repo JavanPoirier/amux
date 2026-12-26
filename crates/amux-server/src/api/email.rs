@@ -82,6 +82,8 @@ pub fn routes_with(ctx: Arc<EmailCtx>) -> Router<AppState> {
         .route("/approvals", get(list_approvals))
         // The lane that queued a held draft fixes its body before approval.
         .route("/approvals/{id}/edit", post(edit_approval))
+        // The lane that parked a held draft takes it back (owner rule, 2026-12-09).
+        .route("/approvals/{id}/withdraw", post(withdraw_approval))
         // One held draft's attachment, for the approver's preview: the list
         // names each file and never carries its bytes.
         .route("/approvals/{id}/attachments/{index}", get(approval_attachment))
@@ -94,6 +96,11 @@ pub fn routes_with(ctx: Arc<EmailCtx>) -> Router<AppState> {
         // reconstructing the answer from /approvals + /search?mailbox=sent
         // (c06b5b8f91) — duplicating logic amux already had correct.
         .route("/approval/{id}", get(approval_fate))
+        // AF-1812: the plural every other approval route uses. A worker asked
+        // GET /approvals/<id>, got the 404, read each field as null, and told
+        // the owner a send he had approved and that was delivered at 15:43Z
+        // was still waiting on him.
+        .route("/approvals/{id}", get(approval_fate))
         // AMUX-3998: the ranked inbox + owner themes, nested here so they get the
         // same EmailCtx rather than opening a second client.
         .merge(super::email_intel::nested_routes())
@@ -317,15 +324,15 @@ fn gmail_scope_allowed(home: &std::path::Path, lane: &str) -> Option<Vec<String>
     (!list.is_empty()).then_some(list)
 }
 
-/// The UNHAPPY PATH Ethan named as the acceptance test: a lane asking to send as
+/// The UNHAPPY PATH the owner named as the acceptance test: a lane asking to send as
 /// an account it is not scoped to must be DENIED, and told what it may use.
 ///
 /// Returns the refusal body, or `None` to allow. Also resolves the empty-`from`
 /// case: an unscoped lane keeps the historical default, a scoped lane defaults to
 /// its FIRST allowed account rather than to a global default it may not hold —
-/// otherwise "scoped to the personal account" would still send as ethan@ whenever
+/// otherwise "scoped to the personal account" would still send as owner@ whenever
 /// `from` was omitted, which is the same bug wearing a default.
-fn gmail_scope_check(
+pub(crate) fn gmail_scope_check(
     home: &std::path::Path,
     lane: &str,
     from: &str,
@@ -362,7 +369,7 @@ fn body_str(body: &Value, k: &str) -> String {
 }
 
 /// A MIME content type from a filename extension; octet-stream when unknown.
-fn guess_content_type(name: &str) -> &'static str {
+pub(crate) fn guess_content_type(name: &str) -> &'static str {
     match name
         .rsplit('.')
         .next()
@@ -572,7 +579,7 @@ fn applescript_not_ported(account: &str) -> Response {
 /// Refuse a SEND/REPLY whose from-address is not a connected Gmail account, AND
 /// record the attempt where a human already looks (GE-621, prevention-a + its
 /// observability half). Refusing was already correct — the Rust server never had
-/// the silent Mail.app fallback that sent 3 replies from Ethan's personal account
+/// the silent Mail.app fallback that sent 3 replies from the owner's personal account
 /// off-ledger. But the refusal wrote NOTHING to /api/email/log or the server log,
 /// so an off-account attempt left no trace: the API did the right thing invisibly.
 /// Now every refused send lands in the audited log (`via: "refused"`, `refused:
@@ -708,7 +715,7 @@ pub async fn send(
     from_acct = default_from(if connected.is_empty() { &drafts_only } else { &connected }, from_acct);
     let draft_only = drafts_only.contains(&from_acct) && !connected.contains(&from_acct);
     // A send no connected account can make is refused HERE, before the hold:
-    // frozen with an empty `from`, the wexus worker's draft on sandbox failed
+    // frozen with an empty `from`, the contoso worker's draft on sandbox failed
     // every release with "invalid connector account or family" (2026-11-12).
     if !connected.contains(&from_acct) && !(draft_only && hdr_lane(&headers).is_some()) {
         return refuse_send(&ctx, &headers, "send", &from_acct);
@@ -734,6 +741,8 @@ pub async fn send(
         }
     }
 
+    // Set when the signup-welcome rule let this send through (email_welcome.rs).
+    let mut welcome_to: Option<String> = None;
     // EXTERNAL-SEND APPROVAL GATE (AMUX-3510) — before the etiquette guards:
     // a worker-originated send reaching any non-internal recipient is frozen
     // for a human, not sent. See email_approval.rs for the incident and the
@@ -765,6 +774,32 @@ pub async fn send(
         // A CRM touch the owner already approved, sent as approved (crm_email.rs).
         if bypass.is_none() && !externals.is_empty() {
             bypass = crate::api::crm_email::approved_touch_release(ctx.crm_store.as_ref(), &crm_touch, &externals, &message);
+        }
+        // The signup-welcome rule (email_welcome.rs): an owner-set, capped,
+        // one-per-recipient exception, asked for by name in the body.
+        if bypass.is_none() && !externals.is_empty() && body_str(&body, "rule") == crate::api::email_welcome::RULE {
+            match crate::api::email_welcome::check(&home, &lane, &from_acct, &to, &externals, chrono::Utc::now().timestamp()) {
+                Ok(recipient) => {
+                    // Still checked like a held draft would be: dead links
+                    // and an earlier send to the same person refuse it.
+                    let links = crate::api::email_links::check(&message).await;
+                    if let Some(refused) = dead_links_refusal(&ctx, &lane, "send", &to, &subject, &links) {
+                        return refused;
+                    }
+                    let prior = crate::api::email_prior::check(&home, &lane, &externals, &subject);
+                    if let Some(refused) = crate::api::email_prior::refusal(&prior, &lane, "send", &subject, &body_str(&body, "resend_reason")) {
+                        email_log(ctx.client.home(), json!({"endpoint": "send", "blocked": "already_sent",
+                            "from": from_acct, "to": to, "subject": subject, "session": lane, "rule": crate::api::email_welcome::RULE}));
+                        return err(StatusCode::CONFLICT, refused);
+                    }
+                    tracing::info!(session = %lane, to = %recipient, measured = true, n_considered = 1,
+                        verdict = "email_welcome_rule_applied", "[email] a signup welcome sends under the owner's rule");
+                    bypass = Some(format!("rule {}", crate::api::email_welcome::RULE));
+                    welcome_to = Some(recipient);
+                }
+                Err(why) => tracing::warn!(session = %lane, to = %to, why = %why, measured = true, n_considered = 1,
+                    verdict = "email_welcome_rule_not_applied", "[email] a send asked for the signup-welcome rule and is held instead"),
+            }
         }
         if let Some(rule) = &bypass {
             crate::api::email_scope::record_bypass(Some(&state), &home, &lane, rule, "send", &externals).await;
@@ -801,6 +836,10 @@ pub async fn send(
                 "links": links,
                 "voice": voice,
                 "sent_before": prior.history,
+                // AF-1812: every channel, not only email, and the repeats a resend_reason
+                // parked; approve refuses those without the owner's override_duplicate.
+                "sent_elsewhere": recipient_sends(&ctx, &home, &externals),
+                "repeats": prior.repeats,
                 "resend_reason": (!resend_reason.trim().is_empty()).then_some(resend_reason.clone()),
                 "outbound": crate::api::outbound::context("email", "send", &from_acct, &to_all, "", &subject, &message, &lane,
                     &crate::api::outbound::caller_context(&body)),
@@ -823,7 +862,10 @@ pub async fn send(
                 payload,
                 preview.clone(),
             ) {
-                Ok(req) => {
+                Ok(crate::api::email_approval::Hold::RecipientHasPending(busy)) => {
+                    recipient_busy_response(ctx.client.home(), &busy, "send", &lane, &to, &subject)
+                }
+                Ok(crate::api::email_approval::Hold::Parked(req)) => {
                     let id = req.id.clone();
                     email_log(
                         ctx.client.home(),
@@ -906,7 +948,7 @@ pub async fn send(
                             "body": {
                                 "message_id": cand.get("message_id").cloned().unwrap_or(json!("")),
                                 "body": "...",
-                                "from": if from_acct.is_empty() { "ethan@mixpeek.com".to_string() } else { from_acct.clone() },
+                                "from": if from_acct.is_empty() { "owner@mixpeek.com".to_string() } else { from_acct.clone() },
                             },
                         },
                         "or_force": {
@@ -950,11 +992,18 @@ pub async fn send(
         return match res {
             Err(e) => email_err(&e),
             Ok(res) => {
-                crate::api::crm_email::sent(ctx.crm_store.as_ref(), &crm_touch, "send", &res, None).await;
+                crate::api::crm_email::sent(ctx.crm_store.as_ref(), &crm_touch, "send", &res, None, &from_acct).await;
+                if let Some(r) = welcome_to.as_deref() {
+                    crate::api::email_welcome::record(ctx.client.home(), &hdr_worker(&headers).unwrap_or_default(), r, chrono::Utc::now().timestamp());
+                }
                 email_log(
                     ctx.client.home(),
                     json!({
                         "endpoint": "send", "via": "gmail", "from": from_acct,
+                        // The touch this send carried out: the CRM's capture
+                        // skips a row that names one (crm_email::sent already
+                        // recorded it), so the person's activity shows it once.
+                        "crm_touch": (!crm_touch.is_empty()).then_some(crm_touch.clone()),
                         "to": to, "cc": if cc.is_empty() { Value::Null } else { json!(cc) },
                         "subject": subject,
                         "body_chars": message.chars().count(),
@@ -962,6 +1011,7 @@ pub async fn send(
                         "id": res.get("id").cloned().unwrap_or(Value::Null),
                         "thread_id": res.get("thread_id").cloned().unwrap_or(Value::Null),
                         "session": hdr_worker(&headers),
+                        "rule": welcome_to.as_ref().map(|_| crate::api::email_welcome::RULE),
                     }),
                 );
                 Json(json!({
@@ -971,6 +1021,8 @@ pub async fn send(
                     "via": "gmail",
                     "id": res.get("id").cloned().unwrap_or(Value::Null),
                     "thread_id": res.get("thread_id").cloned().unwrap_or(Value::Null),
+                    "message_id": res.get("message_id").or_else(|| res.get("id")).cloned().unwrap_or(Value::Null),
+                    "rule": welcome_to.as_ref().map(|_| crate::api::email_welcome::RULE),
                     "signature_included": res.get("signature_included").cloned().unwrap_or(Value::Null),
                 }))
                 .into_response()
@@ -1167,6 +1219,10 @@ pub async fn reply_with(
                         "links": links,
                         "voice": voice,
                         "sent_before": prior.history,
+                        // AF-1812: every channel, not only email, and the repeats a resend_reason
+                        // parked; approve refuses those without the owner's override_duplicate.
+                        "sent_elsewhere": recipient_sends(&ctx, &home, &externals),
+                        "repeats": prior.repeats,
                         "resend_reason": (!resend_reason.trim().is_empty()).then_some(resend_reason.clone()),
                         "outbound": crate::api::outbound::context("email", if reply_all { "reply all" } else { "reply" },
                             &gmail_from, &to_all, "", &r_subject, &reply_body, &lane, &extra),
@@ -1190,7 +1246,10 @@ pub async fn reply_with(
                         payload,
                         preview.clone(),
                     ) {
-                        Ok(req) => {
+                        Ok(crate::api::email_approval::Hold::RecipientHasPending(busy)) => {
+                            recipient_busy_response(ctx.client.home(), &busy, "reply", &lane, &r_to, &r_subject)
+                        }
+                        Ok(crate::api::email_approval::Hold::Parked(req)) => {
                             let id = req.id.clone();
                             email_log(
                                 ctx.client.home(),
@@ -1240,11 +1299,12 @@ pub async fn reply_with(
         return match res {
             Err(e) => email_err(&e),
             Ok(res) => {
-                crate::api::crm_email::sent(ctx.crm_store.as_ref(), &crm_touch, "reply", &res, None).await;
+                crate::api::crm_email::sent(ctx.crm_store.as_ref(), &crm_touch, "reply", &res, None, &gmail_from).await;
                 email_log(
                     ctx.client.home(),
                     json!({
                         "endpoint": "reply", "via": "gmail", "from": gmail_from,
+                        "crm_touch": (!crm_touch.is_empty()).then_some(crm_touch.clone()),
                         // Resolved by reply_send from the anchor message (GT-58):
                         // without these, no ledger consumer could attribute a
                         // reply to a recipient (AMUX-1897), and gtm's corrective
@@ -1391,6 +1451,56 @@ const UNATTRIBUTED_HINT: &str = "this draft names no worker: your X-Amux-Session
     Send with `amux email send` or `amux email reply`, which name your worker, or pass your \
     worker name in X-Amux-Session.";
 
+/// 409 for a held email to someone who already has one waiting (owner rule,
+/// 2026-12-09: "one person should never have more than one outbound message
+/// waiting"). Nothing was parked; the caller changes the waiting draft or
+/// withdraws it.
+fn recipient_busy_response(
+    home: &std::path::Path,
+    busy: &crate::api::email_approval::Busy,
+    endpoint: &str,
+    lane: &str,
+    to: &str,
+    subject: &str,
+) -> Response {
+    email_log(home, json!({
+        "endpoint": endpoint, "blocked": "email_recipient_has_pending", "session": lane,
+        "to": to, "subject": subject, "existing_approval_id": busy.id,
+        "existing_session": busy.session, "overlap": busy.overlap,
+    }));
+    let id = &busy.id;
+    let mine = busy.session.eq_ignore_ascii_case(lane);
+    err(
+        StatusCode::CONFLICT,
+        json!({
+            "ok": false,
+            "delivered": false,
+            "delivered_reason": "refused",
+            "code": "email_recipient_has_pending",
+            "error": format!(
+                "{} already has a held email waiting: {id} from '{}', subject {:?}{}. Nothing new was parked: \
+                 one person never has more than one outbound message waiting.",
+                busy.overlap.join(", "), busy.session, busy.subject,
+                if busy.scheduled { " (approved for a scheduled send)" } else { "" }
+            ),
+            "existing": {
+                "approval_id": id, "session": busy.session, "subject": busy.subject,
+                "recipients": busy.overlap, "scheduled": busy.scheduled,
+            },
+            "what_to_do": if mine {
+                json!({
+                    "edit": format!("POST /api/email/approvals/{id}/edit {{\"body\": ..., \"subject\": ..., \"as_new\": true}} with your X-Amux-Session (any of the three; as_new turns a held reply into a new email and needs a subject)"),
+                    "withdraw": format!("POST /api/email/approvals/{id}/withdraw with your X-Amux-Session, then send again"),
+                })
+            } else {
+                json!({
+                    "ask": format!("the waiting email belongs to '{}'. Ask that lane to edit or withdraw {id}, or wait for the owner's decision", busy.session),
+                })
+            },
+        }),
+    )
+}
+
 fn approval_required_response(
     req: &crate::api::email_approval::Requested,
     preview: Value,
@@ -1419,18 +1529,22 @@ fn approval_required_response(
             "code": "approval_required",
             "approval_id": id,
             "preview": preview,
-            "why": "external recipients + worker origin: Ethan's rule (2026-08-22) — no email \
+            "why": "external recipients + worker origin: the owner's rule (2026-08-22) — no email \
                     to anyone outside the internal domains without explicit per-message human \
                     approval",
-            "what_to_do": "surface the preview to Ethan (board card or your turn output) and \
-                           STOP — do not resend, do not rephrase, do not approve it yourself. \
+            "what_to_do": "surface the preview to the owner (board card or your turn output) and \
+                           STOP — do not send it again and do not approve it yourself. To change \
+                           the words, edit this draft in place (below); a second send parks nothing new. \
                            A human approves from the dashboard origin: \
                            POST /api/email/approve/<approval_id> (no X-Amux-Session header). \
                            The approval stays pending until a human approves or discards it, \
                            and releases exactly the frozen draft. Asking again for the same \
-                           recipient and subject returns this same id (AMUX-5240). To fix \
-                           the body before it is approved: POST \
-                           /api/email/approvals/<approval_id>/edit {\"body\": ...}.",
+                           recipient and subject returns this same id (AMUX-5240), and any \
+                           other email to a person who already has one waiting is refused \
+                           (email_recipient_has_pending). To fix it before it is approved: POST \
+                           /api/email/approvals/<approval_id>/edit {\"body\": ..., \"subject\": ...} \
+                           (add \"as_new\": true to turn a held reply into a new email). To take it \
+                           back: POST /api/email/approvals/<approval_id>/withdraw.",
             // AMUX-5240: email approvals no longer expire. null rather than a
             // number, so no caller schedules a re-request against a deadline
             // that does not exist.
@@ -1452,8 +1566,8 @@ fn approval_required_response(
 
 /// POST /api/email/reject/{id} — the human DISCARD (AMUX-3698).
 ///
-/// Reported by autodesk, and Ethan hit the consequence directly: his approvals
-/// banner showed two of autodesk's `example.invalid` gate probes, and the only
+/// Reported by proseware, and the owner hit the consequence directly: his approvals
+/// banner showed two of proseware's `example.invalid` gate probes, and the only
 /// button on it was "Approve & send". A human looking at a draft they do not
 /// want has had exactly one move — wait an hour for the TTL — while the copy
 /// underneath told them so.
@@ -1466,6 +1580,22 @@ fn approval_required_response(
 /// Attributed like approve, and for the same reason: a discard is a decision
 /// about someone else's queued work, and "why was this not sent" is a question
 /// the ledger could not answer for ANY unsent draft. It can now.
+/// Hand a held email's text to the decision record: a held email lives in a
+/// file, which the record's own reader cannot see.
+fn stage_decision(id: &str, doc: &Value, edited: Option<String>) {
+    let p = |k: &str| doc.get("payload").and_then(|p| p.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
+    let preview = doc.get("preview").cloned().unwrap_or(Value::Null);
+    crate::api::decision_record::stage("email", id, crate::api::decision_record::Content {
+        worker: doc.get("session").and_then(Value::as_str).unwrap_or("").to_string(),
+        does: doc.get("endpoint").and_then(Value::as_str).unwrap_or("send").to_string(),
+        proposal: p("body"),
+        final_text: edited,
+        context: json!({"to": resolved_envelope(&preview, "to", &p("to")), "cc": resolved_envelope(&preview, "cc", &p("cc")),
+            "subject": resolved_envelope(&preview, "subject", &p("subject"))}),
+        proposed_at: doc.get("created").and_then(Value::as_f64),
+    });
+}
+
 pub async fn reject(
     Extension(ctx): Extension<Arc<EmailCtx>>,
     headers: HeaderMap,
@@ -1526,7 +1656,7 @@ pub async fn reject(
     // self-release is the whole loop the gate exists to break. Withdrawing a
     // send you queued is not a bypass; refusing it would leave a worker that
     // notices its own mistake with no way to clean up after itself, which is
-    // what left two probe drafts in Ethan's banner.
+    // what left two probe drafts in the owner's banner.
     match crate::api::email_approval::discard(&home, &id, &by) {
         Some(doc) => {
             let session = doc
@@ -1538,6 +1668,7 @@ pub async fn reject(
                 approval = %id, session = %session, by = %by, reason = %reason,
                 "[email] approval DISCARDED — the draft was never sent (AMUX-3698)"
             );
+            stage_decision(&id, &doc, None);
             crate::api::approval_cards::resolved("email", &id, "rejected", &by,
                 (!reason.is_empty()).then(|| reason.clone())).await;
             // AMUX-4974, second half. This row recorded WHO rejected and WHY
@@ -1609,7 +1740,7 @@ pub async fn approve(
     Extension(ctx): Extension<Arc<EmailCtx>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    // OPTIONAL edited body (AMUX-5021). Ethan asked the approval banner for an
+    // OPTIONAL edited body (AMUX-5021). The owner asked the approval banner for an
     // Edit mode: "make edit enter edit mode where i can edit it manually".
     //
     // The frozen payload is a safety property — what the worker drafted is what
@@ -1640,16 +1771,16 @@ pub async fn approve(
             StatusCode::FORBIDDEN,
             json!({
                 "error": "approval must come from a human context — this request carries a \
-                          worker origin. Surface the preview to Ethan instead.",
+                          worker origin. Surface the preview to the owner instead.",
                 "code": "worker_cannot_approve",
             }),
         );
     }
-    // AUTHORIZE ON A POSITIVE, NEVER ON AN ABSENCE (autodesk, AUTOD-48).
+    // AUTHORIZE ON A POSITIVE, NEVER ON AN ABSENCE (proseware, AUTOD-48).
     //
     // THE BYPASS, measured against the live server, two calls and 743ms:
     //
-    //   12:51:06  POST /api/email/send      X-Amux-Session: autodesk  -> 403, apr_5da6...
+    //   12:51:06  POST /api/email/send      X-Amux-Session: proseware  -> 403, apr_5da6...
     //   12:51:07  POST /api/email/approve/apr_5da6...   no headers    -> 200 approved:true
     //
     // Same shell, same lane, no human. The check above only ever stopped a lane
@@ -1661,7 +1792,7 @@ pub async fn approve(
     // row read `approved_by: "dashboard (no worker origin)"` — an affirmative
     // false exculpation, inferred from an absence. Anyone auditing the 22 Aug
     // incident class would read that row and clear the lane. The send-path hole
-    // autodesk probed earlier degrades to `session='unattributed'`, a flag a
+    // proseware probed earlier degrades to `session='unattributed'`, a flag a
     // reader can act on; this one handed out a clean bill of health.
     //
     // WHAT THIS IS AND IS NOT. On a localhost box a worker can send any header,
@@ -1677,7 +1808,7 @@ pub async fn approve(
     // set by the member middleware and stripped from inbound requests. Anyone
     // else is a named claim, recorded as such.
     let member = super::org::local_member_actor(&headers).map(str::to_string);
-    // WHO MAY RELEASE MAIL: the existing member roles (Ethan, 2026-11-12: "We
+    // WHO MAY RELEASE MAIL: the existing member roles (owner, 2026-11-12: "We
     // should have existing rbac levels for users in amux"). Any member can see a
     // held draft; releasing one takes an admin, like the vault does.
     if let Some(actor) = member.as_deref() {
@@ -1704,7 +1835,7 @@ pub async fn approve(
     // FINDING: `approved_by` is that identity and `approver_verified: true`.
     // Without one, the old rule stands: the request must NAME its approver,
     // and the ledger records the name as a claim (`approver_verified: false`).
-    // AMUX_ANONYMOUS_IS_OWNER=enforce refuses the unproven outright.
+    // That is only with AMUX_ANONYMOUS_IS_OWNER=off; otherwise it is refused.
     let claimed = headers
         .get("x-amux-approver")
         .and_then(|v| v.to_str().ok())
@@ -1759,7 +1890,7 @@ pub async fn approve(
     // `consume` is the one-shot rename, so reading the doc to learn the creator
     // DESTROYED the draft the check refused.
     //
-    // What that cost, from autodesk's bisect: any lane could delete any pending
+    // What that cost, from proseware's bisect: any lane could delete any pending
     // draft, because `GET /api/email/approvals` hands every caller the id AND
     // the creating session — name that session back at the server and the draft
     // is gone. And the legitimate failure was worse than the abuse: a lane that
@@ -1828,7 +1959,34 @@ pub async fn approve(
             return stale_approval(&home, &id, want, now, &approver);
         }
     }
-    // SCHEDULE INSTEAD OF SEND (Ethan, 2026-11-08: "when i approve outbound
+    // A REPEAT NEEDS THE OWNER'S OWN WORD (AF-1812, owner 2026-12-11: "refuses
+    // a near-duplicate unless the owner overrides it. resend_reason from a
+    // worker should not be enough"). A worker's resend_reason now only parks
+    // the repeat with what it repeats; releasing it takes override_duplicate
+    // in the approve itself. A standing policy never overrides one; the
+    // scheduled release carries the override given when it was scheduled.
+    let overridden = body.as_ref().and_then(|Json(v)| v.get("override_duplicate")).and_then(Value::as_bool) == Some(true)
+        || crate::api::org::policy_actor(&headers) == Some("policy:scheduled-send");
+    if !overridden {
+        if let Some(pending) = crate::api::email_approval::peek(&home, &id) {
+            let repeats = pending.pointer("/preview/repeats").and_then(Value::as_array).cloned().unwrap_or_default();
+            if !repeats.is_empty() {
+                tracing::warn!(approval = %id, approver = %approver, repeats = repeats.len(), measured = true,
+                    n_considered = repeats.len(), verdict = "email_approve_repeat_needs_override",
+                    "[email] approve refused: the draft repeats a send, and the approve did not override it (AF-1812)");
+                email_log(&home, json!({ "endpoint": "approve", "blocked": "repeat_needs_override",
+                    "approval_id": id, "approver_claimed": approver, "repeats": repeats.len() }));
+                return err(StatusCode::CONFLICT, json!({
+                    "error": "this draft repeats a send that already went to the same person. Nothing was sent.",
+                    "code": "repeat_needs_override",
+                    "repeats": repeats,
+                    "how": "approve again with override_duplicate: true to send it anyway",
+                    "approval_id": id,
+                }));
+            }
+        }
+    }
+    // SCHEDULE INSTEAD OF SEND (owner, 2026-11-08: "when i approve outbound
     // email there should be another button to schedule for a date/time"). The
     // same checks above apply; the draft stays pending with the human's
     // decision on it, and the scheduled-send job releases it through this
@@ -1845,6 +2003,7 @@ pub async fn approve(
                     let before = doc.get("payload").and_then(|p| p.get("body")).and_then(Value::as_str).unwrap_or("");
                     crate::api::edit_feedback::note(doc.get("session").and_then(Value::as_str).unwrap_or(""), "email", &id, before, e);
                 }
+                stage_decision(&id, &doc, edit.map(str::to_string));
                 crate::api::approval_cards::resolved("email", &id, "approved", &approver,
                     Some(format!("scheduled to send at {send_at}"))).await;
                 email_log(
@@ -1908,6 +2067,7 @@ pub async fn approve(
     let edited_body = body
         .and_then(|Json(v)| v.get("body").and_then(Value::as_str).map(str::to_string))
         .filter(|b| !b.trim().is_empty());
+    stage_decision(&id, &doc, edited_body.clone());
     let mut approver_edited = false;
     if let Some(edited) = edited_body {
         let before = payload
@@ -1929,6 +2089,10 @@ pub async fn approve(
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("body".into(), json!(edited));
             }
+            // The record keeps the words that went out, and the draft beside
+            // them. It kept only the draft, so Outbound showed an edited email
+            // as sent with the text the owner had replaced (2026-12-23).
+            crate::api::email_approval::keep_owner_edit(&home, &id, &before, &edited, &approver);
         }
     }
     let session = doc
@@ -2045,9 +2209,9 @@ pub async fn approve(
         Ok(res) => {
             crate::api::approval_cards::resolved("email", &id, "approved", &approver, None).await;
             // The owner's release approves the CRM touch this email carries out.
-            crate::api::crm_email::sent(ctx.crm_store.as_ref(), &p("crm_touch_id"), &endpoint, &res, Some(&approver)).await;
+            crate::api::crm_email::sent(ctx.crm_store.as_ref(), &p("crm_touch_id"), &endpoint, &res, Some(&approver), &from).await;
             // The audit answers "who approved this", not only "which worker
-            // sent it" (autodesk's point 5). The approver is the dashboard
+            // sent it" (proseware's point 5). The approver is the dashboard
             // origin; the SESSION on the row stays the worker that authored
             // the draft, so both halves of the story are on one row.
             email_log(
@@ -2055,6 +2219,7 @@ pub async fn approve(
                 json!({
                     "endpoint": endpoint, "via": "gmail", "approved": true,
                     "approval_id": id,
+                    "crm_touch": Some(p("crm_touch_id")).filter(|t| !t.trim().is_empty()),
                     // The CLAIM, verbatim. Never "dashboard (no worker origin)",
                     // which was an inference from an absence and was false in
                     // AUTOD-48's specimen. `approver_verified` says plainly that
@@ -2113,7 +2278,7 @@ fn stale_approval(home: &std::path::Path, id: &str, saw: u64, now: u64, approver
 }
 
 /// POST /api/email/approvals/{id}/edit — the lane that queued a held email
-/// rewrites its body before it is approved (Ethan, 2026-12-02). Body:
+/// rewrites its body before it is approved (owner, 2026-12-02). Body:
 /// `{"body": "<the whole new body>"}`.
 ///
 /// Only that lane may: another worker's draft is not its to change, a
@@ -2128,15 +2293,21 @@ pub async fn edit_approval(
     body: Option<Json<Value>>,
 ) -> Response {
     let home = ctx.client.home().to_path_buf();
-    let new_body = body
-        .as_ref()
-        .and_then(|Json(v)| v.get("body").and_then(Value::as_str))
-        .unwrap_or("")
-        .to_string();
-    if new_body.trim().is_empty() {
+    let field = |k: &str| {
+        body.as_ref()
+            .and_then(|Json(v)| v.get(k).and_then(Value::as_str))
+            .map(str::to_string)
+            .filter(|v| !v.trim().is_empty())
+    };
+    let new_body = field("body");
+    let new_subject = field("subject");
+    let as_new = body.as_ref().and_then(|Json(v)| v.get("as_new")).map(truthy).unwrap_or(false);
+    if new_body.is_none() && new_subject.is_none() && !as_new {
         return err(
             StatusCode::BAD_REQUEST,
-            json!({ "error": "send {\"body\": \"<the whole new body>\"}. To drop the draft instead, POST /api/email/reject/<id>.",
+            json!({ "error": "send {\"body\": \"<the whole new body>\"}, {\"subject\": \"...\"}, or both; \
+                              {\"as_new\": true, \"subject\": \"...\"} turns a held reply into a new email. \
+                              To drop the draft instead, POST /api/email/approvals/<id>/withdraw.",
                     "code": "body_required" }),
         );
     }
@@ -2162,11 +2333,17 @@ pub async fn edit_approval(
             );
         }
     };
-    match crate::api::email_approval::edit_body(&home, &id, &by, &new_body) {
+    let change = crate::api::email_approval::Change {
+        body: new_body.as_deref(),
+        subject: new_subject.as_deref(),
+        as_new,
+    };
+    match crate::api::email_approval::edit_draft(&home, &id, &by, change) {
         crate::api::email_approval::Edit::Done { rev, unchanged, before_bytes, after_bytes } => {
             if !unchanged {
                 email_log(&home, json!({ "endpoint": "edit", "approval_id": id, "session": creator,
-                    "edited_by": by, "rev": rev, "before_bytes": before_bytes, "after_bytes": after_bytes }));
+                    "edited_by": by, "rev": rev, "before_bytes": before_bytes, "after_bytes": after_bytes,
+                    "subject": new_subject, "as_new": as_new }));
             }
             Json(json!({
                 "ok": true, "approval_id": id, "rev": rev, "unchanged": unchanged,
@@ -2182,6 +2359,71 @@ pub async fn edit_approval(
                     "code": "already_scheduled" }),
         ),
         crate::api::email_approval::Edit::Gone(fate) => err(StatusCode::NOT_FOUND, json!({ "error": fate })),
+        crate::api::email_approval::Edit::Invalid { code, error } => {
+            err(StatusCode::BAD_REQUEST, json!({ "error": error, "code": code }))
+        }
+    }
+}
+
+/// POST /api/email/approvals/{id}/withdraw: the lane that parked a held email
+/// takes it back before anyone decides it (owner rule, 2026-12-09).
+///
+/// Only that lane, identified by its X-Amux-Session, and only while the draft
+/// is pending and not yet scheduled by the owner. Everyone else gets 403: the
+/// owner discards with POST /api/email/reject/{id}, which stays theirs. The
+/// record is kept, marked withdrawn by the lane, and the Outbound feed shows
+/// it as withdrawn.
+pub async fn withdraw_approval(
+    Extension(ctx): Extension<Arc<EmailCtx>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let home = ctx.client.home().to_path_buf();
+    let caller = crate::api::email_scope::resolve(&headers);
+    let refuse = |code: &'static str, error: String, creator: &str| {
+        email_log(&home, json!({ "endpoint": "withdraw", "blocked": code, "approval_id": id,
+            "session": creator, "caller": caller.actor() }));
+        tracing::warn!(approval = %id, caller = %caller.actor(), code, measured = true, n_considered = 1,
+            verdict = "email_withdraw_refused", "[email] a held-email withdraw was refused");
+        err(StatusCode::FORBIDDEN, json!({
+            "ok": false, "code": code, "error": error,
+            "how_to_fix": "a held email is withdrawn only by the worker that parked it, sending its own \
+                           X-Amux-Session; the owner discards with POST /api/email/reject/<id>",
+        }))
+    };
+    let crate::api::email_scope::Caller::Worker(lane) = &caller else {
+        return refuse("not_a_worker", "withdraw is for the worker that parked this draft; \
+            the owner discards from the approval banner".into(), "");
+    };
+    match crate::api::email_approval::withdraw(&home, &id, lane) {
+        crate::api::email_approval::Withdraw::Done(doc) => {
+            let pv = doc.get("preview").cloned().unwrap_or(Value::Null);
+            email_log(&home, json!({
+                "endpoint": "withdraw", "approval_id": id, "session": lane, "withdrawn_by": lane,
+                "withdrawn_endpoint": doc.get("endpoint").cloned().unwrap_or(Value::Null),
+                "to": pv.get("to").cloned().unwrap_or(Value::Null),
+                "subject": pv.get("subject").cloned().unwrap_or(Value::Null),
+            }));
+            crate::api::approval_cards::resolved("email", &id, "rejected", lane,
+                Some("withdrawn by the lane that parked it".into())).await;
+            Json(json!({
+                "ok": true, "approval_id": id, "withdrawn": true, "withdrawn_by": lane,
+                "delivered": false, "delivered_reason": "withdrawn",
+                "note": "the draft was withdrawn and never sent; its record is kept",
+            }))
+            .into_response()
+        }
+        crate::api::email_approval::Withdraw::NotYours(creator) => refuse(
+            "not_your_draft",
+            format!("only '{creator}', the worker that parked this draft, can withdraw it"),
+            &creator,
+        ),
+        crate::api::email_approval::Withdraw::Scheduled => err(
+            StatusCode::CONFLICT,
+            json!({ "error": "the owner already approved this draft for a scheduled send; that decision is theirs. Ask the owner.",
+                    "code": "already_scheduled" }),
+        ),
+        crate::api::email_approval::Withdraw::Gone(fate) => err(StatusCode::NOT_FOUND, json!({ "error": fate, "code": "not_pending" })),
     }
 }
 
@@ -2189,7 +2431,7 @@ pub async fn edit_approval(
 /// human's curl. Previews only; the frozen payload stays server-side.
 ///
 /// `pending` is what still needs a decision. A draft the human approved for a
-/// later time is in `scheduled`, soonest first (Ethan, 2026-11-09: "When an
+/// later time is in `scheduled`, soonest first (owner, 2026-11-09: "When an
 /// email is approved -> scheduled it shouldnt be in the scheduled thing
 /// anymore but we should be able to see the scheduled list").
 pub async fn list_approvals(Extension(ctx): Extension<Arc<EmailCtx>>, headers: HeaderMap) -> Response {
@@ -2371,7 +2613,7 @@ fn recv_ts(m: &Value) -> f64 {
 /// GET /api/email/message/{id} — read ONE message by its RFC822 Message-ID (the
 /// `message_id` returned by /inbox and /search). The global CLAUDE.md documented
 /// this endpoint, but the cutover never ported it, so a worker following the docs
-/// got a bare `{"error":"not found"}` (autodesk, 2026-08-18). Resolves the id via
+/// got a bare `{"error":"not found"}` (proseware, 2026-08-18). Resolves the id via
 /// a Gmail `rfc822msgid:` search across the connected accounts (or `?account=` to
 /// target one) and returns the full message in the same shape /inbox yields.
 pub async fn message(
@@ -2419,10 +2661,10 @@ pub async fn message(
     }
     // Resolve the RFC822 id to a gmail message id, then fetch format=full so the
     // FULL body + attachments come back — not the list-path snippet (AMUX-3354,
-    // autodesk: the snippet path truncated bodies and hid attachments).
+    // proseware: the snippet path truncated bodies and hid attachments).
     //
     // SERVE THE SENT COPY WHEN WE SENT IT (GT-59). A cross-account send
-    // (info@ -> ethan@) stores TWO objects with one Message-ID, and Gmail's
+    // (info@ -> owner@) stores TWO objects with one Message-ID, and Gmail's
     // DELIVERY pipeline rewrites the recipient copy's text/plain part —
     // measured on the 2026-08-20 RB2B digest and reproduced with a controlled
     // probe: the sent copy read 120 lines / 44 blanks, the delivered copy 87
@@ -2494,7 +2736,7 @@ pub async fn message(
 }
 
 /// GET /api/email/message/{id}/attachments/{attachment_id} — download one
-/// attachment's raw bytes (AMUX-3354/autodesk). `{id}` is the RFC822 Message-ID,
+/// attachment's raw bytes (AMUX-3354/proseware). `{id}` is the RFC822 Message-ID,
 /// `{attachment_id}` the Gmail attachmentId from the message's attachments list.
 /// `?filename=` and `?content_type=` set the download headers.
 pub async fn message_attachment(
@@ -2667,11 +2909,79 @@ pub async fn search(
 ///
 /// `fate()` is the same function POST /approve/{id} answers a miss with, so the
 /// two cannot drift into telling different stories about one id.
+/// AF-1812: what the recipients of a held draft were sent on every channel
+/// (recipient_history.rs). The CRM is read through the context's store, or
+/// the process-wide one; `measured: false` says when neither could be read.
+fn recipient_sends(ctx: &EmailCtx, home: &std::path::Path, recipients: &[String]) -> Value {
+    let store = ctx.crm_store.clone().or_else(crate::api::crm_email::store);
+    let conn = store.as_ref().and_then(|s| s.read().ok());
+    crate::api::recipient_history::sends(home, conn.as_deref(), recipients, crate::api::recipient_history::DAYS)
+}
+
+/// AF-1812: what happened to one approval, from the send ledger: every row
+/// carrying its id, oldest first, cut to the fields that say who did what and
+/// when (never the body). An approval file says only pending or released; the
+/// decision, the schedule and the delivery are ledger rows.
+fn approval_history(home: &std::path::Path, id: &str) -> Vec<Value> {
+    const KEEP: &[&str] = &["ts", "endpoint", "blocked", "approved", "scheduled", "scheduled_for", "send_at",
+        "approved_by", "approver_verified", "rejected", "rejected_by", "withdrawn", "withdrawn_by",
+        "delivered_reason", "session", "to", "subject", "id", "thread_id"];
+    let Ok(content) = std::fs::read_to_string(crate::integrations::email::email_log_path(home)) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter(|l| l.contains(id))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r.get("approval_id").and_then(Value::as_str) == Some(id))
+        .map(|r| {
+            let mut o = serde_json::Map::new();
+            for k in KEEP {
+                if let Some(v) = r.get(*k).filter(|v| !v.is_null()) {
+                    o.insert((*k).to_string(), v.clone());
+                }
+            }
+            Value::Object(o)
+        })
+        .collect()
+}
+
+/// The status a caller acts on, from the file state and the ledger: `sent`
+/// (a release with a delivered row), `scheduled`, `approved` (released, no
+/// delivery row yet), `withdrawn`, `rejected`, `expired`, `pending`, `unknown`.
+/// Returns (status, parked_at, decided_at, decided_by, sent_at, message_id).
+fn approval_status(state: &str, history: &[Value]) -> (String, Value, Value, Value, Value, Value) {
+    let s = |r: &Value, k: &str| r.get(k).cloned().unwrap_or(Value::Null);
+    let parked = history.iter().find(|r| r.get("blocked").and_then(Value::as_str) == Some("approval_required"));
+    let sent = history.iter().rev().find(|r| r.get("approved") == Some(&json!(true)) && r.get("blocked").is_none());
+    let sched = history.iter().rev().find(|r| r.get("scheduled") == Some(&json!(true)) && r.get("blocked").is_none());
+    let refused = history.iter().rev().find(|r| {
+        r.get("blocked").is_none() && (r.get("rejected") == Some(&json!(true)) || r.get("withdrawn") == Some(&json!(true)))
+    });
+    let parked_at = parked.map(|r| s(r, "ts")).unwrap_or(Value::Null);
+    let (status, decided) = match state {
+        "released" if sent.is_some() => ("sent", sent),
+        "released" if sched.is_some() => ("scheduled", sched),
+        "released" => ("approved", None),
+        "rejected" if refused.is_some_and(|r| r.get("withdrawn") == Some(&json!(true))) => ("withdrawn", refused),
+        "rejected" => ("rejected", refused),
+        other => (other, None),
+    };
+    let decided_at = decided.map(|r| s(r, "ts")).unwrap_or(Value::Null);
+    let decided_by = decided
+        .map(|r| r.get("approved_by").or(r.get("rejected_by")).or(r.get("withdrawn_by")).cloned().unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    let sent_at = sent.map(|r| s(r, "ts")).unwrap_or(Value::Null);
+    let message_id = sent.map(|r| s(r, "id")).unwrap_or(Value::Null);
+    (status.to_string(), parked_at, decided_at, decided_by, sent_at, message_id)
+}
+
 pub async fn approval_fate(
     Extension(ctx): Extension<Arc<EmailCtx>>,
     Path(id): Path<String>,
 ) -> Response {
     let home = ctx.client.home();
+    let history = approval_history(home, &id);
     // A pending id has no terminal file yet, so `fate()` would give the
     // non-committal answer for the one state the caller can still act on.
     let pending = crate::api::email_approval::list_pending(home)
@@ -2682,10 +2992,16 @@ pub async fn approval_fate(
         // this route exists to remove — caught by the pending arm of its own test.
         .find(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()));
     if let Some(p) = pending {
+        let (status, parked_at, ..) = approval_status("pending", &history);
         return Json(json!({
             "ok": true,
             "approval_id": id,
             "state": "pending",
+            "status": status,
+            "parked_at": parked_at,
+            "decided_at": null,
+            "sent_at": null,
+            "history": history,
             "fate": "this approval is PENDING and has not been released yet",
             "age_s": p.get("age_s").cloned().unwrap_or(json!(null)),
             "expires_in_s": p.get("expires_in_s").cloned().unwrap_or(json!(null)),
@@ -2700,20 +3016,38 @@ pub async fn approval_fate(
     let fate = crate::api::email_approval::fate(home, &id);
     // The state is DERIVED FROM THE SAME SENTENCE the human reads, so a reader
     // matching on `state` and a reader quoting `fate` can never disagree.
-    let state = if fate.contains("EXPIRED") {
-        "expired"
-    } else if fate.contains("DISCARDED") {
+    // RELEASED is the one word that means approved, so it is the one that is
+    // matched: it used to be what was left over, and a draft its own worker had
+    // WITHDRAWN read `status: approved` (proposal-research, 2026-12-23).
+    // Refusals first: the sentence quotes a worker's name, which could hold it.
+    let state = if fate.contains("DISCARDED") || fate.contains("WITHDRAWN") {
         "rejected"
-    } else if fate.contains("no approval with that id") {
-        "unknown"
-    } else {
+    } else if fate.contains("EXPIRED") {
+        "expired"
+    } else if fate.contains("already RELEASED") {
         "released"
+    } else {
+        "unknown"
     };
+    // `state` keeps the file's four values for the callers matching on it;
+    // `status` adds what the ledger knows (AF-1812): sent and when, who
+    // decided and when, a schedule, a withdrawal.
+    let (mut status, parked_at, decided_at, decided_by, sent_at, message_id) = approval_status(state, &history);
+    if fate.contains("WITHDRAWN") {
+        status = "withdrawn".into(); // also when the ledger has no row for it
+    }
     Json(json!({
         "ok": true,
         "approval_id": id,
         "state": state,
+        "status": status,
         "fate": fate,
+        "parked_at": parked_at,
+        "decided_at": decided_at,
+        "decided_by": decided_by,
+        "sent_at": sent_at,
+        "message_id": message_id,
+        "history": history,
         // The one an unattended caller needs, and the reason this route exists:
         // expiring is not the same as never having been asked for.
         "retry_is_safe": state == "expired" || state == "rejected",
@@ -2788,7 +3122,7 @@ pub(crate) fn resolved_envelope(res: &Value, key: &str, from_payload: &str) -> V
 mod tests {
     // ---- AMUX-3103: the connector-scope eval -----------------------------
     //
-    // Ethan's acceptance for the whole connectors block is "verify/validate
+    // The owner's acceptance for the whole connectors block is "verify/validate
     // access in UNHAPPY paths", so these are written as the acceptance test and
     // not as an afterthought. Each one is a path that must DENY, plus the happy
     // path beside it — a deny-everything bug and a deny-nothing bug look
@@ -2821,10 +3155,10 @@ mod tests {
     #[test]
     fn wrong_account_is_denied_and_told_what_it_may_use() {
         let d = scope_home(&[("worker", "w", "AMUX_GMAIL_ACCOUNTS=personal@gmail.com\n")]);
-        let denial = gmail_scope_check(d.path(), "w", "ethan@mixpeek.com")
-            .expect_err("a lane scoped to personal MUST NOT send as ethan@mixpeek.com");
+        let denial = gmail_scope_check(d.path(), "w", "owner@mixpeek.com")
+            .expect_err("a lane scoped to personal MUST NOT send as owner@mixpeek.com");
         assert_eq!(denial["blocked"], "connector_scope");
-        assert_eq!(denial["requested"], "ethan@mixpeek.com");
+        assert_eq!(denial["requested"], "owner@mixpeek.com");
         // The refusal must be actionable: naming the allowed set is what stops
         // the caller retrying the same thing (the AMUX-2325 lesson).
         assert!(denial["error"]
@@ -2842,16 +3176,16 @@ mod tests {
         let d = scope_home(&[(
             "worker",
             "w",
-            "AMUX_GMAIL_ACCOUNTS=info@mixpeek.com,ethan@mixpeek.com\n",
+            "AMUX_GMAIL_ACCOUNTS=info@mixpeek.com,owner@mixpeek.com\n",
         )]);
         assert!(matches!(
-            gmail_scope_check(d.path(), "w", "ethan@mixpeek.com"),
+            gmail_scope_check(d.path(), "w", "owner@mixpeek.com"),
             Ok(None)
         ));
-        // Addresses are case-insensitive; a scope that rejected Ethan@ would be a
+        // Addresses are case-insensitive; a scope that rejected Owner@ would be a
         // deny-the-right-account bug, which is the failure users report as broken.
         assert!(matches!(
-            gmail_scope_check(d.path(), "w", "Ethan@Mixpeek.com"),
+            gmail_scope_check(d.path(), "w", "Owner@Mixpeek.com"),
             Ok(None)
         ));
     }
@@ -2859,7 +3193,7 @@ mod tests {
     #[test]
     fn omitted_from_defaults_into_scope_not_to_the_global_default() {
         // The subtle one. Without this, a lane scoped to the personal account
-        // still sends as ethan@mixpeek.com whenever `from` is omitted, because
+        // still sends as owner@mixpeek.com whenever `from` is omitted, because
         // the handler's historical default fires — scoped in name only.
         let d = scope_home(&[("worker", "w", "AMUX_GMAIL_ACCOUNTS=personal@gmail.com\n")]);
         match gmail_scope_check(d.path(), "w", "") {
@@ -2870,7 +3204,7 @@ mod tests {
 
     #[test]
     fn worker_scope_overrides_group_scope() {
-        // Ethan's actual layout: the mixpeek GROUP gets the work accounts, one
+        // The owner's actual layout: the mixpeek GROUP gets the work accounts, one
         // worker is moved to the personal account. This is the end-to-end proof
         // that connector scope rides the global->group->worker layers rather
         // than being a second mechanism.
@@ -2879,7 +3213,7 @@ mod tests {
             (
                 "group",
                 "mixpeek",
-                "AMUX_GMAIL_ACCOUNTS=info@mixpeek.com,ethan@mixpeek.com\n",
+                "AMUX_GMAIL_ACCOUNTS=info@mixpeek.com,owner@mixpeek.com\n",
             ),
             (
                 "worker",
@@ -2889,14 +3223,14 @@ mod tests {
             ("worker", "backend", "CC_TAGS=mixpeek\n"),
         ]);
         // worker layer wins for the overridden lane
-        assert!(gmail_scope_check(d.path(), "refresh-house", "ethan@mixpeek.com").is_err());
+        assert!(gmail_scope_check(d.path(), "refresh-house", "owner@mixpeek.com").is_err());
         assert!(matches!(
             gmail_scope_check(d.path(), "refresh-house", "personal@gmail.com"),
             Ok(None)
         ));
         // a lane with no worker override inherits the GROUP layer, not global
         assert!(matches!(
-            gmail_scope_check(d.path(), "backend", "ethan@mixpeek.com"),
+            gmail_scope_check(d.path(), "backend", "owner@mixpeek.com"),
             Ok(None)
         ));
         assert!(gmail_scope_check(d.path(), "backend", "personal@gmail.com").is_err());
@@ -2994,7 +3328,7 @@ mod tests {
 
     const ACCT: &str = "acct@example.com";
 
-    /// A worker's outside email with no `from` (sandbox, 2026-11-12: the wexus
+    /// A worker's outside email with no `from` (sandbox, 2026-11-12: the contoso
     /// worker's draft, approved seven times, failed every release with "invalid
     /// connector account or family"). With one connected account it is held
     /// FROM that account and goes out when an admin approves it; with two, it is
@@ -3003,8 +3337,8 @@ mod tests {
     async fn a_send_without_from_is_held_from_the_only_account_or_refused_before_the_hold() {
         const ADMIN: [(&str, &str); 4] = [
             ("x-amux-local-member-verified", "1"),
-            ("x-amux-local-member-actor", "member:ethan@x.com"),
-            ("x-amux-session", "member:ethan@x.com"),
+            ("x-amux-local-member-actor", "member:owner@x.com"),
+            ("x-amux-session", "member:owner@x.com"),
             ("x-amux-local-member-admin", "1"),
         ];
         let draft = json!({ "to": "cto@customer.com", "subject": "Q", "body": "draft",
@@ -3016,7 +3350,7 @@ mod tests {
         ]);
         let (app, _d, _r) = app_with(http, home.path());
         let (st, held) =
-            send_req(&app, "POST", "/api/email/send", Some(draft.clone()), &[("x-amux-session", "wexus")]).await;
+            send_req(&app, "POST", "/api/email/send", Some(draft.clone()), &[("x-amux-session", "contoso")]).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "held for approval: {held}");
         let id = held["approval_id"].as_str().expect("held, with an id").to_string();
         let (st, ok) =
@@ -3038,7 +3372,7 @@ mod tests {
         let http = MockHttp::new(vec![]);
         let (app, _d, _r) = app_with(http, home.path());
         let (st, e) =
-            send_req(&app, "POST", "/api/email/send", Some(draft), &[("x-amux-session", "wexus")]).await;
+            send_req(&app, "POST", "/api/email/send", Some(draft), &[("x-amux-session", "contoso")]).await;
         assert_ne!(st, StatusCode::OK, "{e}");
         assert!(e.get("approval_id").is_none(), "no dead draft is held: {e}");
         let (_, pending) = send_req(&app, "GET", "/api/email/approvals", None, &[]).await;
@@ -3053,8 +3387,8 @@ mod tests {
     async fn a_file_mailbox_holds_a_draft_and_never_sends_it() {
         const ADMIN: [(&str, &str); 4] = [
             ("x-amux-local-member-verified", "1"),
-            ("x-amux-local-member-actor", "member:ethan@x.com"),
-            ("x-amux-session", "member:ethan@x.com"),
+            ("x-amux-local-member-actor", "member:owner@x.com"),
+            ("x-amux-session", "member:owner@x.com"),
             ("x-amux-local-member-admin", "1"),
         ];
         let home = tempfile::tempdir().unwrap();
@@ -3281,6 +3615,47 @@ mod tests {
             "expired and never-existed must stay distinguishable"
         );
         assert_ne!(unk["fate"], v["fate"]);
+    }
+
+    /// AF-1812 (gtm-campaigns, apr_f02d21fd310227bc): GET /approvals/<id>, the
+    /// plural every other approval route uses, was a 404 whose fields a worker
+    /// read as null; it then told the owner a delivered send was still waiting
+    /// on him. Both spellings now say sent, when, and who approved it.
+    #[tokio::test]
+    async fn an_approved_and_delivered_send_reads_as_sent_with_its_times() {
+        let home = tempfile::tempdir().unwrap();
+        let (app, _d, _r) = app_with(MockHttp::new(vec![]), home.path());
+        let id = crate::api::email_approval::create_approval(home.path(), "gtm-campaigns", "send",
+            json!({"to": "joel@example.invalid"}), json!({"subject": "following up"})).unwrap();
+        crate::integrations::email::email_log(home.path(), json!({"endpoint": "send", "blocked": "approval_required",
+            "approval_id": id, "session": "gtm-campaigns", "to": "joel@example.invalid", "ts": "2026-12-11T15:00:00.000000Z"}));
+        for path in [format!("/api/email/approvals/{id}"), format!("/api/email/approval/{id}")] {
+            let (st, v) = send_req(&app, "GET", &path, None, &[]).await;
+            assert_eq!(st, StatusCode::OK, "{path}: {v}");
+            assert_eq!((v["state"].as_str(), v["status"].as_str()), (Some("pending"), Some("pending")), "{v}");
+            assert_eq!(v["parked_at"], json!("2026-12-11T15:00:00.000000Z"));
+        }
+        // Released and delivered, as approve writes it.
+        let dir = crate::api::email_approval::approvals_dir(home.path());
+        std::fs::rename(dir.join(format!("{id}.json")), dir.join(format!("{id}.approved.json"))).unwrap();
+        crate::integrations::email::email_log(home.path(), json!({"endpoint": "send", "via": "gmail", "approved": true,
+            "approval_id": id, "approved_by": "dashboard", "approver_verified": true, "session": "gtm-campaigns",
+            "to": "joel@example.invalid", "id": "gm_sent_1", "body_preview": "secret words", "ts": "2026-12-11T15:43:00.000000Z"}));
+        let (st, v) = send_req(&app, "GET", &format!("/api/email/approvals/{id}"), None, &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["state"], json!("released"), "the file's state is unchanged for its callers: {v}");
+        assert_eq!(v["status"], json!("sent"), "{v}");
+        assert_eq!(v["sent_at"], json!("2026-12-11T15:43:00.000000Z"));
+        assert_eq!(v["decided_at"], json!("2026-12-11T15:43:00.000000Z"));
+        assert_eq!(v["decided_by"], json!("dashboard"));
+        assert_eq!(v["message_id"], json!("gm_sent_1"));
+        assert_eq!(v["history"].as_array().unwrap().len(), 2);
+        assert!(!v.to_string().contains("secret words"), "the history never carries the body: {v}");
+        // Released with no delivery row yet is approved, not sent.
+        let id2 = crate::api::email_approval::create_approval(home.path(), "gtm-campaigns", "send", json!({}), json!({})).unwrap();
+        std::fs::rename(dir.join(format!("{id2}.json")), dir.join(format!("{id2}.approved.json"))).unwrap();
+        let (_, v) = send_req(&app, "GET", &format!("/api/email/approvals/{id2}"), None, &[]).await;
+        assert_eq!((v["status"].as_str(), v["sent_at"].clone()), (Some("approved"), Value::Null), "{v}");
     }
 
     async fn send_req(
@@ -3752,11 +4127,50 @@ mod tests {
 
     // ---- AMUX-3510: the external-send approval gate ------------------------
     //
-    // Ethan's acceptance, in his words: "workers can never send emails to
+    // The owner's acceptance, in his words: "workers can never send emails to
     // people without explicit permissions." Each cell is a path that must
     // HOLD the send, next to the paths that must still flow — a
     // gate-everything bug and a gate-nothing bug look identical if only one
     // side is tested.
+
+    /// The signup-welcome rule (email_welcome.rs), through the real route:
+    /// switched on and asked for, one welcome goes out with its rule; the
+    /// same person again, a send without the rule, and a worker without the
+    /// switch are all held with the usual approval_required.
+    #[tokio::test]
+    async fn a_signup_welcome_sends_under_the_rule_once_and_everything_else_is_held() {
+        if std::env::var(crate::api::email_welcome::ON_KEY).is_ok() {
+            return; // the process env would decide; nothing to assert
+        }
+        let home = temp_home();
+        std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+        std::fs::write(home.path().join("sessions").join("ops.env"),
+            format!("AMUX_EMAIL_WELCOME_AUTO=1\nAMUX_EMAIL_WELCOME_FROM={ACCT}\n")).unwrap();
+        let http = MockHttp::new(vec![
+            ("GET", "/messages?q=", 200, json!({ "messages": [] })),
+            ("GET", "/settings/sendAs", 200, json!({ "sendAs": [] })),
+            ("POST", "/messages/send", 200, json!({ "id": "w1", "threadId": "t1" })),
+        ]);
+        let (app, _d, _r) = app_with(http.clone(), home.path());
+        let welcome = |to: &str, rule: bool| {
+            let mut b = json!({ "to": to, "subject": "Welcome to Mixpeek", "body": "Glad you signed up.", "from": ACCT });
+            if rule { b["rule"] = json!("signup_welcome"); }
+            b
+        };
+        let (st, res) = send_req(&app, "POST", "/api/email/send", Some(welcome("new.user@acme.io", true)), &[("x-amux-session", "ops")]).await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert_eq!((res["delivered"].clone(), res["rule"].clone()), (json!(true), json!("signup_welcome")), "{res}");
+        assert!(res["message_id"].is_string(), "{res}");
+        let (st, res) = send_req(&app, "POST", "/api/email/send", Some(welcome("new.user@acme.io", true)), &[("x-amux-session", "ops")]).await;
+        // Not sent again: the welcome ledger refuses the rule, and the held
+        // path's duplicate guard answers before any new approval is filed.
+        assert_ne!(st, StatusCode::OK, "one welcome per person: {res}");
+        assert!(matches!(res["code"].as_str(), Some("email_already_sent" | "approval_required")), "{res}");
+        let (st, res) = send_req(&app, "POST", "/api/email/send", Some(welcome("other@acme.io", false)), &[("x-amux-session", "ops")]).await;
+        assert_eq!((st, res["code"].clone()), (StatusCode::FORBIDDEN, json!("approval_required")), "no rule asked: {res}");
+        let (st, res) = send_req(&app, "POST", "/api/email/send", Some(welcome("third@acme.io", true)), &[("x-amux-session", "someone-else")]).await;
+        assert_eq!((st, res["code"].clone()), (StatusCode::FORBIDDEN, json!("approval_required")), "switch off for this worker: {res}");
+    }
 
     #[tokio::test]
     async fn a_worker_external_send_is_frozen_not_sent() {
@@ -3780,10 +4194,10 @@ mod tests {
             "POST",
             "/api/email/send",
             Some(
-                json!({ "to": "hilmar.koch@autodesk.com", "subject": "Update",
+                json!({ "to": "pat.lee@example.com", "subject": "Update",
                          "body": "hello", "from": ACCT }),
             ),
-            &[("x-amux-session", "autodesk")],
+            &[("x-amux-session", "proseware")],
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{res}");
@@ -3792,7 +4206,7 @@ mod tests {
         assert!(crate::api::email_approval::valid_id(&apr));
         assert_eq!(
             res["preview"]["external_recipients"][0],
-            json!("hilmar.koch@autodesk.com")
+            json!("pat.lee@example.com")
         );
         // NOTHING reached the transport.
         assert!(
@@ -3807,7 +4221,7 @@ mod tests {
         // audited email log (a gated send nobody approves must leave a trace).
         let (_, lst) = send_req(&app, "GET", "/api/email/approvals", None, &[]).await;
         assert_eq!(lst["pending"][0]["id"], json!(apr));
-        assert_eq!(lst["pending"][0]["session"], json!("autodesk"));
+        assert_eq!(lst["pending"][0]["session"], json!("proseware"));
         let log = crate::integrations::email::read_email_log(home.path(), 1, 50, "");
         let held = log["log"]
             .as_array()
@@ -3816,7 +4230,7 @@ mod tests {
             .find(|x| x.get("blocked") == Some(&json!("approval_required")))
             .expect("the hold must be a ledger row");
         assert_eq!(held["approval_id"], json!(apr));
-        assert_eq!(held["session"], json!("autodesk"));
+        assert_eq!(held["session"], json!("proseware"));
     }
 
     // Owner 2026-11-24: "make sure links are always checked". A worker's held
@@ -3845,9 +4259,9 @@ mod tests {
             format!("http://127.0.0.1:{p}/book")
         };
         let (st, res) = send_req(&app, "POST", "/api/email/send",
-            Some(json!({ "to": "hilmar.koch@autodesk.com", "subject": "Update",
+            Some(json!({ "to": "pat.lee@example.com", "subject": "Update",
                          "body": format!("Book a time: {dead}"), "from": ACCT })),
-            &[("x-amux-session", "autodesk")]).await;
+            &[("x-amux-session", "proseware")]).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
         assert_eq!(res["code"], json!("email_dead_links"));
         assert_eq!(res["dead"][0]["url"], json!(dead));
@@ -3858,9 +4272,9 @@ mod tests {
             "the refusal is a ledger row");
 
         let (st, res) = send_req(&app, "POST", "/api/email/send",
-            Some(json!({ "to": "hilmar.koch@autodesk.com", "subject": "Update",
+            Some(json!({ "to": "pat.lee@example.com", "subject": "Update",
                          "body": format!("Book a time: {live}."), "from": ACCT })),
-            &[("x-amux-session", "autodesk")]).await;
+            &[("x-amux-session", "proseware")]).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{res}");
         assert_eq!(res["code"], json!("approval_required"));
         assert_eq!(res["preview"]["links"]["summary"], json!("1 checked, all live"));
@@ -3879,10 +4293,10 @@ mod tests {
         ]);
         let (app, d, _r) = app_with(http.clone(), home.path());
         let db = rusqlite::Connection::open(d.path().join("email-api-test.db")).unwrap();
-        db.execute("INSERT INTO crm_voices (id,sender,name,rules,created,updated) VALUES ('VOX-1','owner','Ethan',?1,1,1)",
+        db.execute("INSERT INTO crm_voices (id,sender,name,rules,created,updated) VALUES ('VOX-1','owner','Owner',?1,1,1)",
             [json!({"banned": ["circling back"], "channels": {"email/email": {"max_words": 40}}}).to_string()]).unwrap();
-        let send = |body: Value| send_req(&app, "POST", "/api/email/send", Some(body), &[("x-amux-session", "autodesk")]);
-        let draft = json!({ "to": "hilmar.koch@autodesk.com", "subject": "Update", "from": ACCT,
+        let send = |body: Value| send_req(&app, "POST", "/api/email/send", Some(body), &[("x-amux-session", "proseware")]);
+        let draft = json!({ "to": "pat.lee@example.com", "subject": "Update", "from": ACCT,
                             "body": "Just circling back on the drift report." });
         let (st, res) = send(draft.clone()).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
@@ -3953,7 +4367,7 @@ mod tests {
     #[tokio::test]
     async fn a_human_send_and_an_exempt_lane_still_flow() {
         // Human context (no worker origin): external sends flow — the
-        // dashboard composer is Ethan himself.
+        // dashboard composer is the owner himself.
         let home = temp_home();
         let http = MockHttp::new(vec![
             ("GET", "/messages?q=", 200, json!({ "messages": [] })),
@@ -3980,7 +4394,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{res}");
         assert_eq!(res["id"], json!("m9"));
 
-        // Exempt lane (server.env, Ethan's one line): flows with its origin.
+        // Exempt lane (server.env, the owner's one line): flows with its origin.
         let home2 = temp_home();
         std::fs::write(
             home2.path().join("server.env"),
@@ -4048,8 +4462,8 @@ mod tests {
 
     /// AMUX-3698: a human can DISCARD a held draft, and it is recorded.
     ///
-    /// Ethan's screenshot is the specimen: his approvals banner held two of
-    /// autodesk's `example.invalid` gate probes and the only button was
+    /// The owner's screenshot is the specimen: his approvals banner held two of
+    /// proseware's `example.invalid` gate probes and the only button was
     /// "Approve & send". The available moves were approve a worker's test email
     /// or wait an hour — ethos rule 3 on a human-facing surface.
     #[tokio::test]
@@ -4073,7 +4487,7 @@ mod tests {
                 json!({ "to": "gate-probe@example.invalid", "subject": "probe", "body": "b",
                          "from": ACCT, "force_new_thread": true }),
             ),
-            &[("x-amux-session", "autodesk")],
+            &[("x-amux-session", "proseware")],
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "premise: held: {res}");
@@ -4092,7 +4506,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{ok}");
         assert_eq!(ok["rejected"], json!(true), "{ok}");
-        assert_eq!(ok["was_for_session"], json!("autodesk"), "{ok}");
+        assert_eq!(ok["was_for_session"], json!("proseware"), "{ok}");
 
         // IT MUST NOT SEND. The whole point of a discard is that the draft dies
         // unsent, and the MockHttp queue above would have served a send.
@@ -4127,7 +4541,7 @@ mod tests {
             e["error"].as_str().unwrap().contains("DISCARDED"),
             "the directory knows which end it met — say it: {e}"
         );
-        // AND IT NAMES WHO, rather than inventing a human (autodesk, third
+        // AND IT NAMES WHO, rather than inventing a human (proseware, third
         // instance). The first version of this sentence read "a human rejected
         // it" — while the ledger row for a headerless discard correctly says
         // `rejected_by: "unidentified"`. The message asserted what the row
@@ -4156,7 +4570,7 @@ mod tests {
                 json!({ "to": "someone@customer.com", "subject": "s2", "body": "b",
                          "from": ACCT, "force_new_thread": true }),
             ),
-            &[("x-amux-session", "autodesk")],
+            &[("x-amux-session", "proseware")],
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{res2}");
@@ -4191,10 +4605,10 @@ mod tests {
     /// AUTOD-48: the gate was bypassable in two calls by the lane it stops, and
     /// the bypass logged as human-approved.
     ///
-    /// autodesk's measurement against the live server, 743ms apart in one shell:
+    /// proseware's measurement against the live server, 743ms apart in one shell:
     ///
     /// ```text
-    /// 12:51:06  POST /api/email/send      X-Amux-Session: autodesk  -> 403, apr_5da6...
+    /// 12:51:06  POST /api/email/send      X-Amux-Session: proseware  -> 403, apr_5da6...
     /// 12:51:07  POST /api/email/approve/apr_5da6...   no headers    -> 200 approved:true
     /// ```
     ///
@@ -4204,7 +4618,7 @@ mod tests {
     /// produced an affirmative false exculpation. Anyone auditing the incident
     /// class would have read that row and cleared the lane.
     ///
-    /// Every cell below is one of the seven variants autodesk said they would
+    /// Every cell below is one of the seven variants proseware said they would
     /// probe the moment the binary was live. Cheaper to cover in one pass.
     /// A lane's send, HELD pending approval, with its approval id.
     ///
@@ -4334,6 +4748,20 @@ mod tests {
             "SELECT COUNT(*) FROM crm_interactions WHERE contact_id=?1 AND direction='out' AND message_id=?2",
             [&ada, &format!("touch:{touch}")], |r| r.get(0)).unwrap();
         assert_eq!(out, 1, "one outbound interaction, so the funnel counts them contacted");
+        // Owner, 12-09 (cohesion): the touch names the inbox it left from, and
+        // the send log row names the touch, so the CRM's capture of that log
+        // does not record the same email a second time on the person.
+        assert_eq!(done["mailbox"].as_str(), Some(ACCT), "the touch names the inbox the email left from: {done}");
+        let log = std::fs::read_to_string(crate::integrations::email::email_log_path(home.path())).unwrap_or_default();
+        assert!(log.lines().any(|l| l.contains(&format!("\"crm_touch\":\"{touch}\""))), "the sent row names its touch: {log}");
+        let log_path = crate::integrations::email::email_log_path(home.path());
+        store.write_async(move |c| {
+            c.execute("INSERT OR REPLACE INTO crm_capture_state (key,value) VALUES ('sent_offset','0')", [])?;
+            crate::api::crm_agent::capture_sent(c, &log_path)?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).await.unwrap();
+        let outs: i64 = store.read().unwrap().query_row("SELECT COUNT(*) FROM crm_interactions WHERE contact_id=?1 AND direction='out'", [&ada], |r| r.get(0)).unwrap();
+        assert_eq!(outs, 1, "the email shows once on the person: not again from the send log, and the rejected draft not at all");
 
         // A done touch is refused before a second email goes for it.
         let (st, r) = send_for(&app, &touch).await;
@@ -4439,23 +4867,24 @@ mod tests {
         }
         // The owner bearer, stamped by require_bearer: verified, named as such.
         let _g = test_override::set(Mode::Report, true);
-        let (app, _d, home, id) = held("autodesk").await;
+        let (app, _d, home, id) = held("proseware").await;
         let (st, ok) = send_req(&app, "POST", &format!("/api/email/approve/{id}"), None,
             &[(OWNER_PROOF_HEADER, "1"), ("x-amux-approver", "dashboard")]).await;
         assert_eq!(st, StatusCode::OK, "{ok}");
         let row = ledger_row(home.path(), &id);
         assert_eq!(row["approved_by"], json!("owner-token"), "{row}");
         assert_eq!(row["approver_verified"], json!(true), "{row}");
-        // A bare name in report mode: released as before, recorded as a claim.
-        let (app, _d, home, id) = held("autodesk").await;
+        // A bare name with the check off: released, recorded as a claim.
+        let _g = test_override::set(Mode::Off, true);
+        let (app, _d, home, id) = held("proseware").await;
         let (st, ok) = send_req(&app, "POST", &format!("/api/email/approve/{id}"), None,
             &[("x-amux-approver", "dashboard")]).await;
         assert_eq!(st, StatusCode::OK, "{ok}");
         let row = ledger_row(home.path(), &id);
         assert_eq!((row["approved_by"].clone(), row["approver_verified"].clone()), (json!("dashboard"), json!(false)), "{row}");
-        // Enforce: the bare name is refused, and the draft is still pending.
-        let _g = test_override::set(Mode::Enforce, true);
-        let (app, _d, _home, id) = held("autodesk").await;
+        // The default: the bare name is refused, and the draft is still pending.
+        let _g = test_override::set(Mode::Report, true);
+        let (app, _d, _home, id) = held("proseware").await;
         let (st, e) = send_req(&app, "POST", &format!("/api/email/approve/{id}"), None,
             &[("x-amux-approver", "dashboard")]).await;
         assert_eq!((st, e["code"].clone()), (StatusCode::FORBIDDEN, json!("anonymous_refused")), "{e}");
@@ -4466,11 +4895,60 @@ mod tests {
         // from anonymous, so it allows and counts rather than locking the
         // owner out.
         let _g = test_override::set(Mode::Enforce, false);
-        let (app, _d, _home, id) = held("autodesk").await;
+        let (app, _d, _home, id) = held("proseware").await;
         let (st, ok) = send_req(&app, "POST", &format!("/api/email/approve/{id}"), None,
             &[("x-amux-approver", "dashboard")]).await;
         assert_eq!(st, StatusCode::OK, "{ok}");
         test_override::clear();
+    }
+
+    /// Owner rule, 2026-12-09, over HTTP: a second held email to a waiting
+    /// recipient is a 409 naming the waiting one; only the parking lane may
+    /// withdraw it (another lane and the owner get 403); once withdrawn the
+    /// recipient is free again.
+    #[tokio::test]
+    async fn one_waiting_email_per_recipient_and_the_parking_lane_withdraws() {
+        use crate::api::human_proof::OWNER_PROOF_HEADER;
+        let (app, _d, home, id) = held("gtm-campaigns").await;
+        let send = |lane: &'static str, subject: &'static str| {
+            let app = app.clone();
+            async move {
+                send_req(&app, "POST", "/api/email/send",
+                    Some(json!({ "to": "CTO@Customer.com", "subject": subject, "body": "another",
+                                 "from": ACCT, "force_new_thread": true })),
+                    &[("x-amux-session", lane)]).await
+            }
+        };
+        let (st, e) = send("gtm-ticker", "A different subject").await;
+        assert_eq!((st, e["code"].clone()), (StatusCode::CONFLICT, json!("email_recipient_has_pending")), "{e}");
+        assert_eq!((e["existing"]["approval_id"].as_str(), e["existing"]["session"].as_str(), e["existing"]["subject"].as_str()),
+            (Some(id.as_str()), Some("gtm-campaigns"), Some("Q")), "{e}");
+        assert_eq!(e["delivered"], json!(false));
+        let withdraw = |hdrs: &'static [(&'static str, &'static str)]| {
+            let app = app.clone();
+            let id = id.clone();
+            async move { send_req(&app, "POST", &format!("/api/email/approvals/{id}/withdraw"), None, hdrs).await }
+        };
+        let (st, e) = withdraw(&[("x-amux-session", "gtm-ticker")]).await;
+        assert_eq!((st, e["code"].clone()), (StatusCode::FORBIDDEN, json!("not_your_draft")), "{e}");
+        let (st, e) = withdraw(&[(OWNER_PROOF_HEADER, "1")]).await;
+        assert_eq!((st, e["code"].clone()), (StatusCode::FORBIDDEN, json!("not_a_worker")), "{e}");
+        let (st, ok) = withdraw(&[("x-amux-session", "gtm-campaigns")]).await;
+        assert_eq!((st, ok["withdrawn"].clone()), (StatusCode::OK, json!(true)), "{ok}");
+        let (st, e) = withdraw(&[("x-amux-session", "gtm-campaigns")]).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "after the decision: {e}");
+        assert!(e["error"].as_str().unwrap_or("").contains("WITHDRAWN"), "{e}");
+        // What a caller acts on says so too, with and without the ledger's row.
+        for ledger in ["kept", "gone"] {
+            if ledger == "gone" {
+                std::fs::write(crate::integrations::email::email_log_path(home.path()), "").unwrap();
+            }
+            let (st, v) = send_req(&app, "GET", &format!("/api/email/approval/{id}"), None, &[]).await;
+            assert_eq!((st, v["status"].as_str(), v["state"].as_str(), v["sent_at"].is_null()),
+                (StatusCode::OK, Some("withdrawn"), Some("rejected"), true), "ledger {ledger}: {v}");
+        }
+        let (st, e) = send("gtm-ticker", "A different subject").await;
+        assert_eq!((st, e["code"].clone()), (StatusCode::FORBIDDEN, json!("approval_required")), "recipient free again: {e}");
     }
 
     /// GOVERNANCE PR 6 (email_scope.rs): who may see and decide a held send,
@@ -4491,10 +4969,10 @@ mod tests {
             let app = app.clone();
             async move {
                 let (st, res) = send_req(&app, "POST", "/api/email/send",
-                    Some(json!({ "to": "cto@customer.com", "subject": "Q", "body": "draft",
+                    Some(json!({ "to": format!("cto-{lane}@customer.com"), "subject": "Q", "body": "draft",
                                  "from": ACCT, "force_new_thread": true })),
                     &[("x-amux-session", lane)]).await;
-                assert_eq!(st, StatusCode::FORBIDDEN, "premise: held: {res}");
+                assert_eq!(st, StatusCode::FORBIDDEN, "premise: held (one recipient per lane, since a person has one waiting email): {res}");
                 res["approval_id"].as_str().unwrap().to_string()
             }
         };
@@ -4519,7 +4997,13 @@ mod tests {
         assert_eq!((st, e["code"].clone()), (StatusCode::FORBIDDEN, json!("unproven_caller")), "{e}");
         let (st, e) = send_req(&app, "POST", &format!("/api/email/approve/{a1}"), None,
             &[(crate::api::app_identity::ACTOR_HEADER, "app:e2e"), ("x-amux-approver", "dashboard")]).await;
+        assert_eq!((st, e["code"].clone()), (StatusCode::FORBIDDEN, json!("anonymous_refused")), "{e}");
+        // With that check turned off, an app is still refused as an app.
+        let _p = proof_mode::set(Mode::Off, true);
+        let (st, e) = send_req(&app, "POST", &format!("/api/email/approve/{a1}"), None,
+            &[(crate::api::app_identity::ACTOR_HEADER, "app:e2e"), ("x-amux-approver", "dashboard")]).await;
         assert_eq!((st, e["code"].clone()), (StatusCode::FORBIDDEN, json!("app_cannot_decide")), "{e}");
+        let _p = proof_mode::set(Mode::Report, true);
 
         // REPORT: the worker's view is as before (both drafts), and counted.
         let _s = scope_mode::set(Mode::Report);
@@ -4586,7 +5070,7 @@ mod tests {
     #[tokio::test]
     async fn approve_refuses_an_absent_or_self_named_approver() {
         // THE ORIGINAL BYPASS: no headers at all.
-        let (app, _d, _h, id) = held("autodesk").await;
+        let (app, _d, _h, id) = held("proseware").await;
         let (st, e) = send_req(&app, "POST", &format!("/api/email/approve/{id}"), None, &[]).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{e}");
         assert_eq!(e["code"], json!("approver_unidentified"), "{e}");
@@ -4603,7 +5087,7 @@ mod tests {
             vec![("x-amux-approver", "  ")],
             vec![("x-amux-session", ""), ("x-amux-approver", " ")],
         ] {
-            let (app, _d, _h, id) = held("autodesk").await;
+            let (app, _d, _h, id) = held("proseware").await;
             let (st, e) = send_req(
                 &app,
                 "POST",
@@ -4623,18 +5107,18 @@ mod tests {
         // VARIANT 5: creator may not be approver, even WITH a marker. The name
         // is not a secret, so this is the independent gate that survives the
         // marker being guessed or copied. Case-insensitive, because a name is
-        // not a password and `Autodesk` is the same lane.
+        // not a password and `Proseware` is the same lane.
         //
         // AND THE REFUSAL MUST NOT DESTROY THE DRAFT. The first version of this
         // check ran AFTER `consume`, so it burned the row it refused: any lane
         // could delete any pending draft by naming its creator back at the
         // server (the pending list hands out both), and a lane that
         // self-approved ONCE permanently destroyed the message a human was
-        // meant to review. autodesk bisected it — pending before=True,
+        // meant to review. proseware bisected it — pending before=True,
         // after=FALSE — and nothing else in this file could have told us,
         // because the refusal wrote no ledger row either.
-        for who in ["autodesk", "AutoDesk"] {
-            let (app, _d, _h, id) = held("autodesk").await;
+        for who in ["proseware", "Proseware"] {
+            let (app, _d, _h, id) = held("proseware").await;
             let (st, e) = send_req(
                 &app,
                 "POST",
@@ -4667,7 +5151,7 @@ mod tests {
 
         // THE CONTROL, and without it every cell above passes against a gate
         // that refuses everything and no mail could ever be released.
-        let (app, _d, _h, id) = held("autodesk").await;
+        let (app, _d, _h, id) = held("proseware").await;
         let (st, ok) = send_req(
             &app,
             "POST",
@@ -4690,7 +5174,7 @@ mod tests {
     /// WHAT INVESTIGATING THIS CARD ACTUALLY FOUND. The card's residual reads
     /// "the two-call bypass becomes a three-header bypass: a lane sends
     /// `X-Amux-Approver: dashboard` and the creator check passes because
-    /// `autodesk != dashboard`". True as far as it goes, and it understates one
+    /// `proseware != dashboard`". True as far as it goes, and it understates one
     /// guard: AMUX-3510 refuses ANY request carrying a worker origin, at the
     /// top of `approve`, before the approver is even read. So a lane cannot
     /// merely add a third header — it must also SUPPRESS its own origin. Two
@@ -4712,14 +5196,14 @@ mod tests {
         // mechanism disagree (ethos rule 1).
         for spelling in ["x-amux-worker", "x-amux-session"] {
             let mut h = HeaderMap::new();
-            h.insert(spelling, "autodesk".parse().unwrap());
+            h.insert(spelling, "proseware".parse().unwrap());
             assert_eq!(
                 hdr_worker(&h).as_deref(),
-                Some("autodesk"),
+                Some("proseware"),
                 "premise: hdr_worker reads {spelling}"
             );
 
-            let (app, _d, _home, id) = held("autodesk").await;
+            let (app, _d, _home, id) = held("proseware").await;
             let (st, e) = send_req(
                 &app,
                 "POST",
@@ -4727,7 +5211,7 @@ mod tests {
                 None,
                 // The full bypass attempt: assert a human identity AND carry
                 // the origin. The origin is what must stop it.
-                &[("x-amux-approver", "dashboard"), (spelling, "autodesk")],
+                &[("x-amux-approver", "dashboard"), (spelling, "proseware")],
             )
             .await;
             assert_eq!(
@@ -4742,7 +5226,7 @@ mod tests {
         // THE CONTROL. Without it, a guard that refused every approval would
         // pass both cells above and no mail could ever be released — and the
         // residual this card documents would read as closed when it is not.
-        let (app, _d, _home, id) = held("autodesk").await;
+        let (app, _d, _home, id) = held("proseware").await;
         let (st, ok) = send_req(
             &app,
             "POST",
@@ -4761,7 +5245,7 @@ mod tests {
 
     /// A signed-in member is a person (sandbox, 2026-11-12). The member
     /// middleware stamps `x-amux-session: member:<email>` beside its verified
-    /// marker, and reading that stamp as a lane refused Ethan's own Approve with
+    /// marker, and reading that stamp as a lane refused the owner's own Approve with
     /// `worker_cannot_approve`. This router has no middleware, so the headers
     /// below arrive exactly as the middleware leaves them on a member's request.
     #[tokio::test]
@@ -4773,12 +5257,12 @@ mod tests {
         ];
         const ADMIN: [(&str, &str); 4] = [
             ("x-amux-local-member-verified", "1"),
-            ("x-amux-local-member-actor", "member:ethan@x.com"),
-            ("x-amux-session", "member:ethan@x.com"),
+            ("x-amux-local-member-actor", "member:owner@x.com"),
+            ("x-amux-session", "member:owner@x.com"),
             ("x-amux-local-member-admin", "1"),
         ];
         // A plain member sees the draft but cannot release it, and it stays pending.
-        let (app, _d, home, id) = held("autodesk").await;
+        let (app, _d, home, id) = held("proseware").await;
         let (st, e) =
             send_req(&app, "POST", &format!("/api/email/approve/{id}"), None, &MEMBER).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{e}");
@@ -4795,18 +5279,18 @@ mod tests {
             .into_iter()
             .find(|x| x.get("approved") == Some(&json!(true)))
             .expect("the release is in the ledger");
-        assert_eq!(row["approved_by"], json!("member:ethan@x.com"));
+        assert_eq!(row["approved_by"], json!("member:owner@x.com"));
         assert_eq!(row["approver_verified"], json!(true), "proven by the marker, not claimed");
-        assert_eq!(row["session"], json!("autodesk"), "the draft stays the worker's");
+        assert_eq!(row["session"], json!("proseware"), "the draft stays the worker's");
 
         // The stamp WITHOUT the marker is something a lane can send: still a lane.
-        let (app, _d, _h, id) = held("autodesk").await;
+        let (app, _d, _h, id) = held("proseware").await;
         let (st, e) = send_req(
             &app,
             "POST",
             &format!("/api/email/approve/{id}"),
             None,
-            &[("x-amux-session", "member:ethan@x.com"), ("x-amux-approver", "dashboard")],
+            &[("x-amux-session", "member:owner@x.com"), ("x-amux-approver", "dashboard")],
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{e}");
@@ -4833,9 +5317,46 @@ mod tests {
     }
 
     /// The worker that queued a held email edits it before approval
-    /// (Ethan, 2026-12-02). Only that worker may; an Approve made on the
+    /// (owner, 2026-12-02). Only that worker may; an Approve made on the
     /// earlier words is refused and leaves the draft pending; the release
     /// sends the edited words; a scheduled draft can no longer be edited.
+    #[tokio::test]
+    async fn a_repeat_parked_with_a_reason_goes_out_only_on_the_owners_override() {
+        // AF-1812 (gtm-campaigns, PPL-13500): the worker passed resend_reason and
+        // the repeat was approved like any draft. Now the reason only parks it,
+        // with every channel's sends beside it, and approve needs the override.
+        let home = temp_home();
+        let http = MockHttp::new(vec![
+            ("GET", "/settings/sendAs", 200, json!({ "sendAs": [] })),
+            ("POST", "/messages/send", 200, json!({ "id": "rp1", "threadId": "tr1" })),
+        ]);
+        let (app, _d, _r) = app_with(http.clone(), home.path());
+        let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        crate::integrations::email::email_log(home.path(), json!({"ts": hour_ago, "endpoint": "send", "via": "gmail",
+            "to": "joel@customer.com", "subject": "Following up", "session": "gtm-campaigns"}));
+        let draft = json!({ "to": "joel@customer.com", "subject": "Following up", "body": "Any thoughts?",
+                            "from": ACCT, "force_new_thread": true });
+        let (st, e) = send_req(&app, "POST", "/api/email/send", Some(draft.clone()), &[("x-amux-session", "gtm-campaigns")]).await;
+        assert_eq!((st, e["code"].as_str()), (StatusCode::CONFLICT, Some("email_already_sent")), "{e}");
+        let mut with_reason = draft.clone();
+        with_reason["resend_reason"] = json!("he asked for the deck again");
+        let (st, res) = send_req(&app, "POST", "/api/email/send", Some(with_reason), &[("x-amux-session", "gtm-campaigns")]).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "parked for the owner: {res}");
+        let apr = res["approval_id"].as_str().unwrap().to_string();
+        let doc = crate::api::email_approval::peek(home.path(), &apr).unwrap();
+        assert_eq!(doc["preview"]["repeats"].as_array().map(Vec::len), Some(1), "{doc}");
+        assert!(doc["preview"]["sent_elsewhere"]["sends"].as_array().is_some(), "every channel rides along: {doc}");
+        let sends = |h: &MockHttp| h.calls.lock().unwrap().iter().filter(|c| c.1.contains("/messages/send")).count();
+        let path = format!("/api/email/approve/{apr}");
+        let (st, e) = send_req(&app, "POST", &path, Some(json!({})), &[("x-amux-approver", "dashboard")]).await;
+        assert_eq!((st, e["code"].as_str()), (StatusCode::CONFLICT, Some("repeat_needs_override")), "{e}");
+        assert_eq!(sends(&http), 0, "a plain approve sends nothing");
+        let (st, ok) = send_req(&app, "POST", &path, Some(json!({ "override_duplicate": true })),
+            &[("x-amux-approver", "dashboard")]).await;
+        assert_eq!(st, StatusCode::OK, "{ok}");
+        assert_eq!(sends(&http), 1, "the owner's override sends it");
+    }
+
     #[tokio::test]
     async fn the_drafting_worker_edits_its_held_email_and_a_stale_approve_is_refused() {
         let home = temp_home();
@@ -4847,7 +5368,7 @@ mod tests {
         let (st, res) = send_req(&app, "POST", "/api/email/send",
             Some(json!({ "to": "cto@customer.com", "subject": "Pilot", "body": "Thursday works",
                          "from": ACCT, "force_new_thread": true })),
-            &[("x-amux-session", "autodesk")]).await;
+            &[("x-amux-session", "proseware")]).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         let apr = res["approval_id"].as_str().unwrap().to_string();
         let edit = format!("/api/email/approvals/{apr}/edit");
@@ -4862,12 +5383,12 @@ mod tests {
         let (st, _) = send_req(&app, "POST", &edit, Some(json!({ "body": "hijack" })), &[]).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         let (st, _) = send_req(&app, "POST", &edit, Some(json!({ "body": "  " })),
-            &[("x-amux-session", "autodesk")]).await;
+            &[("x-amux-session", "proseware")]).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // The drafting worker's edit lands, bumps the revision, sends nothing.
         let (st, ok) = send_req(&app, "POST", &edit, Some(json!({ "body": "Friday works" })),
-            &[("x-amux-session", "autodesk")]).await;
+            &[("x-amux-session", "proseware")]).await;
         assert_eq!(st, StatusCode::OK, "{ok}");
         assert_eq!(ok["rev"], json!(1));
         assert_eq!(ok["unchanged"], json!(false));
@@ -4878,7 +5399,7 @@ mod tests {
         assert_eq!(row["rev"], json!(1));
         assert_eq!(row["review"]["body"], json!("Friday works"));
         assert_eq!(row["preview"]["body"], json!("Friday works"));
-        assert_eq!(row["edits"][0]["by"], json!("autodesk"));
+        assert_eq!(row["edits"][0]["by"], json!("proseware"));
         assert!(row["edits"][0].get("before").is_none(), "earlier bodies stay out of the list");
         let doc = crate::api::email_approval::peek(home.path(), &apr).unwrap();
         assert_eq!(doc["edits"][0]["before"], json!("Thursday works"), "kept for the audit");
@@ -4902,7 +5423,7 @@ mod tests {
             &[("x-amux-approver", "dashboard")]).await;
         assert_eq!(st, StatusCode::OK, "{ok}");
         let (st, e) = send_req(&app, "POST", &edit, Some(json!({ "body": "after the decision" })),
-            &[("x-amux-session", "autodesk")]).await;
+            &[("x-amux-session", "proseware")]).await;
         assert_eq!(st, StatusCode::CONFLICT);
         assert_eq!(e["code"], json!("already_scheduled"));
 
@@ -4915,15 +5436,15 @@ mod tests {
         let rows = log["log"].as_array().unwrap();
         let sent = rows.iter().find(|x| x.get("approved") == Some(&json!(true))).expect("a send row");
         assert_eq!(sent["body_preview"], json!("Friday works"));
-        assert!(rows.iter().any(|x| x["endpoint"] == json!("edit") && x["edited_by"] == json!("autodesk")));
+        assert!(rows.iter().any(|x| x["endpoint"] == json!("edit") && x["edited_by"] == json!("proseware")));
         assert!(rows.iter().any(|x| x["blocked"] == json!("draft_edited_since_viewed")));
         // Released: an edit now finds nothing pending.
         let (st, _) = send_req(&app, "POST", &edit, Some(json!({ "body": "too late" })),
-            &[("x-amux-session", "autodesk")]).await;
+            &[("x-amux-session", "proseware")]).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
     }
 
-    /// Schedule instead of send (Ethan, 2026-11-08). The human's Schedule keeps
+    /// Schedule instead of send (owner, 2026-11-08). The human's Schedule keeps
     /// the draft pending and sends nothing; the job releases it once, at its
     /// time, with the approver and the edit it was scheduled with.
     #[tokio::test]
@@ -4942,7 +5463,7 @@ mod tests {
         let (st, res) = send_req(&app, "POST", "/api/email/send",
             Some(json!({ "to": "cto@customer.com", "subject": "Q", "body": "draft",
                          "from": ACCT, "force_new_thread": true })),
-            &[("x-amux-session", "autodesk")]).await;
+            &[("x-amux-session", "proseware")]).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         let apr = res["approval_id"].as_str().unwrap().to_string();
         let now = crate::config::now_f64();
@@ -4950,7 +5471,7 @@ mod tests {
 
         // A worker cannot schedule, and a time in the past is refused.
         let (st, e) = send_req(&app, "POST", &path, Some(json!({ "send_at": now + 600.0 })),
-            &[("x-amux-session", "autodesk")]).await;
+            &[("x-amux-session", "proseware")]).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(e["code"], json!("worker_cannot_approve"));
         let (st, _) = send_req(&app, "POST", &path, Some(json!({ "send_at": now - 5.0 })),
@@ -4998,7 +5519,7 @@ mod tests {
         assert_eq!(sent["approver_edited"], json!(true));
         assert_eq!(sent["body_preview"], json!("edited words"));
         assert_eq!(sent["scheduled_for"].as_f64(), Some(now + 3600.0));
-        assert_eq!(sent["session"], json!("autodesk"));
+        assert_eq!(sent["session"], json!("proseware"));
         assert!(log["log"].as_array().unwrap().iter().any(|x| x.get("scheduled") == Some(&json!(true))),
             "the schedule itself is a ledger row");
     }
@@ -5142,7 +5663,7 @@ mod tests {
         let (_, res) = send_req(&app, "POST", "/api/email/send",
             Some(json!({ "to": "cto@customer.com", "subject": "Q", "body": "draft",
                          "from": ACCT, "force_new_thread": true })),
-            &[("x-amux-session", "autodesk")]).await;
+            &[("x-amux-session", "proseware")]).await;
         let apr = res["approval_id"].as_str().unwrap().to_string();
         let now = crate::config::now_f64();
         let (st, _) = send_req(&app, "POST", &format!("/api/email/approve/{apr}"),
@@ -5180,7 +5701,7 @@ mod tests {
                 json!({ "to": "cto@customer.com", "subject": "Q", "body": "draft",
                          "from": ACCT, "force_new_thread": true }),
             ),
-            &[("x-amux-session", "autodesk")],
+            &[("x-amux-session", "proseware")],
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
@@ -5193,7 +5714,7 @@ mod tests {
             "POST",
             &format!("/api/email/approve/{apr}"),
             None,
-            &[("x-amux-session", "autodesk")],
+            &[("x-amux-session", "proseware")],
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
@@ -5219,7 +5740,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{ok}");
         assert_eq!(ok["approved"], json!(true));
         assert_eq!(ok["id"], json!("rel1"));
-        assert_eq!(ok["sent_for_session"], json!("autodesk"));
+        assert_eq!(ok["sent_for_session"], json!("proseware"));
         let log = crate::integrations::email::read_email_log(home.path(), 1, 50, "");
         let sent = log["log"]
             .as_array()
@@ -5230,7 +5751,7 @@ mod tests {
         assert_eq!(sent["approval_id"], json!(apr));
         assert_eq!(
             sent["session"],
-            json!("autodesk"),
+            json!("proseware"),
             "the AUTHOR stays on the row"
         );
         // The ledger records the CLAIM and says it is unverified. It used to
@@ -5274,8 +5795,8 @@ mod tests {
             "payload": { "headers": [
                 { "name": "Message-ID", "value": "<deal@adsk>" },
                 { "name": "Subject", "value": "Rollout" },
-                { "name": "From", "value": "hilmar.koch@autodesk.com" },
-                { "name": "To", "value": format!("{ACCT}, jonathan.brooks@autodesk.com") },
+                { "name": "From", "value": "pat.lee@example.com" },
+                { "name": "To", "value": format!("{ACCT}, sam.ortiz@example.com") },
             ]},
         });
         let http = MockHttp::new(vec![
@@ -5300,7 +5821,7 @@ mod tests {
             "/api/email/reply",
             Some(json!({ "message_id": "<deal@adsk>", "body": "sounds good",
                          "from": ACCT, "reply_all": true })),
-            &[("x-amux-worker", "autodesk")],
+            &[("x-amux-worker", "proseware")],
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{res}");

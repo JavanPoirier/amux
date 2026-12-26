@@ -240,6 +240,10 @@ const LONG_BY_DESIGN: &[(&str, f64)] = &[
     // of the slowest answered 200, so the 10s floor sits inside this route's
     // normal tail.
     ("/api/browser/routing/request", 240_000.0),
+    // Up to 25 of the steps above in one call (api/browser_batch.rs).
+    ("/api/browser/routing/batch", 240_000.0),
+    // Waits for the owner to sign in, up to 105 s by design.
+    ("/api/browser/routing/wait-sign-in", 240_000.0),
     // GET /api/email/inbox (AMUX-3519, third filing in one day on the same
     // residual): a count=480 metadata fetch is quota-bound at ~12-15s — the
     // 8-wide concurrency sits deliberately under Gmail's 250 units/s budget
@@ -289,7 +293,7 @@ const LONG_BY_DESIGN: &[(&str, f64)] = &[
     // batch-above-20 path, and its Gmail quota bound. `search` additionally fans
     // out across every connected account concurrently when no `account=` is
     // given, and `join_all` waits for the slowest, so a wide query pays the
-    // worst account's latency. The filed row was `q=primis&days=120` with no
+    // worst account's latency. The filed row was `q=wingtip&days=120` with no
     // account: three mailboxes, 120 days, 10.076s.
     //
     // Measured over 7 days: 3226 requests, min 131ms, mean 657ms, worst 11.35s,
@@ -894,6 +898,18 @@ fn design_budget_ms(target: &str) -> f64 {
 fn outlier_ms() -> f64 {
     env_f64("AMUX_AUTOFIX_OUTLIER_MS", 10_000.0).max(250.0)
 }
+/// A slow request logged while the host's 1-minute load was at least this many
+/// times its core count is a candidate for the overloaded-host tail rule
+/// (AMUX-537). `AMUX_AUTOFIX_OUTLIER_OVERLOAD_X`.
+fn outlier_overload_x() -> f64 {
+    env_f64("AMUX_AUTOFIX_OUTLIER_OVERLOAD_X", 2.0).max(1.0)
+}
+/// ...and only while the route's slow calls stay under this share of its calls
+/// in the window, so a sustained slowdown (AMUX-3907: 1,055 slow rows) still
+/// files. `AMUX_AUTOFIX_OUTLIER_TAIL_RATE`.
+fn outlier_tail_rate() -> f64 {
+    env_f64("AMUX_AUTOFIX_OUTLIER_TAIL_RATE", 0.02).clamp(0.0, 1.0)
+}
 /// How many times a dead route must be hit by a browser before it is a card.
 fn dead_route_min_hits() -> i64 {
     env_i64("AMUX_AUTOFIX_DEAD_ROUTE_MIN_HITS", 3).max(1)
@@ -1172,7 +1188,7 @@ pub enum DetectorKind {
     /// That refusal was the end of the line: `report.chips` was counted, one WARN
     /// fired, a badge appeared, and NOTHING filed. The escalation the sweep's own
     /// comment asks for — "make it loud and let a person or the sender decide" —
-    /// went as far as a log. Ethan's 2026-08-29 screenshot is what that looks
+    /// went as far as a log. The owner's 2026-08-29 screenshot is what that looks
     /// like after a while: eight lanes carrying UNSUBMITTED TEXT at 1d, 1d, 1d,
     /// 2d, 3d, 5d and 6d. Six days is a notice reaching nobody (AMUX-3885).
     StuckComposer,
@@ -1357,10 +1373,16 @@ pub fn detect_5xx(conn: &Connection, now: f64) -> (Vec<Finding>, Vec<Suppressed>
     let cutoff = now - window_h() * 3600.0;
     let mut groups: BTreeMap<(i64, String, String, String), Group> = BTreeMap::new();
     let mut suppressed = Vec::new();
+    // INDEXED BY (status, ts), migration 0010 (profile 2026-12-07, desktop).
+    // For `ORDER BY ts` the planner picked idx_reqlog_ts and walked every
+    // request in the window (~400k rows in 6 h) to find the few hundred 5xx:
+    // 1.4 s warm, 7.5 s cold, every autofix pass. The status index reads only
+    // the 5xx rows: 8 ms warm, 52 ms cold, the same rows.
     let q = conn.prepare(
         "SELECT ts, method, path, family, status, latency_ms, client_ip, amux_session, \
                 worker, error_body, boot_at \
-         FROM _amux_request_log WHERE status >= 500 AND ts >= ?1 ORDER BY ts ASC LIMIT 200000",
+         FROM _amux_request_log INDEXED BY idx_reqlog_status_ts \
+         WHERE status >= 500 AND ts >= ?1 ORDER BY ts ASC LIMIT 200000",
     );
     let mut stmt = match q {
         Ok(s) => s,
@@ -3277,6 +3299,51 @@ fn detect_latency_with_scan_cap(
             ));
             continue;
         }
+        // A TAIL ON AN OVERLOADED HOST IS NOT A ROUTE FAULT (AMUX-537).
+        //
+        // `GET /api/board` filed three times for one-minute bursts (11.1 s,
+        // 11.6 s, 4.6 s) while the host's load was 11-15 on 4 cores, against a
+        // 24 h median of 0.46 s over 101 calls. The card's own text says the
+        // floor holds no baseline and tells the reader to check the load, and
+        // AMUX-80, closed for the same cause, refiled here the moment it
+        // closed. The two facts the reader was told to check are both in the
+        // data this arm already holds, so check them here and say so:
+        //   1. the worst row was logged under load >= `outlier_overload_x()` x cores, and
+        //   2. the slow calls are a small share (<= `outlier_tail_rate()`) of the
+        //      route's calls in the window.
+        // Either missing (no load recorded, no total, or a rate above the bound)
+        // files as before, so a sustained slowdown and an unmeasured row both
+        // still reach a card. A suppression is RECORDED, not silent.
+        if let (Some(load), Some(cores)) = (worst_load1, host_ncpu()) {
+            let (lt, rt) = totals.get(&target).copied().unwrap_or((0, 0));
+            let total = lt + rt;
+            let share = if total > 0 { n_over_budget as f64 / total as f64 } else { 1.0 };
+            let load_x = load / cores.max(1) as f64;
+            if total > 0 && load_x >= outlier_overload_x() && share <= outlier_tail_rate() {
+                tracing::info!(
+                    target = %target, measured = true, n_considered = total,
+                    n_over = n_over_budget, load_x = load_x, share = share,
+                    verdict = "latency_tail_on_overloaded_host",
+                    "latency outlier not filed: a tail on an overloaded host"
+                );
+                suppressed.push(sup(
+                    DetectorKind::Latency,
+                    &format!("latency|outlier|{method}|{target}|{}", last_ts as i64),
+                    &format!(
+                        "worst {:.1}s on {method} {target} was logged at 1-minute load {load:.1} on \
+                         {cores} cores ({load_x:.1}x, rule at {:.1}x), and the {n_over_budget} slow \
+                         call(s) are {:.2}% of {total} calls in the window (rule at {:.1}%). That is \
+                         a tail on an overloaded host, not this route's own fault. A sustained \
+                         slowdown (a higher share) or a row with no load recorded still files.",
+                        worst / 1000.0,
+                        outlier_overload_x(),
+                        share * 100.0,
+                        outlier_tail_rate() * 100.0
+                    ),
+                ));
+                continue;
+            }
+        }
         // OCCURRENCE IDENTITY in the signature (AMUX-3472). An outlier report
         // is about SPECIFIC requests, not a standing condition — but the
         // signature carried only method+target, so discarding the card
@@ -3835,7 +3902,7 @@ fn steering_fan_out(
              card closes itself. The work is only real if the queues are STILL full after \
              the reset, which points at the drain loop rather than at the limit. A credit \
              cap has no reset clock at all, and then the question is whether the fleet \
-             should be running this many lanes on one subscription, which is Ethan's call \
+             should be running this many lanes on one subscription, which is the owner's call \
              and not a per-sender fix."
                 .to_string()
         } else if reason == "not-running" {
@@ -4034,6 +4101,9 @@ fn schedule_id_from_origin(origin: &str) -> Option<String> {
         .then(|| id.to_string())
 }
 
+/// How far BEFORE a delivered run's `ran_at` its Messages row may sit (seconds).
+const SCHEDULE_MESSAGE_LOOKBACK_S: i64 = 150;
+
 /// Repeated run errors and the cross-surface invariant for a delivered tmux
 /// run: there must be a corresponding row in Messages. These are scheduler
 /// failures even when the firing loop itself is ticking normally.
@@ -4175,7 +4245,14 @@ fn detect_schedule_run_health(conn: &Connection, now: f64) -> (Vec<Finding>, Vec
         } else {
             run.title.as_str()
         };
-        let from_ms = run.ran_at.saturating_sub(60) * 1000;
+        // THE MESSAGE CAN PRECEDE THE RUN ROW BY MINUTES (BACKS-21, SCHED-6,
+        // 2026-12-04): the writer records `cmd_history` when the text is
+        // delivered, and `schedule_runs.ran_at` after the delivery returns, so
+        // the row sits BEFORE the run by the delivery time. SCHED-6's was 96 s
+        // earlier, outside the old -60 s look-back, and filed a false
+        // "missing from Messages". The exact [SCHED-id] tag is the link; the
+        // window only bounds which row of that tag counts.
+        let from_ms = run.ran_at.saturating_sub(SCHEDULE_MESSAGE_LOOKBACK_S) * 1000;
         let to_ms = run.ran_at.saturating_add(120) * 1000;
         let message_exists = conn
             .query_row(
@@ -4726,7 +4803,7 @@ pub fn detect_silent(
                 let _ = stale_s;
                 // A RATE LIMIT IS TEMPORARY, AND CLAUDE'S BANNER SAYS WHEN
                 // (AMUX-3815). This card used to tell the board "this queue will
-                // not drain on its own" about `tubescience`, whose own pane read
+                // not drain on its own" about `tailspin`, whose own pane read
                 // "continuing automatically at 8:30pm" — 35 minutes away. The
                 // claim was not merely unhelpful, it contradicted
                 // `lane_block_reason_from`'s own comment ("a rate limit is by
@@ -6300,7 +6377,7 @@ fn disk_candidates(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     // CHECKOUT — and a checkout is in none of the roots above.
     //
     // Measured 2026-08-24, on the report that motivated this: 23 GB sat in
-    // /Users/ethan/Dev/amux/target while the ranking listed 47 GB of ~/.amux
+    // /Users/owner/Dev/amux/target while the ranking listed 47 GB of ~/.amux
     // and named nothing bigger. It is gitignored, so `git status` cannot show
     // it either. The largest single reclaimable thing on the volume was
     // unrankable BY CONSTRUCTION — not skipped for budget, not skipped for
@@ -6550,15 +6627,26 @@ pub fn detect_disk(now: f64, home: &std::path::Path) -> (Vec<Finding>, Vec<Suppr
         signature,
         title,
         evidence,
-        recheck: "df -h /System/Volumes/Data; tmutil listlocalsnapshots /; \
-                  curl -sk $AMUX_URL/api/debug/storage"
-            .into(),
+        recheck: disk_recheck_command(),
         owner: None,
         count: 1,
         last_ts: now,
         parked_until: None,
     });
     (out, suppressed)
+}
+
+/// The disk card's re-check command, platform-correct (AMUX-444). The macOS
+/// form (`/System/Volumes/Data`, `tmutil`) cannot run on Linux, so a worker
+/// told to "run this first" got command-not-found instead of a re-check.
+fn disk_recheck_command() -> String {
+    if cfg!(target_os = "macos") {
+        "df -h /System/Volumes/Data; tmutil listlocalsnapshots / | wc -l; \
+         curl -sk $AMUX_URL/api/debug/storage"
+            .into()
+    } else {
+        "df -h /; curl -sk $AMUX_URL/api/debug/storage".into()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6692,7 +6780,7 @@ fn stuck_composer_card_after_s() -> f64 {
 ///
 /// Before it existed, "loud" ended at one WARN and a dashboard badge, and
 /// nothing filed. That is how eight lanes came to be holding unsubmitted text at
-/// 1d, 1d, 1d, 2d, 3d, 5d, 5d and 6d when Ethan screenshotted the dashboard on
+/// 1d, 1d, 1d, 2d, 3d, 5d, 5d and 6d when the owner screenshotted the dashboard on
 /// 2026-08-29. Six days is not an alert that was insufficiently urgent; it is
 /// one that reached nobody.
 ///
@@ -6802,7 +6890,7 @@ fn stuck_composer_findings(lanes: &[(String, i64)], now: f64) -> (Vec<Finding>, 
             // the stuck lane would make the escalation SUBMIT the very content
             // amux deliberately does not submit, by side effect. Whether amux may
             // press Enter on content it cannot read is the open half of
-            // AMUX-3885 and Ethan's call; arriving there through a nudge is
+            // AMUX-3885 and the owner's call; arriving there through a nudge is
             // taking it without asking. `None` routes to AMUX_AUTOFIX_SESSION,
             // which is a lane that can look at the pane and escalate to a human.
             owner: None,
@@ -6995,6 +7083,11 @@ pub struct CiRun {
     /// commits first. The finding routes to the first one: a flaky spec is
     /// fixed fastest by whoever wrote it (velocity audit 2026-10-22).
     pub test_owners: Vec<String>,
+    /// GitHub #506: the e2e specs Playwright lists as failed on every retry,
+    /// as `path [project]`, and the ones it lists as flaky (failed, then
+    /// passed). Same one-run budget; empty when the log has no summary.
+    pub hard_failed: Vec<String>,
+    pub flaky_tests: Vec<String>,
     /// The commit the run tested.
     pub head_sha: String,
     /// For a failing run: the `Amux-Session` trailer on that commit, and
@@ -7210,7 +7303,7 @@ pub fn connector_findings_from_rollup(rollup: &serde_json::Value, now: f64) -> V
             let http_st = leg.get("http").and_then(|v| v.as_u64()).unwrap_or(0);
             // A 5xx is the PROVIDER failing, not it rejecting the token, so it
             // files nothing, like `unreachable` (AF-1085: Google Calendar
-            // answered 503 "Backend Error" for esteininger21@gmail.com, the card
+            // answered 503 "Backend Error" for personal@example.com, the card
             // said the token was rejected, and the next canary read 200). A 4xx
             // is the API refusing this credential or grant, which is the rot.
             if http_st >= 500 {
@@ -7455,6 +7548,22 @@ pub fn ci_findings(runs: &[CiRun], now: f64) -> (Vec<Finding>, Vec<Suppressed>) 
                 },
             ),
             (
+                "hard_failed".into(),
+                if newest.hard_failed.is_empty() {
+                    "<no Playwright summary in the failed-job log>".into()
+                } else {
+                    newest.hard_failed.join(", ")
+                },
+            ),
+            (
+                "flaky_not_counted".into(),
+                match (newest.flaky_tests.is_empty(), newest.hard_failed.is_empty()) {
+                    (false, _) => newest.flaky_tests.join(", "),
+                    (true, false) => "none".into(),
+                    (true, true) => "<no Playwright summary in the failed-job log>".into(),
+                },
+            ),
+            (
                 "test_owners".into(),
                 if newest.test_owners.is_empty() {
                     "<unknown: routed to AMUX_AUTOFIX_SESSION>".into()
@@ -7488,7 +7597,7 @@ pub fn ci_findings(runs: &[CiRun], now: f64) -> (Vec<Finding>, Vec<Suppressed>) 
             signature,
             // The signature, not the title, is the dedupe key, so naming the
             // newest failing test here costs no refile.
-            title: match newest.failing_tests.first() {
+            title: match newest.hard_failed.first().or(newest.failing_tests.first()) {
                 Some(t) => format!(
                     "CI red: {workflow} — {count}x consecutive since {} ({t})",
                     ci_when(first_seen)
@@ -7707,6 +7816,8 @@ async fn fetch_ci_runs(now: f64) -> (Vec<CiRun>, Vec<Suppressed>) {
                 failing_step: None,
                 failing_tests: Vec::new(),
                 test_owners: Vec::new(),
+                hard_failed: Vec::new(),
+                flaky_tests: Vec::new(),
                 head_sha: s("headSha"),
                 head_lane: None,
                 head_lane_isolated: false,
@@ -7791,6 +7902,8 @@ async fn fetch_ci_runs(now: f64) -> (Vec<CiRun>, Vec<Suppressed>) {
                 failing_step: None,
                 failing_tests: Vec::new(),
                 test_owners: Vec::new(),
+                hard_failed: Vec::new(),
+                flaky_tests: Vec::new(),
                 head_sha: s("headSha"),
                 head_lane: None,
                 head_lane_isolated: false,
@@ -7853,12 +7966,28 @@ async fn fetch_ci_runs(now: f64) -> (Vec<CiRun>, Vec<Suppressed>) {
             timeout_s,
         )
         .await
-        .map(|log| ci_failing_test_paths(&log))
-        .unwrap_or_default();
+        .map(|log| (ci_failing_test_paths(&log), ci_playwright_summary(&log)));
+        // An unread log (rate limit, network, 404) is unmeasured, never "no
+        // specs failed" (land review on the GitHub #506 change).
+        let unread = tests.as_ref().err().cloned();
+        let (tests, summary) = tests.unwrap_or_default();
+        let fmt = |v: &[(String, String)]| v.iter().map(|(p, f)| format!("{f} [{p}]")).collect::<Vec<_>>();
+        let (hard, flaky) = (fmt(&summary.failed), fmt(&summary.flaky));
+        if unread.is_none() {
+            tracing::info!(run = run_id, workflow = %wf_name_for_log(&runs, run_id), hard_failed = hard.len(), flaky = flaky.len(),
+                measured = true, n_considered = hard.len() + flaky.len(), verdict = "ci_red_specs_split",
+                "ci: a red run's Playwright summary read: hard failures and flaky specs apart");
+        } else {
+            tracing::warn!(run = run_id, workflow = %wf_name_for_log(&runs, run_id), measured = false, n_considered = 0,
+                why_unmeasured = %unread.unwrap_or_default(), verdict = "ci_red_specs_unread",
+                "ci: a red run's failed-job log could not be read, so its specs are unknown");
+        }
         let owners = ci_test_owners(&repo, &tests).await;
         for r in runs.iter_mut().filter(|r| r.run_id == run_id) {
             r.failing_tests = tests.clone();
             r.test_owners = owners.clone();
+            r.hard_failed = hard.clone();
+            r.flaky_tests = flaky.clone();
         }
     }
 
@@ -7924,6 +8053,7 @@ pub fn ci_first_red_commit(r: &CiRun) -> String {
 /// on 2026-11-09 with `failing_tests: <none named>`, because only the first
 /// two shapes were read.
 pub fn ci_failing_test_paths(log: &str) -> Vec<String> {
+    let summary = ci_playwright_summary(log);
     let mut out: Vec<String> = Vec::new();
     for line in log.lines() {
         let path = if let Some(i) = line.find(") [") {
@@ -7940,9 +8070,70 @@ pub fn ci_failing_test_paths(log: &str) -> Vec<String> {
         if let Some(p) = path.map(str::trim) {
             let test_file =
                 p.ends_with(".spec.ts") || p.ends_with(".test.mjs") || p.ends_with(".rs");
-            if test_file && !p.contains(' ') && !out.iter().any(|o| o == p) {
+            // GitHub #506: Playwright numbers a flaky spec's failed attempt
+            // the same way as a hard failure. Its own summary says which is
+            // which, so a spec it lists only as flaky is not a failure.
+            let only_flaky = summary.flaky.iter().any(|(_, f)| f == p)
+                && !summary.failed.iter().any(|(_, f)| f == p);
+            if test_file && !only_flaky && !p.contains(' ') && !out.iter().any(|o| o == p) {
                 out.push(p.to_string());
             }
+        }
+    }
+    out
+}
+
+fn wf_name_for_log(runs: &[CiRun], run_id: i64) -> String {
+    runs.iter().find(|r| r.run_id == run_id).map(|r| r.workflow.clone()).unwrap_or_default()
+}
+
+/// Playwright's end-of-run summary in a failed-job log: the specs under
+/// `N failed` (failed on every retry) and under `N flaky` (failed, then
+/// passed on a retry), each with its project (`desktop`, `mobile`, ...).
+#[derive(Debug, Default, PartialEq)]
+pub struct CiPlaywrightSummary {
+    pub failed: Vec<(String, String)>,
+    pub flaky: Vec<(String, String)>,
+}
+
+pub fn ci_playwright_summary(log: &str) -> CiPlaywrightSummary {
+    let mut out = CiPlaywrightSummary::default();
+    // 0 = outside a block, 1 = under "N failed", 2 = under "N flaky".
+    let mut block = 0u8;
+    for line in log.lines() {
+        // `gh run view --log-failed` prefixes "job<TAB>step<TAB>timestamp ".
+        let body = line.rsplit('\t').next().unwrap_or(line);
+        let body = match body.split_once("Z ") {
+            Some((ts, rest)) if ts.len() >= 19 && ts.as_bytes()[4] == b'-' => rest,
+            _ => body,
+        };
+        let t = body.trim();
+        if let Some((n, word)) = t.split_once(' ') {
+            if n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() {
+                block = match word.trim() {
+                    "failed" => 1,
+                    "flaky" => 2,
+                    _ => 0,
+                };
+                continue;
+            }
+        }
+        if block == 0 {
+            continue;
+        }
+        let Some(rest) = t.strip_prefix('[') else {
+            block = 0;
+            continue;
+        };
+        let Some((project, after)) = rest.split_once("] › ") else { continue };
+        let Some(path) = after.split(':').next().map(str::trim) else { continue };
+        if path.contains(' ') || !(path.ends_with(".spec.ts") || path.ends_with(".test.mjs")) {
+            continue;
+        }
+        let entry = (project.to_string(), path.to_string());
+        let list = if block == 1 { &mut out.failed } else { &mut out.flaky };
+        if !list.contains(&entry) {
+            list.push(entry);
         }
     }
     out
@@ -8872,7 +9063,7 @@ async fn autofix_tick_with_inputs(
     // whose cost compounds silently — every commit after the first looks shipped
     // and is not.
     //
-    // Routed through the OWNER ALERT, which is Ethan's own configured channel
+    // Routed through the OWNER ALERT, which is the owner's own configured channel
     // set, so this does not decide how to reach him — he already did, and
     // `urgent_alert_decision` supplies the 60s dedupe and the storm mute.
     //
@@ -9193,18 +9384,17 @@ pub(crate) fn should_refresh_with_counts(
 
 /// Why `worker` cannot read its own board, or `None` when it can.
 ///
-/// An isolated worker has no board (CLAUDE.md "Isolated workers"; the board
-/// API answers it 403 `isolated_no_board`), and a worker with every Board tab
-/// switch off has none either. An admin-group isolated worker keeps its board.
+/// A worker whose Board switch is off has no board, isolated or not
+/// (`board_unused_in`). An admin-group isolated worker keeps its board.
 fn board_absence(worker: &str) -> Option<&'static str> {
     use crate::api::session_verbs::{is_admin_worker, session_is_isolated};
-    if session_is_isolated(worker) && !is_admin_worker(worker) {
-        return Some("is isolated and has no board");
+    if !crate::api::board_lifecycle::board_unused(worker) {
+        return None;
     }
-    if crate::api::board_lifecycle::board_unused(worker) {
+    if !session_is_isolated(worker) {
         return Some("has every board switch off");
     }
-    None
+    (!is_admin_worker(worker)).then_some("is isolated and has no board")
 }
 
 /// NEVER FILE ON A BOARD ITS OWNER CANNOT SEE (gs12 review, 2026-10-18).
@@ -9933,6 +10123,19 @@ fn parse_ts(s: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    /// AMUX-444: the disk card's re-check must be runnable on the host OS.
+    #[test]
+    fn disk_recheck_command_matches_the_host_platform() {
+        let cmd = disk_recheck_command();
+        assert!(cmd.contains("/api/debug/storage"));
+        if cfg!(target_os = "macos") {
+            assert!(cmd.contains("tmutil"));
+        } else {
+            assert!(cmd.starts_with("df -h /;"), "{cmd}");
+            assert!(!cmd.contains("tmutil") && !cmd.contains("/System/Volumes"), "{cmd}");
+        }
+    }
+
     /// A finding naming a worker with no board is filed where it can be read
     /// (gs12 review: MG-2063/2092/2123 sat on an isolated worker's board).
     #[test]
@@ -10218,6 +10421,24 @@ mod tests {
         assert!(!missing(&conn), "a steering row queued at run time and delivered is the artifact");
     }
 
+    /// BACKS-21 / SCHED-6, 2026-12-04: the Messages row was written 96 s BEFORE
+    /// the run row. Inside the look-back it is the artifact; a row older than
+    /// the look-back is still missing (the window is bounded, not removed).
+    #[test]
+    fn a_message_written_before_the_run_row_is_not_missing() {
+        let now = 1_788_000_000i64;
+        for (early_s, expect_missing) in [(96i64, false), (140, false), (400, true)] {
+            let conn = schedule_health_conn();
+            conn.execute("INSERT INTO schedule_runs(schedule_id,ran_at,status,note,source) VALUES('SCHED-9',?1,'delivered','confirmed','cron-rs')", [now - 600]).unwrap();
+            let o = crate::runtime_jobs::scheduler::schedule_message_origin("Nightly sync", "SCHED-9", "cron-rs");
+            conn.execute("INSERT INTO cmd_history(text,type,session,ts,origin) VALUES('sync','schedule','worker-a',?1,?2)",
+                rusqlite::params![(now - 600 - early_s) * 1000, o]).unwrap();
+            let missing = super::detect_schedule_run_health(&conn, now as f64).0
+                .iter().any(|f| f.signature == "silent|schedule-message-missing|SCHED-9");
+            assert_eq!(missing, expect_missing, "message {early_s}s before the run row");
+        }
+    }
+
     #[test]
     fn delivered_schedule_requires_a_messages_artifact() {
         let conn = schedule_health_conn();
@@ -10265,9 +10486,9 @@ mod tests {
         );
 
         // EVERY source shape the writer can emit, against the same predicate.
-        // `manual:<who>` produces '[SCHED-9] [manual:ethan] Nightly sync', a
+        // `manual:<who>` produces '[SCHED-9] [manual:owner] Nightly sync', a
         // form no hand-written fixture in this file had ever contained.
-        for source in ["cron-rs", "manual:ethan", "trigger"] {
+        for source in ["cron-rs", "manual:owner", "trigger"] {
             let conn = schedule_health_conn();
             conn.execute(
                 "INSERT INTO schedule_runs(schedule_id,ran_at,status,note,source) VALUES('SCHED-9',?1,'delivered','confirmed',?2)",
@@ -10889,7 +11110,7 @@ mod tests {
     /// queued card's owner, a nudge is a send, and a send into a collapsed paste
     /// answers with Escape+Enter (AMUX-3880) — so owning it with the stuck lane
     /// makes the escalation submit the unreadable content by side effect, which
-    /// is the half of AMUX-3885 that is Ethan's call, taken without asking.
+    /// is the half of AMUX-3885 that is the owner's call, taken without asking.
     #[test]
     fn the_card_is_not_routed_back_into_the_lane_it_would_press_enter_in() {
         std::env::remove_var("AMUX_STUCK_COMPOSER_CARD_MIN");
@@ -13081,7 +13302,7 @@ mod tests {
 
     /// AMUX-3815: a rate limit lifts by itself, and Claude's banner says when.
     ///
-    /// THE SPECIMEN IS `tubescience`. This detector filed "steering queue
+    /// THE SPECIMEN IS `tailspin`. This detector filed "steering queue
     /// cannot drain (rate-limited), oldest 91 min" with the verdict "This queue
     /// will not drain on its own", while the lane's own pane read "Usage limit
     /// reached · continuing automatically at 8:30pm" — 35 minutes out. amux had
@@ -16016,7 +16237,7 @@ mod tests {
     /// `email::inbox_messages`, so both inherit its 8-wide concurrency, its
     /// batch-above-20 path and its Gmail quota bound. `inbox` had a 30s budget
     /// since AMUX-3519; `search` did not, and filed at 10.076s on
-    /// `q=primis&days=120` with no account, which fans out across three
+    /// `q=wingtip&days=120` with no account, which fans out across three
     /// mailboxes concurrently and waits for the slowest.
     ///
     /// THE SPECIMEN IS THE FIXTURE: 10_076ms is the filed row, and 11_350ms is
@@ -16426,6 +16647,41 @@ mod tests {
             sig1, sig3,
             "a NEW slow request must be a NEW signature, filed whatever became of the old card"
         );
+    }
+
+    /// AMUX-537: one slow call on an overloaded host, against a route that is
+    /// otherwise fast, is a tail and is recorded as suppressed. The same call
+    /// with the host quiet, with no load recorded, or amid many slow calls, files.
+    #[tokio::test]
+    async fn a_lone_slow_call_on_an_overloaded_host_is_a_recorded_tail_not_a_card() {
+        let cores = host_ncpu().unwrap_or(4).max(1) as f64;
+        for (load, extra_slow, expect_card, why) in [
+            (Some(cores * 3.0), 0usize, false, "overloaded host, one slow call in ~100"),
+            (Some(cores * 0.2), 0, true, "quiet host: the route itself"),
+            (None, 0, true, "no load recorded: unmeasured files"),
+            (Some(cores * 3.0), 5, true, "overloaded but sustained (6 slow in 106): files"),
+        ] {
+            let (st, _d) = state();
+            let now = unix_now();
+            let mk = |ts: f64, ms: f64| Row {
+                ts, method: "GET", path: "/api/board", family: "/api/board",
+                status: 200, body: "", worker: "", ua: "curl/8", ms,
+            };
+            for i in 0..100 { log_row(&st, mk(now - 3000.0 - i as f64, 300.0)); }
+            for i in 0..extra_slow { log_row(&st, mk(now - 2500.0 - i as f64, 12_000.0)); }
+            log_row(&st, mk(now - 100.0, 11_000.0));
+            if let Some(l) = load {
+                st.store.write(move |conn| {
+                    conn.execute("UPDATE _amux_request_log SET load1 = ?1 WHERE latency_ms >= 10000", [l])?;
+                    Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+                }).unwrap();
+            }
+            let (found, supp) = detect_latency(&st.store.read().unwrap(), now);
+            let filed = found.iter().any(|f| f.signature.starts_with("latency|outlier|GET|/api/board"));
+            assert_eq!(filed, expect_card, "{why}");
+            let recorded = supp.iter().any(|x| x.reason.contains("overloaded host"));
+            assert_eq!(recorded, !expect_card, "{why}: a suppression must be recorded, a card must not also be");
+        }
     }
 
     /// A single absurd request files on its own rather than being folded into a
@@ -17585,6 +17841,8 @@ mod tests {
             failing_step: None,
             failing_tests: Vec::new(),
             test_owners: Vec::new(),
+            hard_failed: Vec::new(),
+            flaky_tests: Vec::new(),
             head_sha: String::new(),
             head_lane: None,
             head_lane_isolated: false,
@@ -17652,6 +17910,28 @@ mod tests {
         );
     }
 
+    /// GitHub #506: a scheduled run on 2026-11-30 failed on one spec while
+    /// a second spec failed once and passed its retry. Playwright numbers
+    /// both; only its summary says which is which. The flaky one must not
+    /// read as main's failure (or route the card to its author).
+    #[test]
+    fn a_flaky_spec_is_not_a_failure_and_a_hard_failure_names_its_device() {
+        let log = "e2e-shards (3)\tGolden\t2026-11-30T04:20:00Z   1) [desktop] › e2e/crm-tab.spec.ts:350:5 › outbound review\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:01Z   2) [mobile] › e2e/board-triage.spec.ts:12:5 › triage\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z   1 failed\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z     [desktop] › e2e/crm-tab.spec.ts:350:5 › outbound review\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z   1 flaky\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z     [mobile] › e2e/board-triage.spec.ts:12:5 › triage\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z   3 skipped\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z     [desktop] › e2e/other.spec.ts:1:1 › skipped one\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z   40 passed (2.1m)\n";
+        let s = ci_playwright_summary(log);
+        assert_eq!(s.failed, vec![("desktop".to_string(), "e2e/crm-tab.spec.ts".to_string())]);
+        assert_eq!(s.flaky, vec![("mobile".to_string(), "e2e/board-triage.spec.ts".to_string())]);
+        assert_eq!(ci_failing_test_paths(log), vec!["e2e/crm-tab.spec.ts".to_string()],
+            "the flaky spec is numbered too, and must not count as a failure");
+    }
+
     #[test]
     fn test_owners_rank_by_commits_and_skip_hand_commits() {
         let trailers = "amux-cloud\n\namux,amux-app\namux\n(human)\namux-cloud\namux\n";
@@ -17695,6 +17975,19 @@ mod tests {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         assert_eq!(ev["test_owners"], "amux-cloud, amux");
+        assert_eq!(ev["flaky_not_counted"], "<no Playwright summary in the failed-job log>");
+
+        // GitHub #506: with the run's Playwright summary read, the title names
+        // the hard failure and its device, and the flaky spec is listed apart.
+        let newest = runs.last_mut().unwrap();
+        newest.hard_failed = vec!["e2e/map-manage.spec.ts [mobile]".into()];
+        newest.flaky_tests = vec!["e2e/board-triage.spec.ts [desktop]".into()];
+        let (h, _) = ci_findings(&runs, unix_now());
+        assert!(h[0].title.ends_with("(e2e/map-manage.spec.ts [mobile])"), "{}", h[0].title);
+        assert_eq!(h[0].signature, f[0].signature, "naming the device must not refile");
+        let ev: BTreeMap<&str, &str> = h[0].evidence.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(ev["hard_failed"], "e2e/map-manage.spec.ts [mobile]");
+        assert_eq!(ev["flaky_not_counted"], "e2e/board-triage.spec.ts [desktop]");
     }
 
     #[tokio::test]

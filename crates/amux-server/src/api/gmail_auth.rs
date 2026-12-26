@@ -9,8 +9,8 @@
 //!   (Python answers 500 — the 503 is deliberate: "not configured" is a
 //!   service state, not a server bug).
 //! - Scopes, redirect URI (canonical-port `/api/gmail/callback`),
-//!   `access_type=offline include_granted_scopes=true prompt=consent
-//!   login_hint=<account>` and S256 PKCE match google_auth_oauthlib's Flow.
+//!   `access_type=offline include_granted_scopes=true prompt=select_account
+//!   consent login_hint=<account>` and S256 PKCE match google_auth_oauthlib's Flow.
 //! - Pending state persists to `~/.amux/gmail-pending.json` in Python's
 //!   exact `{state: {account, verifier, ts}}` shape, 1h TTL, single-use —
 //!   so a consent click survives a server restart AND either server can
@@ -40,10 +40,10 @@ use crate::integrations::email::{
     connected_accounts_in, default_amux_home, html_escape, urlencode, HttpTransport,
     ReqwestTransport, DEFAULT_TOKEN_URI, GMAIL_BASE,
 };
-use crate::integrations::oauth_store;
+use crate::integrations::{google_grant, oauth_store};
 use axum::extract::Query;
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde_json::{json, Map, Value};
@@ -115,7 +115,7 @@ fn normalize_origin(raw: &str) -> Option<String> {
 /// requires. Who clicked the consent button is a weaker fact.
 const GMAIL_PROFILE_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/profile";
 
-async fn granted_mailbox(
+pub(crate) async fn granted_mailbox(
     http: &dyn crate::integrations::email::HttpTransport,
     access: &str,
 ) -> Result<String, String> {
@@ -210,8 +210,11 @@ fn err(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
 }
 
+/// Gmail's pages share the connector callback page, so they end with the same
+/// "Back to amux" link.
 fn html(status: StatusCode, body: String) -> Response {
-    (status, Html(body)).into_response()
+    let inner = body.trim().trim_start_matches("<html><body>").trim_end_matches("</body></html>");
+    super::connectors::cb_page(status, inner.to_string())
 }
 
 fn token_urlsafe(nbytes: usize) -> String {
@@ -267,7 +270,7 @@ fn client_config(home: &Path) -> Result<ClientConfig, String> {
 
 /// The shared Google OAuth client `(client_id, client_secret)` from
 /// `gmail-oauth-client.json`, exposed so the connectors platform can REUSE the
-/// one client Ethan already configured instead of duplicating a secret into
+/// one client the owner already configured instead of duplicating a secret into
 /// server.env (the connectors-setup "reuse this one" note). Returns `None` when
 /// the file is absent or missing either field. The values are for the server's
 /// own OAuth flow and presence/masking only, never emitted raw.
@@ -411,6 +414,14 @@ pub async fn auth_url(
     if !oauth_store::valid_account(&account) {
         return err(StatusCode::BAD_REQUEST, json!({"error":"invalid account"}));
     }
+    // This flow files its token as a mailbox. A brand channel has none.
+    if oauth_store::is_youtube_brand(&account) {
+        tracing::warn!(account, verdict = "youtube_brand_refused_gmail_connect", "a YouTube brand channel was sent to the Gmail connect");
+        return err(StatusCode::BAD_REQUEST, json!({
+            "error": "a YouTube brand channel has no mailbox",
+            "connect": format!("POST /api/connectors/google-youtube/auth?account={account}&login=<owner email>"),
+        }));
+    }
     let cfg = match client_config(&ctx.home) {
         Ok(c) => c,
         // Honest 503: a missing credential is a service state with a named
@@ -424,9 +435,15 @@ pub async fn auth_url(
         crate::integrations::email::base64url_nopad(&Sha256::digest(verifier.as_bytes()));
     let scope = urlencode(&GMAIL_SCOPES.join(" "));
     let redirect_uri = gmail_redirect_uri();
+    // `select_account` as well as `consent`: when the browser is already signed
+    // in to the hinted account, Google's direct account step
+    // (`/signin/oauth/id?authuser=N`) answers "400. That's an error. The
+    // server cannot process the request because it is malformed" (2026-12-08,
+    // runmixpeek and mixpeekvectors). The account chooser, with the hinted
+    // account on it, gets past that step in every state.
     let url = format!(
         "{}?response_type=code&client_id={}&redirect_uri={}&scope={scope}&state={state}\
-         &access_type=offline&include_granted_scopes=true&prompt=consent&login_hint={}\
+         &access_type=offline&include_granted_scopes=true&prompt=select_account%20consent&login_hint={}\
          &code_challenge={challenge}&code_challenge_method=S256",
         cfg.auth_uri,
         urlencode(&cfg.client_id),
@@ -567,7 +584,7 @@ pub async fn callback(
         return html(
             StatusCode::BAD_REQUEST,
             format!(
-                "<html><body><h2>Auth failed: {}</h2><p>Close this tab.</p></body></html>",
+                "<html><body><h2>Auth failed: {}</h2><p>Go back to amux and connect again.</p></body></html>",
                 html_escape(&error)
             ),
         );
@@ -678,7 +695,7 @@ pub async fn callback(
     // consented as. `login_hint` is set, but login_hint is a HINT: a browser
     // with several Google accounts signed in can consent as a different one, and
     // the callback then carries `authuser=2`. Observed live 2026-08-28 on
-    // Ethan's own re-auth for esteininger21@gmail.com.
+    // The owner's own re-auth for personal@example.com.
     //
     // The consequence is silent and total: amux acts as the wrong identity under
     // the right filename, and every downstream consumer trusts the filename.
@@ -789,6 +806,8 @@ pub async fn callback(
             ),
         );
     }
+    // Consent time, scopes and the mint count (AF-1742). Unparks the account.
+    google_grant::minted(&ctx.home, &account, &body, crate::config::now_f64());
     // A new grant makes the cached verdict stale. Without this, /accounts kept
     // answering needs_reauth for up to HEALTH_TTL_S after a successful
     // reconnect, and claude-rotate skipped the mailbox as dead (2026-10-17).
@@ -807,7 +826,7 @@ pub async fn callback(
     html(
         StatusCode::OK,
         format!(
-            "<html><body><h2>✓ {} connected!</h2><p>You can close this tab.</p></body></html>",
+            "<html><body><h2>✓ {} connected!</h2><p>Every worker can use it now.</p></body></html>",
             html_escape(&account)
         ),
     )
@@ -970,13 +989,24 @@ async fn probe_health(ctx: &GmailAuthCtx, account: &str) -> String {
             t
         }
     };
+    // Same hourly back-off as every other reader of this grant (AF-1742).
+    let now = crate::config::now_f64();
+    if let google_grant::Gate::Skip { .. } = google_grant::before_refresh(&ctx.home, account, refresh, now) {
+        return "needs_reauth".into();
+    }
     let form = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh.to_string()),
         ("client_id".to_string(), cid.clone()),
         ("client_secret".to_string(), csec.clone()),
     ];
-    match ctx.http.post_form(&token_uri, &form).await {
+    let reply = ctx.http.post_form(&token_uri, &form).await;
+    if let Ok((st, body)) = &reply {
+        if *st >= 400 {
+            google_grant::refresh_failed(&ctx.home, account, refresh, *st, body, now);
+        }
+    }
+    match reply {
         Ok((st, body)) if st < 400 => {
             let new_access = body
                 .get("access_token")
@@ -1002,6 +1032,7 @@ async fn probe_health(ctx: &GmailAuthCtx, account: &str) -> String {
             {
                 return "storage_error".into();
             }
+            google_grant::refresh_ok(&ctx.home, account, refresh, &body, now);
             match ctx.http.get(&profile_url, Some(new_access)).await {
                 Ok((st2, _)) if st2 < 400 => "ok".into(),
                 _ => "not_connected".into(),
@@ -1274,6 +1305,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_mailbox_connect_refuses_a_youtube_brand_channel() {
+        let home = home_with_client_config();
+        let (app, _d) = app_with(MockHttp::new(vec![]), home.path());
+        let (st, v) = send_json(&app, "GET", "/api/gmail/auth?account=mixpeek%40youtube.brand").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["connect"].as_str().unwrap().contains("/api/connectors/google-youtube/auth"), "{v}");
+        assert!(!pending_path(home.path()).exists(), "no consent state for a grant that cannot be filed");
+    }
+
+    #[tokio::test]
     async fn auth_url_pinned_against_pythons_scopes_and_flow_params() {
         let home = home_with_client_config();
         let (app, _d) = app_with(MockHttp::new(vec![]), home.path());
@@ -1295,7 +1336,7 @@ mod tests {
         assert_eq!(qparam(url, "scope"), Some(want_scope.as_str()), "{url}");
         assert_eq!(qparam(url, "response_type"), Some("code"));
         assert_eq!(qparam(url, "access_type"), Some("offline"));
-        assert_eq!(qparam(url, "prompt"), Some("consent"));
+        assert_eq!(qparam(url, "prompt"), Some("select_account%20consent"));
         assert_eq!(qparam(url, "include_granted_scopes"), Some("true"));
         assert_eq!(qparam(url, "login_hint"), Some(urlencode(ACCT).as_str()));
         assert_eq!(
@@ -1575,15 +1616,15 @@ mod tests {
         // THE CASE THAT MATTERS: two different accounts are two different
         // accounts. This is the authuser=N case.
         assert!(!identity_matches(
-            "esteininger21@gmail.com",
-            "ethan@mixpeek.com"
+            "personal@example.com",
+            "owner@mixpeek.com"
         ));
         // AND THE CLEVERNESS THAT WOULD WAVE A MISMATCH THROUGH. Dot-insensitivity
         // and +tag stripping are gmail.com delivery conveniences that do not hold
         // for Workspace domains, so they must NOT match here.
         assert!(!identity_matches(
             "e.steininger21@gmail.com",
-            "esteininger21@gmail.com"
+            "personal@example.com"
         ));
         assert!(!identity_matches("hello+x@amux.io", "hello@amux.io"));
         assert!(
@@ -1595,7 +1636,7 @@ mod tests {
     /// AMUX-3839, the shipped path: a consent granted by a DIFFERENT account
     /// writes nothing and says whose it was.
     ///
-    /// Observed live 2026-08-28: Ethan's callback for esteininger21@gmail.com
+    /// Observed live 2026-08-28: the owner's callback for personal@example.com
     /// came back with `authuser=2`, meaning the third Google account in his
     /// browser consented. `login_hint` is a hint, not a constraint, so before
     /// this the token would have been written under the requested filename and
@@ -1735,6 +1776,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{page}");
         assert!(page.contains("connected!"), "{page}");
+        assert!(page.contains(&format!("href=\"{}\"", super::super::connectors::RETURN_PATH)), "the page leads back to amux: {page}");
 
         // The exchange carried Python's grant, our redirect URI, and the
         // PKCE verifier from the pending file.

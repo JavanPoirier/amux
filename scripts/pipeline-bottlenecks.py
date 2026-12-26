@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """pipeline-bottlenecks: find the shared-pipeline bottleneck before a human does.
 
-Ethan, 2026-10-01 14:16 ET: "ensure the harness proactively identifies these
+The owner, 2026-10-01 14:16 ET: "ensure the harness proactively identifies these
 bottlenecks" (AH-291). The first case is the one that held goal spec 12 for a
 day: the `amux land` queue on Mixpeek main and the pre-push gate inside it
 (25 deep; nothing landed for two hours after 340d477914d; median hold 23.7 min;
@@ -49,19 +49,19 @@ TOP CONSTRAINT (AH-398, --constraints): ranks GS-12's candidate constraints by
 an estimate of the finish-date hours each costs (proof stalled, review backlog,
 owner asks blocking proof, idle lanes with ready work, blocked or cardless
 lanes, land queue wait, production stuck on one deploy), logs
-verdict=top_constraint, and acts: proof stalled 3 runs running alerts Ethan once
-a day (the former SCHED-620 tripwire); owner asks blocking proof alert Ethan;
+verdict=top_constraint, and acts: proof stalled 3 runs running alerts the owner once
+a day (the former SCHED-620 tripwire); owner asks blocking proof alert the owner;
 a stuck production deploy messages the ops deputy; orchestrator-owned
 constraints append one line to ~/.amux/state/orchestrator-asks.txt for
-amux-helper's hourly batched message (never a direct send).
+the orchestrator's hourly batched message (never a direct send).
 
-LEVER FEEDBACK LOOP (Ethan, 2026-10-07: "your recommendation should be
+LEVER FEEDBACK LOOP (owner, 2026-10-07: "your recommendation should be
 automated and learned via the schedulers in a feedback loop"). Every action
 taken on a constraint is recorded as a lever with the number it targets. After
 --lever-eval-h hours the run compares that number and logs verdict=lever_outcome
 (moved or no_effect) to the same jsonl, and keeps per-constraint tries/moved
 counts in the state file. Three no_effect outcomes in a row climb the ladder:
-an orchestrator-owned constraint goes to Ethan with its numbers and lever
+an orchestrator-owned constraint goes to the owner with its numbers and lever
 history (once a day per constraint); a harness-owned one is filed as a card on
 --harness-lane's board (once a day per constraint), so harness gaps become work.
 Two probes cover what the 2026-10-07 checks missed: review_unreachable (done
@@ -203,7 +203,7 @@ def host_measure():
             "swap_pct": swap_pct, "disk_pct": disk_pct, "top_cpu": top_cpu, "top_mem": top_mem, "probe_errors": probe_errors}
 
 
-# THROUGHPUT (2026-10-05, Ethan: "figure out why these optimizations weren't
+# THROUGHPUT (2026-10-05, the owner: "figure out why these optimizations weren't
 # discovered via one of the schedulers"). On 2026-10-05 the landing queue was
 # healthy all afternoon (this script said pipeline_ok) while the real
 # constraints sat downstream of it: production deploys succeeded about once in
@@ -331,7 +331,7 @@ def throughput(a, now):
     return rec, levers
 
 
-# TOP CONSTRAINT (AH-398, Ethan 2026-10-07: "each hour, name the top
+# TOP CONSTRAINT (AH-398, the owner 2026-10-07: "each hour, name the top
 # constraint with numbers and trigger the recovery or route it, so it doesn't
 # depend on anyone noticing"). GS-12 proof sat at 1-5 verified a day for a week
 # while every check logged BEHIND and nobody escalated. This ranks candidate
@@ -570,7 +570,7 @@ def escalate(a, name, c, k, state, now):
     # One owner alert a day about proof: the tripwire may have sent it.
     cs = state.get("_constraints", {})
     if name.startswith("proof_") and now - cs.get("proof_alert", 0) < 86400 and cs.get("proof_alert", 0) != now:
-        return "deduped: the proof tripwire alerted Ethan within 24 h"
+        return "deduped: the proof tripwire alerted the owner within 24 h"
     if c["owner"] == "harness":
         title = f"harness gap: {name} unmoved by 3 levers ({json.dumps(c['numbers'])[:160]})"
         if a.dry_run:
@@ -591,8 +591,26 @@ def record_lever(state, c, action, now):
     state.setdefault("_levers", []).append({"name": c["name"], "action": action, "before": before, "at": now})
 
 
+def follow_rename(lane):
+    """The worker a retired lane name now belongs to (GET /api/session-renames),
+    or the name unchanged when a worker holds it or the server cannot say."""
+    if not lane or os.path.exists(os.path.join(HOME, ".amux/sessions", lane + ".env")):
+        return lane
+    try:
+        url = subprocess.run(["amux", "url"], capture_output=True, text=True, timeout=5).stdout.strip()
+        ctx = ssl.create_default_context()
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+        with urllib.request.urlopen(url + "/api/session-renames", timeout=5, context=ctx) as r:
+            new = (json.load(r).get("renames") or {}).get(lane)
+    except Exception:
+        return lane
+    if new:
+        print(f"verdict=renamed_lane_followed old={lane} new={new}", file=sys.stderr)
+    return new or lane
+
+
 def orchestrator_ask(a, now, st, key, text):
-    """Orchestrator-owned: one line for amux-helper's hourly batched message.
+    """Orchestrator-owned: one line for the orchestrator's hourly batched message.
     Never messages the orchestrator from here."""
     if now - st.get("ask_" + key, 0) < 3600:
         return "deduped: queued for the orchestrator within the hour"
@@ -620,7 +638,7 @@ def proof_line(nums):
 
 def proof_tripwire(ranked, a, now, state):
     """The SCHED-620 rule, folded in, evaluated every run whatever ranks
-    first: three consecutive stalled runs, then Ethan, at most once a day.
+    first: three consecutive stalled runs, then the owner, at most once a day.
     Returns the action taken, or "" when none."""
     st = state.setdefault("_constraints", {})
     p = next((c for c in ranked if c["name"] in ("proof_stalled", "proof_on_pace")), None)
@@ -650,7 +668,7 @@ def act(top, a, now, state):
         return orchestrator_ask(a, now, st, "proof", proof_line(nums) + ": put lanes on the ready proof cards first.")
     if name == "owner_ask_blocks_proof":
         if now - st.get("owner_alert", 0) < 86400:
-            return "deduped: Ethan alerted within 24 h"
+            return "deduped: The owner alerted within 24 h"
         ids = ", ".join(f"{x['id']} ({x['age_h']} h)" for x in nums["asks"][:6])
         r = alert(f"GS-12 proof cards wait on your answers: {ids}.", "owner asks block GS-12 proof (bottleneck detector)")
         if not a.dry_run:
@@ -807,13 +825,16 @@ def main():
     ap.add_argument("--db", default=os.path.join(HOME, ".amux/amux.db"))
     ap.add_argument("--review-stuck-h", type=float, default=6)
     ap.add_argument("--lever-eval-h", type=float, default=3)
-    ap.add_argument("--harness-lane", default="amux-helper")
+    # The orchestrator lane (amux-helper until its 2026-12-10 rename). A name
+    # the rename journal retired is resolved to the worker it became below.
+    ap.add_argument("--harness-lane", default="amux-orchestrator")
     ap.add_argument("--board-file", help=argparse.SUPPRESS)
     ap.add_argument("--now", type=float, help=argparse.SUPPRESS)
     ap.add_argument("--sessions-file", help=argparse.SUPPRESS)
     ap.add_argument("--land-file", help=argparse.SUPPRESS)
     ap.add_argument("--prod-file", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    a.harness_lane = follow_rename(a.harness_lane)
 
     now = a.now or time.time()
     if a.constraints or a.constraints_only:

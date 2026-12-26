@@ -110,6 +110,10 @@ impl Rig {
             // is covered by e2e/chaos/encryption-at-rest.mjs (governance PR 18).
             .env("AMUX_ENCRYPT_AT_REST", "off")
             .env("AMUX_AUTOFIX_SECS", "0")
+            // The revocation stage below heals the provider and expects the
+            // very next pass to refresh; a rejected Google grant is otherwise
+            // retried once an hour (AF-1742).
+            .env("AMUX_GOOGLE_GRANT_PROBE_S", "0")
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
@@ -175,7 +179,10 @@ async fn scheduled_connector_maintenance_rotates_idle_grants_and_survives_sigkil
         .into_future(),
     );
     let home = tempfile::tempdir().unwrap();
-    let definitions = json!([{"id":"fixture-oauth","label":"Beth only","kind":"oauth2","test_url":format!("{origin}/canary")},{"id":"fixture-key","label":"Key fixture","kind":"api_key","key_env":"FIXTURE_KEY","test_url":format!("{origin}/key")}]);
+    let definitions = json!([{"id":"fixture-oauth","label":"Beth only","kind":"oauth2","test_url":format!("{origin}/canary")},{"id":"fixture-key","label":"Key fixture","kind":"api_key","key_env":"FIXTURE_KEY","test_url":format!("{origin}/key"),
+            // Where the owner agreed this key may go; the next one was never agreed to.
+            "approved_sends":format!("FIXTURE_KEY to {origin}")},
+        {"id":"fixture-unagreed","label":"Unagreed fixture","kind":"api_key","key_env":"FIXTURE_KEY_TWO","test_url":format!("{origin}/key")}]);
     std::fs::create_dir_all(home.path().join("connectors")).unwrap();
     std::fs::write(
         home.path().join("connectors/custom.json"),
@@ -184,7 +191,7 @@ async fn scheduled_connector_maintenance_rotates_idle_grants_and_survives_sigkil
     .unwrap();
     std::fs::write(
         home.path().join("server.env"),
-        "FIXTURE_KEY=unique-key-credential\nOWNER_UNRELATED=stable\n",
+        "FIXTURE_KEY=unique-key-credential\nFIXTURE_KEY_TWO=second-key-credential\nOWNER_UNRELATED=stable\n",
     )
     .unwrap();
     let now = std::time::SystemTime::now()
@@ -212,6 +219,7 @@ async fn scheduled_connector_maintenance_rotates_idle_grants_and_survives_sigkil
     assert_eq!(first["failures"], 0);
     assert_eq!(state.lock().unwrap().refreshes.len(), 3);
     assert_eq!(first["api_keys"][0]["ok"], true);
+    assert_eq!(first["api_keys"][1]["status"], "needs_owner_approval", "upkeep sends a key only where the owner agreed: {first}");
     for family in ["google", "slack", "fixture-oauth"] {
         let v: Value = serde_json::from_slice(
             &std::fs::read(home.path().join(format!("connectors/{family}/Beth.json"))).unwrap(),
@@ -235,7 +243,7 @@ async fn scheduled_connector_maintenance_rotates_idle_grants_and_survives_sigkil
     );
     assert_eq!(
         std::fs::read_to_string(home.path().join("server.env")).unwrap(),
-        "FIXTURE_KEY=unique-key-credential\nOWNER_UNRELATED=stable\n"
+        "FIXTURE_KEY=unique-key-credential\nFIXTURE_KEY_TWO=second-key-credential\nOWNER_UNRELATED=stable\n"
     );
     rig.kill();
     // Explicit disconnect must remain disconnected when the scheduled job restarts.

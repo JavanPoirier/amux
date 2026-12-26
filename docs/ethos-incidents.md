@@ -952,7 +952,7 @@ scraper pretending to be a user.
 `rate_limit_action` = `wait` (default, today's behavior) or `off` (detect but
 leave the menu for a human). The scrape stays only because Claude Code exposes
 this state nowhere else.
-2026-08-19: a SECOND selector joined it by Ethan's explicit instruction — the
+2026-08-19: a SECOND selector joined it by the owner's explicit instruction — the
 resume-mode prompt ("Resume from summary / full session / don't ask again"),
 answered with the digit 1 (`resume_mode_action`, default `summary`, `off` to
 leave it). He also set the boundary: these two are the ONLY prompts amux
@@ -1045,7 +1045,7 @@ gate, not infer it from silence.
 
 ## Board state changes are delivered at turn boundaries, NOT via a global pub-sub (2026-08-03)
 
-Ethan asked, looking at cards stuck reading "captured" instead of decomposed:
+The owner asked, looking at cards stuck reading "captured" instead of decomposed:
 "because board issue statuses are so critical across amux maybe we have events
 and listen in on those events so everything can be updated/changed in real
 time." The answer is yes to events, no to a global bus. Recorded here because
@@ -1214,3 +1214,36 @@ if the thing it guards were deleted. If the answer is "the same", it is not a
 control. And prefer a control that runs through the SAME function the assertion
 trusts: every failure above came from a control that reached the subject by a
 different path than the code under test.
+
+## Rule 10: amux was the thing in the way (2026-12-22)
+
+Five complaints from the owner in two hours had one cause: the harness, while the
+workers were doing their part.
+
+**Needs-you.** 212 cards waited on the owner. 62 of them were titled "Owner ask
+(...)", filed by the turn-end classifier from the last sentence of a worker's
+turn. 18 of those named "owner-only access", such as "should we raise the cap to
+match the real cost, or cut the cost?".
+
+**Releases.** 28 commits were on main and not live. The deploy build stood in the
+build line as one more lane build: it yielded to land gates for 1,800 s, then
+raced ten waiters for each freed turn, and got one after 3,752 s. One worker held
+six of the nine places in the land line, each a gate of its own.
+
+**Dates.** 118 one-time schedules were pending. Many were a worker's own next
+piece of work, dated a day or more out, with no event named. The context text
+telling workers to start owner requests now had been live and had not changed it.
+
+**The model list.** Opus 5.6 was in the live listing, filed under "Flagship"
+apart from the other Opus models, and a page opened before the release never read
+the list again. The same menu offered Sonnet 4.6 (1M), which this account cannot
+run without paid credits, so a worker switched to it could not answer.
+
+**Farmed-out work.** Asked for upgraded signing "live asap", one worker split it with a
+second, relayed through a third because the two shared no group, and then waited for the
+owner to pair them. The text every worker started with said to: "Delegate by model ... Hand
+judgment-heavy work to a worker on a stronger model."
+
+**What to do instead.** Measure the wait before blaming the worker: who holds the
+turn, what put the card there, what the date is waiting for. Then remove the wait
+in the harness.

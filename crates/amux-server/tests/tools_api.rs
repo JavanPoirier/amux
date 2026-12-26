@@ -1,0 +1,147 @@
+//! Outside apps (docs/design/external-tools.md): GET /api/tools reads the
+//! installer's state honestly, /tools/{id}/ serves the installed browser build
+//! through the full router (the SPA catch-all must not swallow it), nothing
+//! outside the build is reachable, and an installed app's file type may be
+//! saved as bytes through PUT /api/file.
+
+use amux_server::api::{router, AppState};
+use amux_server::db::Store;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+async fn get(app: &axum::Router, uri: &str) -> (StatusCode, String, String) {
+    let res = app.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+    let st = res.status();
+    let ct = res.headers().get("content-type").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+    let b = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (st, ct, String::from_utf8_lossy(&b).to_string())
+}
+
+async fn put(app: &axum::Router, body: Value) -> StatusCode {
+    let req = Request::put("/api/file").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn installed_apps_are_listed_served_confined_and_savable() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("amux");
+    // One test function: AMUX_HOME is process-wide and this binary holds only this test.
+    std::env::set_var("AMUX_HOME", &home);
+    // An amux checkout on this machine (AMUX_REPO_DIR, ~/Dev/amux) has an app
+    // list of its own, and the first read below is of a machine with none.
+    std::env::set_var("HOME", dir.path());
+    std::env::remove_var("AMUX_REPO_DIR");
+    std::env::remove_var("AMUX_REPO");
+    let state = AppState {
+        store: Arc::new(Store::open(&dir.path().join("amux-test.db")).unwrap()),
+        started: std::time::Instant::now(),
+        build_hash: "test".into(),
+        auth_token: None,
+        reconciled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    let app = router(state);
+
+    let (st, _, body) = get(&app, "/api/tools").await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["measured"], false, "no installer run reads as unmeasured, not as no apps: {v}");
+
+    let build = home.join("tools/figcraft/web/abc123def456");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("index.html"), "<html>figcraft</html>").unwrap();
+    std::fs::write(build.join("figcraft_bg-1.wasm"), b"\0asm").unwrap();
+    std::os::unix::fs::symlink("abc123def456", home.join("tools/figcraft/web/current")).unwrap();
+    std::fs::write(home.join("tools/state.json"), json!({"measured": true, "tools": {
+        "figcraft": {"label": "FigCraft", "native": [".figcraft"], "also": [".fig"], "web": {"tag": "v1", "sha": "abc"}},
+        "deckcraft": {"label": "DeckCraft", "native": [".deckcraft"]}}}).to_string()).unwrap();
+
+    // The installer's record is older than this build: the formats the shipped
+    // registry adds are listed and savable without waiting for a sync.
+    let (_, _, body) = get(&app, "/api/tools").await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let also = v["tools"].as_array().unwrap().iter().find(|t| t["id"] == "figcraft").unwrap()["also"].clone();
+    assert!(also.as_array().unwrap().contains(&json!(".sketch")), "shipped formats join the record: {also}");
+    assert_eq!(also.as_array().unwrap().iter().filter(|e| **e == ".fig").count(), 1, "no duplicates: {also}");
+
+    let (_, _, body) = get(&app, "/api/tools").await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["measured"], true);
+    let fig = v["tools"].as_array().unwrap().iter().find(|t| t["id"] == "figcraft").unwrap();
+    assert_eq!(fig["web"], true);
+    assert_eq!(fig["web_url"], "/tools/figcraft/");
+    let deck = v["tools"].as_array().unwrap().iter().find(|t| t["id"] == "deckcraft").unwrap();
+    assert_eq!(deck["web"], false);
+
+    // A worker-only tool (registry `files: false`) is listed with files=false so
+    // the Craft tab leaves it out; a file editor reads files=true.
+    std::fs::create_dir_all(home.join("tools/lib")).unwrap();
+    std::fs::write(home.join("tools/lib/registry.json"), json!({"tools": {
+        "figcraft": {"repo": "storytold/figcraft", "label": "FigCraft", "native": [".figcraft"]},
+        "craft-anything": {"repo": "storytold/craft-anything", "label": "Craft Anything", "native": [], "files": false, "kinds": ["cli"]}}}).to_string()).unwrap();
+    let (_, _, body) = get(&app, "/api/tools").await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let by = |id: &str| v["tools"].as_array().unwrap().iter().find(|t| t["id"] == id).cloned().unwrap_or_else(|| panic!("{id} missing: {v}"));
+    assert_eq!(by("craft-anything")["files"], false);
+    assert_eq!(by("craft-anything")["web"], false);
+    assert_eq!(by("figcraft")["files"], true);
+    std::fs::remove_file(home.join("tools/lib/registry.json")).unwrap();
+
+    let (st, ct, body) = get(&app, "/tools/figcraft/").await;
+    assert_eq!((st, body.as_str()), (StatusCode::OK, "<html>figcraft</html>"));
+    assert!(ct.starts_with("text/html"));
+    let (st, ct, _) = get(&app, "/tools/figcraft/figcraft_bg-1.wasm").await;
+    assert_eq!((st, ct.as_str()), (StatusCode::OK, "application/wasm"));
+    for bad in ["/tools/figcraft/../../state.json", "/tools/figcraft/%2e%2e/%2e%2e/state.json", "/tools/deckcraft/", "/tools/Fig/"] {
+        let (st, _, body) = get(&app, bad).await;
+        assert!(!body.contains("\"tools\""), "{bad} leaked the state file");
+        assert!(st != StatusCode::OK || !body.contains("figcraft"), "{bad} -> {st}");
+    }
+
+    // An app's program: raw to a browser on this machine, the builder's .br copy
+    // to any other, and asked about again unless its name carries its hash.
+    let ask = |uri: &'static str, h: Vec<(&'static str, String)>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::get(uri);
+            for (k, v) in h { req = req.header(k, v); }
+            let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            let (st, head) = (res.status(), res.headers().clone());
+            let b = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let get = move |k: &str| head.get(k).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+            (st, get("content-encoding"), get("cache-control"), get("etag"), b)
+        }
+    };
+    let program = vec![b'x'; 600_000];
+    std::fs::write(build.join("fig_bg.wasm"), &program).unwrap();
+    std::fs::write(build.join("fig_bg.wasm.br"), b"packed").unwrap();
+    std::fs::write(build.join("fig-a270a93d6ad3629_bg.wasm"), &program).unwrap();
+    let br = || ("accept-encoding", "gzip, br".to_string());
+    let (st, enc, cache, etag, b) = ask("/tools/figcraft/fig_bg.wasm", vec![("host", "localhost:8824".into()), br()]).await;
+    assert_eq!((st, enc.as_str(), cache.as_str()), (StatusCode::OK, "", "no-cache"));
+    assert_eq!(b.len(), program.len(), "sent as it is on this machine");
+    let (st, _, _, _, b) = ask("/tools/figcraft/fig_bg.wasm", vec![("host", "localhost:8824".into()), ("if-none-match", etag)]).await;
+    assert_eq!((st, b.len()), (StatusCode::NOT_MODIFIED, 0));
+    let (_, enc, _, _, b) = ask("/tools/figcraft/fig_bg.wasm", vec![("host", "mac.example.ts.net".into()), br()]).await;
+    assert_eq!((enc.as_str(), &b[..]), ("br", &b"packed"[..]), "another machine gets the packed copy");
+    let (_, enc, cache, _, b) = ask("/tools/figcraft/fig-a270a93d6ad3629_bg.wasm", vec![("host", "mac.example.ts.net".into()), br()]).await;
+    assert_eq!(enc, "gzip", "with no packed copy the router still compresses for another machine");
+    assert!(b.len() < program.len() && cache.contains("immutable"), "{cache}");
+
+    let doc = dir.path().join("work/design.figcraft");
+    std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+    assert_eq!(put(&app, json!({"path": doc, "content_base64": "AAEC"})).await, StatusCode::OK);
+    assert_eq!(std::fs::read(&doc).unwrap(), vec![0u8, 1, 2]);
+    assert_eq!(put(&app, json!({"path": dir.path().join("work/x.deckcraft"), "content_base64": "AAEC"})).await,
+        StatusCode::BAD_REQUEST, "an app whose browser build is not installed adds no writable type");
+    // An export (a picture of a design) is a new file, never written over one.
+    let png = dir.path().join("work/design.png");
+    assert_eq!(put(&app, json!({"path": png, "content_base64": "AAEC"})).await, StatusCode::BAD_REQUEST);
+    assert_eq!(put(&app, json!({"path": png, "content_base64": "AAEC", "create_only": true})).await, StatusCode::OK);
+    assert_eq!(put(&app, json!({"path": png, "content_base64": "AAED", "create_only": true})).await, StatusCode::CONFLICT);
+    assert_eq!(put(&app, json!({"path": dir.path().join("work/run.sh"), "content_base64": "AAEC", "create_only": true})).await,
+        StatusCode::BAD_REQUEST, "only pictures, films, sounds, models and documents");
+}

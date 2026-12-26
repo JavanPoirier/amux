@@ -19,10 +19,7 @@
   <meta property="og:type" content="article">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=20261212">
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"amux","item":"https://amux.io/"},{"@type":"ListItem","position":2,"name":"Documentation","item":"https://amux.io/docs/"}]}</script>
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"TechArticle","headline":"amux Documentation","description":"Complete documentation for amux — the self-hosted control plane for AI agents.","datePublished":"2026-04-24","dateModified":"2026-08-15","author":{"@type":"Organization","name":"amux","url":"https://amux.io/"},"publisher":{"@type":"Organization","name":"amux","logo":{"@type":"ImageObject","url":"https://amux.io/icon-512.png"}}}</script>
   <style>
@@ -36,16 +33,18 @@
   [data-theme="light"] .docs-toc { background: var(--bg-2); }
   [data-theme="light"] .docs-toc a { color: var(--accent); }
   </style>
-  <link rel="stylesheet" href="/nav.css?v=20261108">
-  <script src="/site.js?v=20261108"></script>
+  <link rel="stylesheet" href="/nav.css?v=20261224">
   <meta property="og:site_name" content="amux">
   <meta name="twitter:image" content="https://amux.io/og/docs.jpg">
   <meta name="twitter:title" content="Documentation — amux">
   <meta name="twitter:description" content="Complete documentation for amux — CLI reference, REST API, dashboard, board, sessions, notes, CRM, browser automation, scheduler.">
+  <link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/site.js?v=20261224"></script>
+  <link rel="stylesheet" href="/stage.css?v=20261224">
 </head>
 <body>
   <header class="site-header">
-    <a class="logo" href="/">amux</a>
+    <a class="logo" href="/" aria-label="amux home"><svg class="logo-mark" viewBox="0 0 64 64" aria-hidden="true"><defs><mask id="amux-hdr-m"><rect width="64" height="64" fill="#fff"/><rect x="9.5" y="34" width="45" height="12" rx="6" fill="#000"/></mask></defs><path mask="url(#amux-hdr-m)" d="M32 9 L11 55 M32 9 L53 55" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="12" y="36.5" width="11" height="7" rx="3.5"/><rect x="26.5" y="36.5" width="11" height="7" rx="3.5"/><rect x="41" y="36.5" width="11" height="7" rx="3.5"/></svg>amux</a>
     <nav aria-label="Main">
       <details class="nav-drop" data-cta-loc="nav-solutions">
         <summary><span class="nd-label">solutions</span><span class="nd-sr">Menu</span><svg class="nd-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><svg class="nd-burger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
@@ -57,11 +56,13 @@
           <a href="/solutions/dental-practices/" data-cta-loc="nav-solutions-dental-practices">Dental practices</a>
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
           <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
+          <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
+          <a href="/solutions/law-firms/" data-cta-loc="nav-solutions-law-firms">Law firms</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
-          <div class="nd-more" data-cta-loc="nav-menu"><a href="/demos/">demos</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
+          <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
       </details>
-      <a href="/demos/" class="hide-mobile">demos</a>
+      <a href="/features/" class="hide-mobile">features</a>
       <a href="/docs/" class="hide-mobile">docs</a>
       <a href="/pricing/" class="hide-mobile">pricing</a>
       <div class="theme-pick">
@@ -72,11 +73,11 @@
           <button type="button" role="menuitemradio" aria-checked="false" data-theme-set="dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>Dark</button>
         </div>
       </div>
-      <a href="/#get" class="nav-cta nav-cta-primary">Get started</a>
-      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars">★</span></a>
+      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
-  <main>
+  <main class="has-rail">
+    <aside class="rail"><div class="rail-in"><img class="rail-print" src="/art/prints/handoff-2.svg" width="1200" height="900" alt=""></div></aside>
     <div class="breadcrumb"><a href="/">amux</a> <span class="sep">&rsaquo;</span> <span>Documentation</span></div>
     <h1>Documentation</h1>
 <p class="subtitle">Everything you need to install, configure, and use amux.</p>
@@ -104,6 +105,7 @@
 <li><a href="#mobile">Mobile &amp; PWA</a></li>
 <li><a href="#auth">Authentication</a></li>
 <li><a href="#tls">TLS &amp; HTTPS</a></li>
+<li><a href="#boxes">Boxes</a></li>
 <li><a href="#config">Configuration</a></li>
 <li><a href="#architecture">Architecture</a></li>
 </ul>
@@ -114,13 +116,12 @@
 <h3>Prerequisites</h3>
 <ul>
 <li><strong>macOS or Linux</strong></li>
-<li><strong>tmux 3.2+</strong> &mdash; <code>brew install tmux</code> (macOS) or <code>apt install tmux</code> (Linux)</li>
 <li><strong>At least one agent CLI</strong> &mdash; Claude Code, Codex, Gemini CLI or OpenCode, installed and signed in</li>
 </ul>
 
 <h3>Install</h3>
 
-<p><strong>One-line installer</strong> (macOS and Linux; asks before installing Rust or tmux, and sets amux up as an always-on service):</p>
+<p><strong>One-line installer</strong> (macOS and Linux; asks before installing anything, and sets amux up as an always-on service):</p>
 
 <pre><code>curl -fsSL https://amux.io/install.sh | bash</code></pre>
 
@@ -129,11 +130,32 @@
 <pre><code>git clone https://github.com/mixpeek/amux && cd amux
 ./install.sh</code></pre>
 
-<p>Source install symlinks <code>amux</code> and <code>amux-server-rs</code> to <code>/usr/local/bin</code>. Also installs a <code>cc</code> alias for convenience.</p>
+<p>Both put <code>amux</code> and <code>amux-server-rs</code> in <code>~/.local/bin</code>, add that folder to your PATH, and start the server (launchd on a Mac, systemd on Linux). The installer downloads the server built for your machine. If there is no build for it, it compiles amux instead, after asking for Rust and a C compiler; that takes 10 to 20 minutes and up to 11 GB of memory. At the end it prints what to do next.</p>
 
-<p>Verify the installation:</p>
+<p>Verify the installation in a new terminal:</p>
 
 <pre><code>amux --version</code></pre>
+
+<h3 id="mac-app">Mac app</h3>
+
+<p>The Mac app is a window onto an amux server, so install the server first (the command above, or <a href="/start/">amux Cloud</a>). On a Mac, the installer offers to add the app when it finishes. To add it yourself, paste this in Terminal:</p>
+
+<pre><code>curl -fsSL https://github.com/mixpeek/amux/releases/download/desktop-latest/Amux-macOS.zip -o /tmp/Amux-macOS.zip &amp;&amp; ditto -x -k /tmp/Amux-macOS.zip /Applications &amp;&amp; open /Applications/Amux.app</code></pre>
+
+<p>Or <a href="https://github.com/mixpeek/amux/releases/download/desktop-latest/Amux-macOS.dmg">download Amux-macOS.dmg</a>, open it and drag Amux to Applications. The app is not notarized by Apple yet, so macOS blocks the first open of a browser download: go to System Settings, Privacy &amp; Security, and click <strong>Open Anyway</strong>. The Terminal command avoids that step. It needs macOS 12 or later, on Apple silicon or Intel.</p>
+
+<p>It opens the server on this Mac by itself. For a server elsewhere, enter its address on the first screen.</p>
+
+<h3 id="phone">iPhone and iPad</h3>
+
+<ol>
+<li>Install amux on your computer first. The phone app is the remote control for it.</li>
+<li>Get <a href="https://apps.apple.com/us/app/amux-agent-multiplexer/id6760410435">amux from the App Store</a>.</li>
+<li>Enter your computer's address with <code>https://</code> and port 8824. On the same Wi-Fi that is its own name, like <code>https://my-mac.local:8824</code>. Away from home, use its name in <a href="https://github.com/mixpeek/amux/blob/main/docs/remote-access/tailscale.md">Tailscale</a>.</li>
+<li>Sign in once in the app, under Settings, Connection &amp; security. <a href="https://github.com/mixpeek/amux/tree/main/docs/remote-access">Remote access</a> shows each way to sign in, including one that needs no token.</li>
+</ol>
+
+<p>On amux Cloud, enter <code>https://yourname.amux.io</code>, or tap Continue with Apple.</p>
 
 <h3>Updating</h3>
 
@@ -697,6 +719,97 @@ curl -H "Authorization: Bearer &lt;token&gt;" https://&lt;host&gt;:8824/api/sess
 
 <p>To disable TLS: <code>amux serve --no-tls</code></p>
 
+<h2 id="boxes">Boxes</h2>
+
+<p>A box is a private amux in your own Google Cloud project for one goal. It is built the same way as an amux Cloud server (the door, the sign-in, self-updates), gets your settings but none of your workers or secrets, and ends itself. <a href="/demos/boxes/">Watch the demo</a>.</p>
+
+<h3 id="boxes-setup">One-time setup</h3>
+
+<ol>
+<li><strong>A project.</strong> Pick the Google Cloud project boxes run in and set <code>AMUX_BOX_PROJECT</code> for everyone (Scope tab, global) or for one group or worker.</li>
+<li><strong>An account that makes boxes.</strong> Either a gcloud login (<code>AMUX_BOX_ACCOUNT</code>), or, better, a dedicated service account that a credential which never expires acts as (<code>AMUX_BOX_IMPERSONATE</code>). It needs Compute Instance Admin, Service Account Admin and User, IAP-secured Tunnel User, Compute OS Admin Login, Storage Admin and Compute Network Viewer. To let boxes take project roles, give it Project IAM Admin with a condition that limits it to the box role allowlist.</li>
+<li><strong>A private network.</strong> A VPC whose only inbound rule allows TCP 22 from Google's IAP range (35.235.240.0/20) to the tag <code>amux-box</code>, and a Cloud NAT for outbound. Set <code>AMUX_BOX_NETWORK</code> and <code>AMUX_BOX_SUBNET</code>.</li>
+<li><strong>A spend cap.</strong> Set <code>AMUX_BOX_CAP_CHECK</code> to a command that exits non-zero when a new box would pass your limit. It runs before anything is created, with <code>AMUX_BOX_OWNER</code> and <code>AMUX_BOX_USD_DAY</code> set.</li>
+</ol>
+
+<pre><code># Scope tab, global (or ~/.amux/amux.env)
+AMUX_BOX_PROJECT=my-project
+AMUX_BOX_IMPERSONATE=amux-box-provisioner@my-project.iam.gserviceaccount.com
+AMUX_BOX_NETWORK=amux-boxes
+AMUX_BOX_SUBNET=amux-boxes-us-east1
+AMUX_BOX_CAP_CHECK=~/.amux/boxes/cap-check.sh
+AMUX_BOX_FLEET_USD_DAY_MAX=50</code></pre>
+
+<p>Settings resolve like every scoped setting: the process environment, then the worker, its groups, then global. A worker that is already running picks up a change on its next <code>amux box</code> call.</p>
+
+<h3 id="boxes-use">Start one</h3>
+
+<pre><code>amux box quote --size m --ttl 4h          # price first
+amux box up --goal "Label 20,000 articles, push the labels and open a pull request" \
+  --ttl 4h --size m --dir ~/data --grant github:mixpeek/labeler:push</code></pre>
+
+<p>That is the whole job. The box starts one worker of its own on the goal, with needs-you and the amux guards off on the box (never on this machine), so nobody is asked anything. The worker does the work, pushes, opens the pull request and writes its result to <code>~/.amux-box-done</code>. The box then ends itself and the receipt, with that result, comes back to the worker that started it. A worker that cannot finish writes <code>FAILED:</code> and the reason, and the box still ends.</p>
+
+<table>
+<thead><tr><th>Flag</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>--goal</code></td><td>What the box is for. Shown on its card and in its receipt.</td></tr>
+<tr><td><code>--agent</code></td><td>The worker the box starts on its goal: <code>codex</code> (default, or <code>AMUX_BOX_AGENT</code>), <code>claude</code> or <code>gemini</code>.</td></tr>
+<tr><td><code>--workdir</code></td><td>Where that worker starts, under the box's home (for example <code>~/labeler</code>).</td></tr>
+<tr><td><code>--no-worker</code></td><td>Start no worker; you drive the box yourself.</td></tr>
+<tr><td><code>--check</code></td><td>Optional. A shell command run here every 5 minutes; exit 0 ends the box. Without it, the worker's result file ends the box.</td></tr>
+<tr><td><code>--check-on-box</code></td><td>Optional. The same, run on the box.</td></tr>
+<tr><td><code>--ttl</code></td><td>The longest it may run (10m to 7d), enforced by Google Cloud, which deletes the machine.</td></tr>
+<tr><td><code>--size</code></td><td><code>xs</code>, <code>s</code>, <code>m</code>, <code>hm</code>, <code>l</code>, a GPU size, or any machine type.</td></tr>
+<tr><td><code>--standard</code></td><td>On-demand instead of spot.</td></tr>
+<tr><td><code>--dir PATH[:DEST]</code></td><td>Send a local folder to <code>~/DEST</code>: git's view of a repository, never a credential-shaped file. Up to 1 GB over the SSH session, larger through a bucket only the box can read, deleted afterwards.</td></tr>
+<tr><td><code>--repo OWNER/NAME[:DEST]</code></td><td>Clone a repository with a read-only token for it.</td></tr>
+<tr><td><code>--grant</code></td><td><code>bucket:NAME:read|write</code>, <code>registry:LOCATION/REPO:read|push</code>, <code>secret:NAME[@PROJECT]</code>, <code>github:OWNER/REPO:read|push</code>, or <code>role:ROLE</code> from the allowlist. Each is removed when the box ends.</td></tr>
+<tr><td><code>--include-key KEY</code></td><td>Copy one setting the allowlist keeps on this machine.</td></tr>
+<tr><td><code>--with-data</code></td><td>Also move CRM, calendar and journal rows. Default: settings only.</td></tr>
+<tr><td><code>--bare</code></td><td>An empty machine with no amux on it.</td></tr>
+</tbody>
+</table>
+
+<h3 id="boxes-manage">Watch and manage</h3>
+
+<pre><code>amux box ls                       # running boxes, time left, cost
+amux box verify &lt;id&gt;              # every security and provider check, pass or fail
+amux box ssh &lt;id&gt; -- 'cd ~/labeler &amp;&amp; git log -1'
+amux box pull &lt;id&gt; labeler/out    # bring results back here
+amux box provision &lt;id&gt; --only files --dir ~/more
+amux box send &lt;id&gt; --stdin       # a message to the box's worker; its notes come back to yours
+amux box down &lt;id&gt;                # end it now
+amux box receipts                 # hours and cost of every box that ended</code></pre>
+
+<p>The <strong>Box tab</strong> shows each box with its cost, time left and health, and <strong>Open</strong> shows the box's own amux in the tab or its own window. Only the owner can open a box.</p>
+
+<h3 id="boxes-modal">On Modal instead of Google Cloud</h3>
+
+<p><code>amux box up --provider modal</code> (or <code>AMUX_BOX_PROVIDER=modal</code>) runs the box as a Modal Sandbox. The goal check, time limit, idle stop, receipt, settings, <code>--dir</code>, <code>--repo</code>, <code>pull</code> and <code>--grant github:</code> work the same; bucket, registry, secret and role grants are Google Cloud's and are refused.</p>
+
+<ol>
+<li>Install the Modal CLI and sign in: <code>uv tool install modal</code>, then <code>modal token set --token-id ... --token-secret ... --profile=&lt;name&gt;</code>.</li>
+<li>The first box builds the image (the published amux image plus Caddy and the door) and later boxes reuse it. It is rebuilt only when what goes into it changes.</li>
+<li>Optional: <code>AMUX_BOX_MODAL_RATES=&lt;CPU core-hour&gt;,&lt;GiB-hour&gt;[,&lt;GPU-hour&gt;]</code> from Modal's pricing page, so quotes and receipts carry a price; without it they say the price was not measured.</li>
+</ol>
+
+<p>A Modal box has a public HTTPS address from Modal, and only the door answers there: a request that has not signed in gets 401. <code>amux box ssh &lt;id&gt;</code> opens a shell through Modal; there is no SSH.</p>
+
+<h3 id="boxes-security">What a box gets, and never gets</h3>
+
+<ul>
+<li>No public address. It is reached only through IAP over SSH with OS Login, and amux on it listens on loopback.</li>
+<li>Your model keys and non-secret settings, from an allowlist. Never this machine's other tokens, your workers, their history, schedules, mail or calendar logins.</li>
+<li>Its own service account, holding only the grants you named, deleted with the box.</li>
+<li>Secrets travel over the SSH session, never on a command line or in instance metadata.</li>
+<li>A GitHub push grant is a token for that one repository, renewed every 40 minutes. If your GitHub App may push but not open pull requests, the box pushes its branch and lists the pull request it wants, and this machine opens it when the box ends.</li>
+</ul>
+
+<h3 id="boxes-ending">How a box ends</h3>
+
+<p>When its worker writes its result (or its <code>--check</code> passes), when its time limit is reached (Google Cloud deletes it even if amux is down), or after 30 idle minutes. Teardown deletes the machine, its account, every grant and any transfer bucket, and sends the receipt to the worker that started it.</p>
+
 <h2 id="config">Configuration</h2>
 
 <h3>Session config</h3>
@@ -708,7 +821,7 @@ curl -H "Authorization: Bearer &lt;token&gt;" https://&lt;host&gt;:8824/api/sess
 <p>Persistent server configuration lives in <code>~/.amux/server.env</code>. Loaded at startup via <code>os.environ.setdefault</code>.</p>
 
 <pre><code># Example ~/.amux/server.env
-AMUX_S3_BUCKET=ethan-personal
+AMUX_S3_BUCKET=owner-personal
 AMUX_S3_KEY=amux/calendar.ics
 AMUX_S3_REGION=us-east-2</code></pre>
 
@@ -728,7 +841,7 @@ AMUX_S3_REGION=us-east-2</code></pre>
 
 <h2 id="architecture">Architecture</h2>
 
-<p>amux is a single Rust binary (<code>amux-server-rs</code>) with SQLite storage. It needs only tmux 3.2+ and an agent CLI, and runs on macOS and Linux. The same binary runs locally and on amux Cloud.</p>
+<p>amux is a single Rust binary (<code>amux-server-rs</code>) with SQLite storage. It needs only an agent CLI, and runs on macOS and Linux. The same binary runs locally and on amux Cloud.</p>
 
 <ul>
 <li><strong>Server</strong> &mdash; Rust HTTP server, serves the dashboard + API</li>
@@ -756,7 +869,7 @@ AMUX_S3_REGION=us-east-2</code></pre>
 
 <div class="cta-box">
   <h3>Get started with amux</h3>
-  <p>Run parallel AI coding agents with a web dashboard, kanban board, and full REST API. Open source. Single file. Zero dependencies.</p>
+  <p>Run parallel AI coding agents with a web dashboard, kanban board, and full REST API. Source-available under MIT + Commons Clause. One Rust binary.</p>
   <pre><code>git clone https://github.com/mixpeek/amux && cd amux && ./install.sh
 amux register myproject --dir ~/Dev/myproject --yolo
 amux start myproject
@@ -785,6 +898,6 @@ amux serve  # &rarr; https://localhost:8824</code></pre>
     <span class="site-foot-links"><a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener">GitHub</a><a href="https://apps.apple.com/us/app/amux-agent-multiplexer/id6760410435" target="_blank" rel="noopener">iOS app</a><a href="/privacy/">Privacy</a></span>
   </div>
 </footer>
-<script>fetch('https://api.github.com/repos/mixpeek/amux').then(function(r){return r.json()}).then(function(d){var el=document.getElementById('gh-stars');if(el&&d.stargazers_count) el.textContent='★ '+d.stargazers_count}).catch(function(){})</script>
+<script>fetch('https://api.github.com/repos/mixpeek/amux').then(function(r){return r.json()}).then(function(d){var el=document.getElementById('gh-stars');if(el&&d.stargazers_count) el.textContent=d.stargazers_count}).catch(function(){})</script>
 </body>
 </html>

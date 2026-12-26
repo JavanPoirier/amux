@@ -1,4 +1,4 @@
-// Races outside the worker tabs (Ethan, 2026-10-24: "theres race conditions
+// Races outside the worker tabs (owner, 2026-10-24: "theres race conditions
 // all over the app"): a second press while the first is in flight, a reply to
 // an older action landing over a newer one, a slow load wiping edits made
 // while it was out, and a badge refreshed on a different clock than the data
@@ -94,7 +94,9 @@ test('two quick edits to one card both land: the second carries the rev the firs
 });
 
 test('a slow full-board load does not wipe an edit made while it loaded', async ({ page }) => {
-  await page.route(/\/api\/board\?done_limit=0&full=1/, async r => {
+  // The board search asks the server's matcher (match=, 12-12) rather than
+  // pulling the whole board; the race it guards is the same.
+  await page.route(/\/api\/board\?match=/, async r => {
     await slow(1000);
     await r.fulfill({ json: [{ id: 'RACE-2', title: 'old title', status: 'todo', rev: 1 }] });
   });

@@ -115,7 +115,7 @@ fn expand(home_dir: &Path, raw: &str) -> PathBuf {
 }
 
 /// The path with `.` and `..` folded and symlinks resolved as far as the path
-/// exists, so `customers/wexus/../rothco` and a link into another folder are
+/// exists, so `customers/contoso/../fabrikam` and a link into another folder are
 /// judged where they land.
 pub fn normalize(p: &Path) -> PathBuf {
     let mut lexical = PathBuf::new();
@@ -402,6 +402,19 @@ pub fn cross_with(home: &Path, lane: &str, capability: &str, resource: &str, det
             None
         }
         Verdict::Refuse => {
+            // The owner told this worker to do it: his words are the grant
+            // (owner_named), the same setting a card's Approve writes.
+            let names: Vec<String> = split_list(detail)
+                .into_iter()
+                .chain(std::iter::once(resource.to_string()))
+                .filter_map(|n| n.trim_end_matches('/').rsplit('/').next().map(str::to_string))
+                .collect();
+            if let Some((msg, _)) = owner_named(lane, &names, chrono::Utc::now().timestamp_millis()) {
+                if grant_on_owner_words(home, lane, capability, detail, msg) {
+                    receipt(lane, capability, resource, "allow_owner_words", &format!("MSG-{msg}"));
+                    return None;
+                }
+            }
             counters::bump(&format!("{capability}.refused"));
             tracing::warn!(worker = lane, capability, resource, measured = true, n_considered = 1,
                 verdict = "capability_refused", "a worker was refused outside its capabilities");
@@ -447,6 +460,29 @@ pub fn clear_ask(home: &Path, lane: &str, capability: &str) -> Option<Value> {
         tracing::warn!(error = %e, verdict = "capability_ask_unsaved", "clearing the capability ask was not saved; the worker may not be asked again");
     }
     Some(was)
+}
+
+/// Take back an open ask no answer can settle: one filed for a pid that named
+/// no app. It also stood in the way of a real ask, since a worker has one open
+/// ask per capability. Its card closes with the reason.
+pub fn withdraw_nameless_app_ask(home: &Path, lane: &str) -> bool {
+    let nameless = open_ask(home, lane, "mac_apps")
+        .and_then(|a| a.get("resource").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|r| r.strip_prefix("pid ").is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())));
+    if !nameless || clear_ask(home, lane, "mac_apps").is_none() {
+        return false;
+    }
+    counters::bump("mac_apps.nameless_ask_withdrawn");
+    tracing::warn!(worker = lane, measured = true, n_considered = 1, verdict = "capability_nameless_ask_withdrawn",
+        "took back a request for a process that named no app");
+    let item = format!("{lane}:mac_apps");
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        h.spawn(super::trace::carry(async move {
+            super::approval_cards::resolved("capability", &item, "cancelled", "amux",
+                Some("withdrawn by amux: it named a process that had quit, so there was no app to approve".into())).await;
+        }));
+    }
+    true
 }
 
 /// What a worker is told when the owner grants a capability it was refused.
@@ -581,6 +617,83 @@ fn receipt(lane: &str, capability: &str, resource: &str, effect: &str, hint: &st
     if let Ok(h) = tokio::runtime::Handle::try_current() {
         h.spawn(fut);
     }
+}
+
+/// THE OWNER'S OWN WORDS ARE A GRANT (owner, 2026-12-16: "the fact that u
+/// couldn't open athena is evidence of a wider problem with amux i already
+/// gave u explicit permission u shouldn't need me"). He wrote "open athena
+/// intelligence app on my mac" to the worker; the gate still filed a card and
+/// stopped. A message counts when the server stamped it as the owner's
+/// (cmd_history.source_kind = 'owner', which no worker can set), it went to
+/// this worker, it is at most a day old, and it names the resource as a word.
+/// Returns that message (id, text).
+pub fn owner_named(lane: &str, names: &[String], now_ms: i64) -> Option<(i64, String)> {
+    let names: Vec<String> = names.iter().map(|n| n.trim().to_lowercase()).filter(|n| n.chars().count() >= 3).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let store = STORE.get()?;
+    let conn = store.read().ok()?;
+    let mut st = conn
+        .prepare("SELECT id, text FROM cmd_history WHERE session=?1 AND source_kind='owner' AND ts>?2 ORDER BY id DESC LIMIT 100")
+        .ok()?;
+    let rows = st
+        .query_map(rusqlite::params![lane, now_ms - OWNER_WORDS_WINDOW_MS], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .ok()?;
+    for (id, text) in rows.flatten() {
+        if names.iter().any(|n| names_word(&text, n)) {
+            return Some((id, text));
+        }
+    }
+    None
+}
+
+/// How far back the owner's words count as a grant.
+pub const OWNER_WORDS_WINDOW_MS: i64 = 24 * 3600 * 1000;
+
+/// `name` in `text` as a whole word, case-insensitively ("athena" in "open
+/// athena intelligence", not in "athenaeum").
+pub fn names_word(text: &str, name: &str) -> bool {
+    let t = text.to_lowercase();
+    let n = name.to_lowercase();
+    // An empty name matches nothing (and `find("")` would never advance).
+    if n.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(i) = t[from..].find(&n) {
+        let at = from + i;
+        let before = t[..at].chars().next_back();
+        let after = t[at + n.len()..].chars().next();
+        let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        if edge(before) && edge(after) {
+            return true;
+        }
+        from = at + n.len();
+    }
+    false
+}
+
+/// Grant `capability` for `detail` to `lane` on the owner's own message
+/// `msg_id`: the same worker-layer setting the card's Approve writes, a cleared
+/// ask, and a WARN line naming the message, so the audit shows why.
+pub fn grant_on_owner_words(home: &Path, lane: &str, capability: &str, detail: &str, msg_id: i64) -> bool {
+    let Some(write) = grant_write(home, lane, capability, detail) else { return false };
+    let updates: Vec<(String, Option<String>)> = write
+        .as_object()
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_string))).collect())
+        .unwrap_or_default();
+    let f = home.join("sessions").join(format!("{lane}.env"));
+    if let Err(e) = crate::api::session_verbs::EnvFile::merge_plain(&f, &updates) {
+        tracing::warn!(lane, capability, detail, msg = msg_id, error = %e, measured = true, n_considered = 1,
+            verdict = "capability_owner_words_grant_failed", "the owner's message named this, but the grant could not be written");
+        return false;
+    }
+    clear_ask(home, lane, capability);
+    counters::bump(&format!("{capability}.granted_by_owner_words"));
+    tracing::warn!(lane, capability, detail, msg = %format!("MSG-{msg_id}"), measured = true, n_considered = 1,
+        verdict = "capability_granted_by_owner_words", "granted on the owner's own message to this worker");
+    true
 }
 
 /// The one worker-layer setting that grants `capability` to `lane`, merged
@@ -871,6 +984,34 @@ pub fn report() -> Value {
 mod tests {
     use super::*;
 
+    /// The owner's words name an app as a whole word, any case (owner,
+    /// 2026-12-16: "open athena intelligence app on my mac").
+    #[test]
+    fn owner_words_name_a_resource_as_a_whole_word() {
+        assert!(names_word("ok can you open athena intelligence app on my mac", "Athena"));
+        assert!(names_word("Use Athena.", "athena"));
+        assert!(names_word("use the desktop app (athena)", "athena"));
+        assert!(!names_word("the athenaeum is closed", "athena"), "part of a longer word is not a name");
+        assert!(!names_word("no app named here", "athena"));
+        assert!(!names_word("hello", ""), "an empty name matches nothing and returns");
+    }
+
+    /// The grant on the owner's words writes the same worker setting the
+    /// card's Approve writes, merged with what the worker had.
+    #[test]
+    fn a_grant_on_the_owners_words_writes_the_workers_app_list() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("w");
+        worker(home.path(), "lane-a", &dir, "", "AMUX_MAC_APPS=com.apple.Safari\n");
+        assert!(grant_on_owner_words(home.path(), "lane-a", "mac_apps", "com.athenaintel.desktop", 154607));
+        let env = std::fs::read_to_string(home.path().join("sessions/lane-a.env")).unwrap();
+        assert!(env.contains("AMUX_MAC_APPS=com.apple.Safari,com.athenaintel.desktop"), "{env}");
+        // Granting again changes nothing.
+        assert!(grant_on_owner_words(home.path(), "lane-a", "mac_apps", "com.athenaintel.desktop", 154607));
+        let again = std::fs::read_to_string(home.path().join("sessions/lane-a.env")).unwrap();
+        assert_eq!(again.matches("com.athenaintel.desktop").count(), 1, "{again}");
+    }
+
     fn worker(home: &Path, name: &str, dir: &Path, tags: &str, extra: &str) {
         std::fs::create_dir_all(home.join("sessions")).unwrap();
         std::fs::create_dir_all(dir).unwrap();
@@ -885,8 +1026,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let r = root.path();
-        worker(home.path(), "wexus", &r.join("customers/wexus"), "customers", "");
-        worker(home.path(), "rothco", &r.join("customers/rothco"), "customers", "");
+        worker(home.path(), "contoso", &r.join("customers/contoso"), "customers", "");
+        worker(home.path(), "fabrikam", &r.join("customers/fabrikam"), "customers", "");
         worker(home.path(), "helper", r, "amux", "");
         (home, root)
     }
@@ -896,25 +1037,25 @@ mod tests {
         let (home, root) = fleet();
         let r = root.path();
         assert_eq!(
-            folder_decision(home.path(), "wexus", &r.join("customers/wexus/data/x.csv")),
+            folder_decision(home.path(), "contoso", &r.join("customers/contoso/data/x.csv")),
             FolderDecision::Allowed("the worker's own folder".into())
         );
-        assert!(matches!(folder_decision(home.path(), "wexus", &r.join("notes.md")), FolderDecision::Allowed(_)),
-            "the helper's root folder contains wexus's own: shared ground");
-        assert!(matches!(folder_decision(home.path(), "wexus", Path::new("/usr/share")), FolderDecision::Allowed(_)));
+        assert!(matches!(folder_decision(home.path(), "contoso", &r.join("notes.md")), FolderDecision::Allowed(_)),
+            "the helper's root folder contains contoso's own: shared ground");
+        assert!(matches!(folder_decision(home.path(), "contoso", Path::new("/usr/share")), FolderDecision::Allowed(_)));
     }
 
     #[test]
     fn another_customers_folder_is_a_boundary_even_through_dot_dot() {
         let (home, root) = fleet();
         let r = root.path();
-        let via = r.join("customers/wexus/../rothco/lead.md");
-        match folder_decision(home.path(), "wexus", &via) {
-            FolderDecision::Boundary { owner, .. } => assert_eq!(owner, "rothco"),
-            other => panic!("expected the rothco boundary, got {other:?}"),
+        let via = r.join("customers/contoso/../fabrikam/lead.md");
+        match folder_decision(home.path(), "contoso", &via) {
+            FolderDecision::Boundary { owner, .. } => assert_eq!(owner, "fabrikam"),
+            other => panic!("expected the fabrikam boundary, got {other:?}"),
         }
         // A worker whose folder holds everything still meets the deeper owner.
-        assert!(matches!(folder_decision(home.path(), "helper", &r.join("customers/rothco")),
+        assert!(matches!(folder_decision(home.path(), "helper", &r.join("customers/fabrikam")),
             FolderDecision::Boundary { .. }));
     }
 
@@ -924,8 +1065,8 @@ mod tests {
         let r = root.path();
         std::fs::create_dir_all(home.path().join("env")).unwrap();
         std::fs::write(home.path().join("env/customers.env"),
-            format!("{FOLDERS_KEY}={}\n", r.join("customers/rothco").display())).unwrap();
-        match folder_decision(home.path(), "wexus", &r.join("customers/rothco/lead.md")) {
+            format!("{FOLDERS_KEY}={}\n", r.join("customers/fabrikam").display())).unwrap();
+        match folder_decision(home.path(), "contoso", &r.join("customers/fabrikam/lead.md")) {
             FolderDecision::Allowed(why) => assert!(why.contains("group customers"), "{why}"),
             other => panic!("expected a grant, got {other:?}"),
         }
@@ -970,6 +1111,18 @@ mod tests {
     }
 
     #[test]
+    fn only_an_ask_for_a_nameless_process_is_taken_back() {
+        let home = tempfile::tempdir().unwrap();
+        for (resource, taken) in [("pid 25895", true), ("Slack (com.tinyspeck.slackmacgap)", false), ("pid tool", false)] {
+            std::fs::write(asks_file(home.path()),
+                json!({ ask_key("w", "mac_apps"): { "worker": "w", "resource": resource } }).to_string()).unwrap();
+            assert_eq!(withdraw_nameless_app_ask(home.path(), "w"), taken, "{resource}");
+            assert_eq!(open_ask(home.path(), "w", "mac_apps").is_none(), taken, "{resource}");
+        }
+        assert!(!withdraw_nameless_app_ask(home.path(), "nobody"));
+    }
+
+    #[test]
     fn an_owner_grant_through_the_scope_api_reopens_the_ask() {
         let home = tempfile::tempdir().unwrap();
         file_card(home.path(), "w", "folders", "a", "h", None);
@@ -999,18 +1152,18 @@ mod tests {
     #[test]
     fn publish_and_message_levels() {
         let (home, _root) = fleet();
-        assert_eq!(publish_level(home.path(), "wexus").0, "public");
+        assert_eq!(publish_level(home.path(), "contoso").0, "public");
         assert!(publish_allows("internal", "internal") && !publish_allows("internal", "app"));
         assert!(!publish_allows("none", "internal"));
-        let env = home.path().join("sessions/wexus.env");
+        let env = home.path().join("sessions/contoso.env");
         let mut t = std::fs::read_to_string(&env).unwrap();
         t.push_str(&format!("{PUBLISH_KEY}=internal\n{MESSAGE_KEY}=group:ops,helper\n"));
         std::fs::write(&env, t).unwrap();
-        assert_eq!(publish_level(home.path(), "wexus"), ("internal".into(), "worker wexus".into()));
+        assert_eq!(publish_level(home.path(), "contoso"), ("internal".into(), "worker contoso".into()));
         let ops: BTreeSet<String> = ["ops".to_string()].into();
-        assert!(message_granted(home.path(), "wexus", "x", &ops).is_some());
-        assert!(message_granted(home.path(), "wexus", "helper", &BTreeSet::new()).is_some());
-        assert!(message_granted(home.path(), "wexus", "rothco", &BTreeSet::new()).is_none());
+        assert!(message_granted(home.path(), "contoso", "x", &ops).is_some());
+        assert!(message_granted(home.path(), "contoso", "helper", &BTreeSet::new()).is_some());
+        assert!(message_granted(home.path(), "contoso", "fabrikam", &BTreeSet::new()).is_none());
     }
 
     #[test]

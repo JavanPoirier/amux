@@ -52,7 +52,10 @@ const DEFAULT_MODEL: &str = "base.en";
 const SIDECAR_KIND: &str = "amux-recording";
 /// A day of 32 kbps speech is about 350 MB. This bounds a mistake, not a use.
 const MAX_UPLOAD_BYTES: usize = 1 << 30;
-const MAX_TRANSCRIBE_ATTEMPTS: i64 = 3;
+/// A screen recording streams to disk instead of memory. An hour of a 1080p
+/// call is 1 to 3 GB; this bounds a mistake, not a use.
+const MAX_VIDEO_UPLOAD_BYTES: u64 = 32 << 30;
+pub(crate) const MAX_TRANSCRIBE_ATTEMPTS: i64 = 3;
 /// Gemini gets a long recording in pieces of this many seconds.
 const GEMINI_PIECE_S: u64 = 600;
 /// A `running` transcript older than this belongs to a process that died.
@@ -87,10 +90,13 @@ pub fn routes() -> Router<AppState> {
             "/upload",
             post(upload).layer(axum::extract::DefaultBodyLimit::disable()),
         )
+        .route("/screen/events", post(screen_event))
         .route("/{id}", get(get_one))
         .route("/{id}/transcribe", post(retranscribe))
+        .route("/{id}/trim", post(trim))
         .merge(super::recording_sessions::routes())
         .merge(super::recording_live::routes())
+        .merge(super::notetaker::routes())
 }
 
 // ---- folder ----------------------------------------------------------------
@@ -200,7 +206,21 @@ pub(crate) struct RecordingMeta {
     pub location: Option<Location>,
     pub device: String,
     pub recovered: bool,
+    /// A screen recording's origin (`SCREEN_SOURCES`), None for audio.
+    pub source: Option<&'static str>,
 }
+
+impl RecordingMeta {
+    /// A screen recording: a video container, or any upload naming a screen source.
+    pub(crate) fn is_video(&self) -> bool {
+        self.source.is_some() || matches!(self.ext, "mp4" | "mov")
+    }
+}
+
+/// Where a screen recording came from: the Mac app capturing a window, a
+/// dragged region or a whole display, the browser's screen share, or the iOS
+/// broadcast extension. The same names label the `screen_recording_*` verdicts.
+pub(crate) const SCREEN_SOURCES: &[&str] = &["mac-window", "mac-region", "mac-display", "browser", "ios"];
 
 #[derive(serde::Deserialize, Default)]
 pub struct UploadQuery {
@@ -226,6 +246,8 @@ pub struct UploadQuery {
     device: Option<String>,
     #[serde(default)]
     recovered: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
 }
 
 impl UploadQuery {
@@ -237,7 +259,7 @@ impl UploadQuery {
         tz_offset_min: Option<String>, mime: Option<String>, lat: Option<String>, lon: Option<String>,
         accuracy_m: Option<String>, device: Option<String>, recovered: Option<String>,
     ) -> Self {
-        UploadQuery { id, started_at, ended_at, dur_ms, tz_offset_min, mime, lat, lon, accuracy_m, device, recovered }
+        UploadQuery { id, started_at, ended_at, dur_ms, tz_offset_min, mime, lat, lon, accuracy_m, device, recovered, source: None }
     }
 }
 
@@ -249,6 +271,9 @@ fn ext_for_mime(mime: &str) -> Option<&'static str> {
         "audio/mpeg" | "audio/mp3" => Some("mp3"),
         "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
         "audio/aac" => Some("aac"),
+        // Screen recordings: the Mac app and iOS write MPEG-4, a browser WebM.
+        "video/mp4" => Some("mp4"),
+        "video/quicktime" => Some("mov"),
         _ => None,
     }
 }
@@ -256,10 +281,10 @@ fn ext_for_mime(mime: &str) -> Option<&'static str> {
 /// Containers ffmpeg can write these tags into. Raw AAC and WAV cannot carry
 /// them, so for those the datetime lives on the file and in the sidecar.
 fn embeddable(ext: &str) -> bool {
-    matches!(ext, "m4a" | "webm" | "ogg" | "mp3")
+    matches!(ext, "m4a" | "webm" | "ogg" | "mp3" | "mp4" | "mov")
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     (6..=64).contains(&id.len())
         && id
             .bytes()
@@ -315,9 +340,18 @@ pub(crate) fn parse_meta(
     let ext = ext_for_mime(&mime).ok_or_else(|| {
         (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            format!("unsupported audio type {mime:?}"),
+            format!("unsupported audio or video type {mime:?}"),
         )
     })?;
+    let source = match q.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => Some(
+            *SCREEN_SOURCES
+                .iter()
+                .find(|k| **k == s)
+                .ok_or_else(|| bad(format!("source {s:?} is not one of {}", SCREEN_SOURCES.join(", "))))?,
+        ),
+    };
     let location = match (num::<f64>(&q.lat), num::<f64>(&q.lon)) {
         (Some(lat), Some(lon))
             if lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0 =>
@@ -353,6 +387,7 @@ pub(crate) fn parse_meta(
         location,
         device,
         recovered,
+        source,
     })
 }
 
@@ -406,8 +441,10 @@ pub(crate) fn metadata_args(meta: &RecordingMeta, input: &Path, output: &Path) -
         .map(|s| s.to_string())
         .collect();
     a.push(input.display().to_string());
+    // A screen recording keeps every stream (video and its audio tracks).
+    let map = if meta.is_video() { "0" } else { "0:a" };
     a.extend(
-        ["-map", "0:a", "-c", "copy", "-map_metadata", "-1"]
+        ["-map", map, "-c", "copy", "-map_metadata", "-1"]
             .iter()
             .map(|s| s.to_string()),
     );
@@ -421,7 +458,11 @@ pub(crate) fn metadata_args(meta: &RecordingMeta, input: &Path, output: &Path) -
         ("date", local.format("%Y-%m-%d").to_string()),
         (
             "title",
-            format!("Recording {}", local.format("%Y-%m-%d %H:%M")),
+            format!(
+                "{} {}",
+                if meta.is_video() && meta.source.is_some() { "Screen recording" } else { "Recording" },
+                local.format("%Y-%m-%d %H:%M")
+            ),
         ),
         (
             "comment",
@@ -435,7 +476,7 @@ pub(crate) fn metadata_args(meta: &RecordingMeta, input: &Path, output: &Path) -
         a.push("-metadata".into());
         a.push(format!("{k}={v}"));
     }
-    if meta.ext == "m4a" {
+    if matches!(meta.ext, "m4a" | "mp4" | "mov") {
         a.push("-movflags".into());
         a.push("+faststart+use_metadata_tags".into());
     }
@@ -710,6 +751,8 @@ pub(crate) fn file_upload(
         })),
         "device": meta.device,
         "recovered": meta.recovered,
+        "media": if meta.is_video() { "video" } else { "audio" },
+        "source": meta.source,
         "metadata_embedded": embedded,
         "metadata_error": metadata_error,
         "synced_at": now_ms(),
@@ -805,17 +848,21 @@ pub(crate) fn local_status() -> Result<String, String> {
 /// job so the pass itself runs without a connection.
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
+    /// The Recordings setting (Settings > Connect > Transcription).
     pub pref: super::transcription::Pref,
-    /// (key, vocabulary prompt) when a Gemini key is configured.
-    pub gemini: Option<(String, String)>,
+    /// The cloud engines a recording may go to, in order: the chosen one
+    /// first, then each other one with a key (api/stt.rs). Empty: none.
+    pub cloud: Vec<super::stt::Cloud>,
+    /// The vocabulary prompt cloud engines are given.
+    pub vocab: String,
 }
 
 impl Plan {
     pub(crate) fn read(conn: &rusqlite::Connection) -> Plan {
-        let (key, _) = super::transcription::gemini_key(conn);
         Plan {
-            pref: super::transcription::pref(conn),
-            gemini: (!key.is_empty()).then(|| (key, super::dictation::dictation_vocab(conn))),
+            pref: super::transcription::pref_for(conn, super::stt::Use::Recordings),
+            cloud: super::stt::cloud_chain(conn, super::stt::Use::Recordings),
+            vocab: super::dictation::dictation_vocab(conn),
         }
     }
     /// The engine this plan resolves to on this host.
@@ -826,7 +873,7 @@ impl Plan {
         let e = super::transcription::choose(
             self.pref,
             local.as_ref().map(|_| ()).map_err(String::as_str),
-            self.gemini.is_some(),
+            !self.cloud.is_empty(),
         );
         (e, local)
     }
@@ -848,13 +895,14 @@ pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
-/// Transcribe one stored recording with Gemini, the engine Dictate uses on a
-/// server without a local one. One segment: Gemini returns text, not offsets.
-pub(crate) fn transcribe_one_gemini(
+/// Transcribe one stored recording with the cloud engines the Recordings
+/// setting allows, in order (api/stt.rs): the chosen one first, the next one
+/// on a provider error. One segment per piece: they return text, not offsets.
+pub(crate) fn transcribe_one_cloud(
     dir: &Path,
     sidecar: &Value,
     ffmpeg: Option<&Path>,
-    key: &str,
+    cloud: &[super::stt::Cloud],
     vocab: &str,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
@@ -897,31 +945,49 @@ pub(crate) fn transcribe_one_gemini(
             super::transcription::SETTING
         ));
     }
-    let mut prompt = String::from(
-        "Transcribe this audio recording verbatim, in the language spoken. Output only the transcript text: \
-         no commentary, headings or timestamps. If nobody speaks, output nothing.",
-    );
-    if !vocab.is_empty() {
-        prompt.push('\n');
-        prompt.push_str(vocab);
-    }
     let total_ms = sidecar["dur_ms"].as_i64().unwrap_or(0);
     let piece_ms = (GEMINI_PIECE_S * 1000) as i64;
     let n = pieces.len();
     let mut segments: Vec<Segment> = Vec::new();
+    // The chain is reordered as it goes: an engine that failed a piece is
+    // asked last for the rest, so one empty account costs one request.
+    let mut chain: Vec<super::stt::Cloud> = cloud.to_vec();
+    let mut fallback: Vec<Value> = Vec::new();
+    let mut used: Option<(super::stt::Provider, String)> = None;
     for (i, (bytes, mime)) in pieces.iter().enumerate() {
         let piece_s = if n > 1 { GEMINI_PIECE_S } else { dur_s };
         let timeout = (90 + piece_s / 2).min(600);
-        let text = block_on(super::transcription::gemini_transcribe(key, mime, bytes, &prompt, timeout))
+        let heard = block_on(super::stt::transcribe_chain(super::stt::Use::Recordings, &chain, mime, bytes, vocab, timeout))
             .map_err(|e| if n > 1 { format!("piece {} of {n}: {e}", i + 1) } else { e })?;
-        if !text.trim().is_empty() {
+        for (p, m, why) in &heard.fallback {
+            if !fallback.iter().any(|f| f["engine"] == p.id()) {
+                fallback.push(json!({"engine": p.id(), "model": m, "why": why}));
+            }
+            if let Some(pos) = chain.iter().position(|c| c.provider == *p) {
+                let failed = chain.remove(pos);
+                chain.push(failed);
+            }
+        }
+        used = Some((heard.provider, heard.model.clone()));
+        if !heard.text.trim().is_empty() {
             let from = i as i64 * piece_ms;
             let to = if i + 1 == n { total_ms.max(from) } else { from + piece_ms };
-            segments.push(Segment { from_ms: from, to_ms: to, text: text.trim().to_string() });
+            segments.push(Segment { from_ms: from, to_ms: to, text: heard.text.trim().to_string() });
         }
     }
-    let model = super::dictation::dictation_model();
-    write_transcript(dir, sidecar, &segments, "gemini", &model, Value::Null, t0)
+    let (engine, model) = used
+        .map(|(p, m)| (p.id(), m))
+        .or_else(|| chain.first().map(|c| (c.provider.id(), c.model.clone())))
+        .unwrap_or(("none", String::new()));
+    let mut t = write_transcript(dir, sidecar, &segments, engine, &model, Value::Null, t0)?;
+    // The take says which engine it fell back from, and why.
+    if !fallback.is_empty() {
+        let whys: Vec<&str> = fallback.iter().filter_map(|f| f["why"].as_str()).collect();
+        let label = super::stt::Provider::ALL.into_iter().find(|p| p.id() == engine).map(|p| p.label()).unwrap_or(engine);
+        t["note"] = json!(format!("{label} transcribed this because {}.", whys.join(", and ")));
+        t["fallback"] = Value::Array(fallback);
+    }
+    Ok(t)
 }
 
 /// whisper-cli's `-oj` output as segments, blank ones dropped.
@@ -1175,7 +1241,7 @@ pub(crate) fn mark_unavailable(owed: &[(PathBuf, Value)], why: &str) {
         if t["status"] != "unavailable" || t["error"] != why {
             let _ = set_transcript(
                 path,
-                json!({"status": "unavailable", "error": why, "attempts": t["attempts"]}),
+                json!({"status": "unavailable", "error": why, "attempts": t["attempts"], "fresh": t["fresh"]}),
             );
         }
     }
@@ -1207,13 +1273,17 @@ pub(crate) fn transcribe_pending_with(dir: &Path, budget: Duration, plan: &Plan,
     let (engine, local) = plan.engine();
     let local = match engine {
         Engine::Unavailable(why) => {
-            mark_unavailable(&owed, &why);
-            return 0;
+            // Words the app heard need no engine here.
+            let (whole, rest): (Vec<_>, Vec<_>) = owed.into_iter().partition(|(_, v)| super::recording_live::needs_no_engine(v));
+            mark_unavailable(&rest, &why);
+            if whole.is_empty() { return 0; }
+            owed = whole;
+            None
         }
         Engine::Local => local.ok(),
-        Engine::Gemini => None,
+        Engine::Cloud => None,
     };
-    let ffmpeg_for_gemini = super::file_viewer::find_bin("ffmpeg");
+    let ffmpeg_for_cloud = super::file_viewer::find_bin("ffmpeg");
     LAST_UNAVAILABLE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1243,20 +1313,19 @@ pub(crate) fn transcribe_pending_with(dir: &Path, budget: Duration, plan: &Plan,
         }
         if set_transcript(
             &path,
-            json!({"status": "running", "running_since": now_ms(), "attempts": attempts, "crashes": crashes}),
+            json!({"status": "running", "running_since": now_ms(), "attempts": attempts, "crashes": crashes, "fresh": v["transcript"]["fresh"]}),
         )
         .is_err()
         {
             continue;
         }
         // Transcribed live: the pieces are kept and only the tail is new work.
-        let from_live = super::recording_live::ClipEngine::from_plan(plan).ok()
-            .and_then(|eng| super::recording_live::transcribe_with_live(dir, &v, &eng));
-        let result = match (from_live, &local, &plan.gemini) {
+        let from_live = super::recording_live::transcribe_with_live(dir, &v, super::recording_live::ClipEngine::from_plan(plan).ok().as_ref());
+        let result = match (from_live, &local, plan.cloud.is_empty()) {
             (Some(r), _, _) => r,
             (None, Some((ffmpeg, tr)), _) => transcribe_one(dir, &v, tr, ffmpeg),
-            (None, None, Some((key, vocab))) => transcribe_one_gemini(dir, &v, ffmpeg_for_gemini.as_deref(), key, vocab),
-            (None, None, None) => Err("no transcription engine".to_string()),
+            (None, None, false) => transcribe_one_cloud(dir, &v, ffmpeg_for_cloud.as_deref(), &plan.cloud, &plan.vocab),
+            (None, None, true) => Err("no transcription engine".to_string()),
         };
         match result {
             Ok(mut t) => {
@@ -1278,7 +1347,7 @@ pub(crate) fn transcribe_pending_with(dir: &Path, budget: Duration, plan: &Plan,
                 );
                 let _ = set_transcript(
                     &path,
-                    json!({"status": "failed", "error": e, "attempts": attempts, "finished_at": now_ms()}),
+                    json!({"status": "failed", "error": e, "attempts": attempts, "finished_at": now_ms(), "fresh": v["transcript"]["fresh"]}),
                 );
             }
         }
@@ -1301,7 +1370,9 @@ pub async fn transcribe_pending(state: AppState) {
         // Sessions first: a finished or abandoned session becomes a filed
         // recording, which this same tick can then transcribe.
         let ffmpeg = super::file_viewer::find_bin("ffmpeg");
-        let (filed, failed) = super::recording_sessions::finish_sessions_in(&dir, ffmpeg.as_deref(), now_ms());
+        let (filed, failed) = super::recording_sessions::session_folders(&dir).iter()
+            .map(|d| super::recording_sessions::finish_sessions_in(d, ffmpeg.as_deref(), now_ms()))
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         if filed + failed > 0 {
             tracing::info!(filed, failed, measured = true, n_considered = filed + failed,
                 verdict = "recording_sessions_tick", "recordings: assembled finished sessions");
@@ -1344,8 +1415,11 @@ async fn config_json(state: &AppState) -> anyhow::Result<Value> {
             "model": model_name, "model_path": t.model.display().to_string(), "threads": t.threads,
             "setting": setting,
         }),
-        (Engine::Gemini, _) => json!({
-            "available": true, "engine": "gemini", "model": super::dictation::dictation_model(),
+        (Engine::Cloud, _) => json!({
+            "available": true,
+            "engine": plan.cloud.first().map(|c| c.provider.id()).unwrap_or("none"),
+            "model": plan.cloud.first().map(|c| c.model.clone()).unwrap_or_default(),
+            "fallback": plan.cloud.iter().skip(1).map(|c| c.provider.id()).collect::<Vec<_>>(),
             "setting": setting,
         }),
         (Engine::Unavailable(why), _) => json!({
@@ -1471,8 +1545,13 @@ async fn get_one(State(state): State<AppState>, AxPath(id): AxPath<String>) -> R
         if let Some(f) = v["transcript"]["segments_file"].as_str().map(str::to_string) {
             if let Some(j) = read_json(&dir.join(f)) {
                 v["transcript"]["segments"] = j["segments"].clone();
+                if let Some(i) = super::recording_insights::of(&j["segments"]) {
+                    v["insights"] = i;
+                }
             }
         }
+        v["them_name"] = json!(super::recording_insights::them_name(&v));
+        v["formats"] = json!(super::recording_insights::FORMATS.iter().map(|f| json!({"id": f.0, "name": f.1})).collect::<Vec<_>>());
         if let Some(md) = v["notes"]["md"].as_str().map(str::to_string) {
             if let Ok(text) = std::fs::read_to_string(dir.join(md)) {
                 v["notes"]["text"] = json!(text);
@@ -1489,7 +1568,10 @@ async fn get_one(State(state): State<AppState>, AxPath(id): AxPath<String>) -> R
     }
 }
 
-async fn retranscribe(State(state): State<AppState>, AxPath(id): AxPath<String>) -> Response {
+/// `POST /{id}/transcribe`: again, from the audio. `{"keep": true}` keeps the
+/// words there are and fills only the stretches with sound and no words.
+async fn retranscribe(State(state): State<AppState>, AxPath(id): AxPath<String>, body: axum::body::Bytes) -> Response {
+    let keep = serde_json::from_slice::<Value>(&body).is_ok_and(|b| b["keep"] == true);
     if !valid_id(&id) {
         return err(StatusCode::NOT_FOUND, "no such recording");
     }
@@ -1500,7 +1582,7 @@ async fn retranscribe(State(state): State<AppState>, AxPath(id): AxPath<String>)
     let key = id.clone();
     let reset = tokio::task::spawn_blocking(move || {
         let (path, _) = find_sidecar(&dir, &key)?;
-        set_transcript(&path, json!({"status": "pending", "attempts": 0})).ok()
+        set_transcript(&path, json!({"status": "pending", "attempts": 0, "fresh": !keep})).ok()
     })
     .await
     .ok()
@@ -1520,6 +1602,121 @@ async fn retranscribe(State(state): State<AppState>, AxPath(id): AxPath<String>)
         .into_response()
 }
 
+/// `POST /{id}/trim {from_ms, to_ms}` keeps the part of a recording between
+/// two times as `<base>.trim.<ext>` beside it; `{restore: true}` removes that
+/// copy. The original is never changed, so a trim can always be undone
+/// (Athena's trim with restore, research/athena-vs-amux-2026-12-20.md item 12).
+/// The copy holds nothing from outside the range ([`trim_args`]): a share link
+/// (the Record tab publishes through Apps) publishes this file when there is one.
+async fn trim(State(state): State<AppState>, AxPath(id): AxPath<String>, Json(body): Json<Value>) -> Response {
+    if !valid_id(&id) {
+        return err(StatusCode::NOT_FOUND, "no such recording");
+    }
+    let dir = match current_dir(&state).await {
+        Ok((d, _)) => d,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let restore = body.get("restore").and_then(Value::as_bool).unwrap_or(false);
+    let from = body.get("from_ms").and_then(Value::as_i64).unwrap_or(0);
+    let to = body.get("to_ms").and_then(Value::as_i64).unwrap_or(0);
+    if !restore && (from < 0 || to <= from) {
+        return err(StatusCode::BAD_REQUEST, "send {from_ms, to_ms} with to_ms after from_ms, or {restore: true}");
+    }
+    let ffmpeg = super::file_viewer::find_bin("ffmpeg");
+    let out = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let (path, v) = find_sidecar(&dir, &id).ok_or((StatusCode::NOT_FOUND, "no such recording".to_string()))?;
+        let file = v["file"].as_str().ok_or((StatusCode::CONFLICT, "the recording names no media file".to_string()))?.to_string();
+        let (base, ext) = file.rsplit_once('.').unwrap_or((file.as_str(), "mp4"));
+        let trimmed = dir.join(format!("{base}.trim.{ext}"));
+        if restore {
+            let had = trimmed.exists();
+            let _ = std::fs::remove_file(&trimmed);
+            let v = update_sidecar(&path, |v| {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("trim");
+                }
+            })
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            tracing::info!(id = %id, had_trim = had, measured = true, n_considered = 1, verdict = "recording_trim_restored",
+                "[recordings] the trimmed copy was removed; the original plays again");
+            return Ok(v);
+        }
+        if let Some(dur) = v["dur_ms"].as_i64().filter(|d| *d > 0) {
+            if from >= dur {
+                return Err((StatusCode::BAD_REQUEST, format!("from_ms is past the end of the recording ({dur} ms)")));
+            }
+        }
+        let ff = ffmpeg.ok_or((StatusCode::SERVICE_UNAVAILABLE, ffmpeg_missing()))?;
+        let src = dir.join(&file);
+        let tmp = dir.join(format!(".{base}.trim.{}.{ext}", ulid::Ulid::new()));
+        let video = v["media"] == "video" || matches!(ext, "mp4" | "mov");
+        let args = trim_args(&src, &tmp, ext, video, from, to);
+        // A video is encoded again: allow twice its length.
+        let ran = run_bounded(&ff, &args, Duration::from_secs(120 + (to - from).max(0) as u64 / 500));
+        let bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        if let Err(e) = ran.and_then(|_| if bytes > 0 { Ok(()) } else { Err("ffmpeg wrote an empty file".into()) }) {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(id = %id, from_ms = from, to_ms = to, measured = true, n_considered = 1, verdict = "recording_trim_failed",
+                "[recordings] trim failed: {e}");
+            return Err((StatusCode::UNPROCESSABLE_ENTITY, format!("the trim failed: {e}")));
+        }
+        std::fs::rename(&tmp, &trimmed).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(ms) = v["started_at"].as_i64() {
+            let _ = stamp_times(&trimmed, ms);
+        }
+        let name = trimmed.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let v = update_sidecar(&path, |v| {
+            v["trim"] = json!({ "from_ms": from, "to_ms": to, "file": name, "path": trimmed.display().to_string(),
+                                "bytes": bytes, "at": now_ms() });
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        tracing::info!(id = %id, from_ms = from, to_ms = to, bytes, measured = true, n_considered = 1, verdict = "recording_trimmed",
+            "[recordings] kept a trimmed copy beside the original");
+        Ok(v)
+    })
+    .await;
+    match out {
+        Ok(Ok(v)) => Json(json!({ "ok": true, "id": v["id"], "trim": v["trim"], "path": v["path"] })).into_response(),
+        Ok(Err((code, msg))) => err(code, msg),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// ffmpeg arguments that write `[from, to)` ms of `src` to `out`.
+///
+/// Sound alone is copied, which cuts to within one packet (about 20 ms). A
+/// video is encoded again. Copying it kept every frame back to the keyframe
+/// before the cut, so footage the owner had trimmed off was still in the file a
+/// share link publishes (measured 2026-12-21: asked for 3 s to 6 s, the file
+/// held 0 s to 6 s).
+///
+/// The seek lands on that keyframe and `fps=...:start_time=0` drops what comes
+/// before the cut. It also holds the last earlier frame over it: the Mac
+/// recorder writes a frame only when the screen changes, so a cut inside a
+/// still slide has no frame of its own there.
+fn trim_args(src: &Path, out: &Path, ext: &str, video: bool, from: i64, to: i64) -> Vec<String> {
+    let secs = |ms: i64| format!("{}.{:03}", ms / 1000, ms % 1000);
+    let (from_s, to_s, len_s) = (secs(from), secs(to), secs(to - from));
+    let (src, out) = (src.display().to_string(), out.display().to_string());
+    let mut a: Vec<&str> = vec!["-hide_banner", "-loglevel", "error", "-y"];
+    if video {
+        a.extend(["-noaccurate_seek", "-ss", &from_s, "-i", &src, "-to", &len_s, "-map", "0:v:0", "-map", "0:a?"]);
+        a.extend(["-vf", "fps=30:start_time=0", "-af", "aresample=async=1:first_pts=0"]);
+        if ext == "webm" {
+            a.extend(["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "4M", "-c:a", "libopus"]);
+        } else {
+            a.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac"]);
+        }
+    } else {
+        a.extend(["-ss", &from_s, "-to", &to_s, "-i", &src, "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"]);
+    }
+    if matches!(ext, "mp4" | "m4a" | "mov") {
+        a.extend(["-movflags", "+faststart"]);
+    }
+    a.push(&out);
+    a.into_iter().map(String::from).collect()
+}
+
 async fn upload(
     State(state): State<AppState>,
     Query(q): Query<UploadQuery>,
@@ -1533,8 +1730,17 @@ async fn upload(
         .to_string();
     let meta = match parse_meta(&q, &ctype, now_ms()) {
         Ok(m) => m,
-        Err((s, m)) => return err(s, m),
+        Err((s, m)) => {
+            if q.source.is_some() {
+                tracing::warn!(source = q.source.as_deref().unwrap_or(""), reason = %m, measured = true, n_considered = 1,
+                    verdict = "screen_recording_upload_failed", "screen recording refused before upload");
+            }
+            return err(s, m);
+        }
     };
+    if meta.is_video() {
+        return upload_video(state, meta, req).await;
+    }
     let body = match axum::body::to_bytes(req.into_body(), MAX_UPLOAD_BYTES).await {
         Ok(b) => b,
         Err(e) => {
@@ -1610,6 +1816,161 @@ async fn upload(
     }
 }
 
+/// Stream a screen recording to a scratch file in the folder, hashing as it
+/// goes, then file it the way an audio upload is filed. Never held in memory:
+/// an hour of screen is gigabytes.
+async fn upload_video(state: AppState, meta: RecordingMeta, req: Request) -> Response {
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let src = meta.source.unwrap_or("unknown");
+    let fail = |status: StatusCode, why: String| {
+        tracing::warn!(id = %meta.id, source = src, reason = %why, measured = true, n_considered = 1,
+            verdict = "screen_recording_upload_failed", "screen recording not saved");
+        err(status, why)
+    };
+    let (dir, dir_source) = match current_dir(&state).await {
+        Ok(v) => v,
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err((s, m)) = validate_dir(&dir.display().to_string()) {
+        return fail(s, format!("the recordings folder ({dir_source}) is refused: {m}"));
+    }
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("could not create {}: {e}", dir.display()));
+    }
+    let tmp = dir.join(format!(
+        ".{}.stream.{}.{}",
+        base_name(&meta),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+        meta.ext
+    ));
+    let mut file = match tokio::fs::File::create(&tmp).await {
+        Ok(f) => f,
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("could not write {}: {e}", tmp.display())),
+    };
+    let mut hasher = sha2::Sha256::new();
+    let mut len: u64 = 0;
+    let mut body = req.into_body().into_data_stream();
+    let mut broken: Option<(StatusCode, String)> = None;
+    while let Some(chunk) = body.next().await {
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                broken = Some((StatusCode::BAD_REQUEST, format!("the upload broke off after {len} bytes: {e}")));
+                break;
+            }
+        };
+        len += chunk.len() as u64;
+        if len > MAX_VIDEO_UPLOAD_BYTES {
+            broken = Some((StatusCode::PAYLOAD_TOO_LARGE, format!("the video is over {} GB", MAX_VIDEO_UPLOAD_BYTES >> 30)));
+            break;
+        }
+        hasher.update(&chunk);
+        if let Err(e) = file.write_all(&chunk).await {
+            broken = Some((StatusCode::INTERNAL_SERVER_ERROR, format!("could not write the video: {e}")));
+            break;
+        }
+    }
+    if broken.is_none() {
+        if let Err(e) = file.flush().await {
+            broken = Some((StatusCode::INTERNAL_SERVER_ERROR, format!("could not write the video: {e}")));
+        }
+    }
+    drop(file);
+    if broken.is_none() && len == 0 {
+        broken = Some((StatusCode::BAD_REQUEST, "the recording is empty".into()));
+    }
+    if let Some((s, why)) = broken {
+        let _ = std::fs::remove_file(&tmp);
+        return fail(s, why);
+    }
+    let sha = hex::encode(hasher.finalize());
+    let id = meta.id.clone();
+    let m2 = meta.clone();
+    let stored = tokio::task::spawn_blocking(move || {
+        let ffmpeg = super::file_viewer::find_bin("ffmpeg");
+        let _g = folder_lock();
+        if let Some(found) = existing_upload(&dir, &m2, &sha) {
+            let _ = std::fs::remove_file(&tmp);
+            return found;
+        }
+        file_upload(&dir, &m2, &tmp, &sha, len, ffmpeg.as_deref(), None)
+    })
+    .await;
+    match stored {
+        Ok(Ok((sidecar, deduped))) => {
+            let triggered = !deduped && registry::trigger(registry::ids::RECORDINGS_TRANSCRIBE);
+            if !deduped {
+                tracing::info!(id = %id, source = src, dur_ms = meta.dur_ms, bytes = sidecar["bytes"].as_u64().unwrap_or(0),
+                    path = sidecar["path"].as_str().unwrap_or(""), metadata_embedded = sidecar["metadata_embedded"].as_bool().unwrap_or(false),
+                    measured = true, n_considered = 1, verdict = "screen_recording_saved", "screen recording saved");
+            }
+            let mut out = sidecar;
+            out["ok"] = json!(true);
+            out["deduped"] = json!(deduped);
+            out["transcribe_triggered"] = json!(triggered);
+            Json(out).into_response()
+        }
+        Ok(Err(StoreError::Conflict { existing_sha256, file })) => {
+            tracing::warn!(id = %id, source = src, reason = "id_conflict", measured = true, n_considered = 1,
+                verdict = "screen_recording_upload_failed", "screen recording refused: the id holds a different file");
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("recording {id} is already stored as {file} with a different file; nothing was overwritten"),
+                    "kind": "id_conflict",
+                    "existing_sha256": existing_sha256,
+                    "file": file,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(StoreError::Io(e))) => fail(StatusCode::INTERNAL_SERVER_ERROR, format!("could not store the recording: {e}")),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// What a recorder reports about a screen recording the server cannot see:
+/// it started, it stopped, or it failed (a permission macOS or the browser
+/// withheld, an upload that broke). One verdict per event, in the server log
+/// a sweep already reads: `screen_recording_{started,stopped,saved,failed,interrupted}`.
+async fn screen_event(body: axum::body::Bytes) -> Response {
+    let v: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let clip = |k: &str| -> String {
+        v[k].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(300).collect()
+    };
+    let event = clip("event");
+    let Some(verdict) = (match event.as_str() {
+        "started" => Some("screen_recording_started"),
+        "stopped" => Some("screen_recording_stopped"),
+        "saved" => Some("screen_recording_saved"),
+        "failed" => Some("screen_recording_failed"),
+        // The capture paused under a recording that is still running: the
+        // window was minimized or hidden (owner, 2026-12-14).
+        "interrupted" => Some("screen_recording_interrupted"),
+        _ => None,
+    }) else {
+        return err(StatusCode::BAD_REQUEST, "event must be started, stopped, saved, failed or interrupted");
+    };
+    let source = clip("source");
+    if !SCREEN_SOURCES.contains(&source.as_str()) {
+        return err(StatusCode::BAD_REQUEST, format!("source must be one of {}", SCREEN_SOURCES.join(", ")));
+    }
+    let reason = clip("reason");
+    let path = clip("path");
+    let id = clip("id");
+    let dur_ms = v["dur_ms"].as_i64().unwrap_or(-1);
+    let bytes = v["bytes"].as_i64().unwrap_or(-1);
+    if event == "failed" {
+        tracing::warn!(id = %id, source = %source, reason = %reason, dur_ms, bytes, measured = true, n_considered = 1,
+            verdict, "screen recording failed on the device");
+    } else {
+        tracing::info!(id = %id, source = %source, reason = %reason, dur_ms, bytes, path = %path, measured = true,
+            n_considered = 1, verdict, "screen recording event from the device");
+    }
+    Json(json!({"ok": true, "verdict": verdict})).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1631,6 +1992,7 @@ mod tests {
             location: None,
             device: "test".into(),
             recovered: false,
+            source: None,
         }
     }
 
@@ -1999,6 +2361,153 @@ mod tests {
         )
     }
 
+    /// A screen recording streams into the chosen folder as a video, keeps its
+    /// source, is deduped on retry, and its events are checked.
+    #[tokio::test]
+    async fn a_screen_recording_lands_in_the_folder_as_video_with_its_source() {
+        if env_dir().is_some() {
+            eprintln!("SKIPPED: {ENV_DIR} is set in this environment and would win over the test folder");
+            return;
+        }
+        let (app, tmp) = app();
+        let folder = tmp.path().join("Recordings");
+        let body = json!({"dir": folder.display().to_string()}).to_string().into_bytes();
+        let (st, _) = call(&app, "POST", "/api/recordings/config", "application/json", body).await;
+        assert_eq!(st, StatusCode::OK);
+        let video = b"not really an mp4, ffmpeg refuses it and the bytes are kept".repeat(500);
+        let uri = format!("/api/recordings/upload?id=screen-test-1&started_at={T0}&dur_ms=10000&tz_offset_min=-240&source=mac-window");
+        let (st, v) = call(&app, "POST", &uri, "video/mp4", video.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["media"], "video");
+        assert_eq!(v["source"], "mac-window");
+        assert_eq!(v["deduped"], false);
+        let file = v["file"].as_str().unwrap();
+        assert!(file.ends_with("_screen-test-1.mp4"), "{file}");
+        assert_eq!(std::fs::read(folder.join(file)).unwrap(), video, "the bytes as uploaded");
+        assert!(
+            !std::fs::read_dir(&folder).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".stream.")),
+            "no scratch file is left behind"
+        );
+        let (st, again) = call(&app, "POST", &uri, "video/mp4", video.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{again}");
+        assert_eq!(again["deduped"], true);
+        let (st, other) = call(&app, "POST", &uri, "video/mp4", b"different".to_vec()).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{other}");
+        let (st, _) = call(&app, "POST", &uri.replace("mac-window", "webcam"), "video/mp4", video.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "an unknown source is refused");
+        let (st, list) = call(&app, "GET", "/api/recordings", "", vec![]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list["recordings"][0]["media"], "video");
+        let (st, e) = call(&app, "POST", "/api/recordings/screen/events", "application/json",
+            br#"{"event":"failed","source":"browser","reason":"permission denied"}"#.to_vec()).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        assert_eq!(e["verdict"], "screen_recording_failed");
+        // A capture that paused under a running recording is its own verdict.
+        let (st, e) = call(&app, "POST", "/api/recordings/screen/events", "application/json",
+            br#"{"event":"interrupted","source":"browser","reason":"video_muted hidden=1"}"#.to_vec()).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        assert_eq!(e["verdict"], "screen_recording_interrupted");
+        let (st, _) = call(&app, "POST", "/api/recordings/screen/events", "application/json",
+            br#"{"event":"exploded","source":"browser"}"#.to_vec()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    /// Trim keeps a copy of the chosen part beside the original, which is never
+    /// touched, and restore removes the copy. Uses the real ffmpeg when present.
+    #[tokio::test]
+    async fn a_trim_keeps_the_original_and_restore_removes_the_copy() {
+        if env_dir().is_some() {
+            eprintln!("SKIPPED: {ENV_DIR} is set in this environment and would win over the test folder");
+            return;
+        }
+        let Some(ff) = super::super::file_viewer::find_bin("ffmpeg") else {
+            eprintln!("SKIPPED: ffmpeg not installed, trim was not exercised");
+            return;
+        };
+        let (app, tmp) = app();
+        let folder = tmp.path().join("Recordings");
+        let body = json!({"dir": folder.display().to_string()}).to_string().into_bytes();
+        let (st, _) = call(&app, "POST", "/api/recordings/config", "application/json", body).await;
+        assert_eq!(st, StatusCode::OK);
+        let src = tmp.path().join("src.mp4");
+        let made = std::process::Command::new(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=4:size=64x48:rate=10",
+                   "-g", "5", "-pix_fmt", "yuv420p"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let video = std::fs::read(&src).unwrap();
+        let uri = format!("/api/recordings/upload?id=trim-test-1&started_at={T0}&dur_ms=4000&tz_offset_min=0&source=mac-display");
+        let (st, v) = call(&app, "POST", &uri, "video/mp4", video).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let original = folder.join(v["file"].as_str().unwrap());
+        let before = std::fs::read(&original).unwrap();
+        let (st, bad) = call(&app, "POST", "/api/recordings/trim-test-1/trim", "application/json", br#"{"from_ms":2000,"to_ms":1000}"#.to_vec()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+        let (st, t) = call(&app, "POST", "/api/recordings/trim-test-1/trim", "application/json", br#"{"from_ms":1000,"to_ms":3000}"#.to_vec()).await;
+        assert_eq!(st, StatusCode::OK, "{t}");
+        let copy = std::path::PathBuf::from(t["trim"]["path"].as_str().unwrap());
+        assert!(copy.file_name().unwrap().to_string_lossy().ends_with("_trim-test-1.trim.mp4"), "{t}");
+        assert!(copy.exists() && std::fs::metadata(&copy).unwrap().len() > 0);
+        assert!(std::fs::metadata(&copy).unwrap().len() < before.len() as u64, "the copy holds less than the whole recording");
+        assert_eq!(std::fs::read(&original).unwrap(), before, "the original is untouched");
+        let (_, one) = call(&app, "GET", "/api/recordings/trim-test-1", "", vec![]).await;
+        assert_eq!((one["trim"]["from_ms"].as_i64(), one["trim"]["to_ms"].as_i64()), (Some(1000), Some(3000)), "{one}");
+        let (st, r) = call(&app, "POST", "/api/recordings/trim-test-1/trim", "application/json", br#"{"restore":true}"#.to_vec()).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert!(!copy.exists() && r["trim"].is_null(), "{r}");
+        assert_eq!(std::fs::read(&original).unwrap(), before);
+    }
+
+    /// What was cut off is not in the file: red until 3 s, green until 6 s, then
+    /// blue, with one keyframe at 0. Trimming 4 s to 5.5 s must leave only green,
+    /// from every frame stored (the edit list ignored), whether the screen moved
+    /// or stood still (frames only where the colour changes).
+    #[test]
+    fn a_trimmed_video_holds_nothing_from_outside_the_cut() {
+        let Some(ff) = super::super::file_viewer::find_bin("ffmpeg") else {
+            eprintln!("SKIPPED: ffmpeg not installed, trim was not exercised");
+            return;
+        };
+        let run = |args: &[&str]| {
+            let o = std::process::Command::new(&ff).args(["-hide_banner", "-loglevel", "error", "-y"]).args(args).output().unwrap();
+            assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            o.stdout
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |n: &str| tmp.path().join(n).display().to_string();
+        let (moving, still, out) = (at("moving.mp4"), at("still.mp4"), at("out.mp4"));
+        run(&["-f", "lavfi", "-i", "color=red:s=64x48:r=30:d=3[a];color=lime:s=64x48:r=30:d=3[b];color=blue:s=64x48:r=30:d=3[c];[a][b][c]concat=n=3",
+              "-g", "600", "-keyint_min", "600", "-sc_threshold", "0", "-pix_fmt", "yuv420p", &moving]);
+        run(&["-i", &moving, "-vf", "select='eq(n,0)+eq(n,90)+eq(n,180)+eq(n,269)'", "-fps_mode", "vfr", "-g", "600", &still]);
+        for src in [&moving, &still] {
+            let args = trim_args(Path::new(src), Path::new(&out), "mp4", true, 4000, 5500);
+            run_bounded(&ff, &args, Duration::from_secs(60)).unwrap();
+            let rgb = run(&["-ignore_editlist", "1", "-i", &out, "-vf", "scale=1:1,format=rgb24", "-f", "rawvideo", "-"]);
+            let frames: Vec<&[u8]> = rgb.chunks(3).collect();
+            assert!((40..=50).contains(&frames.len()), "1.5 s at 30 fps, got {} frames from {src}", frames.len());
+            let outside = frames.iter().filter(|p| p[1] < 150 || p[0] > 100 || p[2] > 100).count();
+            assert_eq!(outside, 0, "{outside} of {} frames of {src} are from outside the cut", frames.len());
+        }
+    }
+
+    #[test]
+    fn a_screen_recording_remux_keeps_the_video_stream() {
+        let mut m = meta("screen-1");
+        m.ext = "mp4";
+        m.mime = "video/mp4".into();
+        m.source = Some("mac-display");
+        let args = metadata_args(&m, Path::new("/in.mp4"), Path::new("/out.mp4"));
+        let i = args.iter().position(|a| a == "-map").unwrap();
+        assert_eq!(args[i + 1], "0", "{args:?}");
+        assert!(args.iter().any(|a| a.starts_with("title=Screen recording")), "{args:?}");
+        assert!(args.iter().any(|a| a.contains("+faststart")), "{args:?}");
+        let audio = metadata_args(&meta("audio-1"), Path::new("/in.m4a"), Path::new("/out.m4a"));
+        let i = audio.iter().position(|a| a == "-map").unwrap();
+        assert_eq!(audio[i + 1], "0:a");
+    }
+
     /// The shipped routes end to end: choose a folder, upload twice, list, read one.
     #[tokio::test]
     async fn a_device_upload_lands_in_the_chosen_folder_once_and_is_listed() {
@@ -2115,16 +2624,14 @@ mod tests {
             r#"{"candidates":[{"content":{"parts":[{"text":"Pick up the van keys."}]}}]}"#,
         )
         .await;
-        *super::super::dictation::tests::GEMINI_BASE_OVERRIDE.lock().unwrap() = Some(base);
         let dir = tempfile::tempdir().unwrap();
         let mut m = meta("rGem01");
         m.mime = "audio/wav".into();
         m.ext = "wav";
         store_upload(dir.path(), &m, &wav(), None).unwrap();
         let d = dir.path().to_path_buf();
-        let gemini = Plan { pref: super::super::transcription::Pref::Gemini, gemini: Some(("test-key".into(), String::new())) };
+        let gemini = Plan { pref: super::super::transcription::Pref::Gemini, cloud: vec![cloud(super::super::stt::Provider::Gemini, &base)], vocab: String::new() };
         let done = tokio::task::spawn_blocking(move || transcribe_pending_in(&d, TICK_BUDGET, &gemini)).await.unwrap();
-        *super::super::dictation::tests::GEMINI_BASE_OVERRIDE.lock().unwrap() = None;
         assert_eq!(done, 1);
         let (_, v) = find_sidecar(dir.path(), "rGem01").unwrap();
         assert_eq!(v["transcript"]["status"], "done", "{v}");
@@ -2134,24 +2641,65 @@ mod tests {
         {
             let req = seen.lock().unwrap();
             assert_eq!(req.len(), 1);
-            assert!(req[0].path_and_query.contains("key=test-key"), "Dictate's key is the one used");
+            assert!(req[0].headers.iter().any(|(k, v)| k == "x-goog-api-key" && v == "test-key"), "Dictate's key is the one used");
+            assert!(!req[0].path_and_query.contains("test-key"), "the key is never in the URL");
             assert!(String::from_utf8_lossy(&req[0].body).contains("inline_data"), "the audio is sent inline");
         }
 
         // Local only, on a host whose local engine is missing: the reason names the setting.
         store_upload(dir.path(), &meta("rLoc01"), b"x", None).unwrap();
-        let local = Plan { pref: super::super::transcription::Pref::Local, gemini: Some(("test-key".into(), String::new())) };
+        let local = Plan { pref: super::super::transcription::Pref::Local, cloud: vec![], vocab: String::new() };
         if local_status().is_err() {
             let d = dir.path().to_path_buf();
             tokio::task::spawn_blocking(move || transcribe_pending_in(&d, TICK_BUDGET, &local)).await.unwrap();
             let (_, v) = find_sidecar(dir.path(), "rLoc01").unwrap();
             assert_eq!(v["transcript"]["status"], "unavailable");
             let why = v["transcript"]["error"].as_str().unwrap();
-            assert!(why.contains(super::super::transcription::SETTING) && why.contains("Local only"), "{why}");
+            assert!(why.contains(super::super::transcription::SETTING) && why.contains("Local model"), "{why}");
             assert_eq!(why.contains("brew "), cfg!(target_os = "macos"), "{why}");
         } else {
             eprintln!("SKIPPED the Local only half: this host has whisper.cpp");
         }
+    }
+
+    fn cloud(p: super::super::stt::Provider, base: &str) -> super::super::stt::Cloud {
+        let model = match p {
+            super::super::stt::Provider::Gemini => "gemini-2.5-flash",
+            super::super::stt::Provider::ElevenLabs => "scribe_v1",
+            _ => "gpt-4o-transcribe",
+        };
+        super::super::stt::Cloud { provider: p, model: model.into(), key: "test-key".into(), base: base.into() }
+    }
+
+    /// A recording (a voice note included) set to OpenAI, on an account out of
+    /// credits: ElevenLabs transcribes it, and the transcript says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recording_falls_back_from_an_empty_account_and_says_why() {
+        let _g = super::super::stt::tests::LAST_LOCK.lock().await;
+        use super::super::stt::{tests::stub, Provider};
+        let (oa, oa_seen) = stub(StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error": {"message": "You exceeded your current quota", "code": "insufficient_quota"}}"#).await;
+        let (el, el_seen) = stub(StatusCode::OK, r#"{"text": "Call the dentist at four."}"#).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = meta("rFb01");
+        m.mime = "audio/wav".into();
+        m.ext = "wav";
+        store_upload(dir.path(), &m, &wav(), None).unwrap();
+        let d = dir.path().to_path_buf();
+        // OpenAI is chosen; a local engine must not take the recording first.
+        let plan = Plan { pref: super::super::transcription::Pref::Gemini,
+            cloud: vec![cloud(Provider::OpenAI, &oa), cloud(Provider::ElevenLabs, &el)], vocab: String::new() };
+        let done = tokio::task::spawn_blocking(move || transcribe_pending_in(&d, TICK_BUDGET, &plan)).await.unwrap();
+        super::super::stt::note(Provider::OpenAI, None);
+        assert_eq!(done, 1);
+        let (_, v) = find_sidecar(dir.path(), "rFb01").unwrap();
+        let t = &v["transcript"];
+        assert_eq!((t["status"].as_str(), t["engine"].as_str(), t["model"].as_str()), (Some("done"), Some("elevenlabs"), Some("scribe_v1")), "{v}");
+        assert_eq!(t["fallback"][0]["engine"], "openai", "{v}");
+        assert_eq!(t["note"], "ElevenLabs transcribed this because the OpenAI account is out of credits.", "{v}");
+        assert_eq!((oa_seen.lock().unwrap().len(), el_seen.lock().unwrap().len()), (1, 1));
+        let md = std::fs::read_to_string(dir.path().join(t["md"].as_str().unwrap())).unwrap();
+        assert!(md.contains("Call the dentist at four."), "{md}");
     }
 
     #[test]

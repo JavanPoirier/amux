@@ -54,7 +54,7 @@ function installMissingStubs(src,ctx){
 function harness(queue,replies,transport=null){
  const requests=[],patches=[],signals=[],timers=[],beacons=[],peekNudges=[];
  const element={classList:{add(){},remove(){},contains(){return false;}},textContent:'',innerHTML:''};
- const ctx=vm.createContext({peekSession:'test-worker',_outboxDeliveryLock:(name,work)=>work(),_peekKickFast:()=>peekNudges.push(Date.now()),Date,Set,console,Response,JSON,navigator:{onLine:true},_upqList:async()=>[],_uploadSyncPending:false,_dictSyncClips:async()=>[],_dictPendingBadge:async()=>{},_dictPendingN:0,_dictAttentionN:0,_dictSyncPending:false,_dictPendingRows:[],_dictFlushing:0,_syncChecklist:[],_syncBannerRequested:false,_syncBannerAuto:false,_syncPillText:'',_syncChecklistAt:0,updateConnectionStatus(){},_clearSyncTransientToast(){},_syncBannerBeacon:(phase,items)=>beacons.push({phase,n:(items||[]).length}),encodeURIComponent,decodeURIComponent,document:{getElementById:()=>element},drafts:[],offlineQueue:queue,_outboxActive:new Set(),_outboxOwned:new Map(),_outboxOwnedMissing:()=>0,describeOp:()=> 'test send',esc:s=>s,
+ const ctx=vm.createContext({peekSession:'test-worker',_outboxDeliveryLock:(name,work)=>work(),_peekKickFast:()=>peekNudges.push(Date.now()),Date,Set,console,Response,JSON,navigator:{onLine:true},_upqList:async()=>[],_uploadSyncPending:false,_dictSyncClips:async()=>[],_dictPendingBadge:async()=>{},_dictPendingN:0,_dictAttentionN:0,_dictSyncPending:false,_dictPendingRows:[],_dictFlushing:0,_syncChecklist:[],_syncBannerRequested:false,_syncBannerAuto:false,_syncPillText:'',_syncChecklistAt:0,updateConnectionStatus(){},_clearSyncTransientToast(){},_syncBannerBeacon:(phase,items)=>beacons.push({phase,n:(items||[]).length}),encodeURIComponent,decodeURIComponent,document:{getElementById:()=>element},drafts:[],offlineQueue:queue,_outboxActive:new Set(),_outboxOwned:new Map(),_outboxAckedMsgIds:new Set(),_outboxOwnedMissing:()=>0,describeOp:()=> 'test send',esc:s=>s,_icon:(n)=>'<svg data-icon="'+n+'"></svg>',
   _outboxLock:async(_,f)=>f(),_readQueue:()=>queue,_interactionReplay:()=>({id:'int-test'}),_outboxQueueable:()=>true,_mutateQueue:async f=>f(queue),_authHeaders:h=>h,
   _boundedMutationFetch:async(url,opts)=>{requests.push({url,opts});if(transport)return transport(url,opts);const r=replies.shift();assert(r,'unexpected request');if(r instanceof Error)throw r;return new Response(JSON.stringify(r.body),{status:r.status});},
   _apiErrText:async r=>(await r.json()).error,_ownerMentionHeaders:(u,b,h)=>h,_interactionSet:(_,v)=>patches.push(v),_interactionAcknowledge:async()=>{},
@@ -105,6 +105,15 @@ test('a released reservation is sent once with the same identity (AMUX-4594)',as
  assert.deepEqual(h.requests.map(r=>r.opts.method),['GET','POST']);
  assert.equal(JSON.parse(h.requests[1].opts.body).msg_id,'same-identity');
  assert(h.signals.some(s=>s.kind==='acceptance_released'&&s.measured===true));
+});
+test('a released reservation is resent under a new interaction id, never replayed (2026-12-22)',async()=>{
+ const h=harness([pending({delivery_uncertain:true,options:{method:'POST',headers:{'X-Amux-Interaction-Id':'int-original'},body:JSON.stringify({text:'continue',msg_id:'same-identity'})}})],[{status:200,body:{accepted:false,released:true,delivered:false,msg_id:'same-identity'}},{status:200,body:{ok:true,deduped:true,id:'sent-1'}}]);
+ await h.drain();
+ const resend=h.requests[1].opts;
+ assert.equal(resend.method,'POST');
+ assert.notEqual(resend.headers['X-Amux-Interaction-Id'],'int-original','the old interaction id would be replayed, not sent');
+ assert.equal(JSON.parse(resend.body).msg_id,'same-identity','the message identity is kept, so the send still dedups');
+ assert(h.signals.some(s=>s.kind==='acceptance_released'&&s.fresh_interaction===1));
 });
 test('an expired reservation drains the entry without ever resending it',async()=>{
  const h=harness([pending({delivery_uncertain:true,timestamp:Date.now()-13*86400000})],[{status:200,body:{accepted:false,expired:true,delivered:'unknown',msg_id:'same-identity'}}]);
@@ -279,7 +288,7 @@ test('a blocked send with no server answer is retried, then says it never reache
  capped.run('_outboxSettleDecisions(offlineQueue)');
  assert.equal(capped.queue[0].needs_decision,'unreached');assert.match(capped.queue[0].error,/Never reached the server: Fetch is aborted/);
 });
-// Ethan, 2026-11-28 ("anything that weren't sent, upon connection to server
+// The owner, 2026-11-28 ("anything that weren't sent, upon connection to server
 // are automatically resent"): while the server answers this page, a capped
 // send that never reached it is re-armed with a fresh count, not left waiting
 // for a Retry click. The delivery pass gives up at 5 attempts without sending,
@@ -295,4 +304,26 @@ test('a send the server refused is still refused, with its status recorded',asyn
  await h.drain();
  assert.equal(h.queue[0].needs_decision,'refused');assert.equal(h.queue[0].refused_status,403);
  assert.equal(h.run('_outboxSettleDecisions(offlineQueue)'),0,'a real refusal is not re-armed');
+});
+
+// The owner, 2026-12-22: a "Send to desktop" pending for 32 hours ("this keeps
+// happening"). It was a bare Send with no text, re-sent 8,202 times in a day.
+test('an answer of "nothing to deliver" settles the send instead of circling',async()=>{
+ const h=harness([pending({options:{method:'POST',headers:{},body:JSON.stringify({text:'',msg_id:'same-identity'})}})],[{status:200,body:{ok:true,message:'no suggestion found',submitted:false,submission:'no_effect'}}]);
+ await h.drain();
+ assert.equal(h.queue.length,0);assert.equal(h.requests.length,1);
+});
+test('a send released again and again stops at the cap and waits for the reader',async()=>{
+ const released={status:200,body:{accepted:false,released:true,delivered:false,msg_id:'same-identity'}},vague={status:200,body:{ok:true,submission:'unverified'}};
+ const h=harness([pending({delivery_uncertain:true})],[released,vague,released,vague,released,vague,released]);
+ for(let i=0;i<4;i++)await h.drain();
+ assert.equal(h.requests.filter(r=>r.opts.method==='POST').length,3);
+ assert.equal(h.queue.length,1);assert.equal(h.queue[0].needs_decision,'unconfirmed');
+ assert(h.signals.some(s=>s.kind==='acceptance_release_loop'&&s.releases===4));
+});
+test('a blank Send does not outlive the moment it was pressed; a message with text does',()=>{
+ const h=harness([],[]);
+ const kept=h.run(`(()=>{const at=Date.now()-3*60000,mk=(id,text)=>({id,url:'/api/sessions/w/send',options:{body:JSON.stringify({text,msg_id:id})},timestamp:at});
+  const list=[mk('blank',''),mk('words','hello')];const dropped=_outboxDropLifecycle(list);return JSON.stringify([list.map(q=>q.id),dropped.map(d=>d.action+':'+d.worker)]);})()`);
+ assert.equal(kept,'[["words"],["enter:w"]]');
 });

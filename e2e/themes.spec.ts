@@ -2,7 +2,7 @@ import { test, expect } from './fixtures';
 import type { Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 
-// Ethan, 2026-10-26: one design system with a theme engine. "changing a theme
+// The owner, 2026-10-26: one design system with a theme engine. "changing a theme
 // updates the entire UI immediately; users can create, upload, preview,
 // activate, and export themes". These run the real dashboard against the e2e
 // server and look at what a person sees: computed colors on every surface.
@@ -46,7 +46,7 @@ async function boot(page: Page, hash = '#view=sessions') {
 // Settings > Device holds Appearance, where the Theme picker is.
 async function openAppearance(page: Page) {
   await page.locator('#settings-btn').click();
-  await page.locator('.settings-tab-btn[data-stab="device"]').click();
+  await page.evaluate(() => (window as any)._settingsTab('device'));
   await expect(page.locator('#theme-select')).toBeVisible();
 }
 const bodyBg = (page: Page) => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
@@ -85,6 +85,9 @@ async function probe(page: Page, on: boolean) {
     el.textContent = 'html body,html body.light{' + tokens.map(([p, v]) => p + ':' + v).join(';') + '}';
   }, on);
 }
+
+// A prefs read still in the route handler when a test ends is not that test's failure.
+test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); });
 
 test('every built-in theme is offered in Settings and applies to the whole UI at once', async ({ page }) => {
   await boot(page);
@@ -229,17 +232,25 @@ test('preview shows a theme everywhere and closing the dialog puts yours back', 
 
 test('create: edit a color with live preview, validation blocks a bad one, save and use', async ({ page }) => {
   await boot(page);
+  // A new theme starts from the one in use, and this one is dark.
+  await page.evaluate(() => (window as any).themeActivate('amux-dark', { local: true }));
   await page.evaluate(() => (window as any).openThemes());
   await page.getByRole('button', { name: 'New theme' }).click();
   await page.locator('#theme-edit-name').fill('E2E Midnight');
   const hex = (k: string) => page.locator(`.theme-hex[data-k="${k}"]`);
   await hex('bg').fill('#101820');
   await expect.poll(() => bodyBg(page)).toBe('rgb(16, 24, 32)');   // previewed while editing
-  // Text nearly the background color: refused, nothing can be saved.
-  await hex('text').fill('#151d25');
+  // Text, lines and status colors come from amux (amux.io/brand), so the
+  // editor does not offer them.
+  await expect(hex('text')).toHaveCount(0);
+  await expect(hex('red')).toHaveCount(0);
+  await expect(page.locator('.theme-kept-note')).toBeVisible();
+  // Text on the accent the same color as the accent: refused, nothing can be saved.
+  await hex('accent').fill('#ff4fa3');
+  await hex('onAccent').fill('#ff4fa3');
   await expect(page.locator('.theme-error').first()).toContainText('contrast');
   await expect(page.locator('#theme-edit-use')).toBeDisabled();
-  await hex('text').fill('#e8eef4');
+  await hex('onAccent').fill('#101820');
   await expect(page.locator('.theme-error')).toHaveCount(0);
   await page.locator('#theme-edit-use').click();
   await expect(page.locator('#theme-status')).toContainText('E2E Midnight');
@@ -258,7 +269,32 @@ test('create: edit a color with live preview, validation blocks a bad one, save 
   // The app's own confirmation dialog (showConfirm): its Delete button.
   await page.locator('button[onclick="_modalClose(true)"]', { hasText: 'Delete' }).click();
   await expect(page.locator('.theme-item[data-theme-id="custom-e2e-midnight"]')).toHaveCount(0);
-  expect(await active(page)).toBe('amux-dark');
+  expect(await active(page)).toBe('amux-light');
+});
+
+test('a theme sets its ground and accent; amux keeps text, lines and status colors', async ({ page }) => {
+  await boot(page);
+  const r = await page.evaluate(() => {
+    const w = window as any;
+    const up = w.themeValidate({ schema: 'amux-theme', version: 1, name: 'Upload', base: 'dark',
+      colors: { bg: '#101820', card: '#18222c', accent: '#ff4fa3', onAccent: '#101820', text: '#ffffff', red: '#00ff00', border: '#ff0000' } });
+    const light = w.themeValidate({ schema: 'amux-theme', version: 1, name: 'Upload light', base: 'light',
+      colors: { bg: '#ffffff', card: '#f4f4f4', accent: '#2b50aa', green: '#ff00ff' } });
+    const dracula = w.themeById('dracula'), amux = w.themeById('amux-dark');
+    return { ok: up.ok, colors: up.theme.colors, warn: up.warnings.join(' '), light: light.theme.colors,
+      dracula: dracula.colors, amux: amux.colors, amuxName: amux.name };
+  });
+  expect(r.ok).toBe(true);
+  // The theme's own ground and accent are used ...
+  expect(r.colors).toMatchObject({ bg: '#101820', card: '#18222c', accent: '#ff4fa3' });
+  // ... and amux's text, lines and status colors, whatever the file says.
+  expect(r.colors).toMatchObject({ text: '#f1f4f9', red: '#f7a3a3', border: '#4a5059' });
+  expect(r.warn).toContain('come from amux');
+  expect(r.light).toMatchObject({ text: '#0b1220', green: '#046a4e', accent: '#2b50aa' });
+  // Built-in themes from elsewhere follow the same rule; amux Dark is the brand palette.
+  expect(r.dracula).toMatchObject({ bg: '#282a36', accent: '#bd93f9', red: '#f7a3a3', text: '#f1f4f9' });
+  expect(r.amux).toMatchObject({ bg: '#1e2125', accent: '#93b4ff', text: '#f1f4f9' });
+  expect(r.amuxName).toBe('amux Dark');
 });
 
 test('export a theme as a file, then import it back (and refuse a broken file)', async ({ page }, info) => {

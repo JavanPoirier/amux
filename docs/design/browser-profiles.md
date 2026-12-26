@@ -33,11 +33,11 @@ account, for a named list of sites only.
 
 | Profile | Role | Mirrors (owner's Chrome) | Who may use it |
 |---|---|---|---|
-| `ethan` | primary | ethan@mixpeek.com | every worker; the default |
-| `ethan-money` | restricted | ethan@mixpeek.com, money sites only | the finance lane |
-| `ethan-personal` | personal | esteininger21@gmail.com, events and social only | social-activities |
-| `mixpeek-studio-ethan`, `mixpeek-studio-info` | | Studio test logins | every worker |
-| `ethan-tubescience` | customer | TubeScience environment | customer lanes |
+| `owner` | primary | owner@mixpeek.com | every worker; the default |
+| `owner-money` | restricted | owner@mixpeek.com, money sites only | the finance lane |
+| `owner-personal` | personal | personal@example.com, events and social only | social-activities |
+| `mixpeek-studio-owner`, `mixpeek-studio-info` | | Studio test logins | every worker |
+| `owner-tailspin` | customer | Tailspin environment | customer lanes |
 | `persona-*` | test | synthetic Studio users | tests |
 | everything else | deprecated | | still usable, ranked last |
 
@@ -71,13 +71,65 @@ cookies from the owner's Chrome into each opted-in profile:
   logins; nothing reaches an agent-usable profile unless a human named the site.
 - **Mirror, not accumulate.** A sign-out in Chrome removes the site from the
   profile on the next pass.
+- **Signed in means a page proved it.** After the copy, a page that needs the
+  login is loaded in the profile (`CHECKS` in `browser_login_sync.rs`, or
+  `"check": {"site": "url"}` in the registry entry; `"check": false` turns it
+  off). `signed_in` lists only what loaded, `signed_out` what got a sign-in
+  page, and `unproven` what has no page to check. A dead copy is undone: the
+  site gets back the cookies the profile had (`kept_previous`).
 - **Session cookies kept** for 30 days, which is what defect 2 needed.
 - **Restricted and personal profiles wait for their scope.** Their logins are
   not copied while every worker may use them; narrowing access is owner-only
   (Scope tab), and the next pass after it fills them.
+- **A synced profile never starts headless on macOS** (#568). Headless Chrome
+  there uses a mock keychain, cannot decrypt the copied cookies and deletes
+  them. A headless start of such a profile opens headed and minimized to the
+  Dock (`headless_overridden` in the answer,
+  `verdict=browser_synced_profile_headed_minimized`), and is refused with
+  `synced_profile_needs_keychain` when minimized starts are off. Every stop
+  compares the jar with its size at launch and logs
+  `verdict=browser_profile_cookies_fell` when cookies were lost.
 - Each pass logs `verdict=browser_login_sync` per profile with what was copied,
   removed, signed in and not signed in. A site the owner is not signed in to in
   Chrome is reported as `not_signed_in`: signing in there once fixes it.
+
+### When the owner says "I signed in" (AF-1947)
+
+The pass above copies listed sites only, every 6 h, so a site the owner just
+signed in to reached no profile and nothing said where his session was.
+
+- `amux browser where <url>` (`GET /api/browser/login-where?url=`) reads every
+  Chrome profile in `Local State` and every saved amux profile, and lists which
+  hold unexpired login-looking cookies a browser would send to that host
+  (names and counts, never values). With none, it names the Chrome profiles
+  checked and the one to sign in to (the default profile's identity). A
+  sign-in on another device or in another browser does not reach amux, and
+  the answer says so.
+- `amux browser sync <url> --reason "<the owner's message>"`
+  (`POST /api/browser/sync-site {url, profile?, from?, reason}`) copies that
+  host's cookies from the Chrome profile holding the login (the one signed in
+  as the target profile's identity first) into the amux profile, then loads
+  the URL there. A page that still asks for a sign-in undoes the copy
+  (`signed_out`, `given_back`). The owner naming the site is what lets an
+  unlisted site be copied; the copy is scoped to the one host, refused for
+  Google and YouTube, for restricted or personal profiles every worker can
+  use, and for a running profile. Log: `verdict=browser_login_sync_url`
+  (who, why, source, counts, signed_in) and `browser_login_sync_url_no_source`.
+- `amux cdp open` on a sign-in page prints `verdict=cdp_signin_page
+  signed_in=false` from the page itself, then `amux browser where`'s answer.
+  An automatic CDP save refuses a page that shows a password box, and a CSRF
+  token is no longer login evidence (Appian's signed-out `/suite/` had saved an
+  `appiancloud` profile that read as signed in).
+- `amux browser for <url>` no longer trusts cookie names alone. When the
+  chosen profile has login cookies for the site, it asks
+  `POST /api/browser/login-check {url, profile}` to load the page in that
+  profile (cached 10 minutes, skipped for a running profile), and exits 3
+  with "signed out of <site> in profile <p>; sign in at <url> in ..." when the
+  page asks for a sign-in (`verdict=browser_login_live_check`). `--no-live`
+  or `AMUX_BROWSER_FOR_LIVE=0` skips the load.
+- `amux cdp close-mine` closes the tabs a worker opened, every popup or tab
+  they opened in turn, and every page in the windows they opened, and warns
+  (`cdp_worker_window_left`) about a recorded window that is still open.
 
 `signed_in_to` now counts only unexpired session or auth cookies, and `logins`
 gives each site's expiry, so a dead session reads as not signed in without

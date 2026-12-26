@@ -1,4 +1,4 @@
-// Ethan, 2026-11-27, over a worker's Chat tab stuck on "Stream disconnected.
+// The owner, 2026-11-27, over a worker's Chat tab stuck on "Stream disconnected.
 // Reconnect": "We need better handling of intermittent data connectivity".
 // A dropped chat stream retried once; when the network was still down that
 // retry failed and nothing tried again. These run against the real server's
@@ -20,7 +20,11 @@ async function mount(page: Page, info: any) {
     body: JSON.stringify({ name: n, dir: '/tmp' }) })).status, name);
   expect(status).toBe(201);
   await expect.poll(() => page.evaluate(async w => { await (window as any).fetchSessions(); return ((0, eval)('sessions') || []).some((s: any) => s.name === w); }, name), { timeout: 30000 }).toBe(true);
-  await page.evaluate(n => { const w = window as any; w.openPeek(n); w.setPeekTab('chat'); w._chatUnmount(); w._chatMount(n); }, name);
+  // The Chat tab mounts the worker's companion chat itself. This used to mount the
+  // worker's own name over it, and the next peek tick put the companion back: for a
+  // moment there was no stream, and cutting it then failed (ios-safari, 2026-12-23).
+  await page.evaluate(n => { const w = window as any; w.openPeek(n); w.setPeekTab('chat'); }, name);
+  await expect.poll(() => page.evaluate(() => _chat.name), { timeout: 20000, message: 'the tab shows the companion chat' }).toBe(name + '@chat');
   await expect.poll(() => connected(page), { timeout: 20000, message: 'the chat stream opens' }).toBe(true);
   return name;
 }

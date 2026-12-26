@@ -5,7 +5,6 @@ for (const status of [200, 503]) {
     await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
     await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({json:[{name:'mobile-ack',running:true,status:'idle',dir:'/tmp'}]}));
     await page.route(/\/api\/sessions\/mobile-ack\/peek\?/, r => r.fulfill({json:{name:'mobile-ack',live:'Inspect attached evidence',history:''}}));
-    await page.route('**/api/sessions/mobile-ack/subagents', r => r.fulfill({json:{session:'mobile-ack',subagents:[]}}));
     const messages: any[] = [];
     await page.route('**/api/sessions/mobile-ack/send', r => {
       messages.push(r.request().postDataJSON());
@@ -15,7 +14,7 @@ for (const status of [200, 503]) {
     await page.evaluate(() => (window as any).openPeek('mobile-ack'));
     await page.locator('#peek-cmd-input').fill('Review this evidence');
     await page.locator('#peek-file-input').setInputFiles({name:'accepted-evidence.txt',mimeType:'text/plain',buffer:Buffer.from('retained server artifact')});
-    await expect(page.locator('#peek-attach-bar')).toContainText('✓');
+    await expect(page.locator('#peek-attach-bar').locator('svg[data-ic="check"]').first()).toBeVisible();
     const stored = await page.evaluate(async () => (await _idb.getUploads())[0]);
     expect(stored.path).toBeTruthy();
     await page.locator('#peek-overlay .send-split-main').click();
@@ -35,7 +34,6 @@ test('mobile Workers deep link dismisses an open terminal', async ({page}) => {
   await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done','1'));
   await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({json:[{name:'mobile-route',running:true,status:'idle',dir:'/tmp'}]}));
   await page.route(/\/api\/sessions\/mobile-route\/peek\?/, r => r.fulfill({json:{name:'mobile-route',live:'Return to Workers',history:''}}));
-  await page.route('**/api/sessions/mobile-route/subagents', r => r.fulfill({json:{session:'mobile-route',subagents:[]}}));
   await page.goto('/');
   await page.evaluate(() => (window as any).openPeek('mobile-route'));
   await expect(page.locator('#peek-overlay')).toHaveClass(/active/);

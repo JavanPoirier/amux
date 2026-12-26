@@ -3,7 +3,13 @@
 machine-wide Claude CLI login to the account whose capacity expires soonest.
 
 All workers share one login (the CLI's default credential), and a running
-worker picks up a new login without a restart, so a switch disrupts nothing.
+worker picks up a new login without a restart. Claude Code does stop a
+session started under the previous account on its next prompt, with a
+"This session belongs to another account" dialog whose default is Exit;
+the amux server answers it (AMUX_ACCOUNT_SWITCH_ACTION, default continue;
+off leaves it for a human) and the held prompt then goes through (AF-1747,
+2026-12-09). A background agent cannot show that dialog and dies instead, so
+approve_moves records the same answer before the login changes.
 
 Subcommands:
   statusline     Claude Code status line command. Records the live rate_limits
@@ -19,6 +25,8 @@ Subcommands:
   history [H]    Per-account usage history from the amux DB over the last H
                  hours (default 168): latest reading, burn rate, hours to full.
   on | off       Opt this machine in to (or out of) automatic switching.
+  pin EMAIL      Keep the login on EMAIL: tick switches to it and never away
+                 from it, even spent. `unpin` lets it rotate again.
   usage          Read every account's usage from the usage API now.
   resets [EMAIL...]   Each account's free limit-reset grants, read in its
                  claude.ai browser profile (accounts.json browser_profile).
@@ -71,17 +79,32 @@ import urllib.parse
 HOME = os.path.expanduser("~")
 DIR = os.environ.get("CLAUDE_ROTATE_DIR", os.path.join(HOME, ".amux", "claude-usage"))
 ACCOUNTS = os.path.join(DIR, "accounts.json")
+# PINNED (owner, 2026-12-15: "Provide a way to pin an account so it doesnt
+# auto rotate"): one email in its own file, so the amux server (POST
+# /api/usage/accounts/pin) and `pin`/`unpin` write it without racing the
+# accounts.json lock. While it names an account, tick moves the login to it
+# and never away from it, spent or not (its extra usage pays for the rest).
+PINNED_FILE = os.path.join(DIR, "pinned")
+
+
+def pinned_account():
+    try:
+        with open(PINNED_FILE) as f:
+            email = f.read().strip().lower()
+        return email or None
+    except FileNotFoundError:
+        return None
 STATE = os.path.join(DIR, "state.json")
 LOCK = os.path.join(DIR, "switch.lock")
 LOG = os.environ.get("CLAUDE_ROTATE_LOG", os.path.join(HOME, ".amux", "logs", "claude-rotate.log"))
 CLAUDE_JSON = os.environ.get("CLAUDE_ROTATE_CLAUDE_JSON", os.path.join(HOME, ".claude.json"))
-# SWITCH BY 4% REMAINING (Ethan, 2026-10-17: "make sure the login change
+# SWITCH BY 4% REMAINING (owner, 2026-10-17: "make sure the login change
 # happens [when] we're at 4% remaining"). An account is spent once either
 # window has MIN_HEADROOM or less left under SWITCH_AT, so the current one is
 # left at 96% used at the latest and no target is picked at or above it.
 SWITCH_AT = float(os.environ.get("CLAUDE_SWITCH_AT", "100"))
 MIN_HEADROOM = float(os.environ.get("CLAUDE_MIN_HEADROOM", "4"))
-# SWITCH BEFORE THE LIMIT (Ethan, 2026-10-15: "workers shouldn't never be rate
+# SWITCH BEFORE THE LIMIT (owner, 2026-10-15: "workers shouldn't never be rate
 # limited, u needs to switch login before then"). Switching only once the
 # current account was exhausted (SWITCH_AT) let amux-app hit the weekly limit:
 # getmixpeek ran out at 22:45, three email sign-ins failed (about 4 min each)
@@ -96,7 +119,7 @@ PREEMPT_AT = float(os.environ.get("CLAUDE_PREEMPT_AT", "85"))
 # 13:00, joinmixpeek ran out at 12:17 and the fleet stopped.
 PREEMPT_MARGIN = float(os.environ.get("CLAUDE_PREEMPT_MARGIN", "20"))
 # Past HOT_AT the current account is minutes from the limit, so any usable
-# account with more headroom beats holding. 2026-10-17: ethan@trymixpeek.com
+# account with more headroom beats holding. 2026-10-17: owner@trymixpeek.com
 # reached 97% of its 5h window with "current_is_fine" because no other account
 # was cool() (every weekly window sat at 85% or more).
 HOT_AT = float(os.environ.get("CLAUDE_HOT_AT", "95"))
@@ -237,7 +260,7 @@ def contradicts_probe(acct, key, used, at_s=None):
     """A status-line reading far above a recent /usage probe of the same window.
     A worker's status line repeats its own last API response, so a process that
     hit the limit earlier, or one still on another login, keeps saying 100%.
-    2026-10-17: the probe read ethan@runmixpeek.com at 13% weekly while status
+    2026-10-17: the probe read owner@runmixpeek.com at 13% weekly while status
     lines said 100%; the status lines won, the account was ranked spent, and
     four browser switches away from it failed over 19 minutes. The probe reads
     the account's own /usage screen, so inside PROBE_TRUST_S it wins."""
@@ -510,7 +533,7 @@ def window(w, at, observed=None):
 def held(a, at):
     """An account held off until `hold_until` (`hold <email> <until>`). Two
     machines share some accounts, and each machine's rotator sees only its own
-    readings: 2026-11-04 this Mac moved onto ethan@mixpeekvectors.com, the
+    readings: 2026-11-04 this Mac moved onto owner@mixpeekvectors.com, the
     only account the mixpeek-dev VM could still use, so both drew one weekly
     window. A held account is no target, and holding the current one moves
     this machine off it on the next tick."""
@@ -605,7 +628,7 @@ def dead_mailboxes():
     hello@amux.io grant was ended by the amux.io Workspace session policy, the
     link search answered empty rather than failing, and the policy picked
     hello@amux.io (the only roomy account) on every tick for 4 minutes each
-    while ethan@trymixpeek.com climbed past 92%.
+    while owner@trymixpeek.com climbed past 92%.
     None means the read failed: unknown, and never evidence that a mailbox recovered."""
     try:
         d = amux_get("/api/gmail/accounts") or {}
@@ -652,14 +675,46 @@ def unproven(state, at_s=None):
     return {e for e, t in (state.get("unproven") or {}).items() if at_s - float(t) < FAIL_BACKOFF_S}
 
 
-def decide(current, rows, state, at=None, unreachable=()):
-    """Return (target or None, reason). `unreachable` accounts are never targets."""
+# A READING THIS OLD DOES NOT SAY THE CURRENT ACCOUNT IS SPENT (owner, 12-10
+# 08:5x): runmixpeek's last reading was 98.1% from 12-07; the owner switched to
+# it, and the next tick switched straight back with "current_exhausted" while
+# the usage API read it at 41.1%. A stale reading still ranks other accounts
+# (a safe upper bound there), but leaving the current one waits for a fresh
+# measurement, which every tick takes for an account with a saved login.
+STALE_DECIDE_S = int(os.environ.get("CLAUDE_ROTATE_STALE_DECIDE_S", str(3 * 3600)))
+
+
+def reading_age_s(r, at=None):
+    """Seconds since a row's reading, or None when it has none."""
+    o = r.get("observed_at") if r else None
+    if not o:
+        return None
+    try:
+        return ((at or now()) - dt.datetime.fromisoformat(o)).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
+def decide(current, rows, state, at=None, unreachable=(), pinned=None):
+    """Return (target or None, reason). `unreachable` accounts are never targets.
+    A `pinned` account wins over every rule below: on it, stay; off it, go
+    back; when its login cannot be reached, wait rather than pick another."""
     at = at or now()
+    if pinned:
+        if current == pinned:
+            return None, "pinned"
+        if pinned in {e.lower() for e in unreachable}:
+            return None, "pinned_unreachable"
+        return pinned, "pinned_account"
+    cur0 = next((r for r in rows if r["email"] == current), None)
+    age = reading_age_s(cur0, at)
+    if cur0 is not None and not cur0["usable"] and age is not None and age > STALE_DECIDE_S:
+        return None, "current_reading_stale"
     dead = ({e.lower() for e in unreachable} | unproven(state)) - {current}
     skip = (backed_off(state) | dead) - {current}
     marked = [dict(r, usable=False) if r["email"] in skip else r for r in rows]
     # A backoff saves sign-in time; it must never leave the fleet with no
-    # account. 2026-10-17 22:28: ethan@trymixpeek.com at 98% held with
+    # account. 2026-10-17 22:28: owner@trymixpeek.com at 98% held with
     # "no_usable_account" while hello@amux.io (76 points free) sat in a backoff
     # earned during a browser outage. With nothing else usable, a backed-off
     # account is tried again; a dead mailbox still is not.
@@ -948,10 +1003,10 @@ def heal_stale(current, limit=1):
 
 # ---------------------------------------------------------------- usage API
 
-# THE ACCOUNT'S OWN NUMBERS, BY API (Ethan, 2026-11-11: "make sure its programmatic
+# THE ACCOUNT'S OWN NUMBERS, BY API (owner, 2026-11-11: "make sure its programmatic
 # and optimized"). The /usage screen is read in a tmux session and stayed rate
 # limited for hours at a time (2026-11-07), and status lines repeat each worker's
-# own last response, so on 2026-11-11 ethan@mixpeek.com read 99% here while its
+# own last response, so on 2026-11-11 owner@mixpeek.com read 99% here while its
 # week was at 0%. GET /api/oauth/usage answers for any account whose saved login
 # holds an unexpired access token: no prompt, no quota, no tmux.
 USAGE_API = os.environ.get("CLAUDE_ROTATE_USAGE_API", "https://api.anthropic.com/api/oauth/usage")
@@ -1063,7 +1118,7 @@ def api_read_all(current, state, at_s=None):
 
 # ---------------------------------------------------------------- limit resets
 
-# FREE LIMIT RESETS (Ethan, 2026-11-11: "should we able to reset automatically",
+# FREE LIMIT RESETS (owner, 2026-11-11: "should we able to reset automatically",
 # then "make sure its programmatic and optimized"). claude.ai gives accounts
 # one-use grants ("One full limit reset (November 2026)", a Fable reset at a
 # model launch), each with an expiry. Only a claude.ai web session can read or
@@ -1119,7 +1174,7 @@ def has_profile(email):
 
 def reset_profile(email):
     """The amux browser profile signed in to `email` on claude.ai: accounts.json
-    `browser_profile`, else meta-claude-<domain name> (ethan@getmixpeek.com ->
+    `browser_profile`, else meta-claude-<domain name> (owner@getmixpeek.com ->
     meta-claude-getmixpeek). The page's own email is checked before any use."""
     a = load(ACCOUNTS, {"accounts": {}})["accounts"].get(email) or {}
     return a.get("browser_profile") or "meta-claude-" + email.partition("@")[2].split(".")[0]
@@ -1139,12 +1194,16 @@ def claude_ai(email, js):
     """Run `js` inside claude.ai in `email`'s browser profile; its JSON result, or
     {"error": ...}."""
     profile = reset_profile(email)
-    start = _route("start", json.dumps({"profile": profile, "url": "https://claude.ai/settings/usage",
-                                        "headless": False}))
+    # No window: amux never opens one on the owner's screen for this, and asking
+    # was refused every time (368 of 376 refusals, 2026-12-10 to 12-23). `move`
+    # false: this reads the page by script, which the computer cannot do.
+    start = _route("start", json.dumps({"profile": profile, "url": "https://claude.ai/settings/usage", "move": False}))
     if not start.get("ok"):
         return {"error": "browser %s did not start: %s" % (profile, str(start.get("error") or start)[:200])}
     try:
-        # Wait out Cloudflare's check and claude.ai's own redirect
+        if start.get("bot_check"):
+            return {"error": "claude.ai shows a bot check to profile %s, so its page cannot be read here" % profile}
+        # Wait out claude.ai's own redirect
         # (/settings/usage -> /new#settings/usage): an eval mid-navigation runs
         # in a page with no origin and its fetch fails (2026-11-11).
         settled = 0
@@ -1350,7 +1409,7 @@ ENABLED_FILE = os.path.join(DIR, "enabled")
 
 
 def enabled():
-    """Opt-in, default off (Ethan, 2026-10-18): the env var or the marker file."""
+    """Opt-in, default off (owner, 2026-10-18): the env var or the marker file."""
     env = os.environ.get("CLAUDE_ROTATE_ENABLED")
     if env is not None:
         return env == "1"
@@ -1437,7 +1496,8 @@ def cmd_tick():
             why="no unexpired stored login, and its browser sign-in is backed off on this machine",
             fix="capture a fresh login for it on a machine that can sign in, then copy it here")
     dead = set(dead) | no_route
-    target, reason = decide(current, rows, state, unreachable=dead)
+    pin = pinned_account()
+    target, reason = decide(current, rows, state, unreachable=dead, pinned=pin)
     skipped = sorted((backed_off(state) | dead) - {current})
     if not target:
         print(log("claude_rotate_hold", measured=True, n_considered=len(rows), current=current, reason=reason,
@@ -1457,7 +1517,7 @@ def cmd_tick():
     # The current account is spent and that target failed: try the next one now
     # rather than leaving the fleet stopped until the next tick.
     rows = [dict(r, usable=False) if r["email"] == target else r for r in rows]
-    target2, reason2 = decide(current, rows, load(STATE, {}), unreachable=set(dead) | {target})
+    target2, reason2 = decide(current, rows, load(STATE, {}), unreachable=set(dead) | {target}, pinned=pin)
     if not target2 or target2 == target:
         return rc
     print(log("claude_rotate_switch_planned", measured=True, n_considered=len(rows), current=current,
@@ -1612,6 +1672,22 @@ def mark_refused(email, via, workers=()):
               fix="pay or renew at https://claude.ai/settings/billing, then: claude-rotate.py hold %s now" % email))
 
 
+def status_frame(session):
+    """Tail probes inspect only the visible output. A normal Claude peek
+    also downloads up to 20k lines of scrollback. Keep the legacy path for
+    other backends, whose capture and line semantics differ."""
+    name = urllib.parse.quote(session['name'], safe='')
+    managed = (session.get('backend') != 'herdr' and session.get('provider', 'claude') == 'claude')
+    enabled = os.environ.get('AMUX_ROTATE_LIVE_PEEK', '1') != '0'
+    query = 'lines=0&live=1&notrim=1' if managed and enabled else 'lines=12'
+    peek = _amux(f"/api/sessions/{name}/peek?{query}") or {}
+    if peek.get('error'):
+        log("claude_rotate_frame_unmeasured", worker=session['name'], measured=False,
+            n_considered=0, why_unmeasured=peek.get('verdict', 'peek error'))
+        return ''
+    return peek.get('output') or ''
+
+
 def refused_workers(sessions=None):
     """Running, non-isolated workers whose last lines are the refusal."""
     sessions = sessions if sessions is not None else (_amux("/api/sessions") or [])
@@ -1619,8 +1695,7 @@ def refused_workers(sessions=None):
     for s in sessions:
         if not s.get("running") or s.get("isolated"):
             continue
-        peek = _amux(f"/api/sessions/{urllib.parse.quote(s['name'])}/peek?lines=12") or {}
-        lines = [l for l in (peek.get("output") or "").splitlines() if l.strip()][-10:]
+        lines = [l for l in status_frame(s).splitlines() if l.strip()][-10:]
         if any(refused_text(l) for l in lines):
             out.append(s["name"])
     return out
@@ -1722,8 +1797,7 @@ def resume_auth_lost():
         name = s["name"]
         if time.time() - float(last.get(name, 0)) < RESUME_GAP_S:
             continue
-        peek = _amux(f"/api/sessions/{urllib.parse.quote(name)}/peek?lines=12") or {}
-        if not auth_lost(peek.get("output") or ""):
+        if not auth_lost(status_frame(s)):
             continue
         _amux(f"/api/sessions/{urllib.parse.quote(name)}/send", {"text": "continue"})
         last[name] = time.time()
@@ -1881,7 +1955,7 @@ _LINK_UNREADABLE_LOGGED = set()
 def magic_link(email, since_epoch):
     unreadable = 0
     # in:anywhere: Gmail files some of these as spam, and a plain search skips spam.
-    # 2026-10-16: every link to ethan@mixpeekvectors.com sat in spam, so 98 of 101
+    # 2026-10-16: every link to owner@mixpeekvectors.com sat in spam, so 98 of 101
     # switches to it waited out the login page and failed.
     # to: as well, because spam piles up: on 2026-10-16 98 of the newest 100
     # links were to mixpeekvectors, so a fresh link to another account could
@@ -1920,7 +1994,7 @@ def magic_link(email, since_epoch):
 
 # ---------------------------------------------------------------- stored logins
 #
-# SWITCH WITHOUT A BROWSER (Ethan, 2026-10-17: "it needs to understand when to
+# SWITCH WITHOUT A BROWSER (owner, 2026-10-17: "it needs to understand when to
 # switch and only switch to accounts to optimize our usage across them all
 # totally using cli"). The browser sign-in failed four times in a row that
 # evening (~4.5 min each, its Chrome tab blank or gone) while the fleet sat on
@@ -2010,7 +2084,7 @@ def _kc_delete(service, account):
 # set. The CLI keeps such a login in the keychain under CRED_SVC plus "-" and
 # the first 8 hex digits of sha256(folder path). 2026-10-20: all seven of
 # ~/.amux/claude-accounts held logins valid to 11-11, and the rotator, reading
-# only STORE_SVC, sent ethan@usemixpeek.com (the one account with weekly
+# only STORE_SVC, sent owner@usemixpeek.com (the one account with weekly
 # capacity left) to the browser 47 times over 4.5 hours while the browser
 # could not be reached.
 ACCOUNTS_DIR = os.environ.get("CLAUDE_ROTATE_ACCOUNTS_DIR", os.path.join(HOME, ".amux", "claude-accounts"))
@@ -2110,6 +2184,76 @@ def _write_oauth_account(acct):
     save(CLAUDE_JSON, data)
 
 
+# Claude Code remembers "Continue, and don't ask again for A -> B" here, one key
+# per direction: login:<account>:<org>>login:<account>:<org>.
+MOVES = "approvedAccountMoves"
+MOVE_KEY = re.compile(r"^login:[0-9a-f-]{36}:[0-9a-f-]{36}>login:[0-9a-f-]{36}:[0-9a-f-]{36}$")
+
+
+def approve_moves(target, target_acct=None):
+    """Before the login moves to `target`, record the owner's standing answer
+    ("Continue, and don't ask again", AMUX_ACCOUNT_SWITCH_ACTION, default
+    continue) for every one of the owner's accounts a running session may have
+    started under.
+
+    2026-12-20 23:36: a switch to hello@amux.io was the first move of an
+    owner@mixpeekvectors.com session to it. The amux server answers Claude
+    Code's dialog on the main screen, but a background agent has no screen: 50
+    seconds later three of them died on "This session belongs to another
+    account, so nothing was sent". An approved pair never asks, so the answer
+    has to be on file before the credential changes.
+
+    Only accounts in the rotator's own list, only toward the account being
+    switched to, only under the `continue` policy, and only while the file
+    holds the key format known here. Returns the number of keys added, None
+    when nothing could be recorded."""
+    policy = (os.environ.get("AMUX_ACCOUNT_SWITCH_ACTION") or "continue").strip().lower() or "continue"
+    if policy != "continue":
+        log("claude_rotate_moves_left", measured=True, n_considered=0, target=target, policy=policy)
+        return None
+    data = load(CLAUDE_JSON, None)
+    known = (data or {}).get("knownAccounts")
+    moves = (data or {}).get(MOVES)
+    why = None
+    if not isinstance(known, dict):
+        why = "no knownAccounts in the Claude config"
+    elif moves is not None and not isinstance(moves, dict):
+        why = "approvedAccountMoves is not an object"
+    elif any(not MOVE_KEY.match(k) for k in moves or {}):
+        why = "approvedAccountMoves holds a key format this version does not know"
+    if why:
+        log("claude_rotate_moves_unapproved", measured=False, target=target, why_unmeasured=why,
+            note="background agents started under another account may stop at this switch")
+        return None
+    mine = {e.lower() for e in (load(ACCOUNTS, {}) or {}).get("accounts") or {}} | {target.lower()}
+    sides = {}
+    for uuid, k in known.items():
+        email = str((k or {}).get("emailAddress") or "").lower()
+        if email in mine:
+            sides.setdefault(email, set()).update(f"login:{uuid}:{org}" for org in (k.get("organizations") or {}))
+    acct = target_acct or {}
+    to = {f"login:{acct['accountUuid']}:{acct['organizationUuid']}"} \
+        if acct.get("accountUuid") and acct.get("organizationUuid") else sides.get(target.lower(), set())
+    froms = set().union(*(v for e, v in sides.items() if e != target.lower())) if sides else set()
+    want = [k for k in (f"{a}>{b}" for a in sorted(froms) for b in sorted(to)) if MOVE_KEY.match(k)]
+    if not want:
+        log("claude_rotate_moves_unapproved", measured=False, target=target,
+            why_unmeasured="the target or every other account is missing from knownAccounts",
+            note="background agents started under another account may stop at this switch")
+        return None
+    missing = [k for k in want if not (moves or {}).get(k)]
+    if missing:
+        # Read again right before the write: every running CLI writes this file.
+        data = load(CLAUDE_JSON, None) or data
+        data.setdefault(MOVES, {}).update({k: True for k in missing})
+        save(CLAUDE_JSON, data)
+    kept = (load(CLAUDE_JSON, {}) or {}).get(MOVES) or {}
+    lost = [k for k in want if not kept.get(k)]
+    log("claude_rotate_moves_lost" if lost else "claude_rotate_moves_approved", measured=True,
+        n_considered=len(want), target=target, added=len(missing), lost=len(lost))
+    return len(missing)
+
+
 def capture_login():
     """Snapshot the logged-in account's token pair under its email. Only when
     the CLI and ~/.claude.json agree on who is logged in."""
@@ -2167,7 +2311,7 @@ def trial_login(target, saved):
     left it (the CLI may have refreshed its token), or None when it cannot
     read /usage.
 
-    2026-11-03 23:38-23:49: the rotator retried a switch to ethan@getmixpeek.com
+    2026-11-03 23:38-23:49: the rotator retried a switch to owner@getmixpeek.com
     whose saved login was dead. Each try wrote it into the shared credential,
     probed for about 60 s and wrote the old one back, and mixpeek-meta-worker,
     reading the credential inside that window, was left on the dead login
@@ -2246,10 +2390,15 @@ def stored_switch(target, before, reason, started):
         except ValueError:
             cred = {}
         cred["claudeAiOauth"] = oauth
+        approve_moves(target, saved.get("oauthAccount"))
         if not _kc_write(CRED_SVC, CRED_ACCT, json.dumps(cred)):
             log("claude_rotate_stored_switch_failed", target=target, via=via, why="keychain write failed")
             return None
         _write_oauth_account(saved.get("oauthAccount") or {})
+        # Checked again: every running CLI rewrites this file whole, and an
+        # approval has gone missing that way (hello@amux.io -> owner@runmixpeek.com,
+        # answered 2026-12-11, asked again 2026-12-13).
+        approve_moves(target, saved.get("oauthAccount"))
         # The trial proved the login, so a second /usage is not asked to prove it
         # again: the endpoint rate limits, and that would roll back a good switch.
         after = cli_email()
@@ -2275,7 +2424,7 @@ def stored_switch(target, before, reason, started):
     return None
 
 
-# The browser sign-in drives Ethan's Chrome through the CDP relay, which needs
+# The browser sign-in drives the owner's Chrome through the CDP relay, which needs
 # one "Allow remote debugging?" click per Chrome launch. 2026-10-19 15:42 to
 # 2026-10-20 08:06 the relay had no Chrome connection; every switch still waited
 # out a 6-minute sign-in that ended "no tab appeared", and nobody was told.
@@ -2388,6 +2537,7 @@ def _switch(target, reason):
     upstream = relay_upstream()
     if upstream is not None and upstream != "connected":
         return browser_unreachable(target, reason, upstream)
+    approve_moves(target)
     with tempfile.TemporaryDirectory(prefix="claude-rotate-") as tmp:
         url_file = os.path.join(tmp, "url")
         opener = os.path.join(tmp, "open.sh")
@@ -2563,6 +2713,26 @@ def main(argv):
             os.remove(ENABLED_FILE)
         print(log("claude_rotate_" + ("enabled" if cmd == "on" else "disabled"), measured=True, n_considered=1, file=ENABLED_FILE))
         return 0
+    if cmd == "pin" and len(argv) == 3:
+        # pin <email>: keep the login on it; tick switches to it if needed.
+        email = argv[2].strip().lower()
+        if "@" not in email:
+            print("pin: give the account's email", file=sys.stderr)
+            return 2
+        tmp = PINNED_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(email + "\n")
+        os.replace(tmp, PINNED_FILE)
+        print(log("claude_rotate_pinned", measured=True, n_considered=1, account=email, current=cli_email()))
+        return 0
+    if cmd == "unpin" and len(argv) == 2:
+        was = pinned_account()
+        try:
+            os.remove(PINNED_FILE)
+        except FileNotFoundError:
+            pass
+        print(log("claude_rotate_unpinned", measured=True, n_considered=1, account=was))
+        return 0
     if cmd == "hold" and len(argv) in (4, 5):
         # hold <email> <until ISO-8601> [why]   ("now" as <until> lifts it)
         email, until = argv[2].lower(), argv[3]
@@ -2631,7 +2801,7 @@ def main(argv):
         state = load(STATE, {})
         email = current_email()
         cur = load(ACCOUNTS, {"accounts": {}})["accounts"].get(email, {})
-        print(json.dumps({"current": email, "reading": cur, "last_switch": state,
+        print(json.dumps({"current": email, "pinned": pinned_account(), "reading": cur, "last_switch": state,
                           "reporters_last_10m": reporters()}, indent=2))
         return 0
     print(__doc__)

@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures';
 
-// AMUX-4475 / AMUX-4476. On 2026-09-12 Ethan sent five screenshots of the top
+// AMUX-4475 / AMUX-4476. On 2026-09-12 the owner sent five screenshots of the top
 // chrome: the interaction-feedback "Actions/Confirmed" hub orphaned at the header's
 // right edge, a cramped mobile header, and "weird blue highlighting" on the nav
 // tabs; plus "messages ... its too slow". This spec pins the fixes, and because
@@ -42,7 +42,8 @@ test('the header toolbar is decluttered and fits the viewport', async ({ page },
   // it on screen, so the two contradicted each other (AMUX-4633).
   await expect(page.locator('#active-btn')).toBeHidden();
   // Every visible header action button is on-screen (x within the viewport).
-  for (const id of ['brand-header', 'notif-btn', 'rate-limit-pill', 'add-btn', 'settings-btn']) {
+  // On a phone the brand's slot holds the search button (2026-12-11).
+  for (const id of [width <= 600 ? 'cmdk-btn' : 'brand-header', 'notif-btn', 'rate-limit-pill', 'add-btn', 'settings-btn']) {
     const box = await page.locator('#' + id).boundingBox();
     expect(box, id).not.toBeNull();
     expect(box!.x, id).toBeGreaterThanOrEqual(-0.5);

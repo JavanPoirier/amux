@@ -7,7 +7,7 @@
 
 use super::AppState;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -17,23 +17,51 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/", axum::routing::get(get_prefs).post(set_pref))
 }
 
+/// What a screen shows is each person's own: two people signed in to one server each keep their
+/// layer of it (owner, 2026-12-16: one wants outcomes only, another tweaks the parts). The server's
+/// own value is what everybody else sees, and what a person sees until they choose.
+pub(crate) const PERSONAL: &[&str] = &["home", "tabs_shown", "view_home"];
+
+/// What a member limited to a group or a worker may read: how the screen is laid out, and nothing
+/// the owner keeps here (org.rs admits the call; this is its filter).
+const LAYOUT: &[&str] = &["home", "tabs_shown", "view_home", "ui_chips", "peek_tab_layout"];
+
+pub(crate) fn personal_key(key: &str, actor: &str) -> String {
+    format!("{key}@{actor}")
+}
+
+/// Settings, "new workers start in YOLO mode": tools run without asking.
+pub(crate) fn yolo_default(conn: &rusqlite::Connection) -> bool {
+    conn.query_row("SELECT value FROM prefs WHERE key='yolo_default'", [], |r| r.get::<_, String>(0)).is_ok_and(|v| v.trim() == "1")
+}
+
+/// One pref as the person behind this request has it.
+pub(crate) fn for_person(conn: &rusqlite::Connection, headers: &HeaderMap, key: &str) -> Option<String> {
+    let get = |k: &str| conn.query_row("SELECT value FROM prefs WHERE key = ?1", [k], |r| r.get::<_, String>(0)).ok();
+    super::org::local_member_actor(headers)
+        .filter(|_| PERSONAL.contains(&key))
+        .and_then(|a| get(&personal_key(key, a)))
+        .filter(|v| !v.is_empty())
+        .or_else(|| get(key))
+}
+
 #[derive(Deserialize)]
 pub struct PrefsQuery {
     #[serde(default)]
     key: String,
 }
 
-async fn get_prefs(State(state): State<AppState>, Query(q): Query<PrefsQuery>) -> Response {
+async fn get_prefs(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<PrefsQuery>) -> Response {
     let conn = match state.store.read() {
         Ok(c) => c,
         Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     };
+    let limited = super::org::local_member_scope(&headers).is_some_and(|s| !s.is_global());
+    if limited && !q.key.is_empty() && !LAYOUT.contains(&q.key.as_str()) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "outside local member access scope", "resource": q.key}))).into_response();
+    }
     if !q.key.is_empty() {
-        let value: Option<String> = conn
-            .query_row("SELECT value FROM prefs WHERE key = ?1", [&q.key], |r| {
-                r.get(0)
-            })
-            .ok();
+        let value = for_person(&conn, &headers, &q.key);
         return Json(json!({"key": q.key, "value": value})).into_response();
     }
     let mut stmt = match conn.prepare("SELECT key, value FROM prefs") {
@@ -44,7 +72,15 @@ async fn get_prefs(State(state): State<AppState>, Query(q): Query<PrefsQuery>) -
     let mut map = Map::new();
     if let Ok(rows) = rows {
         for row in rows.flatten() {
-            map.insert(row.0, Value::String(row.1));
+            // Another person's layer is theirs: a screen reads its own, under the plain names.
+            if !row.0.contains("@member:") && (!limited || LAYOUT.contains(&row.0.as_str())) {
+                map.insert(row.0, Value::String(row.1));
+            }
+        }
+    }
+    for key in PERSONAL {
+        if let Some(v) = for_person(&conn, &headers, key) {
+            map.insert((*key).into(), Value::String(v));
         }
     }
     Json(Value::Object(map)).into_response()
@@ -58,7 +94,7 @@ pub struct SetPref {
     value: String,
 }
 
-async fn set_pref(State(state): State<AppState>, Json(body): Json<SetPref>) -> Response {
+async fn set_pref(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<SetPref>) -> Response {
     if body.key.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -66,7 +102,26 @@ async fn set_pref(State(state): State<AppState>, Json(body): Json<SetPref>) -> R
         )
             .into_response();
     }
-    let key = body.key.clone();
+    // The owner's Claude profile names and hides: POST /api/usage/profiles,
+    // which checks for the owner, is the one way to write them.
+    if body.key == super::usage_profiles::PREF_KEY {
+        tracing::warn!(measured = true, n_considered = 1, verdict = "pref_claude_profiles_refused",
+            "the Claude profile choices were written as a plain preference; refused");
+        return (StatusCode::FORBIDDEN, Json(json!({"code": "owner_only",
+            "error": "Claude profile names and hides are set with POST /api/usage/profiles, by the owner"}))).into_response();
+    }
+    // A scope's connector grants live in this table, and this route asks nobody
+    // who they are. /api/scope is the one way to write them.
+    if body.key.starts_with("connectors:") {
+        tracing::warn!(measured = true, n_considered = 1, verdict = "pref_connector_scope_refused",
+            "a connector grant was written as a preference; refused");
+        return (StatusCode::FORBIDDEN, Json(json!({"code": "owner_only_connectors",
+            "error": "connector access is set with PUT /api/scope, by the owner"}))).into_response();
+    }
+    let key = match super::org::local_member_actor(&headers) {
+        Some(a) if PERSONAL.contains(&body.key.as_str()) => personal_key(&body.key, a),
+        _ => body.key.clone(),
+    };
     let value = body.value.clone();
     let result = state
         .store
@@ -104,5 +159,34 @@ async fn set_pref(State(state): State<AppState>, Json(body): Json<SetPref>) -> R
     match result {
         Ok(_) => Json(json!({"ok": true, "key": body.key, "value": body.value})).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_connector_grant_is_not_a_preference() {
+        use tower::ServiceExt;
+        let app = routes().with_state(crate::api::standing_approvals::tests::test_state());
+        for (key, want) in [("connectors:worker:w1", StatusCode::FORBIDDEN), ("connectors:global", StatusCode::FORBIDDEN), ("claude_profiles", StatusCode::FORBIDDEN), ("home", StatusCode::OK)] {
+            let req = axum::http::Request::builder().method("POST").uri("/").header("content-type", "application/json")
+                .body(axum::body::Body::from(json!({"key": key, "value": "{}"}).to_string())).unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), want, "{key}");
+        }
+    }
+
+    #[test]
+    fn each_person_keeps_their_own_layer_and_everyone_else_the_servers() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE prefs (key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO prefs VALUES ('home','intent'),('ui_theme','amux-light'),('home@member:b@x.io','fleet'),('ui_theme@member:b@x.io','z'),('home@member:c@x.io','');").unwrap();
+        let who = |e: &str| crate::api::org::test_member_headers(e, false);
+        assert_eq!(for_person(&c, &who("b@x.io"), "home").as_deref(), Some("fleet"), "their own");
+        assert_eq!(for_person(&c, &who("a@x.io"), "home").as_deref(), Some("intent"), "never chose: the server's");
+        assert_eq!(for_person(&c, &who("c@x.io"), "home").as_deref(), Some("intent"), "cleared: the server's again");
+        assert_eq!(for_person(&c, &HeaderMap::new(), "home").as_deref(), Some("intent"));
+        assert_eq!(for_person(&c, &who("b@x.io"), "ui_theme").as_deref(), Some("amux-light"), "only what a screen shows is personal");
     }
 }

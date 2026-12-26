@@ -377,11 +377,11 @@ pub(crate) fn materialize_missing(
     (created, considered)
 }
 
-/// Skills amux itself ships, from the repo's `skills/` (Ethan, 2026-10-24:
+/// Skills amux itself ships, from the repo's `skills/` (owner, 2026-10-24:
 /// "a skill that is baked into amux which can be used for anybody"). Every
 /// install gets them as Claude Code commands without copying a file by hand.
 ///
-/// Ethan, 2026-10-27: "add these skills to amux core": slop, iterate, codex,
+/// The owner, 2026-10-27: "add these skills to amux core": slop, iterate, codex,
 /// muse, imessage, pr-merge, e2e-test, and the new worker-audit.
 pub(crate) const SHIPPED_COMMANDS: &[(&str, &str)] = &[
     ("amux-contribute", include_str!("../../../../skills/amux-contribute.md")),
@@ -393,22 +393,27 @@ pub(crate) const SHIPPED_COMMANDS: &[(&str, &str)] = &[
     ("pr-merge", include_str!("../../../../skills/pr-merge.md")),
     ("e2e-test", include_str!("../../../../skills/e2e-test.md")),
     ("worker-audit", include_str!("../../../../skills/worker-audit.md")),
-    // Ethan, 2026-11-03: "an amux-wide skill that sets up the scaffolding ...
+    // The owner, 2026-11-03: "an amux-wide skill that sets up the scaffolding ...
     // for any large goal".
     ("big-goal", include_str!("../../../../skills/big-goal.md")),
-    // Ethan, 2026-11-23: the methods that sped up GS-12 and CI/CD, as a skill
+    // The owner, 2026-11-23: the methods that sped up GS-12 and CI/CD, as a skill
     // that senses what holds a goal and adapts.
     ("goal-accelerator", include_str!("../../../../skills/goal-accelerator.md")),
-    // Ethan, 2026-11-05: "amux tools are the default for any sort of
+    // The owner, 2026-11-05: "amux tools are the default for any sort of
     // publishing of apps/pages". A skill reaches isolated workers too, which
     // get no launch rules and so never see worker_links_guide.
     ("amux-publish", include_str!("../../../../skills/amux-publish.md")),
+    ("signatures", include_str!("../../../../skills/signatures.md")),
     // Governance PR 21: access reviews, evidence packs and incident timelines
     // from the ledger, traces and commits. Read-only; it recommends.
     ("compliance", include_str!("../../../../skills/compliance.md")),
-    // Ethan, 2026-12-03: "make this an amux skill" (Jane Street's
+    // The owner, 2026-12-03: "make this an amux skill" (Jane Street's
     // socratic-tutor, MIT; the notice is in the file).
     ("socratic-tutor", include_str!("../../../../skills/socratic-tutor.md")),
+    // The owner, 2026-12-05: "Build and iterate/test a skill in amux called
+    // /google-notebook ... create a notebook and we should be able to interact
+    // with it, download the files locally".
+    ("google-notebook", include_str!("../../../../skills/google-notebook.md")),
 ];
 
 /// The frontmatter line that lets amux keep a shipped command current. A user
@@ -438,6 +443,136 @@ pub(crate) fn install_shipped(dir: &std::path::Path, shipped: &[(&str, &str)]) -
     (written, shipped.len())
 }
 
+/// Claude Code's own skills folder (`~/.claude/skills/<name>/SKILL.md`).
+pub(crate) fn claude_skills_dir() -> std::path::PathBuf {
+    claude_config_dir().join("skills")
+}
+
+/// Codex's skills folder (`$CODEX_HOME/skills/<name>/SKILL.md`, default ~/.codex).
+pub(crate) fn codex_skills_dir() -> std::path::PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".codex"))
+        .join("skills")
+}
+
+/// The file that marks a Codex skill folder as amux's copy of a Claude skill.
+const MIRROR_MARKER: &str = ".amux-mirror";
+
+/// Every skill in Claude Code's skills folder, for Codex workers too.
+///
+/// The owner, 2026-12-19: every worker, whatever its provider, can use the
+/// asset-library skill. A skill put in `~/.claude/skills` by hand reached
+/// Claude workers only. Each `<name>/` with a SKILL.md is copied to Codex's
+/// skills folder, marked as amux's copy, and refreshed when it changes; a copy
+/// whose source is gone is removed. A Codex skill amux did not copy is never
+/// touched, and hidden folders and claude.ai's own `synced/` are left out.
+/// Returns (copied or refreshed, removed, skills considered).
+pub(crate) fn mirror_skills_to_codex(src: &std::path::Path, dst: &std::path::Path) -> (usize, usize, usize) {
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)?.flatten() {
+            let ft = e.file_type()?;
+            let name = e.file_name();
+            if name.to_string_lossy().starts_with('.') || ft.is_symlink() {
+                continue;
+            }
+            let target = to.join(&name);
+            if ft.is_dir() {
+                if target.is_file() {
+                    std::fs::remove_file(&target)?;
+                }
+                copy_tree(&e.path(), &target)?;
+            } else if ft.is_file() {
+                if target.is_dir() {
+                    std::fs::remove_dir_all(&target)?;
+                }
+                let same = std::fs::read(&target).ok() == std::fs::read(e.path()).ok();
+                if !same {
+                    std::fs::copy(e.path(), &target)?;
+                }
+            }
+        }
+        // `to` is amux's copy, so a file gone from the skill goes from the
+        // copy too (land review F1/F2: a deleted helper stayed, and the
+        // trees differed on every start). Hidden entries hold the marker.
+        for e in std::fs::read_dir(to)?.flatten() {
+            let name = e.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let theirs = from.join(&name);
+            let keep = std::fs::symlink_metadata(&theirs).map(|m| !m.file_type().is_symlink()).unwrap_or(false);
+            if !keep {
+                if e.file_type()?.is_dir() {
+                    std::fs::remove_dir_all(e.path())?;
+                } else {
+                    std::fs::remove_file(e.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn tree_bytes(dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>, base: &std::path::Path) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut es: Vec<_> = rd.flatten().collect();
+        es.sort_by_key(|e| e.file_name());
+        for e in es {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(ft) = e.file_type() else { continue };
+            if name.starts_with('.') || ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                tree_bytes(&e.path(), out, base);
+            } else if let Ok(b) = std::fs::read(e.path()) {
+                out.push((e.path().strip_prefix(base).unwrap_or(&e.path()).display().to_string(), b));
+            }
+        }
+    }
+    let (mut copied, mut removed, mut considered) = (0, 0, 0);
+    let mut names = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir(src).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "synced" || bad_name(&name) || !e.path().join("SKILL.md").is_file() {
+            continue;
+        }
+        considered += 1;
+        names.insert(name.clone());
+        let to = dst.join(&name);
+        if to.exists() && !to.join(MIRROR_MARKER).exists() {
+            tracing::info!(skill = %name, measured = true, n_considered = 1, verdict = "codex_skill_left_alone",
+                "Codex already has its own skill by this name; amux leaves it");
+            continue;
+        }
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        tree_bytes(&e.path(), &mut a, &e.path());
+        tree_bytes(&to, &mut b, &to);
+        if a == b {
+            continue;
+        }
+        let done = copy_tree(&e.path(), &to)
+            .and_then(|_| std::fs::write(to.join(MIRROR_MARKER), format!("copied by amux from {}\n", e.path().display())));
+        match done {
+            Ok(()) => copied += 1,
+            Err(err) => tracing::warn!(skill = %name, error = %err, verdict = "codex_skill_unwritten",
+                "a Claude skill could not be copied for Codex workers"),
+        }
+    }
+    for e in std::fs::read_dir(dst).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !names.contains(&name) && e.path().join(MIRROR_MARKER).is_file() {
+            match std::fs::remove_dir_all(e.path()) {
+                Ok(()) => removed += 1,
+                Err(err) => tracing::warn!(skill = %name, error = %err, verdict = "codex_skill_copy_not_removed",
+                    "a Codex copy of a removed Claude skill could not be removed"),
+            }
+        }
+    }
+    (copied, removed, considered)
+}
+
 /// Table skills as composer entries, for any name no command file claimed.
 fn table_skill_commands(conn: &rusqlite::Connection) -> Vec<(String, String)> {
     let Ok(mut stmt) = conn.prepare("SELECT name, content FROM skills ORDER BY name") else {
@@ -454,6 +589,13 @@ fn table_skill_commands(conn: &rusqlite::Connection) -> Vec<(String, String)> {
 
 async fn list_slash_commands(State(state): State<AppState>) -> Response {
     let mut cmds = file_slash_commands();
+    for (cmd, file) in folder_skills(&claude_config_dir()) {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        if skill_line(&text, "user-invocable:") == "false" || cmds.iter().any(|c| c["cmd"] == json!(cmd)) {
+            continue;
+        }
+        cmds.push(with_times(json!({ "cmd": cmd, "desc": skill_line(&text, "description:"), "source": "skill" }), file_times(&file)));
+    }
     if let Ok(conn) = state.store.read() {
         let mut seen: std::collections::BTreeSet<String> = cmds
             .iter()
@@ -467,6 +609,45 @@ async fn list_slash_commands(State(state): State<AppState>) -> Response {
         }
     }
     Json(serde_json::Value::Array(cmds)).into_response()
+}
+
+/// Skills that are folders (`<name>/SKILL.md`): the user's, the project's, and
+/// those of each enabled plugin, which run as `/<plugin>:<name>`. The / list
+/// read command files only, so none of these were offered.
+fn folder_skills(config: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    let read_json = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+    let mut roots = vec![(String::new(), config.join("skills")), (String::new(), std::path::PathBuf::from(".claude/skills"))];
+    let on = read_json(config.join("settings.json"))["enabledPlugins"].clone();
+    if let Some(all) = read_json(config.join("plugins/installed_plugins.json"))["plugins"].as_object() {
+        for (id, installs) in all {
+            if on[id.as_str()] != json!(true) {
+                continue;
+            }
+            let name = id.split('@').next().unwrap_or(id);
+            for path in installs.as_array().into_iter().flatten().filter_map(|i| i["installPath"].as_str()) {
+                roots.push((format!("{name}:"), std::path::Path::new(path).join("skills")));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (prefix, root) in roots {
+        let mut dirs: Vec<_> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for d in dirs {
+            let file = d.join("SKILL.md");
+            if let (true, Some(name)) = (file.is_file(), d.file_name().and_then(|n| n.to_str())) {
+                out.push((format!("/{prefix}{name}"), file));
+            }
+        }
+    }
+    out
+}
+
+/// `description:` from a skill's frontmatter, cut to one readable line.
+fn skill_line(text: &str, key: &str) -> String {
+    let head = text.strip_prefix("---").and_then(|t| t.split("\n---").next()).unwrap_or("");
+    let line = head.lines().find_map(|l| l.strip_prefix(key)).unwrap_or("").trim().trim_matches('"');
+    line.chars().take(160).collect()
 }
 
 fn file_slash_commands() -> Vec<serde_json::Value> {
@@ -531,6 +712,22 @@ async fn get_slash_command(Path(name): Path<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_skills_are_offered_and_a_plugins_only_when_it_is_on() {
+        let d = tempfile::tempdir().unwrap();
+        let put = |p: &str, t: &str| { let f = d.path().join(p); std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, t).unwrap(); };
+        put("skills/asset-library/SKILL.md", "---\nname: asset-library\ndescription: Find any visual\n---\nbody");
+        put("skills/not-a-skill/readme.md", "x");
+        put("on/skills/scan/SKILL.md", "---\ndescription: Scan\n---\n");
+        put("off/skills/hidden/SKILL.md", "---\ndescription: Hidden\n---\n");
+        put("settings.json", r#"{"enabledPlugins":{"sec@m":true}}"#);
+        put("plugins/installed_plugins.json", &json!({"plugins": {
+            "sec@m": [{"installPath": d.path().join("on")}], "dark@m": [{"installPath": d.path().join("off")}]}}).to_string());
+        let got: Vec<String> = folder_skills(d.path()).into_iter().filter(|(_, f)| f.starts_with(d.path())).map(|(c, _)| c).collect();
+        assert_eq!(got, ["/asset-library", "/sec:scan"]);
+        assert_eq!(skill_line("---\nname: a\ndescription: Find any visual\n---\nbody", "description:"), "Find any visual");
+    }
 
     #[tokio::test]
     async fn slash_commands_do_not_offer_claude_diff() {
@@ -734,6 +931,47 @@ async fn delete_skill(State(state): State<AppState>, Path(name): Path<String>) -
 mod write_tests {
     use super::*;
 
+    #[test]
+    fn claude_skills_reach_codex_and_codex_own_skills_are_left_alone() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let (s, d) = (src.path(), dst.path());
+        std::fs::create_dir_all(s.join("asset-library/scripts")).unwrap();
+        std::fs::write(s.join("asset-library/SKILL.md"), "---\nname: asset-library\n---\nv1").unwrap();
+        std::fs::write(s.join("asset-library/scripts/find.sh"), "echo hi").unwrap();
+        std::fs::create_dir_all(s.join("synced/x")).unwrap();
+        std::fs::write(s.join("synced/x/SKILL.md"), "claude.ai's").unwrap();
+        std::fs::create_dir_all(s.join("notes")).unwrap();            // no SKILL.md
+        std::fs::create_dir_all(s.join("mine")).unwrap();
+        std::fs::write(s.join("mine/SKILL.md"), "claude copy").unwrap();
+        std::fs::create_dir_all(d.join("mine")).unwrap();              // Codex's own skill
+        std::fs::write(d.join("mine/SKILL.md"), "codex own").unwrap();
+
+        assert_eq!(mirror_skills_to_codex(s, d), (1, 0, 2));
+        assert_eq!(std::fs::read_to_string(d.join("asset-library/SKILL.md")).unwrap(), "---\nname: asset-library\n---\nv1");
+        assert_eq!(std::fs::read_to_string(d.join("asset-library/scripts/find.sh")).unwrap(), "echo hi");
+        assert!(d.join("asset-library").join(MIRROR_MARKER).is_file());
+        assert!(!d.join("synced").exists() && !d.join("notes").exists());
+        assert_eq!(std::fs::read_to_string(d.join("mine/SKILL.md")).unwrap(), "codex own", "Codex's own skill is not overwritten");
+
+        assert_eq!(mirror_skills_to_codex(s, d), (0, 0, 2), "nothing changed, nothing copied");
+        std::fs::write(s.join("asset-library/SKILL.md"), "v2").unwrap();
+        assert_eq!(mirror_skills_to_codex(s, d).0, 1);
+        assert_eq!(std::fs::read_to_string(d.join("asset-library/SKILL.md")).unwrap(), "v2");
+
+        // A file deleted from the skill goes from the copy, once.
+        std::fs::remove_file(s.join("asset-library/scripts/find.sh")).unwrap();
+        assert_eq!(mirror_skills_to_codex(s, d).0, 1);
+        assert!(!d.join("asset-library/scripts/find.sh").exists(), "a deleted helper is not left in the copy");
+        assert!(d.join("asset-library").join(MIRROR_MARKER).is_file(), "the marker stays");
+        assert_eq!(mirror_skills_to_codex(s, d), (0, 0, 2), "the trees agree after the prune");
+
+        std::fs::remove_dir_all(s.join("asset-library")).unwrap();
+        assert_eq!(mirror_skills_to_codex(s, d), (0, 1, 1));
+        assert!(!d.join("asset-library").exists(), "a copy whose source is gone is removed");
+        assert!(d.join("mine/SKILL.md").exists());
+    }
+
     fn table(rows: &[(&str, &str)]) -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute("CREATE TABLE skills (name TEXT PRIMARY KEY, content TEXT NOT NULL)", [])
@@ -784,7 +1022,7 @@ mod write_tests {
     #[test]
     fn the_core_skills_ship() {
         let names: Vec<&str> = SHIPPED_COMMANDS.iter().map(|(n, _)| *n).collect();
-        for want in ["slop", "iterate", "codex", "muse", "imessage", "pr-merge", "e2e-test", "worker-audit", "big-goal", "goal-accelerator", "amux-publish", "socratic-tutor"] {
+        for want in ["slop", "iterate", "codex", "muse", "imessage", "pr-merge", "e2e-test", "worker-audit", "big-goal", "goal-accelerator", "amux-publish", "signatures", "socratic-tutor"] {
             assert!(names.contains(&want), "{want} is not shipped: {names:?}");
         }
         let audit = SHIPPED_COMMANDS.iter().find(|(n, _)| *n == "worker-audit").unwrap().1;
@@ -793,6 +1031,21 @@ mod write_tests {
         let desc = frontmatter_fields(publish).0;
         assert!(desc.contains("Netlify") && desc.contains("amux publish"),
             "the description is what makes a worker load it before an outside host: {desc}");
+    }
+
+    /// /google-notebook ships with its helper embedded, so a fresh install can
+    /// create it, and the helper renews the sign-in from Chrome rather than
+    /// asking for a password.
+    #[test]
+    fn the_google_notebook_skill_ships_with_its_helper() {
+        let g = SHIPPED_COMMANDS.iter().find(|(n, _)| *n == "google-notebook").expect("google-notebook is not shipped").1;
+        for part in ["~/.amux/google-notebook/gnb", "notebooklm-py==$V", "amux cdp open", "import-cookies", "gnb pull", "verdict=auth_ok"] {
+            assert!(g.contains(part), "the skill lacks {part}");
+        }
+        // The answer is the local file, not the Google address (owner, 2026-12-18).
+        let report = g.split("## 5. Report").nth(1).unwrap_or("");
+        assert!(report.contains("notebook.md") && !report.contains("https://notebook.google.com"),
+            "the report step links the local notebook file: {report}");
     }
 
     /// Governance PR 21: the compliance skill ships, names the three CLI reads

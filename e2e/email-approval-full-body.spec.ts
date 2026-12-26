@@ -1,4 +1,4 @@
-// The held-email card shows the WHOLE draft (Ethan, 2026-10-12: "did this get
+// The held-email card shows the WHOLE draft (owner, 2026-10-12: "did this get
 // cut off"). preview.body is capped at 2000 characters, so a 4510-character
 // reply showed its first half and Edit copied only that half into the box,
 // where Approve would have sent it. The card now renders review.body, the
@@ -20,7 +20,7 @@ function approval(review: object | undefined) {
 }
 
 async function open(page: any, pending: object[]) {
-  await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
+  await page.addInitScript(() => { localStorage.setItem('amux_walkthrough_done', '1'); localStorage.setItem('amuxApprCollapsed', '0'); });
   await page.route(/\/api\/email\/approvals(?:\?.*)?$/, (r: any) => r.fulfill({ json: { pending } }));
   await page.route(/\/api\/grants(?:\?.*)?$/, (r: any) => r.fulfill({ json: { grants: [] } }));
   await page.goto('/');

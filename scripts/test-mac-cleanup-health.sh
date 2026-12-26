@@ -44,6 +44,13 @@ HEALTH_PS_CMD="cat $FIX/ps.cpu"; HEALTH_VERDICTS=""
 out=$(check_cpu_hogs 0)
 check "one tick over the line restarts nothing"       alive "$(alive "$RC")"
 check "and says so"                                   yes   "$(has "$out" '3 at or over 80% now, 0 also last tick, restarted 0')"
+# 500 quiet processes cost no program each: the count of awk runs is the same without them.
+mkdir -p "$FIX/awkstub"; printf '#!/bin/sh\necho x >> "%s/awks"\nexec %s "$@"\n' "$FIX" "$(command -v awk)" > "$FIX/awkstub/awk"; chmod +x "$FIX/awkstub/awk"
+awks() { : > "$FIX/awks"; (PATH="$FIX/awkstub:$PATH"; STATE_DIR="$FIX/awkstate"; HEALTH_PS_CMD="cat $1"; check_cpu_hogs 1 > "$FIX/awk.out"); wc -l < "$FIX/awks" | tr -d ' '; }
+{ cat "$FIX/ps.cpu"; for i in $(seq 1 500); do echo "$((900000+i)) 1 $ME 3.1 10:00 /bin/quiet"; done; } > "$FIX/ps.many"
+few=$(awks "$FIX/ps.cpu"); many=$(awks "$FIX/ps.many")
+check "quiet processes start no program of their own" "$few" "$many"
+check "and the count can see one"                     yes   "$([ "$few" -gt 0 ] && has "$(cat "$FIX/awk.out")" '3 at or over 80% now')"
 HEALTH_VERDICTS=""; check_cpu_hogs 0 > "$FIX/cpu.out"; out=$(cat "$FIX/cpu.out")
 check "the listed helper is restarted on the second tick" gone "$(alive "$RC")"
 check "the restart is ledgered"                       yes   "$(grep -q "restarted	$RC	ReportCrash" "$STATE_DIR/cpu-restarts.log" 2>/dev/null && echo yes || echo no)"
@@ -52,8 +59,18 @@ check "and reported"                                  yes   "$(has "$out" "cpu h
 check "a listed name owned by another user is never touched" alive "$(alive "$ROOTISH")"
 check "under the escalation line nothing escalates"   ""    "$HEALTH_VERDICTS"
 printf '%s 1 %s 450.0 2:00:00 %s\n' "$OTHER" "$ME" "$FIX/bin/builder" > "$FIX/ps.cpu"
-HEALTH_VERDICTS=""; check_cpu_hogs 0 >/dev/null; HEALTH_VERDICTS=""; check_cpu_hogs 0 >/dev/null
+# CPU seconds and the clock come from fixtures: 600 s apart, the builder used 2700 CPU-s (450%).
+echo 1000 > "$FIX/clock"; echo "10:00" > "$FIX/cputime"
+HOG_CLOCK_CMD="cat $FIX/clock"; HOG_CPUTIME_CMD="$FIX/cputime-of"; printf '#!/bin/sh\ncat %s\n' "$FIX/cputime" > "$FIX/cputime-of"; chmod +x "$FIX/cputime-of"
+HEALTH_VERDICTS=""; check_cpu_hogs 0 >/dev/null; echo 1600 > "$FIX/clock"; echo "55:00" > "$FIX/cputime"; HEALTH_VERDICTS=""; check_cpu_hogs 0 >/dev/null
 check "a sustained hog over the escalation line is a constraint" yes "$(has "$HEALTH_VERDICTS" "^hog builder pid $OTHER at 450.0% CPU")"
+echo "1b. a spike that reads 450% now but averaged little since the last tick is not escalated (RCA hog 20261209-233214)"
+rm -rf -- "${STATE_DIR:?}"; echo 1000 > "$FIX/clock"; echo "10:00" > "$FIX/cputime"
+HEALTH_VERDICTS=""; check_cpu_hogs 0 >/dev/null; echo 1600 > "$FIX/clock"; echo "13:00" > "$FIX/cputime"
+HEALTH_VERDICTS=""; check_cpu_hogs 0 > "$FIX/cpu.out"
+check "a 30% average since the last tick escalates nothing" "" "$HEALTH_VERDICTS"
+check "and says why"                                  yes   "$(has "$(cat "$FIX/cpu.out")" 'averaged 30% since the last tick, a spike not a sustained hog')"
+HOG_CLOCK_CMD="date +%s"; HOG_CPUTIME_CMD="ps -o time= -p"
 printf '%s 1 %s 95.0 1:00:00 %s\n' "$RC" "$ME" "$FIX/bin/ReportCrash" > "$FIX/ps.cpu"; spawn RC "$FIX/bin/ReportCrash"
 printf '%s 1 %s 95.0 1:00:00 %s\n' "$RC" "$ME" "$FIX/bin/ReportCrash" > "$FIX/ps.cpu"
 rm -rf -- "${STATE_DIR:?}"; check_cpu_hogs 1 >/dev/null; check_cpu_hogs 1 > "$FIX/cpu.out"
@@ -120,6 +137,25 @@ reap_test_orphans 0 > "$FIX/orph.out"; out=$(cat "$FIX/orph.out")
 check "an orphaned temp-home browser is stopped"      gone  "$(alive "$TCH")"
 check "the owner's real profile browser is kept"      alive "$(alive "$RCH")"
 check "a young temp-home browser is kept"             alive "$(alive "$YCH")"
+check "the summary counts one stopped"                yes   "$(has "$out" 'found 1, stopped 1')"
+
+echo "2b3. an orphaned repo script test is stopped; one whose gate is alive, a young one and a plain script are kept"
+spawn ST  "$FIX/script-test"
+spawn STP "$FIX/script-test-parented"
+spawn STY "$FIX/script-test-young"
+spawn SP  "$FIX/script-plain"
+{
+  printf '%s 1 %s 21:22:07 /bin/bash scripts/test-mac-cleanup-health.sh\n'    "$ST"  "$ME"
+  printf '%s 4242 %s 21:22:07 /bin/bash scripts/test-mac-cleanup-health.sh\n' "$STP" "$ME"
+  printf '%s 1 %s 05:00 /bin/bash scripts/test-mac-cleanup-tick.sh\n'         "$STY" "$ME"
+  printf '%s 1 %s 21:22:07 /bin/bash scripts/mac-cleanup-tick.sh\n'           "$SP"  "$ME"
+} > "$FIX/ps.orph"
+ORPHAN_PS_CMD="cat $FIX/ps.orph"
+reap_test_orphans 0 > "$FIX/orph.out"; out=$(cat "$FIX/orph.out")
+check "an orphaned script test is stopped"            gone  "$(alive "$ST")"
+check "a script test whose gate is alive is kept"     alive "$(alive "$STP")"
+check "a young orphaned script test is kept"          alive "$(alive "$STY")"
+check "a script that is not a test is kept"           alive "$(alive "$SP")"
 check "the summary counts one stopped"                yes   "$(has "$out" 'found 1, stopped 1')"
 
 echo "2c. background daemons: a listed one of ours at normal priority goes to background policy"
@@ -297,6 +333,17 @@ HEALTH_VERDICTS=""; RESPAWN_PID_CMD="echo 60001" check_respawn_loops > "$FIX/cra
 check "a reopened Muse that loops again is a new constraint" yes "$(has "$HEALTH_VERDICTS" '^crashes EndoCrashpadHan relaunched')"
 HEALTH_VERDICTS=""; RESPAWN_CMD="$FIX/respawn-low.sh" check_respawn_loops > "$FIX/crash4b3.out"
 check "control: under 100 launches is no loop"           no  "$(has "$HEALTH_VERDICTS" '^crashes')"
+# The log search is bounded, and one cut short is unmeasured, never "0 loops".
+printf '#!/bin/bash\nexit 142\n' > "$FIX/respawn-cut.sh"; chmod +x "$FIX/respawn-cut.sh"
+HEALTH_VERDICTS=""; RESPAWN_CMD="$FIX/respawn-cut.sh" check_respawn_loops > "$FIX/crash4b3.out"; out=$(cat "$FIX/crash4b3.out")
+check "a log search cut short reads unmeasured"           yes "$(has "$out" 'UNMEASURED.*verdict=respawn_unmeasured measured=false')"
+check "and claims no count of loops"                      no  "$(has "$out" 'respawn loops (over')"
+mkdir -p "$FIX/slowlog"; printf '#!/bin/bash\nexec sleep 30\n' > "$FIX/slowlog/log"; chmod +x "$FIX/slowlog/log"
+t0=$(date +%s); rrc=0; (PATH="$FIX/slowlog:$PATH"; RESPAWN_BUDGET_S=1; respawn_reading) > /dev/null 2>&1 || rrc=$?; took=$(( $(date +%s) - t0 ))
+check "a slow log search ends at its limit"               142 "$rrc"
+check "within seconds of it"                              yes "$([ "$took" -lt 20 ] && echo yes || echo no)"
+RESPAWN_CMD="$FIX/respawn.sh"; respawn_start; HEALTH_VERDICTS=""; check_respawn_loops > "$FIX/crash4b3.out"
+check "a reading started early is the one that is read"   yes "$(has "$(cat "$FIX/crash4b3.out")" 'EndoCrashpadHan')"
 RESPAWN_CMD=true; RESPAWN_LOOPS=""; rm -f "$CRASH_STATE"
 
 echo "4c. an orphaned crash handler whose executable is gone is stopped (RCA crashes 20261019-195257)"
@@ -377,8 +424,8 @@ HEALTH_PROBES=off; out=$(system_health 0)
 check "nothing probed"                                ""    "$(cat "$FIX/probe.hits")"
 check "and it says the probes are off"                yes   "$(has "$out" 'probes off')"
 HEALTH_PROBES=on; system_health 0 >/dev/null
-# orph three times: leftover test processes, multiprocessing orphans and crash handlers all read the process list.
-check "control: switched on, every probe runs"        "cpu orph orph orph lim net" "$(tr '\n' ' ' < "$FIX/probe.hits" | sed 's/ $//')"
+# orph once: leftover test processes, multiprocessing orphans and crash handlers share one process list.
+check "control: switched on, every probe runs"        "cpu orph lim net" "$(tr '\n' ' ' < "$FIX/probe.hits" | sed 's/ $//')"
 
 echo "7. the whole tick carries the section, its constraints and its counters (macOS only)"
 if [ "$(uname)" = Darwin ]; then
@@ -389,7 +436,7 @@ if [ "$(uname)" = Darwin ]; then
         AMUX_CLEANUP_AGENT_VOLUME_CMD="echo agent-volume: TestVol exists=no" AMUX_CLEANUP_UTIL_CMD=true \
         AMUX_CLEANUP_STATE_DIR="$FIX/tick" AMUX_CLEANUP_TARGET_ROOTS="$FIX/none" AMUX_CLEANUP_PURGE_CMD=true \
         AMUX_CLEANUP_CLAUDE_TMP_ROOT="$FIX/none" AMUX_CLEANUP_LANE_TMP_ROOT="$FIX/none" AMUX_CLEANUP_USER_TMP="$FIX/none" \
-        AMUX_CLEANUP_CHURN_ROOTS="$FIX/none" AMUX_CLEANUP_VM_LIST_CMD=true AMUX_CLEANUP_SESSIONS_CMD=false \
+        AMUX_CLEANUP_CHURN_ROOTS="$FIX/none" AMUX_CLEANUP_WORKTREE_ROOTS="$FIX/none" AMUX_CLEANUP_VM_LIST_CMD=true AMUX_CLEANUP_SESSIONS_CMD=false \
         AMUX_CLEANUP_AGENTS="" AMUX_CLEANUP_REPORT_GB=99999 AMUX_CLEANUP_HISTORY_CMD=true AMUX_CLEANUP_CARD_CMD=true \
         AMUX_CLEANUP_RECLAIM_TRIGGER_CMD="${RECLAIM_TRIGGER_STUB:-echo 204}" AMUX_CLEANUP_DEMOTE_PS_CMD=true AMUX_CLEANUP_ESCALATE_CMD=true bash "$TICK" --dry-run 2>&1)
   check "the tick prints the limits line"             yes   "$(has "$out" 'mac-cleanup: limits: open files 10/1000')"

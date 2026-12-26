@@ -10,6 +10,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TICK="$HERE/mac-cleanup-tick.sh"
 FIX=$(mktemp -d)                      # never a fixed name: /tmp is shared by every lane
 export AMUX_CLEANUP_FSEVENTSD_CMD=true   # the live fseventsd must not decide a test (DESKT-81)
+. "$(dirname "$0")/mac-cleanup-test-env.sh"
 export AMUX_CLEANUP_SQLITE_PS_CMD=true   # the live process table must not decide a test (DESKT-94)
 export AMUX_CLEANUP_HEALTH_PROBES=off    # the health probes must not stop or read live processes in a test
 export AMUX_CLEANUP_CLAUDE_TMP_ROOT="$FIX/no-claude-tmp"   # never the live session temp tree (DESKT-77)
@@ -49,10 +50,20 @@ check "a small stopped disk is not listed"       "0"   "$(printf '%s' "$out" | g
 out=$(lima_disks_report "$LR" 1)               # show threshold tiny: stopped one appears too
 check "over the show threshold a stopped disk is listed as stopped" "yes" "$(printf '%s' "$out" | grep -q 'colima-stop stopped' && echo yes || echo no)"
 
+echo "2b. a disk tiering moved to another drive is not this disk's"
+mkdir -p "$FIX/cold/colima-moved" "$LR/colima-moved"
+dd if=/dev/zero of="$FIX/cold/colima-moved/datadisk" bs=1024 count=6144 2>/dev/null
+ln -s "$FIX/cold/colima-moved" "$LR/_disks/colima-moved"
+out=$(lima_disks_report "$LR" 1)
+check "the total leaves the moved disk out"      "yes" "$(printf '%s' "$out" | grep -q 'lima disks: 3 (16M allocated' && echo yes || echo no)"
+check "and says how much moved"                  "yes" "$(printf '%s' "$out" | grep -q '6M more moved to another drive' && echo yes || echo no)"
+check "it is not listed as a stopped VM here"    "0"   "$(printf '%s' "$out" | grep -c 'colima-moved' || true)"
+rm "$LR/_disks/colima-moved"
+
 echo "3. instance names come out of a real-shaped hostagent command line"
-LINE='/Users/ethan/x/bin/limactl hostagent --pidfile /Users/ethan/.colima/_lima/colima-gs7-e/ha.pid --socket /Users/ethan/.colima/_lima/colima-gs7-e/ha.sock colima-gs7-e'
+LINE='/Users/owner/x/bin/limactl hostagent --pidfile /Users/owner/.colima/_lima/colima-gs7-e/ha.pid --socket /Users/owner/.colima/_lima/colima-gs7-e/ha.sock colima-gs7-e'
 check "hostagent line yields the instance name" "colima-gs7-e" "$(printf '%s\n' "$LINE" | lima_names_from_ps)"
-check "a usernet line is not an instance"       ""             "$(printf '%s\n' '/x/limactl usernet -p /Users/ethan/.colima/_lima/_networks/user-v2/usernet_user-v2.pid' | lima_names_from_ps)"
+check "a usernet line is not an instance"       ""             "$(printf '%s\n' '/x/limactl usernet -p /Users/owner/.colima/_lima/_networks/user-v2/usernet_user-v2.pid' | lima_names_from_ps)"
 
 echo "4. the report deletes nothing"
 lima_disks_report "$LR" 1 >/dev/null

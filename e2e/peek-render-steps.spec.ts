@@ -1,5 +1,5 @@
 // Peek rendering is one named list per provider, and ⋮ → Rendering steps shows
-// what ran on the frame on screen (Ethan, 2026-10-11). The peek endpoint is
+// what ran on the frame on screen (owner, 2026-10-11). The peek endpoint is
 // stubbed with a frame the server would send, including its `render` stamp, so
 // the dashboard half runs for real against a known input.
 import { test, expect, Page } from './fixtures';
@@ -33,7 +33,8 @@ async function renderSteps(page: Page) {
   const modal = page.locator('#modal-msg');
   await expect(modal).toContainText('Rendering steps');
   // textContent, so steps folded into a closed <details> are still read.
-  const text = (await modal.textContent()) || '';
+  // A step that ran carries the drawn check icon; read it as its character.
+  const text = await modal.evaluate(m => { const c = m.cloneNode(true) as HTMLElement; c.querySelectorAll('svg[data-ic="check"]').forEach(s => s.replaceWith('✓')); return c.textContent || ''; });
   await page.evaluate(() => (window as any)._modalClose(true));
   return text;
 }

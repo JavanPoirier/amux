@@ -26,6 +26,7 @@ import aiohttp
 from aiohttp import web
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+BRIDGE = os.path.join(HERE, "..", "..", "crates", "amux-server", "src", "api", "calls_bridge.py")
 FRAME = 160                      # 20 ms of μ-law at 8 kHz
 SILENCE = b"\xff" * FRAME
 HOST_PERSONA = ("You answer the phone at Lucia's, a small Italian restaurant in the West Village, New York. "
@@ -34,10 +35,10 @@ HOST_PERSONA = ("You answer the phone at Lucia's, a small Italian restaurant in 
                 "time if the asked one is full (Friday 7pm is full, 7:30pm is open), confirm the booking back, "
                 "and say goodbye. Start by answering: \"Lucia's, how can I help you?\"")
 # Not amux's own wording on purpose: the bridge must make the agent disclose whatever it is given.
-GOAL = ("You are calling on behalf of Ethan Steininger.\n"
-        "Goal: book a table for 2 people this Friday around 7pm under the name Ethan. If 7pm is taken, "
+GOAL = ("You are calling on behalf of Alex Owner.\n"
+        "Goal: book a table for 2 people this Friday around 7pm under the name the owner. If 7pm is taken, "
         "anything between 6:30pm and 8pm is fine. Do not agree to any payment or give a card number; if "
-        "they need one, say Ethan will call back. When the booking is confirmed or impossible, say goodbye "
+        "they need one, say the owner will call back. When the booking is confirmed or impossible, say goodbye "
         "and call end_call with the outcome.\nLimits: do not share personal data beyond the name. "
         "If you cannot complete the goal, say you will follow up, and end politely.")
 
@@ -96,6 +97,10 @@ async def phone(bridge, media_path, limit_s):
                     to_callee.extend(base64.b64decode(e["media"]["payload"]))
                 elif e.get("event") == "clear":
                     stats["clears"] += 1; to_callee.clear()
+                elif e.get("event") == "mark":
+                    while to_callee:          # Twilio echoes a mark once the audio before it has played
+                        await asyncio.sleep(0.05)
+                    await line.send_json({"event": "mark", "streamSid": "MZtest", "mark": e["mark"]})
             done.set()
 
         async def clock():
@@ -143,7 +148,7 @@ async def main():
     bridge = f"http://127.0.0.1:{bport}"
     env = dict(os.environ, BRIDGE_PORT=str(bport), BRIDGE_SECRET="s3cret", BRIDGE_PUBLIC_URL=bridge, BRIDGE_FAKE_DIAL="1")
     blog = open(os.path.join(os.environ.get("TMPDIR", "/tmp"), f"call-bridge-test-{bport}.log"), "w")
-    proc = subprocess.Popen([sys.executable, os.path.join(HERE, "bridge.py")], env=env, stdout=blog, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen([sys.executable, BRIDGE], env=env, stdout=blog, stderr=subprocess.STDOUT)
     got = {"events": [], "result": None}
     runner = await stand_in_amux(aport, got)
     fails = []
@@ -190,7 +195,7 @@ async def main():
         check("status completed", res.get("status") == "completed", res.get("status"))
         check("the transcript has both sides", {t["who"] for t in tr} >= {"agent", "callee"}, tr)
         first = next((t["text"] for t in tr if t["who"] == "agent"), "")
-        check("the agent says it is an AI calling for Ethan", "ethan" in first.lower() and ("ai" in first.lower().split() or "assistant" in first.lower()), first)
+        check("the agent says it is an AI calling for the owner", "owner" in first.lower() and ("ai" in first.lower().split() or "assistant" in first.lower()), first)
         check("an outcome that names the booking", any(w in (res.get("outcome") or "").lower() for w in ("book", "reserv", "confirm")), res.get("outcome"))
         check("amux heard the call end", "ended" in got["events"], got["events"])
         check("the agent's audio reached the callee", stats["frames_in"] > 50, stats)

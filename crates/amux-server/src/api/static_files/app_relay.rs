@@ -5,7 +5,7 @@
 //! prefix, redirects stay inside it, and amux's cookies and the owner's bearer
 //! never reach the app, nor may the app set amux's cookies.
 //!
-//! This replaced `/proxy/<port>/` (removed 2026-10-25, Ethan: "remove the
+//! This replaced `/proxy/<port>/` (removed 2026-10-25, the owner: "remove the
 //! proxies"): an app is opened from the Apps tab, on its own origin.
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -90,19 +90,47 @@ pub(crate) async fn relay(local: &str, port: u16, prefix: &str, tail: &str, meth
     relay_as(local, port, prefix, tail, method, headers, body, None).await
 }
 
+/// The header that tells an app inside amux who has it open: a member's email, or `owner`.
+/// amux writes it from the session the app was opened with (apps_origin.rs); a copy the client
+/// sent never reaches any app, inside amux or on a public link.
+pub(crate) const VIEWER_HEADER: &str = "x-amux-viewer";
+/// The person the sign-in door saw on this request (cloud/desktop/caddy-apps-origin.caddy).
+/// amux compares it with the app's session; the app never sees it.
+pub(crate) const DOOR_PERSON_HEADER: &str = "x-door-person";
+
+/// [`relay`] for an app inside amux, naming its viewer in [`VIEWER_HEADER`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn relay_app(local: &str, port: u16, prefix: &str, tail: &str, method: Method, headers: &HeaderMap, body: Body, viewer: Option<&str>) -> Response {
+    relay_full(client(), "http", local, port, prefix, tail, method, headers, body, None, None, viewer).await
+}
+
 /// [`relay`], telling the app the public host it is served at
 /// (`X-Forwarded-Host`, `X-Forwarded-Proto: https`) in place of whatever the
 /// client sent under those names: an app on an origin of its own
 /// (public_origin.rs) checks `Origin` against them and builds its URLs from them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_as(local: &str, port: u16, prefix: &str, tail: &str, method: Method, headers: &HeaderMap, body: Body, public_host: Option<&str>) -> Response {
+    relay_via(client(), "http", local, port, prefix, tail, method, headers, body, public_host, None).await
+}
+
+/// [`relay_as`] with the HTTP client and scheme chosen by the caller: a box's
+/// own amux (box_ui.rs) answers HTTPS on the far end of an SSH tunnel. `server_cookie` is
+/// sent upstream beside the browser's non-amux cookies: a box's door session, held by this
+/// server and never given to the browser.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn relay_via(client: &reqwest::Client, scheme: &str, local: &str, port: u16, prefix: &str, tail: &str, method: Method, headers: &HeaderMap, body: Body, public_host: Option<&str>, server_cookie: Option<&str>) -> Response {
+    relay_full(client, scheme, local, port, prefix, tail, method, headers, body, public_host, server_cookie, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_full(client: &reqwest::Client, scheme: &str, local: &str, port: u16, prefix: &str, tail: &str, method: Method, headers: &HeaderMap, body: Body, public_host: Option<&str>, server_cookie: Option<&str>, viewer: Option<&str>) -> Response {
     let body = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => return page(StatusCode::PAYLOAD_TOO_LARGE, "Request too large", "<p>The request body is over 64 MB.</p>"),
     };
     let method = reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut req = client()
-        .request(method, format!("http://{local}:{port}{tail}"))
+    let mut req = client
+        .request(method, format!("{scheme}://{local}:{port}{tail}"))
         .header("Host", format!("localhost:{port}"));
     for (k, v) in headers {
         let forwarded = matches!(k.as_str(), "x-forwarded-host" | "x-forwarded-proto" | "forwarded");
@@ -110,11 +138,15 @@ pub(crate) async fn relay_as(local: &str, port: u16, prefix: &str, tail: &str, m
             req = req.header(k.as_str(), v.as_bytes());
         }
     }
+    if let Some(v) = viewer.and_then(|v| HeaderValue::from_str(v).ok()) {
+        req = req.header(VIEWER_HEADER, v.as_bytes());
+    }
     if let Some(h) = public_host {
         req = req.header("X-Forwarded-Host", h).header("X-Forwarded-Proto", "https");
     }
-    if let Some(c) = strip_amux_cookies(headers) {
-        req = req.header("Cookie", c);
+    let cookie = [strip_amux_cookies(headers), server_cookie.map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join("; ");
+    if !cookie.is_empty() {
+        req = req.header("Cookie", cookie);
     }
     if !body.is_empty() {
         req = req.body(body);
@@ -210,9 +242,11 @@ fn buffer_whole(status: StatusCode, len: Option<u64>) -> bool {
 /// bearer never reach a local app, and an encoded HTML body could not be
 /// rewritten.
 fn forward_request_header(k: &HeaderName) -> bool {
-    !matches!(
+    // A load balancer's sign-in statement or access token (x-amzn-oidc-*) would let the app act
+    // as whoever opened it, so none of them passes.
+    !k.as_str().starts_with("x-amzn-oidc-") && !matches!(
         k.as_str(),
-        "host" | "content-length" | "connection" | "keep-alive" | "transfer-encoding" | "upgrade"
+        VIEWER_HEADER | DOOR_PERSON_HEADER | "x-door-user" | "host" | "content-length" | "connection" | "keep-alive" | "transfer-encoding" | "upgrade"
             | "authorization" | "cookie" | "accept-encoding"
     )
 }
@@ -273,7 +307,7 @@ mod tests {
 
     #[test]
     fn the_host_keeps_its_name_and_drops_its_port() {
-        assert_eq!(host_only("desktop.tail5ce8f5.ts.net:8824"), "desktop.tail5ce8f5.ts.net");
+        assert_eq!(host_only("desktop.tailnet-example.ts.net:8824"), "desktop.tailnet-example.ts.net");
         assert_eq!(host_only("localhost"), "localhost");
         assert_eq!(host_only("[fd7a:115c:a1e0::1]:8824"), "[fd7a:115c:a1e0::1]");
     }
@@ -350,6 +384,48 @@ mod tests {
         assert!(buffer_whole(StatusCode::OK, Some(10)));
         assert!(!buffer_whole(StatusCode::OK, None), "unknown-length streams keep streaming");
         assert!(!buffer_whole(StatusCode::PARTIAL_CONTENT, Some(50 << 20)), "large video ranges keep streaming");
+    }
+
+    /// What an app receives for one relayed request.
+    async fn received(viewer: Option<&str>, public: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_lowercase()
+        });
+        let mut h = HeaderMap::new();
+        for k in ["x-amux-viewer", "x-door-person", "x-door-user", "x-amzn-oidc-data", "x-amzn-oidc-accesstoken"] {
+            h.append(HeaderName::from_static(k), HeaderValue::from_static("forged@example.com"));
+        }
+        h.append(VIEWER_HEADER, HeaderValue::from_static("owner"));
+        h.insert("x-kept", HeaderValue::from_static("yes"));
+        let r = if public {
+            relay("127.0.0.1", port, "/pub/0123456789abcdef0123456789abcdef", "/", Method::GET, &h, Body::empty()).await
+        } else {
+            relay_app("127.0.0.1", port, "", "/", Method::GET, &h, Body::empty(), viewer).await
+        };
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        got.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_app_is_told_who_opened_it_and_never_what_the_client_claimed() {
+        let got = received(Some("dana@example.com"), false).await;
+        assert!(got.contains("x-amux-viewer: dana@example.com\r\n"), "{got}");
+        assert_eq!(got.matches("x-amux-viewer:").count(), 1, "{got}");
+        assert!(got.contains("x-kept: yes"), "other headers still pass: {got}");
+        assert!(!got.contains("forged") && !got.contains("x-amzn-oidc") && !got.contains("x-door-"), "{got}");
+        for (viewer, public) in [(None, false), (None, true)] {
+            let got = received(viewer, public).await;
+            assert!(!got.contains("x-amux-viewer") && !got.contains("forged"), "public={public}: {got}");
+        }
+        // A name that is not a header value is left out, never sent broken.
+        assert!(!received(Some("a\r\nx-evil: 1"), false).await.contains("x-evil"));
     }
 
     #[tokio::test]

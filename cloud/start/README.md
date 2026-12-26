@@ -10,6 +10,7 @@ control-plane server and no database. Each customer gets a standalone amux serve
 | Deploy | `deploy.sh live` or `deploy.sh test` |
 | Server image | the newest Hetzner snapshot labelled `amux-golden` (`cloud/control/build_image.py --ref <sha>`) |
 | End-to-end test | `e2e.mjs` (see below) |
+| Accounts (off) | `account.mjs`, tested by `test-account.mjs`; see Accounts below |
 | Offline tests | `node cloud/start/test-worker.mjs`: the real module against fake Hetzner, Cloudflare and Stripe, with injected faults |
 
 Flow: the page hashes the password in the browser (scrypt, the door's format) and posts plan,
@@ -19,8 +20,22 @@ name, email and hash to `/api/checkout`. Stripe Checkout takes payment. On
 gets its own Let's Encrypt certificate and runs its first self-update. A cron every minute
 sends the ready email as hello@amux.io once the server's `/_door/status` shows a commit, a
 dashboard that loads and an update verdict. On `customer.subscription.deleted` it snapshots the
-server (kept 30 days), then deletes the server and the record. Deleting the account from the
+server (kept 30 days), then deletes the server and the record. A later signup never restores that
+snapshot by itself, because Stripe never verifies an email address: a new order whose email owned
+a kept snapshot gets a fresh server, and the snapshot's owner address gets a one-time link
+(`/start/restore/`, 24 hours) that restores it onto the new server with a password chosen on that
+page, only while the new subscription is live. Logged as `restore.offered`, `restore.done` and
+`restore.refused`; the snapshot stays until it expires either way. Deleting the account from the
 billing page (an emailed one-hour link) ends the subscription and erases everything at once.
+
+`/api/billing` and `/api/delete` make hello@amux.io send mail to any address, so each is limited
+per hour: 4 requests per address, 10 per client IP, and 60 sends in total. The counts live in the
+`RATE_KV` KV namespace that `deploy.sh` creates and binds (`amux-cloud-rate-<mode>`); without it they
+are per isolate and `ratelimit.memory_only` is logged. A refusal is HTTP 429 and `ratelimit.refused`.
+
+Every value in a server's user_data is shell-quoted, and the email and password hash are checked
+against the checkout formats again right there; a mismatch creates nothing and logs
+`provision.refused_unsafe`.
 
 Every step of provisioning is idempotent. If the webhook fails part way (no Hetzner capacity, a
 DNS error), Stripe redelivers it and the cron's `reconcile()` finishes any paid subscription
@@ -89,6 +104,21 @@ amux import amux-*.amuxmove.json --to https://<slug>.amux.io --user <email>   # 
 The password comes from `AMUX_IMPORT_PASSWORD` or a prompt, never argv. Import adds rows and
 never overwrites; teammates (org members) are refused with 403. Format and rules:
 `docs/design/cloud-self-service.md` section 7.1, `crates/amux-server/src/api/move_bundle.rs`.
+
+## Accounts (off)
+
+`account.mjs` is one sign-in for a customer's amux Cloud: an emailed code, or Google, GitHub or Apple
+where their keys are in `server.env`. `/account` lists the servers of the signed-in address, each opened
+with the same two-minute link the iOS app uses. It is also the OpenID Connect provider a server can use
+for its members (that server's Settings, Workspace access, Single sign-on), so a member has one account
+for the server and for the apps on it. Built on Better Auth, with its data in Cloudflare D1.
+
+**Off unless the deploy runs with `ACCOUNTS=on`**; a deploy without it turns it off again. Off, the
+module is not uploaded and no path changes. Signup passwords keep working either way. Live customers
+are not moved onto it without the owner's word. Tested offline only so far (`test-account.mjs`): it has
+not run on Cloudflare, so the first deploy is `ACCOUNTS=on cloud/start/deploy.sh test`.
+
+This replaces decision D5 (Clerk) in `docs/design/cloud-self-service.md`.
 
 ## Testing it
 

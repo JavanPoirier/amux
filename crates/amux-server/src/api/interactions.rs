@@ -11,6 +11,7 @@ use axum::{
     Json, Router,
 };
 use rusqlite::OptionalExtension;
+use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -32,14 +33,26 @@ fn valid_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
 }
 
+/// A page's own heartbeat or telemetry post: never a command, so it gets no
+/// interaction row and no policy receipt (policy.rs `enforce`). On 2026-12-09
+/// these were most of the database writer's queue: client-debug was 51% of
+/// recent policy receipts and presence 15%, and a presence heartbeat whose
+/// handler only updates a map in memory averaged 9 s waiting behind them.
+pub fn is_heartbeat(path: &str) -> bool {
+    path == "/api/client-debug"
+        || path == "/api/presence/where"
+        || path == "/api/dictation/events"
+        // The agent CLIs' telemetry posts every few seconds; it is stored as tool
+        // events (cli_telemetry.rs), never as commands.
+        || path.starts_with("/api/otel/")
+        || path.starts_with("/api/speedtest")
+        || (path.starts_with("/api/sessions/") && path.ends_with("/typing"))
+}
+
 pub fn tracks(method: &str, path: &str) -> bool {
     matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
         && path.starts_with("/api/")
-        && path != "/api/client-debug"
-        // The agent CLIs' telemetry posts every few seconds; it is stored as tool
-        // events (cli_telemetry.rs), never as commands.
-        && !path.starts_with("/api/otel/")
-        && !path.starts_with("/api/speedtest")
+        && !is_heartbeat(path)
 }
 
 fn primitive(path: &str) -> (&str, &str) {
@@ -80,6 +93,48 @@ fn renamed_path(conn: &rusqlite::Connection, before: &str, after: &str) -> bool 
         && old != new
         && super::session_verbs::rename_successors(conn, &|n: &str| n == new).get(&old)
             == Some(&new)
+}
+
+/// The receipt of an earlier attempt of this interaction that already applied.
+#[derive(Clone)]
+pub struct PriorReceipt {
+    status: u16,
+    ack: String,
+}
+
+/// Inside auth and every gate: a retry whose interaction already applied gets
+/// the recorded receipt and the handler does not run again. Outside auth this
+/// would answer requests auth never admitted, so the receipt layer only marks
+/// the request and this layer answers it.
+pub async fn replay_prior(req: Request, next: Next) -> Response {
+    let Some(prior) = req.extensions().get::<PriorReceipt>().cloned() else {
+        return next.run(req).await;
+    };
+    let id = req
+        .headers()
+        .get("x-amux-interaction-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    tracing::info!(verdict = "interaction_replayed", interaction_id = %id, status = prior.status,
+        measured = true, n_considered = 1,
+        "a retried command had already applied; returned its receipt without running it again");
+    let mut body = serde_json::from_str::<Value>(&prior.ack).unwrap_or_else(|_| json!({}));
+    if !body.is_object() {
+        body = json!({});
+    }
+    body["replayed"] = json!(true);
+    body["phase"] = json!("applied");
+    body["interaction_id"] = json!(id);
+    let mut response = (
+        StatusCode::from_u16(prior.status).unwrap_or(StatusCode::OK),
+        Json(body),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert("x-amux-replayed", HeaderValue::from_static("1"));
+    response
 }
 
 pub async fn middleware(
@@ -124,6 +179,12 @@ pub async fn middleware(
     );
     let (target_kind, target_id) = (target_kind.to_string(), target_id.to_string());
     let now = chrono::Utc::now().timestamp_millis();
+    // A retry of a command that already applied gets its recorded receipt
+    // back instead of running again (see replay_prior). Offline clients replay
+    // a write whose first answer timed out (a slow or restarting server), and
+    // without this a board create or schedule create landed twice.
+    let replay: Arc<std::sync::Mutex<Option<(u16, String)>>> = Arc::default();
+    let replay_w = replay.clone();
     let accepted = store.write_async(move |conn| {
         let existing: Option<(String,String,String)> = conn.query_row(
             "SELECT method,path,actor FROM _amux_interactions WHERE id=?1", [&record_id],
@@ -140,6 +201,17 @@ pub async fn middleware(
                     "a retried command addressed to a renamed worker's new name kept its receipt");
                 conn.execute("UPDATE _amux_interactions SET path=?2, target_id=?3 WHERE id=?1",
                     rusqlite::params![record_id, record_path, target_id])?;
+            }
+            let done: Option<(String, Option<i64>, Option<String>)> = conn.query_row(
+                "SELECT phase,status,acknowledgement FROM _amux_interactions WHERE id=?1", [&record_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            if let Some(("applied", Some(status), ack)) = done.as_ref().map(|(p, s, a)| (p.as_str(), *s, a.clone())) {
+                if (200..300).contains(&status) {
+                    // Phase stays `applied`; replay_prior answers once auth admits the retry.
+                    conn.execute("UPDATE _amux_interactions SET attempts=attempts+1, updated_at=?2 WHERE id=?1", rusqlite::params![record_id, now])?;
+                    if let Ok(mut slot) = replay_w.lock() { *slot = Some((status as u16, ack.unwrap_or_default())); }
+                    return Ok(WriteOutcome{applied:false,events:vec![]});
+                }
             }
             conn.execute("UPDATE _amux_interactions SET phase='sending', updated_at=?2, attempts=attempts+1 WHERE id=?1", rusqlite::params![record_id, now])?;
         } else {
@@ -158,6 +230,9 @@ pub async fn middleware(
         };
         return (status, Json(json!({"error":"Interaction could not be recorded", "interaction_id":id, "measured":true,"n_considered":1}))).into_response();
     }
+    if let Some((status, ack)) = replay.lock().ok().and_then(|mut slot| slot.take()) {
+        req.extensions_mut().insert(PriorReceipt { status, ack });
+    }
     req.headers_mut().insert(
         "x-amux-interaction-id",
         HeaderValue::from_str(&id).expect("validated id"),
@@ -171,6 +246,11 @@ pub async fn middleware(
         .get::<super::ledger::Stamp>()
         .map(|s| s.0.clone())
         .unwrap_or_else(|| super::ledger::Principal::anonymous(claimed));
+    let client = response
+        .extensions()
+        .get::<super::attribution::Who>()
+        .and_then(|w| w.client.as_ref())
+        .map(super::attribution::Client::to_text);
     let ledger_on = super::ledger::records(&path);
     let status = response.status().as_u16();
     // Only bounded, already-sized JSON. Never buffer an upload/download stream
@@ -255,6 +335,7 @@ pub async fn middleware(
                 span_id: trace.as_ref().map(|t| t.span_id.clone()),
                 parent_span_id: trace.as_ref().and_then(|t| t.parent_span_id.clone()),
                 trace_source: trace.as_ref().map(|t| t.source.to_string()),
+                client,
                 ..Default::default()
             }
             .with_principal(&principal);
@@ -504,4 +585,21 @@ async fn debug(
         let groups: Vec<_> = groups.into_iter().map(|((kind,phase),ids)| json!({"kind":kind,"phase":phase,"count":ids.len(),"sample":ids[0]})).collect();
         Ok(json!({"measured":true,"n_considered":rows.len(),"groups":groups,"sampled":rows.len()>200,"effect_coverage":{"zero":coverage[0],"one":coverage[1],"many":coverage[2]}}))
     }).await
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    #[test]
+    fn heartbeats_are_not_commands_and_commands_still_are() {
+        for p in ["/api/presence/where", "/api/client-debug", "/api/otel/v1/logs", "/api/sessions/w/typing", "/api/dictation/events"] {
+            assert!(is_heartbeat(p), "{p} is a heartbeat");
+            assert!(!tracks("POST", p), "{p} gets no interaction row");
+        }
+        for p in ["/api/sessions/w/send", "/api/board", "/api/sessions/w/report", "/api/conversations/c/typing"] {
+            assert!(!is_heartbeat(p), "{p} is not a heartbeat");
+            assert!(tracks("POST", p), "{p} is still a command");
+        }
+    }
 }

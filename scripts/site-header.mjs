@@ -13,9 +13,17 @@
 // needs new CSS or JS would otherwise reach visitors before its styles do. Bump
 // the version whenever nav.css or site.js changes, then run --fix.
 //
+// The brand layer (since 2026-12-24): every page loads /stage.css last, so it wins
+// over the page's own styles, and serves its fonts from amux.io. Content pages
+// carry a print from /art/prints/ in a side rail (.rail; site.js adds the table of
+// contents), and section indexes carry one as a banner. --fix adds all of it, so
+// a page copied from an old one comes out on brand. The art, the colors and the
+// reasons are in amux-GTM brand/THESIS.md; stage.css is generated there.
+//
 // The homepage is the one allowed variant: it renders the star count inside
-// .nav-stars. Pages in NO_GET_STARTED drop the Get started link and keep the
-// rest of the header.
+// .nav-stars. Pages in BOOK_A_CALL add a Book a call button before GitHub.
+// No page has a Get started button: the owner removed it from every header
+// on 2026-12-13 (MSG-149204), matching the homepage.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,25 +38,62 @@ const HEADER_RE = /<header class="site-header">[\s\S]*?<\/header>|<header class=
 export const ASSET_V = fs.readFileSync(path.join(ROOT, 'scripts/site-asset-version.txt'), 'utf8').trim();
 // A page that alone depends on a newer nav.css or site.js moves first, so the
 // rest of the site is not rewritten for it. The higher version wins.
-export const PAGE_ASSET_V = new Map([['concierge/index.html', '20261108']]);
+export const PAGE_ASSET_V = new Map();
 const assetV = rel => { const v = PAGE_ASSET_V.get(rel); return v && v > ASSET_V ? v : ASSET_V; };
 const navCss = rel => `<link rel="stylesheet" href="/nav.css?v=${assetV(rel)}">`;
 const siteJs = rel => `<script src="/site.js?v=${assetV(rel)}"></script>`;
-const FONT = '<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">';
+// Loads after everything else in <head>: see the note on the brand layer above.
+export const BRAND_CSS = `<link rel="stylesheet" href="/stage.css?v=${ASSET_V}">`;
+const FONT = '<link rel="preload" href="/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>';
+const HOSTED_FONT_RE = /[ \t]*<link[^>]*(?:fonts\.googleapis\.com|fonts\.gstatic\.com)[^>]*>\n?/g;
+const BRAND_CSS_RE = /[ \t]*<link rel="stylesheet" href="\/stage\.css[^"]*">\n?/g;
 
-// Pages whose header has no Get started link, each for a reason of its own.
-export const NO_GET_STARTED = new Map([
-  ['index.html', "the hero's own buttons cover it (homepage redesign, 2026-11-03)"],
-  ['start/index.html', 'no exits above the signup form (EXP-157)'],
+// Which print a section's pages carry. Each family says something about its
+// section: comparisons show one lane beside a team, lists show bars in order.
+const PRINTS = {
+  guides: ['handoff', 'lanes', 'converge', 'hours'], compare: ['versus'], blog: ['lanes', 'sunrise', 'hours', 'converge'],
+  glossary: ['dial'], 'use-cases': ['converge', 'handoff'], for: ['hours', 'sunrise'], lists: ['rank'],
+  solutions: ['lanes'], features: ['sunrise', 'handoff'],
+};
+const INDEX_PRINTS = { guides: 'handoff-wide', compare: 'lanes-wide', blog: 'sunrise-wide', glossary: 'handoff-wide', 'use-cases': 'hours-wide', for: 'sunrise-wide', lists: 'hours-wide' };
+// Single pages with a plain <main>, by name.
+const SINGLE_PRINTS = { docs: 'handoff-2', cloud: 'sunrise-1', faq: 'dial-2', security: 'converge-4', 'own-your-data': 'converge-2', press: 'lanes-4', privacy: 'dial-3', terms: 'dial-4' };
+const hash = s => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+
+/** The print markup a page should carry: a rail, an index banner, or ''. */
+export function expectedPrint(rel, html) {
+  const [section, slug, file] = rel.split('/');
+  const img = (name, w, h, cls) => `<img class="${cls}" src="/art/prints/${name}.svg" width="${w}" height="${h}" alt="">`;
+  if (slug === 'index.html' && INDEX_PRINTS[section]) return img(INDEX_PRINTS[section], 2400, 720, 'idx-print');
+  if (slug === 'index.html' && SINGLE_PRINTS[section] && /<main(?: class="has-rail")?>/.test(html)) return `<aside class="rail"><div class="rail-in">${img(SINGLE_PRINTS[section], 1200, 900, 'rail-print')}</div></aside>`;
+  // A page with a product figure, its own <main> class or its own body class has its own layout.
+  if (file !== 'index.html' || !PRINTS[section] || !/<main(?: class="has-rail")?>/.test(html) || /<body[^>]+class=/.test(html) || html.includes('<figure class="fig"') || html.includes('<figure class="ix')) return '';
+  const fam = PRINTS[section], h = hash(slug);
+  return `<aside class="rail"><div class="rail-in">${img(`${fam[h % fam.length]}-${1 + (h >>> 4) % 4}`, 1200, 900, 'rail-print')}</div></aside>`;
+}
+const PRINT_RE = /[ \t]*(?:<aside class="rail">[\s\S]*?<\/aside>|<img class="idx-print"[^>]*>)\n?/g;
+
+// Pages written for a business buyer, not a developer: their header books a
+// call, the one primary button any header carries.
+export const BOOK_A_CALL = new Set([
+  'concierge/index.html',
+  ...['accounting-firms', 'skilled-nursing-facilities', 'healthcare-recruiting', 'dental-practices',
+    'merchant-cash-advance', 'property-management', 'home-services', 'law-firms'].map(s => `solutions/${s}/index.html`),
 ]);
-const GET_STARTED = /\n\s*<a href="\/#get" class="nav-cta nav-cta-primary">Get started<\/a>/;
+const bookACall = rel => {
+  const campaign = rel === 'concierge/index.html' ? 'concierge' : rel.split('/')[1];
+  return `<a href="https://calendly.com/mixpeek/brief-chat?utm_source=amux.io&amp;utm_medium=nav&amp;utm_campaign=${campaign}" class="nav-cta nav-cta-primary" target="_blank" rel="noopener">Book a call</a>`;
+};
 
 // The homepage header's star count as baked into the page, before site.js
 // replaces it with GitHub's live count. Keep equal to site.js STARS_FALLBACK.
 export const STARS = '555';
 
+const GH_BUTTON = /\n\s*<a href="https:\/\/github\.com\/mixpeek\/amux"[^>]*class="nav-cta nav-gh"/;
+
 export function expectedHeader(rel) {
-  const base = NO_GET_STARTED.has(rel) ? CANONICAL.replace(GET_STARTED, '') : CANONICAL;
+  const base = BOOK_A_CALL.has(rel) ? CANONICAL.replace(GH_BUTTON, m => m.replace(/<a /, `${bookACall(rel)}\n      <a `))
+    : CANONICAL;
   if (rel !== 'index.html') return base;
   return base
     .replace('<span class="gh-stars" id="gh-stars">★</span>', `<span class="nav-stars">★ <span class="gh-stars">${STARS}</span></span>`);
@@ -89,7 +134,14 @@ export function problems(rel, html) {
   if (!head.includes('href="/nav.css')) out.push('missing /nav.css in <head>');
   else if (!head.includes(navCss(rel))) out.push(`/nav.css not at ?v=${assetV(rel)}`);
   if (!head.includes('src="/site.js')) out.push('/site.js not loaded in <head>');
+  else if ((html.match(/<script[^>]*src="\/site\.js/g) || []).length > 1) out.push('/site.js loaded more than once');
   else if (!head.includes(siteJs(rel))) out.push(`/site.js not at ?v=${assetV(rel)}`);
+  if (HOSTED_FONT_RE.test(head)) out.push('loads fonts from Google (they are in /fonts/)');
+  HOSTED_FONT_RE.lastIndex = 0;
+  const sheets = head.match(/<link rel="stylesheet"[^>]*>|<\/style>/g) || [];
+  if (sheets[sheets.length - 1] !== BRAND_CSS) out.push(`/stage.css?v=${ASSET_V} is not the last stylesheet in <head>`);
+  const print = expectedPrint(rel, html);
+  if (((html.match(PRINT_RE) || [''])[0]).trim() !== print) out.push('print differs from expectedPrint()');
   if (/<html[^>]*\sdata-theme=/.test(html)) out.push('<html> hardcodes data-theme (site.js decides)');
   return out;
 }
@@ -102,12 +154,16 @@ export function fix(rel, html) {
   if (foot) html = html.replace(foot[0], FOOTER);
   else html = html.replace('</body>', `${FOOTER}\n</body>`);
   html = html.replace(/(<html[^>]*?)\sdata-theme="[^"]*"/, '$1');
-  html = html.replace(/[ \t]*<script src="\/site\.js(\?v=[^"]*)?"><\/script>\n?/g, '');
+  html = html.replace(/[ \t]*<script(?: defer| async)? src="\/site\.js(\?v=[^"]*)?"(?: defer| async)?><\/script>\n?/g, '');
   html = html.replace(/<link rel="stylesheet" href="\/nav\.css(\?v=[^"]*)?">/g, navCss(rel));
+  html = html.replace(HOSTED_FONT_RE, '').replace(BRAND_CSS_RE, '').replace(PRINT_RE, '');
+  const print = expectedPrint(rel, html);
+  if (print) html = html.replace(/<main(?: class="(?:has-rail|idx)")?>/, `<main class="${print.startsWith('<aside') ? 'has-rail' : 'idx'}">\n    ${print}`);
   const add = [];
-  if (!html.split('</head>')[0].includes('JetBrains+Mono')) add.push(FONT);
+  if (!html.split('</head>')[0].includes(FONT)) add.push(FONT);
   add.push(siteJs(rel));
   if (!html.split('</head>')[0].includes('href="/nav.css')) add.push(navCss(rel));
+  add.push(BRAND_CSS);
   return html.replace('</head>', add.map(l => '  ' + l).join('\n') + '\n</head>');
 }
 

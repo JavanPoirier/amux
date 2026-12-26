@@ -1,7 +1,7 @@
 //! `/api/sessions/{name}/typing` — who else is typing to this worker right now.
 //!
 //! Multiplayer presence for the composer (AC-474): when two people share an
-//! amux (invited members on a dedicated host), each one sees "elliot is
+//! amux (invited members on a dedicated host), each one sees "morgan is
 //! typing…" on the worker the other is writing to, so they do not send
 //! crossing instructions.
 //!
@@ -121,7 +121,7 @@ fn plain_session(name: &str) -> bool {
 /// A worker, or a worker's Chat companion (`<worker>@chat`). The Chat tab's
 /// composer pings typing for the companion, and refusing that name answered 400
 /// to every keystroke, which the dashboard showed as "Message the worker:
-/// invalid session name" (Ethan, 2026-10-12).
+/// invalid session name" (owner, 2026-10-12).
 fn valid_session(name: &str) -> bool {
     plain_session(name)
         || super::chat_worker::companion_parent(name).is_some_and(|w| w.len() + super::chat_worker::COMPANION_SUFFIX.len() <= 128)
@@ -158,7 +158,11 @@ async fn post_typing(
             "ttl_ms": TTL.as_millis() as u64,
         });
         let receivers = channel().send(ev.to_string()).unwrap_or(0);
-        tracing::debug!(session = %name, actor = %who_acts, active, changed, receivers, verdict = "typing_presence", "typing presence");
+        // The same list, as presence in the worker's realtime room (owner,
+        // 2026-12-14: the typing indicator on the one multiplayer layer).
+        let room_members = super::rt::server_presence(&format!("worker:{name}"), "typing",
+            json!({"typing": who, "ttl_ms": TTL.as_millis() as u64}));
+        tracing::debug!(session = %name, actor = %who_acts, active, changed, receivers, room_members, verdict = "typing_presence", "typing presence");
     }
     Json(json!({
         "ok": true,
@@ -230,7 +234,7 @@ mod tests {
 
     #[test]
     fn label_is_the_email_local_part() {
-        assert_eq!(label("member:ejdaniel@wexusllc.com"), "ejdaniel");
+        assert_eq!(label("member:ops@example.com"), "ops");
         assert_eq!(label("owner"), "owner");
         assert_eq!(label("amux-cloud"), "amux-cloud");
     }

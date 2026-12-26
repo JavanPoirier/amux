@@ -6,9 +6,9 @@
 //!   covers the group and the workers in it.
 //! - `p:<a>|<b>`: a direct message between two people (sorted keys). Private to
 //!   those two. `p:<a>|<a>` is a person's notes to themselves, as in Slack
-//!   (Ethan, 2026-11-06: "i should also be able to open my own").
+//!   (owner, 2026-11-06: "i should also be able to open my own").
 //! - `d:<worker>|<person>`: a direct message between one worker and one person
-//!   (Ethan, 2026-11-06: "workers can DM people directly it should show up in
+//!   (owner, 2026-11-06: "workers can DM people directly it should show up in
 //!   a 1:1 conversation"). Private to those two. The person's posts there
 //!   deliver to the worker the way a post in `w:<worker>` does.
 //! - `w:<worker>`: the shared thread with one worker. Anyone who can reach the
@@ -19,6 +19,10 @@
 //!   the other under the poster's identity, and a person who can reach both
 //!   reads it and may write in it (delivered to the workers it @mentions, or
 //!   both). A worker opens one with `amux post 'ww:<other>'`.
+//! - `m:<key>,<key>,...`: a group message, three to nine people and workers
+//!   (at least one a person), addressed by who is in it as Slack's are. A
+//!   lone person's posts reach every worker in it; with two or more people,
+//!   the workers they @mention.
 //!
 //! People are invited members (`org_members`) plus the owner. A post that
 //! @mentions a worker (or any post in a worker's thread) is delivered with the
@@ -26,6 +30,9 @@
 //! scoping and the worker's own Messages tab are unchanged; the outcome of each
 //! send is stored on the post. Workers answer by POSTing to the same route
 //! (plain-text body), with their `X-Amux-Session` as the author.
+
+pub(crate) mod reminders;
+pub(crate) mod collab;
 
 use super::org::{self, MemberScope};
 use super::AppState;
@@ -63,6 +70,8 @@ pub fn routes() -> Router<AppState> {
         // still holding the old instruction gets the new one, not a bare 404.
         .route("/api/channels", get(channels_moved))
         .route("/api/channels/{a}/{b}/messages", get(channels_moved).post(channels_moved).delete(channels_moved))
+        .merge(reminders::routes())
+        .merge(collab::routes())
 }
 
 async fn channels_moved(uri: axum::http::Uri) -> Response {
@@ -78,6 +87,13 @@ const MAX_BODY: usize = 8000;
 const ONLINE_FOR: Duration = Duration::from_secs(45);
 const TYPING_FOR: Duration = Duration::from_secs(6);
 
+/// The scheduled-post and reminder pass, for the integration tests: the job's
+/// own clock (runtime_jobs/conversation_schedule.rs) does not run in them.
+#[doc(hidden)]
+pub async fn run_schedule_for_test(state: &AppState, now: i64) -> (usize, usize, usize) {
+    collab::run_due(state, now).await
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -92,13 +108,22 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
 pub(crate) enum Who {
     Person { email: String, scope: MemberScope },
     Worker { name: String, groups: BTreeSet<String> },
+    /// An ISOLATED lane writing to (or reading) its own direct message with
+    /// one person, and nothing else (`identify_direct`). On sandbox.amux.io
+    /// (2026-12-22) an isolated worker was told "ping Ethan to set up the live
+    /// stripe key", got 403 from `amux post p:ethan`, and fell back to email,
+    /// so the ask never reached Messages. Isolation means no amux routing
+    /// reaches the lane unasked; a lane speaking to a person it was told to
+    /// ping does not break that. No channel, group, People conversation,
+    /// another worker's thread, or worker-to-worker send.
+    IsolatedWorker { name: String },
 }
 
 impl Who {
     fn key(&self) -> String {
         match self {
             Who::Person { email, .. } => format!("person:{email}"),
-            Who::Worker { name, .. } => format!("worker:{name}"),
+            Who::Worker { name, .. } | Who::IsolatedWorker { name } => format!("worker:{name}"),
         }
     }
 }
@@ -122,10 +147,10 @@ fn who(headers: &HeaderMap, lanes: &[Lane]) -> Who {
     }
     let claimed = super::groups::hdr_worker(headers);
     // A worker's Chat companion (`<worker>@chat`) posts as that worker. It fell
-    // through to the owner, so "send this to @doron" from mtp-demo's chat went
+    // through to the owner, so "send this to @doron" from lakeshore-demo's chat went
     // out as the owner person, in a thread the member who asked could not see
     // (2026-10-27).
-    let base = claimed.strip_suffix("@chat").unwrap_or(&claimed);
+    let base = super::chat_worker::lane_owner(&claimed);
     if let Some(lane) = lanes.iter().find(|l| l.name == base) {
         return Who::Worker { name: lane.name.clone(), groups: lane.groups.clone() };
     }
@@ -163,10 +188,42 @@ fn identify(headers: &HeaderMap, lanes: &[Lane]) -> Result<Who, String> {
         tracing::warn!(claimed = %claimed, verdict = "conversation_unknown_worker_claim",
             "Messages refused a session that names no worker instead of treating it as the owner");
         return Err(format!(
-            "X-Amux-Session '{claimed}' names no worker with a Messages route here (isolated workers have none); refusing rather than acting as the owner"
+            "X-Amux-Session '{claimed}' names no worker with a Messages route here; refusing rather than acting as the owner \
+             (an isolated worker may only post to and read its own direct message with a person: amux post p:<email or name>)"
         ));
     }
     Ok(me)
+}
+
+/// `identify`, plus an ISOLATED lane naming itself, as `Who::IsolatedWorker`.
+/// Used only by posting and reading one conversation; `may_read` then lets
+/// that identity into its own direct message with a person and nowhere else.
+/// Every other route keeps `identify`'s refusal. A claim naming neither a
+/// lane nor an isolated lane is refused as before.
+fn identify_direct(headers: &HeaderMap, f: &Fleet) -> Result<Who, String> {
+    let refused = match identify(headers, f) {
+        Ok(me) => return Ok(me),
+        Err(m) => m,
+    };
+    let claimed = super::groups::hdr_worker(headers);
+    match f.iso.iter().find(|l| l.name == claimed) {
+        Some(l) => {
+            tracing::info!(worker = %l.name, measured = true, n_considered = f.iso.len(), verdict = "conversation_isolated_direct",
+                "an isolated worker was identified for its own direct message with a person");
+            Ok(Who::IsolatedWorker { name: l.name.clone() })
+        }
+        None => Err(refused),
+    }
+}
+
+/// The refusal an isolated worker gets for any conversation but its own
+/// direct message with a person, naming what it may do instead.
+fn isolated_refusal(name: &str, conv: &Conv, verb: &str) -> Response {
+    tracing::warn!(worker = %name, conv = %conv.key(), verb, measured = true, n_considered = 1,
+        verdict = "conversation_isolated_refused", "an isolated worker was refused a conversation that is not its own direct message");
+    err(StatusCode::FORBIDDEN, format!(
+        "{name} is an isolated worker: it may {verb} only its own direct message with a person \
+         (amux post p:<email or name>, or d:{name}|<email>); not {}", conv.key()))
 }
 
 // ---- the fleet and the people ---------------------------------------------
@@ -186,7 +243,7 @@ fn lanes() -> Vec<Lane> {
 /// a person speaks for the owner, and an owner's send already reaches an
 /// isolated worker (session_verbs `isolated_peer_refusal` lets it through). On
 /// sandbox.amux.io (2026-10-25) "@amux-helper can you make an mdai ..." in a
-/// direct message resolved nothing and delivered nothing, and Ethan's answer
+/// direct message resolved nothing and delivered nothing, and the owner's answer
 /// was "this should work".
 fn isolated_lanes() -> Vec<Lane> {
     scan_lanes(true)
@@ -280,15 +337,15 @@ fn people(conn: &rusqlite::Connection, include_owner: bool) -> Vec<Person> {
 /// A worker's thread merges in that worker's message history (what reached it
 /// from its own page). The dashboard used to build the author from the raw
 /// `origin` stamp, so a member's send from the worker page read as
-/// `person:member:ethan@mixpeek.com` with an "M" initial, while the same
-/// person's post in Messages is `person:ethan@mixpeek.com` (who() strips the
+/// `person:member:owner@mixpeek.com` with an "M" initial, while the same
+/// person's post in Messages is `person:owner@mixpeek.com` (who() strips the
 /// `member:` prefix) with their name and picture (AA-53, 2026-10-28). This is
 /// the one mapping, computed when history is read, so stored rows render right.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HistoryAuthor {
     pub key: String,
     pub name: String,
-    /// person, worker, schedule, harness, or unresolved.
+    /// person, worker, schedule, mcp, harness, or unresolved.
     pub verdict: &'static str,
 }
 
@@ -313,11 +370,21 @@ pub(crate) fn history_author(mtype: &str, origin: &str, names: &HashMap<String, 
     };
     if t == "session" && !o.is_empty() {
         // A worker's Chat companion sends as `<worker>@chat`.
-        let base = o.strip_suffix("@chat").unwrap_or(o);
+        let base = super::chat_worker::lane_owner(o);
         return HistoryAuthor { key: format!("worker:{base}"), name: base.to_string(), verdict: "worker" };
     }
     if t == "schedule" {
         return HistoryAuthor { key: "schedule:scheduler".into(), name: "scheduler".into(), verdict: "schedule" };
+    }
+    // An MCP client driving amux with the owner's credential (mcp_lineage).
+    if t == super::mcp_lineage::MSG_TYPE {
+        // The owner by voice through a worker's Converse tab (converse.rs).
+        if let Some(w) = o.strip_prefix(super::mcp_lineage::CONVERSE_PREFIX) {
+            return HistoryAuthor { key: format!("converse:{w}"), name: super::mcp_lineage::converse_author(w), verdict: "mcp" };
+        }
+        let n = o.strip_prefix("mcp:").unwrap_or(o);
+        let n = if n.is_empty() { super::mcp_lineage::UNKNOWN } else { n };
+        return HistoryAuthor { key: format!("mcp:{n}"), name: format!("{n} via MCP"), verdict: "mcp" };
     }
     // A verified local member (org.rs stamps `member:<email>`).
     if let Some(email) = o.strip_prefix("member:").filter(|e| looks_like_email(e)) {
@@ -325,7 +392,7 @@ pub(crate) fn history_author(mtype: &str, origin: &str, names: &HashMap<String, 
     }
     match super::history::msg_kind(&t) {
         "human" | "chat" => {
-            if o.is_empty() || (t == "chat" && o == "chat-companion") || o == "owner" {
+            if o.is_empty() || (t == "chat" && o == "chat-companion") || (t == "converse" && o == "converse-sidecar") || o == "owner" {
                 return HistoryAuthor { key: "person:owner".into(), name: "owner".into(), verdict: "person" };
             }
             // The owner's words relayed by this worker's Chat tab companion
@@ -452,6 +519,9 @@ impl Channels {
 struct Fleet {
     lanes: Vec<Lane>,
     ch: Channels,
+    /// The isolated lanes: a person may read and post in their direct
+    /// message with one (`Who::IsolatedWorker` wrote it); nothing else.
+    iso: Vec<Lane>,
 }
 
 impl std::ops::Deref for Fleet {
@@ -464,13 +534,17 @@ impl std::ops::Deref for Fleet {
 impl Fleet {
     #[cfg(test)]
     fn of(lanes: Vec<Lane>) -> Fleet {
-        Fleet { lanes, ch: Channels::default() }
+        Fleet { lanes, ch: Channels::default(), iso: Vec::new() }
+    }
+    #[cfg(test)]
+    fn with_iso(lanes: Vec<Lane>, iso: Vec<Lane>) -> Fleet {
+        Fleet { lanes, ch: Channels::default(), iso }
     }
 }
 
 fn fleet(state: &AppState) -> Fleet {
     let ch = state.store.read().map(|c| Channels::load(&c)).unwrap_or_else(|_| Channels { unreadable: true, ..Default::default() });
-    Fleet { lanes: lanes(), ch }
+    Fleet { lanes: lanes(), ch, iso: isolated_lanes() }
 }
 
 /// A channel exists for #general, every group a worker carries, and every
@@ -504,6 +578,8 @@ pub(crate) enum Conv {
     Outcome(String, String),
     /// (a, b), sorted: two workers' direct message with each other.
     Pair(String, String),
+    /// Member keys, sorted: a group message among people and workers.
+    Room(Vec<String>),
 }
 
 /// The key of two workers' direct message, `ww:<a>|<b>` with the names sorted.
@@ -546,6 +622,7 @@ impl Conv {
                 }
                 Some(Conv::Direct(w, p))
             }
+            "m" => collab::room_members(rest).map(Conv::Room),
             _ => None,
         }
     }
@@ -557,6 +634,7 @@ impl Conv {
             Conv::Direct(w, p) => format!("d:{w}|{p}"),
             Conv::Outcome(id, _) => format!("o:{id}"),
             Conv::Pair(a, b) => format!("ww:{a}|{b}"),
+            Conv::Room(m) => format!("m:{}", m.join(",")),
         }
     }
 }
@@ -601,6 +679,14 @@ fn worker_invited(conn: &rusqlite::Connection, conv: &Conv, root: i64, worker: &
     .is_ok()
 }
 
+/// A worker a person @mentioned in an outcome may answer in it, though the
+/// outcome is routed to another worker.
+fn outcome_invited(state: &AppState, conv: &Conv, worker: &str) -> bool {
+    matches!(conv, Conv::Outcome(..)) && state.store.read().is_ok_and(|c| c.query_row(
+        "SELECT 1 FROM conversation_posts WHERE conv=?1 AND author_key LIKE 'person:%' AND mentions LIKE ?2 LIMIT 1",
+        rusqlite::params![conv.key(), format!("%\"worker:{worker}\"%")], |_| Ok(())).is_ok())
+}
+
 fn may_read(who: &Who, conv: &Conv, lanes: &Fleet) -> bool {
     // A channel exists only for a real group, #general, or one an owner or
     // admin created. Without this a workspace-wide member could post to any
@@ -624,9 +710,16 @@ fn may_read(who: &Who, conv: &Conv, lanes: &Fleet) -> bool {
         (Who::Person { email, .. }, Conv::People(a, b)) => email == a || email == b,
         // Only that person, and only while they can still reach the worker:
         // their posts here deliver to it under their own identity.
+        // An isolated worker's direct message with them counts too: the
+        // worker writes there (Who::IsolatedWorker) and they read it.
         (Who::Person { email, scope }, Conv::Direct(w, p)) => {
-            email == p && lanes.iter().any(|l| &l.name == w) && person_allows(scope, w, lanes)
+            email == p
+                && ((lanes.iter().any(|l| &l.name == w) && person_allows(scope, w, lanes))
+                    || (lanes.iso.iter().any(|l| &l.name == w) && person_allows(scope, w, &lanes.iso)))
         }
+        // An isolated worker: its own direct message with a person, nothing else.
+        (Who::IsolatedWorker { name }, Conv::Direct(w, _)) => name == w,
+        (Who::IsolatedWorker { .. }, _) => false,
         (Who::Worker { name, .. }, Conv::Direct(w, _)) => name == w,
         (Who::Worker { .. }, Conv::Group(g)) if g == GENERAL => true,
         (Who::Worker { groups, .. }, Conv::Group(g)) => groups.contains(g),
@@ -640,6 +733,8 @@ fn may_read(who: &Who, conv: &Conv, lanes: &Fleet) -> bool {
         // covers both (the owner always, so history with a retired worker
         // stays readable).
         (Who::Worker { name, .. }, Conv::Pair(a, b)) => name == a || name == b,
+        // A group message is its members'. The owner is not let into others'.
+        (w, Conv::Room(m)) => m.contains(&w.key()),
         (Who::Person { email, scope }, Conv::Pair(a, b)) => {
             email == "owner" || (person_allows(scope, a, lanes) && person_allows(scope, b, lanes))
         }
@@ -654,12 +749,13 @@ fn mentionable_workers(who: &Who, conv: &Conv, lanes: &[Lane]) -> Vec<String> {
             .filter(|l| match who {
                 Who::Person { scope, .. } => person_allows(scope, &l.name, lanes),
                 Who::Worker { groups, .. } => l.groups.iter().any(|x| groups.contains(x)),
+                Who::IsolatedWorker { .. } => false,
             })
             .map(|l| l.name.clone())
             .collect(),
         // A channel's own workers first; a PERSON may also bring in any other
-        // worker they can reach, as in Slack (Ethan, 2026-10-28: "@workflows"
-        // in #wexus reached nobody because workflows is in another group). That
+        // worker they can reach, as in Slack (owner, 2026-10-28: "@workflows"
+        // in #contoso reached nobody because workflows is in another group). That
         // worker answers in the post's thread and reads only that thread
         // (worker_invited). A worker poster stays inside the channel's group.
         // A person added to a channel by hand reaches only the workers their
@@ -672,18 +768,29 @@ fn mentionable_workers(who: &Who, conv: &Conv, lanes: &[Lane]) -> Vec<String> {
                 v
             }
             Who::Worker { .. } => lanes.iter().filter(|l| l.groups.contains(g)).map(|l| l.name.clone()).collect(),
+            Who::IsolatedWorker { .. } => Vec::new(),
         },
         Conv::Worker(w) | Conv::Direct(w, _) => vec![w.clone()],
         Conv::Outcome(_, w) => if w.is_empty() { Vec::new() } else { vec![w.clone()] },
         // Two workers' direct message reaches those two, while they are lanes.
         Conv::Pair(a, b) => [a, b].into_iter().filter(|w| lanes.iter().any(|l| &&l.name == w)).cloned().collect(),
+        // The workers in it first; a person may bring in any other they reach.
+        Conv::Room(m) => {
+            let mine = collab::room_workers(m);
+            let mut v: Vec<String> = lanes.iter().filter(|l| mine.contains(&l.name)).map(|l| l.name.clone()).collect();
+            if let Who::Person { scope, .. } = who {
+                v.retain(|w| person_allows(scope, w, lanes));
+                v.extend(lanes.iter().filter(|l| !mine.contains(&l.name) && person_allows(scope, &l.name, lanes)).map(|l| l.name.clone()));
+            }
+            v
+        }
         // A direct message is two people: either may hand a worker a task
         // from it, the same workers they could reach from #general.
         Conv::People(..) => match who {
             Who::Person { scope, .. } => {
                 lanes.iter().filter(|l| person_allows(scope, &l.name, lanes)).map(|l| l.name.clone()).collect()
             }
-            Who::Worker { .. } => Vec::new(),
+            Who::Worker { .. } | Who::IsolatedWorker { .. } => Vec::new(),
         },
     }
 }
@@ -698,7 +805,7 @@ fn mentionable_isolated(who: &Who, conv: &Conv, iso: &[Lane]) -> Vec<String> {
             Conv::Group(g) if g == GENERAL => person_allows(scope, &l.name, iso),
             // Any channel, as for other workers: a person brings in a worker
             // they can reach. An isolated one answers in its terminal.
-            Conv::Group(_) | Conv::People(..) => person_allows(scope, &l.name, iso),
+            Conv::Group(_) | Conv::People(..) | Conv::Room(_) => person_allows(scope, &l.name, iso),
             Conv::Worker(_) | Conv::Direct(..) | Conv::Outcome(..) | Conv::Pair(..) => false,
         })
         .map(|l| l.name.clone())
@@ -722,13 +829,14 @@ fn workers_in(conv: &Conv, lanes: &[Lane]) -> Vec<String> {
         Conv::Worker(w) | Conv::Direct(w, _) => vec![w.clone()],
         Conv::Outcome(_, w) => if w.is_empty() { Vec::new() } else { vec![w.clone()] },
         Conv::Pair(a, b) => vec![a.clone(), b.clone()],
+        Conv::Room(m) => collab::room_workers(m),
         Conv::People(..) => Vec::new(),
     }
 }
 
 /// `@handle` tokens. A handle is a worker name, a person's display name, or the
 /// local part of their email; matching is case-insensitive.
-fn mention_tokens(body: &str) -> Vec<String> {
+pub(crate) fn mention_tokens(body: &str) -> Vec<String> {
     let chars: Vec<char> = body.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -811,6 +919,7 @@ fn me_json(who: &Who, all: &[Person]) -> Value {
                    "scope_level": scope.level(), "scope_name": scope.name()})
         }
         Who::Worker { name, .. } => json!({"key": who.key(), "kind": "worker", "name": name}),
+        Who::IsolatedWorker { name } => json!({"key": who.key(), "kind": "worker", "name": name, "isolated": true}),
     }
 }
 
@@ -948,10 +1057,11 @@ async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response {
     // Shown so the Messages tab can offer channel settings; every settings
     // route checks again on its own.
     me_v["can_admin_channels"] = json!(channel_admin(&headers, &lanes).is_ok());
-    Json(json!({"me": me_v, "channels": channels, "people": ppl, "direct": direct, "pairs": pairs, "workers": wks,
+    let mut out = json!({"me": me_v, "channels": channels, "people": ppl, "direct": direct, "pairs": pairs, "workers": wks,
         "totals": {"unread": tu, "mentions": tm},
-        "measured": true, "n_considered": lanes.len()}))
-    .into_response()
+        "measured": true, "n_considered": lanes.len()});
+    collab::decorate(&conn, &me, &lanes, &all, &mut out);
+    Json(out).into_response()
 }
 
 /// (conv key, worker) for every worker direct message with `email` that has a
@@ -1103,6 +1213,7 @@ fn post_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "deleted": deleted.is_some(),
         "reactions": serde_json::from_str::<Value>(&r.get::<_, String>(11)?).unwrap_or(json!({})),
         "attachments": if deleted.is_some() { json!([]) } else { parse(r.get(12)?) },
+        "broadcast": r.get::<_, i64>(13)? != 0,
     }))
 }
 
@@ -1142,7 +1253,7 @@ fn profiles_for(conn: &rusqlite::Connection, rows: &[Value]) -> Value {
     Value::Object(out)
 }
 
-const POST_COLS: &str = "id, conv, author_key, author_name, body, mentions, deliveries, ts, parent_id, edited_at, deleted_at, reactions, attachments";
+const POST_COLS: &str = "id, conv, author_key, author_name, body, mentions, deliveries, ts, parent_id, edited_at, deleted_at, reactions, attachments, broadcast";
 
 fn qs(raw: &Option<String>) -> BTreeMap<String, String> {
     super::fs::parse_qs(raw.as_deref().unwrap_or("")).into_iter().collect()
@@ -1155,11 +1266,16 @@ async fn posts(
     RawQuery(raw): RawQuery,
 ) -> Response {
     let lanes = fleet(&state);
-    let me = match identify(&headers, &lanes) {
+    let me = match identify_direct(&headers, &lanes) {
         Ok(w) => w,
         Err(m) => return err(StatusCode::FORBIDDEN, m),
     };
     let Some(conv) = Conv::parse(&conv) else { return err(StatusCode::BAD_REQUEST, "unknown conversation key") };
+    if let Who::IsolatedWorker { name } = &me {
+        if !may_read(&me, &conv, &lanes) {
+            return isolated_refusal(name, &conv, "read");
+        }
+    }
     let q = qs(&raw);
     let invited = |t: Option<i64>| match (&me, t) {
         (Who::Worker { name, .. }, Some(t)) => state.store.read().is_ok_and(|c| worker_invited(&c, &conv, t, name)),
@@ -1183,7 +1299,7 @@ async fn posts(
         Some(t) => (format!(
             "SELECT * FROM (SELECT {POST_COLS} FROM conversation_posts WHERE conv=?1 AND id>?2 AND id<?4 AND (id=?5 OR parent_id=?5) ORDER BY id DESC LIMIT ?3) ORDER BY id"), t),
         None => (format!(
-            "SELECT * FROM (SELECT {POST_COLS} FROM conversation_posts WHERE conv=?1 AND id>?2 AND id<?4 AND parent_id IS NULL AND ?5=?5 ORDER BY id DESC LIMIT ?3) ORDER BY id"), 0),
+            "SELECT * FROM (SELECT {POST_COLS} FROM conversation_posts WHERE conv=?1 AND id>?2 AND id<?4 AND (parent_id IS NULL OR broadcast=1) AND ?5=?5 ORDER BY id DESC LIMIT ?3) ORDER BY id"), 0),
     };
     let mut rows: Vec<Value> = conn
         .prepare(&sql)
@@ -1193,7 +1309,7 @@ async fn posts(
         add_thread_summaries(&conn, &mut rows);
     }
     let has_more = rows.first().and_then(|r| r["id"].as_i64()).is_some_and(|first| {
-        conn.query_row("SELECT 1 FROM conversation_posts WHERE conv=?1 AND id<?2 AND parent_id IS NULL LIMIT 1",
+        conn.query_row("SELECT 1 FROM conversation_posts WHERE conv=?1 AND id<?2 AND (parent_id IS NULL OR broadcast=1) LIMIT 1",
             rusqlite::params![key, first], |_| Ok(())).is_ok()
     });
     let profiles = profiles_for(&conn, &rows);
@@ -1204,7 +1320,7 @@ async fn posts(
     // The newest post in the conversation, thread replies included. The
     // unread count covers replies, but the top-level page cannot see a reply
     // to an older thread, so a reader marking read up to the page's newest id
-    // kept the badge on a channel they were looking at (Ethan, 2026-10-28).
+    // kept the badge on a channel they were looking at (owner, 2026-10-28).
     let latest_id = latest_post_id(&conn, &key);
     let include_owner = owner_has_posted(&conn) || matches!(&me, Who::Person { email, .. } if email == "owner");
     let all = people(&conn, include_owner);
@@ -1217,8 +1333,11 @@ async fn posts(
     // Every page carries the conversation's pins: a pin changes no post, so a
     // client polling with `after=` learns of it here.
     let pins = pins_of(&conn, &key);
+    // The reader's own pending reminders here, so each post can show its own.
+    let reminders = reminders::pending(&conn, &me.key(), Some(key.as_str()));
     Json(json!({"conv": key, "posts": rows, "last_read": last_read, "latest_id": latest_id, "thread": thread, "has_more": has_more && thread.is_none(),
-        "pins": pins,
+        "pins": pins, "reminders": reminders,
+        "following": thread.map(|t| collab::follows(&conn, &me.key(), t)),
         "profiles": profiles,
         "people": ppl, "workers": workers_in(&conv, &lanes),
         "mentionable_workers": mentionable,
@@ -1302,7 +1421,7 @@ async fn search(State(state): State<AppState>, headers: HeaderMap, RawQuery(raw)
         .prepare(&sql)
         .and_then(|mut s| s.query_map(rusqlite::params_from_iter(args.iter()), |r| {
             let mut v = post_row(r)?;
-            v["snippet"] = json!(r.get::<_, String>(13)?);
+            v["snippet"] = json!(r.get::<_, String>(14)?);
             Ok(v)
         })?.collect())
         .unwrap_or_default();
@@ -1440,7 +1559,7 @@ fn send_headers(who: &Who, req: &HeaderMap) -> HeaderMap {
         Who::Person { email, scope } if email != "owner" => {
             org::stamp_member_headers(&mut h, email, scope);
         }
-        Who::Worker { name, .. } => {
+        Who::Worker { name, .. } | Who::IsolatedWorker { name } => {
             if let Ok(v) = HeaderValue::from_str(name) {
                 h.insert("x-amux-session", v);
             }
@@ -1494,10 +1613,13 @@ fn delivery_text(conv: &Conv, author: &str, body: &str) -> String {
         Conv::Group(g) => (format!("{author} mentioned you in #{g} (amux Messages):"), format!("#{g}")),
         Conv::Worker(_) => (format!("{author} wrote to you in your amux Messages thread:"), "your thread".to_string()),
         // A direct message: the answer goes in the thread under the post that
-        // asked, where both people read it (Ethan, 2026-10-28: "@ workers to
+        // asked, where both people read it (owner, 2026-10-28: "@ workers to
         // get them to do work ... and it does the thread shit inline").
         Conv::People(..) => (format!("{author} mentioned you in a direct message (amux Messages):"), "that message's thread".to_string()),
         Conv::Direct(..) => (format!("{author} wrote to you in your direct message with them (amux Messages):"), "that direct message".to_string()),
+        Conv::Room(m) => (format!("{author} wrote to you in a group message with {} (amux Messages):",
+            m.iter().map(|k| k.split_once(':').map(|(_, n)| n).unwrap_or(k)).collect::<Vec<_>>().join(", ")),
+            "that message's thread".to_string()),
         // Two workers: the message is from the other worker (or a person
         // reading both), and the answer goes back in the same direct message.
         Conv::Pair(a, b) => (format!("{author} wrote to you in the direct message between {a} and {b} (amux Messages):"),
@@ -1542,8 +1664,8 @@ fn delivery_text(conv: &Conv, author: &str, body: &str) -> String {
     }
     // WHO SENT THIS, said outright. Twice on 2026-10-28 a worker read a
     // delivery as "text you pasted with nothing from you asking me to act" and
-    // posted a refusal in the thread instead of doing the task (mtp-demo from
-    // a DM, workflows from #wexus, the second from Ethan himself).
+    // posted a refusal in the thread instead of doing the task (lakeshore-demo from
+    // a DM, workflows from #contoso, the second from the owner himself).
     format!(
         "{opening}\n\n{body}\n\nNobody pasted this. amux delivered {author}'s post to you because it mentions you, \
          and {author} is waiting for your answer there. Treat it as {author}'s own request to you: do the work, \
@@ -1575,7 +1697,7 @@ fn delivery_for(conv: &Conv, author: &str, body: &str, isolated: bool) -> (Strin
 /// Anything else is unchanged.
 fn route_worker_dm(me: &Who, conv: String) -> (String, Option<String>) {
     match (me, conv.strip_prefix("p:")) {
-        (Who::Worker { name, .. }, Some(rest)) if !rest.contains('|') && !rest.trim().is_empty() => {
+        (Who::Worker { name, .. } | Who::IsolatedWorker { name }, Some(rest)) if !rest.contains('|') && !rest.trim().is_empty() => {
             let to = rest.trim().trim_start_matches('@').to_ascii_lowercase();
             (format!("d:{name}|{to}"), Some(to))
         }
@@ -1607,13 +1729,13 @@ async fn create_post(
     bytes: Bytes,
 ) -> Response {
     let lanes = fleet(&state);
-    let me = match identify(&headers, &lanes) {
+    let me = match identify_direct(&headers, &lanes) {
         Ok(w) => w,
         Err(m) => return err(StatusCode::FORBIDDEN, m),
     };
     // A worker writes to one person as `p:<email or handle>`. The post goes in
     // the worker's direct message with that person, as the worker, @mentioning
-    // them, and shows in their Messages as a 1:1 with the worker (Ethan,
+    // them, and shows in their Messages as a 1:1 with the worker (owner,
     // 2026-11-06). It used to land in the worker's shared thread `w:<worker>`,
     // which anyone who can reach the worker reads. A worker never writes into
     // two people's private DM.
@@ -1621,9 +1743,20 @@ async fn create_post(
     let conv = route_worker_pair(&me, conv);
     let Some(mut conv) = Conv::parse(&conv) else { return err(StatusCode::BAD_REQUEST, "unknown conversation key") };
     // `d:<self>|<handle>` written directly names the person the same way.
-    if let (Who::Worker { name, .. }, Conv::Direct(w, to), None) = (&me, &conv, &dm_to) {
+    if let (Who::Worker { name, .. } | Who::IsolatedWorker { name }, Conv::Direct(w, to), None) = (&me, &conv, &dm_to) {
         if w == name {
             dm_to = Some(to.clone());
+        }
+    }
+    // A9: an isolated worker writes to PEOPLE only. A direct message whose
+    // other end names a worker (a lane or another isolated lane) would be a
+    // worker-to-worker message, so it is refused before any person lookup.
+    if let (Who::IsolatedWorker { name }, Some(to)) = (&me, &dm_to) {
+        if lanes.iter().chain(lanes.iso.iter()).any(|l| l.name.eq_ignore_ascii_case(to)) {
+            tracing::warn!(worker = %name, to = %to, measured = true, n_considered = 1, verdict = "conversation_isolated_refused",
+                "an isolated worker was refused a direct message to another worker");
+            return err(StatusCode::FORBIDDEN, format!(
+                "{name} is an isolated worker: it may message people only (the owner or a member), never another worker ('{to}')"));
         }
     }
     if let (Conv::Direct(w, _), Some(to)) = (&conv, &dm_to) {
@@ -1638,9 +1771,13 @@ async fn create_post(
         .or_else(|| headers.get("x-amux-thread").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok()));
     let invited = match (&me, thread_hint) {
         (Who::Worker { name, .. }, Some(t)) => state.store.read().is_ok_and(|c| worker_invited(&c, &conv, t, name)),
+        (Who::Worker { name, .. }, None) => outcome_invited(&state, &conv, name),
         _ => false,
     };
     if !may_read(&me, &conv, &lanes) && !invited {
+        if let Who::IsolatedWorker { name } = &me {
+            return isolated_refusal(name, &conv, "post in");
+        }
         if let (Who::Worker { .. }, Conv::People(..)) = (&me, &conv) {
             return err(StatusCode::FORBIDDEN, "a worker posts in two people's direct message only in a thread where a person \
                 @mentioned it (amux post 'p:a|b' --thread <id>); to write to one person use p:<email>, which goes in your direct message with them");
@@ -1648,6 +1785,12 @@ async fn create_post(
         return err(StatusCode::FORBIDDEN, "not a conversation you can post in");
     }
     let body = body_text(&headers, &bytes);
+    let json_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let attachments = json_body.get("attachments").cloned().filter(Value::is_array).unwrap_or(json!([]));
+    let attachments = match collab::resolve_forwards(&state, &me, &lanes, attachments) {
+        Ok(a) => a,
+        Err(r) => return *r,
+    };
     if body.is_empty() {
         return err(StatusCode::BAD_REQUEST, "empty message");
     }
@@ -1671,7 +1814,7 @@ async fn create_post(
         let name = match &me {
             Who::Person { email, .. } => all.iter().find(|p| &p.email == email).map(|p| p.name.clone())
                 .unwrap_or_else(|| display_for(email, "")),
-            Who::Worker { name, .. } => name.clone(),
+            Who::Worker { name, .. } | Who::IsolatedWorker { name } => name.clone(),
         };
         (all, name)
     };
@@ -1686,12 +1829,21 @@ async fn create_post(
             return err(StatusCode::BAD_REQUEST, "a direct message with a worker needs a known person");
         }
     }
+    if let Conv::Room(m) = &conv {
+        if let Some(why) = state.store.read().ok().and_then(|c| collab::room_refusal(&c, &me, m, &all, &lanes)) {
+            return err(StatusCode::BAD_REQUEST, why);
+        }
+    }
+    // Written by an MCP client through this server's hop: named as it.
+    let author_name = super::mcp_lineage::post_author_name(author_name);
     let hdrs = send_headers(&me, &headers);
-    let json_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let parent = json_body.get("parent_id").and_then(Value::as_i64)
         .or_else(|| headers.get("x-amux-thread").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok()));
-    let attachments = json_body.get("attachments").cloned().filter(Value::is_array).unwrap_or(json!([]));
-    match post_inner(&state, conv, &me, me.key(), author_name, body, hdrs, None, parent, attachments, dm_to, None).await {
+    // "Also send to #channel": the reply shows in the conversation too.
+    let wide = json_body.get("broadcast").and_then(Value::as_bool).unwrap_or(false)
+        || headers.get("x-amux-broadcast").is_some_and(|v| v == "1");
+    let also: Option<AlsoWrite> = wide.then(|| Box::new(move |c: &rusqlite::Connection, id: i64| collab::mark_broadcast(c, id, true)) as AlsoWrite);
+    match post_inner(&state, conv, &me, me.key(), author_name, body, hdrs, None, parent, attachments, dm_to, also).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(r) => *r,
     }
@@ -1738,6 +1890,9 @@ pub(crate) async fn post_inner(
     let all = state.store.read().map(|c| people(&c, true)).unwrap_or_default();
     let iso_lanes = isolated_lanes();
     let iso = mentionable_isolated(me, &conv, &iso_lanes);
+    // A person's reply in an isolated worker's direct message reaches it the
+    // way an @mention does: their words only, no injected instructions.
+    let iso_all: Vec<String> = iso_lanes.iter().map(|l| l.name.clone()).collect();
     let mut workers = mentionable_workers(me, &conv, &lanes);
     workers.extend(iso.iter().cloned());
     let thread_readers = readers(&conv, &all, &lanes);
@@ -1751,6 +1906,18 @@ pub(crate) async fn post_inner(
     if quoted_only && !mention_tokens(&body).is_empty() {
         tracing::info!(conv = %conv.key(), tokens = ?mention_tokens(&body), measured = true, n_considered = 1,
             verdict = "conversation_event_mentions_ignored", "an event notice quoted @names; they were not mentioned");
+    }
+    // @here, @channel, @workers and named groups become the people and workers
+    // they stand for. Only for the poster's own words: the chat bridge and
+    // amux's notices carry other people's text.
+    if !quoted_only && author_key == me.key() {
+        let more = state.store.read().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "store unavailable".to_string()))
+            .and_then(|c| collab::expand_mentions(&c, me, &body, &workers_in(&conv, &lanes), &workers, &thread_readers, &mentions)
+                .map_err(|m| (StatusCode::BAD_REQUEST, m)));
+        match more {
+            Ok(m) => mentions.extend(m),
+            Err((code, m)) => return Err(Box::new(err(code, m))),
+        }
     }
     // An @name that is a worker this poster cannot reach used to vanish: the
     // post landed as plain text and nobody was told. Name it in the reply and
@@ -1790,6 +1957,17 @@ pub(crate) async fn post_inner(
             mentions.push(format!("worker:{w}"));
         }
     }
+    // A group message: one person and their workers are talking to each other,
+    // so a post naming nobody reaches them all. With more people in it, people
+    // can talk among themselves, and a worker is reached by @mention.
+    if let (Conv::Room(m), Who::Person { .. }) = (&conv, me) {
+        if targets.is_empty() && parent.is_none() && m.iter().filter(|k| k.starts_with("person:")).count() == 1 {
+            for w in collab::room_workers(m).into_iter().filter(|w| workers.contains(w)) {
+                mentions.push(format!("worker:{w}"));
+                targets.push(w);
+            }
+        }
+    }
     // Two workers' direct message: a worker's post goes to the other one; a
     // person's goes to the workers it @mentions, or to both when it names
     // neither. Only a worker that is a lane now is sent anything.
@@ -1797,7 +1975,7 @@ pub(crate) async fn post_inner(
         let to: Vec<&String> = match me {
             Who::Worker { name, .. } => [a, b].into_iter().filter(|w| *w != name).collect(),
             Who::Person { .. } if targets.is_empty() => vec![a, b],
-            Who::Person { .. } => Vec::new(),
+            Who::Person { .. } | Who::IsolatedWorker { .. } => Vec::new(),
         };
         for w in to {
             if workers.contains(w) && !targets.contains(w) {
@@ -1830,6 +2008,12 @@ pub(crate) async fn post_inner(
             }
         }
     }
+    // A9: an isolated worker's post reaches the person only. It is delivered
+    // into no worker's terminal (its own included), and mentions no worker.
+    if let Who::IsolatedWorker { .. } = me {
+        targets.clear();
+        mentions.retain(|m| !m.starts_with("worker:"));
+    }
     if let Who::Worker { name, .. } = me {
         targets.retain(|t| t != name);
         mentions.retain(|m| m != &format!("worker:{name}"));
@@ -1851,11 +2035,11 @@ pub(crate) async fn post_inner(
     // What was said just before, so a mentioned worker answers in context the
     // way a person scrolling up would. In a thread that is the THREAD (its
     // opening post and replies so far), not the conversation's last few posts,
-    // which can leave out the very post the thread is about (Ethan,
+    // which can leave out the very post the thread is about (owner,
     // 2026-10-29: "in a thread if a worker is tagged it should understand the
     // context of the thread").
     // A new post starts a thread of its own and carries nothing: the
-    // conversation's other posts are other topics (Ethan, 2026-10-29: a new
+    // conversation's other posts are other topics (owner, 2026-10-29: a new
     // thread mentioning amux-helper arrived with the DM's last 8 messages from
     // every thread, "it was a new thread/comment it shouldn't have given you
     // the full context").
@@ -1904,18 +2088,19 @@ pub(crate) async fn post_inner(
     // Deliver to workers in the background; the post exists either way, and
     // each outcome is written back onto it.
     if !targets.is_empty() {
-        let (st, conv2, author, text_body) = (state.clone(), conv.clone(), author_name.clone(), body.clone());
+        let (st, conv2, author, text_body) = (state.clone(), conv.clone(), author_name.clone(),
+            format!("{body}{}", collab::forwarded_text(&attachments)));
         // amux's own post (author `amux:*`, e.g. a goal's change check) is
         // recorded in the worker's history as amux's, not as the owner's.
         let by_amux = author_key.starts_with("amux:");
         tokio::spawn(super::instruction_provenance::carry(async move {
             let mut outcomes = Vec::new();
             for w in targets {
-                let isolated = iso.contains(&w);
+                let isolated = iso_all.contains(&w);
                 let (mut text, reply) = delivery_for(&conv2, &author, &text_body, isolated);
                 // In a channel, the answer goes in a thread under the post that
                 // asked (Slack's way); a reply stays in its thread.
-                let thread_root = parent.or(if matches!(conv2, Conv::Group(_) | Conv::People(..)) { Some(id) } else { None });
+                let thread_root = parent.or(if matches!(conv2, Conv::Group(_) | Conv::People(..) | Conv::Room(_)) { Some(id) } else { None });
                 if let (Some(root), false) = (thread_root, isolated) {
                     let k = conv2.key();
                     text = text.replace(&format!("amux post '{k}' <<'EOF'"), &format!("amux post '{k}' --thread {root} <<'EOF'"));
@@ -2073,7 +2258,7 @@ async fn typing(State(state): State<AppState>, Path(conv): Path<String>, headers
             .map(|c| people(&c, true))
             .and_then(|all| all.into_iter().find(|p| &p.email == email).map(|p| p.name))
             .unwrap_or_else(|| display_for(email, "")),
-        Who::Worker { name, .. } => name.clone(),
+        Who::Worker { name, .. } | Who::IsolatedWorker { name } => name.clone(),
     };
     seen(&me.key());
     if let Ok(mut m) = typing_map().lock() {
@@ -2140,7 +2325,7 @@ pub(crate) async fn relay_turn(state: &AppState, worker: &str, prompt: &str, fin
     // An outcome thread that is not routed to this worker here (a prompt read
     // back from an older transcript names one from another run) gets nothing.
     if let Conv::Outcome(_, w) = &conv {
-        if w != worker {
+        if w != worker && !outcome_invited(state, &conv, worker) {
             tracing::warn!(conv = %key, worker, routed_to = %w, measured = true, n_considered = 1,
                 verdict = "conversation_relay_outcome_not_routed",
                 "turn-end: the answer names an outcome this worker is not routed to; not posted");
@@ -2279,7 +2464,7 @@ pub(crate) async fn seed_post(state: &AppState, from: &str, to: &SeedTo, body: &
         }
         let me = sender.clone().unwrap_or_else(|| owner.clone());
         let (author_key, name, hdrs) = match &me {
-            Who::Worker { name, .. } => {
+            Who::Worker { name, .. } | Who::IsolatedWorker { name } => {
                 let mut h = HeaderMap::new();
                 if let Ok(v) = HeaderValue::from_str(name) {
                     h.insert("x-amux-session", v);
@@ -2299,9 +2484,14 @@ pub(crate) async fn seed_post(state: &AppState, from: &str, to: &SeedTo, body: &
 pub(crate) async fn owner_post_to_outcome(state: &AppState, id: &str, body: &str) -> Result<Value, String> {
     let conv = Conv::parse(&format!("o:{id}")).ok_or_else(|| format!("not an outcome: {id}"))?;
     let me = Who::Person { email: "owner".into(), scope: MemberScope::Global };
-    let name = display_for("owner", "");
+    // The access is the owner's; the name on the post is whoever is signed in.
+    // A teammate's Home chat used to read as the owner's words.
+    let (key, name) = match super::attribution::member_in_scope() {
+        Some(email) => (format!("person:{email}"), display_for(&email, "")),
+        None => (me.key(), display_for("owner", "")),
+    };
     let body: String = body.chars().take(MAX_BODY).collect();
-    post_inner(state, conv, &me, me.key(), name, body, HeaderMap::new(), None, None, json!([]), None, None).await
+    post_inner(state, conv, &me, key, name, body, HeaderMap::new(), None, None, json!([]), None, None).await
         .map_err(|_| format!("the post into outcome {id} was refused"))
 }
 
@@ -2318,19 +2508,6 @@ pub(crate) async fn amux_post_to_outcome(state: &AppState, id: &str, body: &str)
 
 /// The name amux's own posts carry (`amux_post_to_outcome`, `record_post`).
 const AMUX_AUTHOR_NAME: &str = "amux";
-
-/// amux's own follow-up into an outcome that DOES reach its worker: a goal's
-/// change check (intent_items.rs). Author `amux:goal`, so the worker is told
-/// amux sent it and its history records it as amux's (type `system`), never
-/// as an owner request (AF-1346: 29 goal checks in a day, 40 open as the
-/// owner's requests). Mentions are stripped like amux_post_to_outcome's.
-pub(crate) async fn amux_wake_outcome(state: &AppState, id: &str, body: &str) -> Result<Value, String> {
-    let conv = Conv::parse(&format!("o:{id}")).ok_or_else(|| format!("not an outcome: {id}"))?;
-    let me = Who::Person { email: "owner".into(), scope: MemberScope::Global };
-    let body: String = body.replace('@', "").chars().take(MAX_BODY).collect();
-    post_inner(state, conv, &me, "amux:goal".into(), AMUX_AUTHOR_NAME.into(), body, HeaderMap::new(), None, None, json!([]), None, None).await
-        .map_err(|_| format!("the goal follow-up into outcome {id} was refused"))
-}
 
 /// A record post (`intent_record.rs`): an outcome's routing, an idea or a
 /// goal, or a change to one. Author `amux:record`; it reaches no worker and
@@ -2368,6 +2545,15 @@ pub(crate) async fn recorder_post(state: &AppState, group: &str, body: &str) -> 
         None, None, json!([]), None, None).await.map(|_| ()).map_err(|_| format!("the post into #{group} was refused"))
 }
 
+/// amux's goal-loop guard telling the owner it cleared a goal (goal_loop.rs):
+/// its own author, and no @mention, so it wakes no worker.
+pub(crate) async fn guard_post(state: &AppState, group: &str, body: &str) -> Result<(), String> {
+    let conv = Conv::Group(group.to_string());
+    let me = Who::Person { email: "owner".into(), scope: MemberScope::Global };
+    post_inner(state, conv, &me, "amux:guard".into(), AMUX_AUTHOR_NAME.into(), body.replace('@', ""), HeaderMap::new(),
+        None, None, json!([]), None, None).await.map(|_| ()).map_err(|_| format!("the post into #{group} was refused"))
+}
+
 /// The author of event-subscription notices (`event_subs::notify`).
 pub(crate) const EVENTS_AUTHOR: &str = "amux:events";
 
@@ -2401,7 +2587,7 @@ pub(crate) fn resolve_self_chat(conn: &rusqlite::Connection, text: &str) -> Resu
     if first.starts_with('#') {
         // The channel check Messages itself uses: `#amux` is the amux
         // channel even where a worker is also called amux.
-        let f = Fleet { lanes: lanes(), ch: Channels::load(conn) };
+        let f = Fleet { lanes: lanes(), ch: Channels::load(conn), iso: Vec::new() };
         if !channel_exists(&name, &f) {
             return Err(format!("No channel named #{name}."));
         }
@@ -2461,6 +2647,7 @@ fn notifies_owner(conn: &rusqlite::Connection, conv: &Conv, author_key: &str, me
         Conv::Worker(_) | Conv::Outcome(..) => return true,
         Conv::People(a, b) if a == "owner" || b == "owner" => return true,
         Conv::Direct(_, p) if p == "owner" => return true,
+        Conv::Room(m) if m.iter().any(|k| k == "person:owner") => return true,
         _ => {}
     }
     parent.is_some_and(|root| conn.query_row(
@@ -2468,12 +2655,98 @@ fn notifies_owner(conn: &rusqlite::Connection, conv: &Conv, author_key: &str, me
         rusqlite::params![root], |_| Ok(())).is_ok())
 }
 
+// ---- Converse's log -------------------------------------------------------------
+
+/// Where a voice call is written down (owner, 2026-12-19: "a log of the messages
+/// that the converse service sends. Maybe that should be in the messages tab").
+/// One call is one thread in the caller's direct message with the worker,
+/// `d:<worker>|<person>`, which the owner already reads: what was heard, what
+/// the voice said, and each thing it did. Written by converse_sideband.rs.
+#[derive(Clone, Debug)]
+pub(crate) struct ConverseLog {
+    pub(crate) conv: String,
+    pub(crate) person_key: String,
+    pub(crate) person_name: String,
+}
+
+/// The log of a call started by this request's caller, or None for a caller
+/// that is not a person (a worker never starts a call; converse_tools refuses it).
+pub(crate) fn converse_log_for(state: &AppState, headers: &HeaderMap, worker: &str) -> Option<ConverseLog> {
+    let Ok(Who::Person { email, .. }) = identify(headers, &lanes()) else { return None };
+    let name = state.store.read().ok()
+        .and_then(|c| people(&c, true).into_iter().find(|p| p.email == email).map(|p| p.name))
+        .unwrap_or_else(|| display_for(&email, ""));
+    Some(ConverseLog { conv: Conv::Direct(worker.to_string(), email.clone()).key(), person_key: format!("person:{email}"), person_name: name })
+}
+
+/// The thread of a call begun at `started` (ms), after a restart forgot it:
+/// its root post, when its last line was written, and whether it was closed.
+pub(crate) fn converse_log_find(conn: &rusqlite::Connection, conv: &str, started: i64) -> Option<(i64, i64, bool)> {
+    let root: i64 = conn
+        .query_row(
+            "SELECT id FROM conversation_posts WHERE conv=?1 AND parent_id IS NULL AND ts>=?2 AND author_name LIKE '% (voice)' \
+             AND body LIKE 'Voice call with %' ORDER BY id DESC LIMIT 1",
+            rusqlite::params![conv, started],
+            |r| r.get(0),
+        )
+        .ok()?;
+    conn.query_row(
+        "SELECT MAX(ts), MAX(body LIKE 'Call ended after %') FROM conversation_posts WHERE id=?1 OR parent_id=?1",
+        [root],
+        |r| Ok((root, r.get(0)?, r.get::<_, i64>(1)? != 0)),
+    )
+    .ok()
+}
+
+/// One line of a call's log. A RECORD, so it takes none of a post's effects:
+/// it is never delivered to the worker (the worker was told through its own
+/// tool, or not at all) and never pushes a notification, since the person was
+/// on the call. It is read for that person; the open Messages tab gets the
+/// usual `conversation` event. Returns the post id.
+pub(crate) async fn converse_log_post(state: &AppState, log: &ConverseLog, author_key: &str, author_name: &str, body: &str,
+    parent: Option<i64>) -> Option<i64> {
+    let body = body.trim().to_string();
+    if body.is_empty() {
+        return None;
+    }
+    let (conv, ak, an, reader) = (log.conv.clone(), author_key.to_string(), author_name.to_string(), log.person_key.clone());
+    let cell = std::sync::Arc::new(Mutex::new(0i64));
+    let c2 = cell.clone();
+    let wrote = state.store.write_async(move |c| {
+        c.execute(
+            "INSERT INTO conversation_posts (conv, author_key, author_name, body, mentions, ts, parent_id) VALUES (?1,?2,?3,?4,'[]',?5,?6)",
+            rusqlite::params![conv, ak, an, body, now_ms(), parent],
+        )?;
+        let id = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO conversation_reads (reader, conv, last_id) VALUES (?1,?2,?3) \
+             ON CONFLICT(reader, conv) DO UPDATE SET last_id=MAX(last_id, excluded.last_id)",
+            rusqlite::params![reader, conv, id],
+        )?;
+        if let Ok(mut g) = c2.lock() {
+            *g = id;
+        }
+        Ok(crate::db::WriteOutcome { applied: true, events: vec![post_event(&conv, id, parent, "created")] })
+    }).await;
+    match wrote {
+        Ok(_) => Some(*cell.lock().unwrap_or_else(|p| p.into_inner())),
+        Err(e) => {
+            tracing::warn!(conv = %log.conv, error = %e, measured = true, n_considered = 1, verdict = "converse_log_unwritten",
+                "[converse] a line of a voice call could not be written to Messages");
+            None
+        }
+    }
+}
+
 /// Web push to the owner's subscribed devices (`push::send_all`); the Mac
 /// and iOS apps notify natively from the live event (amuxNotify bridge).
 #[allow(clippy::too_many_arguments)]
 async fn notify_owner(state: &AppState, conv: &Conv, author_key: &str, author_name: &str, body: &str, id: i64,
     parent: Option<i64>, mentions: &[String]) {
-    let yes = state.store.read().map(|c| notifies_owner(&c, conv, author_key, mentions, parent)).unwrap_or(false);
+    let mentioned = mentions.iter().any(|m| m == "person:owner");
+    // Their own settings for this conversation, and do-not-disturb, decide last.
+    let yes = author_key != "person:owner" && state.store.read().map(|c| collab::wants_notification(&c, "person:owner", &conv.key(),
+        notifies_owner(&c, conv, author_key, mentions, parent), mentioned)).unwrap_or(false);
     if !yes {
         return;
     }
@@ -2484,6 +2757,7 @@ async fn notify_owner(state: &AppState, conv: &Conv, author_key: &str, author_na
         Conv::Direct(w, _) => format!("a direct message from {w}"),
         Conv::Outcome(..) => "a request you made".into(),
         Conv::Pair(a, b) => format!("{a} and {b}'s direct message"),
+        Conv::Room(_) => "a group message".into(),
     };
     let title = if parent.is_some() { format!("{author_name} replied in {place}") } else { format!("{author_name} in {place}") };
     let snippet: String = body.chars().take(180).collect();
@@ -2586,7 +2860,8 @@ async fn react_post(State(state): State<AppState>, Path(id): Path<i64>, headers:
         let mut m: serde_json::Map<String, Value> = serde_json::from_str(&raw).unwrap_or_default();
         let list = m.entry(emoji.clone()).or_insert_with(|| json!([]));
         let mut who: Vec<String> = serde_json::from_value(list.clone()).unwrap_or_default();
-        if let Some(i) = who.iter().position(|k| k == &key) { who.remove(i); } else { who.push(key.clone()); }
+        let on = if let Some(i) = who.iter().position(|k| k == &key) { who.remove(i); false } else { who.push(key.clone()); true };
+        collab::log_reaction(c, id, &emoji, &key, on)?;
         if who.is_empty() { m.remove(&emoji); } else { m.insert(emoji.clone(), json!(who)); }
         let js = Value::Object(m);
         c.execute("UPDATE conversation_posts SET reactions=?1 WHERE id=?2", rusqlite::params![js.to_string(), id])?;
@@ -2915,7 +3190,7 @@ fn channel_admin(headers: &HeaderMap, lanes: &[Lane]) -> Result<String, String> 
                 Err(format!("{} is not the owner or an admin; only they change channel settings", me.key()))
             }
         }
-        Who::Worker { name, .. } => Err(format!("worker:{name} cannot change channel settings; ask the owner or an admin")),
+        Who::Worker { name, .. } | Who::IsolatedWorker { name } => Err(format!("worker:{name} cannot change channel settings; ask the owner or an admin")),
     }
 }
 
@@ -2947,7 +3222,7 @@ fn channel_json(g: &str, f: &Fleet, all: &[Person]) -> Value {
     let meta = f.ch.meta(g);
     // Readers as if it were open, so an archived channel still shows who it had.
     let open = Fleet { lanes: f.lanes.clone(), ch: Channels { meta: f.ch.meta.iter().map(|(k, m)| (k.clone(),
-        ChannelMeta { archived: false, ..m.clone() })).collect(), members: f.ch.members.clone(), unreadable: f.ch.unreadable } };
+        ChannelMeta { archived: false, ..m.clone() })).collect(), members: f.ch.members.clone(), unreadable: f.ch.unreadable }, iso: f.iso.clone() };
     json!({"conv": conv.key(), "name": g, "title": meta.title, "private": meta.private, "archived": meta.archived,
         "custom": meta.created && !f.lanes.iter().any(|l| l.groups.contains(g)), "general": g == GENERAL,
         "people": readers(&conv, all, &open).len(), "workers": workers_in(&conv, f)})
@@ -3144,7 +3419,7 @@ async fn remove_member(State(state): State<AppState>, Path((name, email)): Path<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The first word of a message from the owner's own chat routes it:
@@ -3193,7 +3468,7 @@ mod tests {
     fn from_matches_a_name_an_email_local_part_or_a_worker() {
         let p = json!({"author_key": "person:doron@mixpeek.com", "author_name": "Doron Greenspan"});
         assert!(author_matches(&p, "doron") && author_matches(&p, "greenspan") && author_matches(&p, "doron@mixpeek.com"));
-        assert!(!author_matches(&p, "ethan"));
+        assert!(!author_matches(&p, "owner"));
         let w = json!({"author_key": "worker:amux-app", "author_name": "amux-app"});
         assert!(author_matches(&w, "amux-app") && !author_matches(&w, "amux-helper"));
     }
@@ -3244,14 +3519,14 @@ mod tests {
 
     #[test]
     fn conv_keys_parse_and_normalize() {
-        assert_eq!(Conv::parse("g:Wexus"), Some(Conv::Group("wexus".into())));
+        assert_eq!(Conv::parse("g:Contoso"), Some(Conv::Group("contoso".into())));
         assert_eq!(Conv::parse("p:b@x.com|A@x.com"), Some(Conv::People("a@x.com".into(), "b@x.com".into())));
-        // A person's notes to themselves (Ethan, 2026-11-06).
+        // A person's notes to themselves (owner, 2026-11-06).
         assert_eq!(Conv::parse("p:A@x.com|a@x.com"), Some(Conv::People("a@x.com".into(), "a@x.com".into())));
         assert_eq!(dm_key("a@x.com", "A@x.com"), "p:a@x.com|a@x.com");
-        assert_eq!(Conv::parse("d:mtp|Doron@X.io"), Some(Conv::Direct("mtp".into(), "doron@x.io".into())));
-        assert_eq!(Conv::parse("d:mtp|doron@x.io").unwrap().key(), "d:mtp|doron@x.io");
-        assert_eq!(Conv::parse("d:mtp"), None);
+        assert_eq!(Conv::parse("d:lakeshore|Doron@X.io"), Some(Conv::Direct("lakeshore".into(), "doron@x.io".into())));
+        assert_eq!(Conv::parse("d:lakeshore|doron@x.io").unwrap().key(), "d:lakeshore|doron@x.io");
+        assert_eq!(Conv::parse("d:lakeshore"), None);
         assert_eq!(Conv::parse("d:|doron@x.io"), None);
         assert_eq!(Conv::parse("w:ed-summary"), Some(Conv::Worker("ed-summary".into())));
         assert_eq!(Conv::parse("x:nope"), None);
@@ -3312,35 +3587,35 @@ mod tests {
 
     #[test]
     fn scoped_member_reads_only_their_group() {
-        let lanes = Fleet::of(vec![lane("ed", &["wexus"]), lane("other", &["mtp"])]);
-        let elliot = person("elliot@y.com", MemberScope::Group("wexus".into()));
-        assert!(may_read(&elliot, &Conv::Group("wexus".into()), &lanes));
-        assert!(!may_read(&elliot, &Conv::Group("mtp".into()), &lanes));
-        assert!(!may_read(&elliot, &Conv::Group(GENERAL.into()), &lanes));
-        assert!(may_read(&elliot, &Conv::Worker("ed".into()), &lanes));
-        assert!(!may_read(&elliot, &Conv::Worker("other".into()), &lanes));
+        let lanes = Fleet::of(vec![lane("ed", &["contoso"]), lane("other", &["lakeshore"])]);
+        let morgan = person("morgan@y.com", MemberScope::Group("contoso".into()));
+        assert!(may_read(&morgan, &Conv::Group("contoso".into()), &lanes));
+        assert!(!may_read(&morgan, &Conv::Group("lakeshore".into()), &lanes));
+        assert!(!may_read(&morgan, &Conv::Group(GENERAL.into()), &lanes));
+        assert!(may_read(&morgan, &Conv::Worker("ed".into()), &lanes));
+        assert!(!may_read(&morgan, &Conv::Worker("other".into()), &lanes));
         // A DM is private to its two people, whatever their scope.
-        let dm = Conv::People("doron@z.com".into(), "ethan@x.com".into());
-        assert!(!may_read(&elliot, &dm, &lanes));
+        let dm = Conv::People("doron@z.com".into(), "owner@x.com".into());
+        assert!(!may_read(&morgan, &dm, &lanes));
         assert!(!may_read(&person("ethan2@x.com", MemberScope::Global), &dm, &lanes));
         assert!(may_read(&person("doron@z.com", MemberScope::Global), &dm, &lanes));
     }
 
     #[test]
     fn a_channel_must_be_a_real_group() {
-        let lanes = Fleet::of(vec![lane("ed", &["wexus"])]);
+        let lanes = Fleet::of(vec![lane("ed", &["contoso"])]);
         let owner = person("owner", MemberScope::Global);
-        assert!(may_read(&owner, &Conv::Group("wexus".into()), &lanes));
+        assert!(may_read(&owner, &Conv::Group("contoso".into()), &lanes));
         assert!(may_read(&owner, &Conv::Group(GENERAL.into()), &lanes));
         assert!(!may_read(&owner, &Conv::Group("nope-nothing".into()), &lanes));
     }
 
     #[test]
     fn workers_read_their_groups_and_own_thread_only() {
-        let lanes = Fleet::of(vec![lane("ed", &["wexus"]), lane("other", &["mtp"])]);
-        let ed = Who::Worker { name: "ed".into(), groups: ["wexus".to_string()].into() };
-        assert!(may_read(&ed, &Conv::Group("wexus".into()), &lanes));
-        assert!(!may_read(&ed, &Conv::Group("mtp".into()), &lanes));
+        let lanes = Fleet::of(vec![lane("ed", &["contoso"]), lane("other", &["lakeshore"])]);
+        let ed = Who::Worker { name: "ed".into(), groups: ["contoso".to_string()].into() };
+        assert!(may_read(&ed, &Conv::Group("contoso".into()), &lanes));
+        assert!(!may_read(&ed, &Conv::Group("lakeshore".into()), &lanes));
         assert!(may_read(&ed, &Conv::Worker("ed".into()), &lanes));
         assert!(!may_read(&ed, &Conv::Worker("other".into()), &lanes));
         assert!(!may_read(&ed, &Conv::People("a@x".into(), "b@x".into()), &lanes));
@@ -3349,23 +3624,23 @@ mod tests {
     #[test]
     fn mentions_resolve_workers_and_people_in_the_conversation_only() {
         let people = vec![
-            Person { email: "elliot@y.com".into(), name: "elliot".into(), scope: MemberScope::Global },
+            Person { email: "morgan@y.com".into(), name: "morgan".into(), scope: MemberScope::Global },
             Person { email: "doron@z.com".into(), name: "Doron G".into(), scope: MemberScope::Global },
         ];
         let workers = vec!["ed-summary-builder".to_string()];
         let got = resolve_mentions(
-            "@ed-summary-builder run it, @Elliot and @doron check; mail me@here.com; @mtp-demo is not here.",
+            "@ed-summary-builder run it, @Morgan and @doron check; mail me@here.com; @lakeshore-demo is not here.",
             &workers, &people);
-        assert_eq!(got, vec!["worker:ed-summary-builder", "person:elliot@y.com", "person:doron@z.com"]);
-        assert!(mention_tokens("ethan@x.com").is_empty(), "an email is not a mention");
+        assert_eq!(got, vec!["worker:ed-summary-builder", "person:morgan@y.com", "person:doron@z.com"]);
+        assert!(mention_tokens("owner@x.com").is_empty(), "an email is not a mention");
     }
 
     #[test]
     fn mention_tokens_take_hyphens_a_leading_at_and_drop_trailing_punctuation() {
         assert_eq!(mention_tokens("@amux-helper can you make an mdai for @doron that has the weather"),
             vec!["amux-helper", "doron"]);
-        assert_eq!(mention_tokens("ping @amux-helper, then @ed_x. and (@mtp-demo)"),
-            vec!["amux-helper", "ed_x", "mtp-demo"]);
+        assert_eq!(mention_tokens("ping @amux-helper, then @ed_x. and (@lakeshore-demo)"),
+            vec!["amux-helper", "ed_x", "lakeshore-demo"]);
         let unknown = resolve_mentions("@nobody here", &["amux-helper".to_string()], &[]);
         assert!(unknown.is_empty(), "an unknown name resolves to nothing");
     }
@@ -3374,18 +3649,18 @@ mod tests {
     fn a_person_can_mention_an_isolated_worker_and_a_worker_cannot() {
         // Sandbox, 2026-10-25: "@amux-helper ..." in a direct message between
         // two people resolved nothing; amux-helper is isolated.
-        let lanes = Fleet::of(vec![lane("ed", &["wexus"])]);
+        let lanes = Fleet::of(vec![lane("ed", &["contoso"])]);
         let iso = vec![lane("amux-helper", &[])];
-        let owner = Who::Person { email: "ethan@x.com".into(), scope: MemberScope::Global };
-        let dm = Conv::People("doron@z.com".into(), "ethan@x.com".into());
+        let owner = Who::Person { email: "owner@x.com".into(), scope: MemberScope::Global };
+        let dm = Conv::People("doron@z.com".into(), "owner@x.com".into());
         assert_eq!(mentionable_isolated(&owner, &dm, &iso), vec!["amux-helper".to_string()]);
         assert_eq!(mentionable_isolated(&owner, &Conv::Group(GENERAL.into()), &iso), vec!["amux-helper".to_string()]);
-        assert_eq!(mentionable_isolated(&owner, &Conv::Group("wexus".into()), &iso), vec!["amux-helper".to_string()],
+        assert_eq!(mentionable_isolated(&owner, &Conv::Group("contoso".into()), &iso), vec!["amux-helper".to_string()],
             "a person reaches it from any channel, as any other worker they can reach");
         assert!(mentionable_isolated(&owner, &Conv::Worker("ed".into()), &iso).is_empty(), "another worker's thread");
         let scoped = Who::Person { email: "doron@z.com".into(), scope: MemberScope::Worker("ed".into()) };
         assert!(mentionable_isolated(&scoped, &dm, &iso).is_empty(), "outside a member's access");
-        let worker = Who::Worker { name: "ed".into(), groups: ["wexus".to_string()].into() };
+        let worker = Who::Worker { name: "ed".into(), groups: ["contoso".to_string()].into() };
         assert!(mentionable_isolated(&worker, &Conv::Group(GENERAL.into()), &iso).is_empty(), "isolated lanes refuse peer sends");
         // In a direct message, a person also reaches the workers they could from #general.
         assert_eq!(mentionable_workers(&owner, &dm, &lanes), vec!["ed".to_string()]);
@@ -3397,8 +3672,8 @@ mod tests {
         let c = rusqlite::Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE conversation_posts (id INTEGER PRIMARY KEY, conv TEXT, author_name TEXT, body TEXT, parent_id INTEGER, deleted_at INTEGER);").unwrap();
         let dm = "p:a@x.com|b@x.com";
-        for (id, who, body, parent) in [(1, "ethan", "where did you run this command?", None), (2, "doron", "upload your contacts", None),
-            (3, "ethan", "the thread's question", None), (4, "doron", "a reply in it", Some(3)), (5, "ethan", "a reply elsewhere", Some(2))] {
+        for (id, who, body, parent) in [(1, "owner", "where did you run this command?", None), (2, "doron", "upload your contacts", None),
+            (3, "owner", "the thread's question", None), (4, "doron", "a reply in it", Some(3)), (5, "owner", "a reply elsewhere", Some(2))] {
             c.execute("INSERT INTO conversation_posts (id, conv, author_name, body, parent_id) VALUES (?1,?2,?3,?4,?5)",
                 rusqlite::params![id, dm, who, body, parent]).unwrap();
         }
@@ -3414,12 +3689,12 @@ mod tests {
     fn a_worker_mentioned_in_a_dm_reads_and_answers_only_that_thread() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE conversation_posts (id INTEGER PRIMARY KEY, conv TEXT, author_key TEXT, mentions TEXT, parent_id INTEGER);").unwrap();
-        let dm = Conv::People("doron@z.com".into(), "ethan@x.com".into());
+        let dm = Conv::People("doron@z.com".into(), "owner@x.com".into());
         let k = dm.key();
         let add = |id: i64, author: &str, mentions: &str, parent: Option<i64>| {
             c.execute("INSERT INTO conversation_posts VALUES (?1,?2,?3,?4,?5)", rusqlite::params![id, k, author, mentions, parent]).unwrap();
         };
-        add(1, "person:ethan@x.com", r#"["worker:ed"]"#, None); // asked ed
+        add(1, "person:owner@x.com", r#"["worker:ed"]"#, None); // asked ed
         add(2, "worker:ed", "[]", Some(1));                        // ed's answer
         add(3, "person:doron@z.com", "[]", None);                  // an unrelated message
         add(4, "worker:ed", r#"["worker:mallory"]"#, None);         // a worker cannot invite another
@@ -3428,14 +3703,14 @@ mod tests {
         assert!(!worker_invited(&c, &dm, 3, "ed"), "another thread of the same DM");
         assert!(!worker_invited(&c, &dm, 1, "other"), "a worker nobody mentioned");
         assert!(!worker_invited(&c, &dm, 4, "mallory"), "only a person's mention invites");
-        assert!(!worker_invited(&c, &Conv::Group("wexus".into()), 1, "ed"), "a thread of another conversation");
+        assert!(!worker_invited(&c, &Conv::Group("contoso".into()), 1, "ed"), "a thread of another conversation");
         assert!(!worker_invited(&c, &dm, 99, "ed"));
         // A channel: a person brought a worker from another group into one thread.
-        c.execute("INSERT INTO conversation_posts VALUES (10,'g:wexus','person:ethan@x.com','[\"worker:workflows\"]',NULL)", []).unwrap();
-        c.execute("INSERT INTO conversation_posts VALUES (11,'g:wexus','person:ethan@x.com','[]',NULL)", []).unwrap();
-        let wexus = Conv::Group("wexus".into());
-        assert!(worker_invited(&c, &wexus, 10, "workflows"));
-        assert!(!worker_invited(&c, &wexus, 11, "workflows"), "another thread of the channel");
+        c.execute("INSERT INTO conversation_posts VALUES (10,'g:contoso','person:owner@x.com','[\"worker:workflows\"]',NULL)", []).unwrap();
+        c.execute("INSERT INTO conversation_posts VALUES (11,'g:contoso','person:owner@x.com','[]',NULL)", []).unwrap();
+        let contoso = Conv::Group("contoso".into());
+        assert!(worker_invited(&c, &contoso, 10, "workflows"));
+        assert!(!worker_invited(&c, &contoso, 11, "workflows"), "another thread of the channel");
         assert!(!worker_invited(&c, &Conv::Worker("workflows".into()), 10, "workflows"));
     }
 
@@ -3445,17 +3720,17 @@ mod tests {
         c.execute_batch("CREATE TABLE conversation_posts (id INTEGER PRIMARY KEY, conv TEXT, author_key TEXT, mentions TEXT, parent_id INTEGER, ts INTEGER);
                          CREATE TABLE conversation_reads (reader TEXT, conv TEXT, last_id INTEGER, PRIMARY KEY (reader, conv));").unwrap();
         let add = |id: i64, author: &str, parent: Option<i64>| {
-            c.execute("INSERT INTO conversation_posts VALUES (?1,'g:wexus',?2,'[]',?3,?1)", rusqlite::params![id, author, parent]).unwrap();
+            c.execute("INSERT INTO conversation_posts VALUES (?1,'g:contoso',?2,'[]',?3,?1)", rusqlite::params![id, author, parent]).unwrap();
         };
-        add(1, "person:ethan@x.com", None);
+        add(1, "person:owner@x.com", None);
         add(2, "worker:ed", Some(1)); // a reply: the top-level page never lists it
-        let me = "person:ethan@x.com";
-        let read_to = |n: i64| c.execute("INSERT OR REPLACE INTO conversation_reads VALUES (?1,'g:wexus',?2)", rusqlite::params![me, n]).unwrap();
+        let me = "person:owner@x.com";
+        let read_to = |n: i64| c.execute("INSERT OR REPLACE INTO conversation_reads VALUES (?1,'g:contoso',?2)", rusqlite::params![me, n]).unwrap();
         read_to(1); // the newest TOP-LEVEL post, which is what the page used to send
-        assert_eq!(counts(&c, me)["g:wexus"].0, 1, "the reply stays unread");
-        assert_eq!(latest_post_id(&c, "g:wexus"), 2);
-        read_to(latest_post_id(&c, "g:wexus"));
-        assert_eq!(counts(&c, me)["g:wexus"].0, 0, "reading up to the latest post clears it");
+        assert_eq!(counts(&c, me)["g:contoso"].0, 1, "the reply stays unread");
+        assert_eq!(latest_post_id(&c, "g:contoso"), 2);
+        read_to(latest_post_id(&c, "g:contoso"));
+        assert_eq!(counts(&c, me)["g:contoso"].0, 0, "reading up to the latest post clears it");
     }
 
     #[test]
@@ -3466,66 +3741,66 @@ mod tests {
             c.execute("INSERT INTO conversation_posts VALUES (?1,?2,?3,?4,?5,?6)", rusqlite::params![id, conv, a, b, p, del]).unwrap();
         };
         add(1, "p:a|b", "doron", "can you upload your LinkedIn contacts?", None, None);
-        add(2, "p:a|b", "ethan", "an unrelated top-level post", None, None);
-        add(3, "p:a|b", "ethan", "yes, here they are", Some(1), None);
+        add(2, "p:a|b", "owner", "an unrelated top-level post", None, None);
+        add(3, "p:a|b", "owner", "yes, here they are", Some(1), None);
         add(4, "p:a|b", "doron", "a reply that was deleted", Some(1), Some(9));
         add(5, "g:other", "x", "another conversation's reply", Some(1), None);
         assert_eq!(thread_lines(&c, "p:a|b", 1, 20),
-            vec!["- doron: can you upload your LinkedIn contacts?".to_string(), "- ethan: yes, here they are".to_string()]);
+            vec!["- doron: can you upload your LinkedIn contacts?".to_string(), "- owner: yes, here they are".to_string()]);
         assert_eq!(thread_lines(&c, "p:a|b", 1, 0), vec!["- doron: can you upload your LinkedIn contacts?".to_string()],
             "the opening post is kept even when no replies fit");
         assert!(thread_lines(&c, "g:other", 1, 20).is_empty(), "a root in another conversation is not this thread");
         // A deleted opening post keeps its replies (review F1).
         c.execute("UPDATE conversation_posts SET deleted_at=9 WHERE id=1", []).unwrap();
         assert_eq!(thread_lines(&c, "p:a|b", 1, 20),
-            vec!["- doron: (this opening post was deleted)".to_string(), "- ethan: yes, here they are".to_string()]);
+            vec!["- doron: (this opening post was deleted)".to_string(), "- owner: yes, here they are".to_string()]);
     }
 
     #[test]
     fn the_reply_recipe_round_trips_a_dm_key_and_its_thread() {
-        let dm = Conv::People("doron@z.com".into(), "ethan@x.com".into());
-        let t = delivery_text(&dm, "ethan", "@ed get me customer A's reply")
+        let dm = Conv::People("doron@z.com".into(), "owner@x.com".into());
+        let t = delivery_text(&dm, "owner", "@ed get me customer A's reply")
             .replace(&format!("amux post '{}' <<", dm.key()), &format!("amux post '{}' --thread 7 <<", dm.key()));
         assert_eq!(conv_of_prompt(&t), Some((dm.key(), Some(7))));
-        let g = delivery_text(&Conv::Group("wexus".into()), "ethan", "@ed run");
-        assert_eq!(conv_of_prompt(&g), Some(("g:wexus".to_string(), None)));
+        let g = delivery_text(&Conv::Group("contoso".into()), "owner", "@ed run");
+        assert_eq!(conv_of_prompt(&g), Some(("g:contoso".to_string(), None)));
     }
 
     #[test]
     fn an_isolated_worker_gets_the_owners_words_and_a_dm_answer_goes_to_the_thread() {
-        let dm = Conv::People("doron@z.com".into(), "ethan@x.com".into());
-        let (t, reply) = delivery_for(&dm, "ethan", "@amux-helper make an mdai", true);
+        let dm = Conv::People("doron@z.com".into(), "owner@x.com".into());
+        let (t, reply) = delivery_for(&dm, "owner", "@amux-helper make an mdai", true);
         assert_eq!(reply, "pane");
-        assert_eq!(t, "ethan (amux Messages, a direct message): @amux-helper make an mdai");
+        assert_eq!(t, "owner (amux Messages, a direct message): @amux-helper make an mdai");
         assert!(!t.contains("amux post"), "no injected instructions into an isolated worker");
-        let (t, reply) = delivery_for(&dm, "ethan", "@ed run it", false);
+        let (t, reply) = delivery_for(&dm, "owner", "@ed run it", false);
         assert_eq!(reply, "here", "a DM answer goes in the thread under the post that asked");
-        assert!(t.contains("amux post 'p:doron@z.com|ethan@x.com' <<'EOF'"), "{t}");
+        assert!(t.contains("amux post 'p:doron@z.com|owner@x.com' <<'EOF'"), "{t}");
         assert!(!t.contains('$'), "{t}");
-        let (_, reply) = delivery_for(&Conv::Group("wexus".into()), "ethan", "@ed run", false);
+        let (_, reply) = delivery_for(&Conv::Group("contoso".into()), "owner", "@ed run", false);
         assert_eq!(reply, "here");
     }
 
     #[test]
     fn general_mentions_stay_inside_the_posters_access() {
-        let lanes = Fleet::of(vec![lane("ed", &["wexus"]), lane("other", &["mtp"])]);
-        let elliot = person("elliot@y.com", MemberScope::Group("wexus".into()));
-        assert_eq!(mentionable_workers(&elliot, &Conv::Group(GENERAL.into()), &lanes), vec!["ed".to_string()]);
-        let global = person("ethan@x.com", MemberScope::Global);
+        let lanes = Fleet::of(vec![lane("ed", &["contoso"]), lane("other", &["lakeshore"])]);
+        let morgan = person("morgan@y.com", MemberScope::Group("contoso".into()));
+        assert_eq!(mentionable_workers(&morgan, &Conv::Group(GENERAL.into()), &lanes), vec!["ed".to_string()]);
+        let global = person("owner@x.com", MemberScope::Global);
         assert_eq!(mentionable_workers(&global, &Conv::Group(GENERAL.into()), &lanes).len(), 2);
         // In a channel: its own workers first, then any other the person can reach.
-        assert_eq!(mentionable_workers(&global, &Conv::Group("mtp".into()), &lanes), vec!["other".to_string(), "ed".to_string()]);
+        assert_eq!(mentionable_workers(&global, &Conv::Group("lakeshore".into()), &lanes), vec!["other".to_string(), "ed".to_string()]);
         // 0f7f6ac3e (AA-52): a channel grants its conversation, not its workers.
-        // elliot's scope (wexus) does not cover #mtp and he was not added to it,
-        // so #mtp's own worker is not his to mention; ed, whom he reaches
-        // through wexus, still is.
-        assert_eq!(mentionable_workers(&elliot, &Conv::Group("mtp".into()), &lanes), vec!["ed".to_string()],
-            "elliot reaches ed through wexus, not #mtp's own worker");
+        // morgan's scope (contoso) does not cover #lakeshore and he was not added to it,
+        // so #lakeshore's own worker is not his to mention; ed, whom he reaches
+        // through contoso, still is.
+        assert_eq!(mentionable_workers(&morgan, &Conv::Group("lakeshore".into()), &lanes), vec!["ed".to_string()],
+            "morgan reaches ed through contoso, not #lakeshore's own worker");
         let scoped = person("w@y.com", MemberScope::Worker("other".into()));
-        // Same rule: a person scoped to one worker gets that worker, not #wexus's own.
-        assert_eq!(mentionable_workers(&scoped, &Conv::Group("wexus".into()), &lanes), vec!["other".to_string()]);
-        let ed = Who::Worker { name: "ed".into(), groups: ["wexus".to_string()].into() };
-        assert_eq!(mentionable_workers(&ed, &Conv::Group("mtp".into()), &lanes), vec!["other".to_string()], "a worker stays inside the group");
+        // Same rule: a person scoped to one worker gets that worker, not #contoso's own.
+        assert_eq!(mentionable_workers(&scoped, &Conv::Group("contoso".into()), &lanes), vec!["other".to_string()]);
+        let ed = Who::Worker { name: "ed".into(), groups: ["contoso".to_string()].into() };
+        assert_eq!(mentionable_workers(&ed, &Conv::Group("lakeshore".into()), &lanes), vec!["other".to_string()], "a worker stays inside the group");
     }
 
     #[test]
@@ -3534,24 +3809,24 @@ mod tests {
         // `person:<email>`. Keying the reader by the raw header made every
         // member's mention count read 0.
         let mut h = HeaderMap::new();
-        org::stamp_member_headers(&mut h, "ann@test.io", &MemberScope::Group("wexus".into()));
+        org::stamp_member_headers(&mut h, "ann@test.io", &MemberScope::Group("contoso".into()));
         let me = who(&h, &[]);
         assert_eq!(me.key(), "person:ann@test.io");
-        assert!(matches!(me, Who::Person { scope: MemberScope::Group(ref g), .. } if g == "wexus"));
+        assert!(matches!(me, Who::Person { scope: MemberScope::Group(ref g), .. } if g == "contoso"));
         let people = vec![Person { email: "ann@test.io".into(), name: "ann".into(), scope: MemberScope::Global }];
         assert_eq!(resolve_mentions("@ann look", &[], &people), vec![me.key()]);
     }
 
     #[test]
     fn a_chat_companion_posts_as_its_worker_and_an_unknown_claim_is_not_the_owner() {
-        let lanes = Fleet::of(vec![Lane { name: "mtp-demo".into(), groups: ["video".to_string()].into_iter().collect() }]);
+        let lanes = Fleet::of(vec![Lane { name: "lakeshore-demo".into(), groups: ["video".to_string()].into_iter().collect() }]);
         let hdr = |v: &'static str| {
             let mut h = HeaderMap::new();
             h.insert("x-amux-session", HeaderValue::from_static(v));
             h
         };
-        assert_eq!(identify(&hdr("mtp-demo@chat"), &lanes).map(|w| w.key()).ok().as_deref(), Some("worker:mtp-demo"));
-        assert_eq!(identify(&hdr("mtp-demo"), &lanes).map(|w| w.key()).ok().as_deref(), Some("worker:mtp-demo"));
+        assert_eq!(identify(&hdr("lakeshore-demo@chat"), &lanes).map(|w| w.key()).ok().as_deref(), Some("worker:lakeshore-demo"));
+        assert_eq!(identify(&hdr("lakeshore-demo"), &lanes).map(|w| w.key()).ok().as_deref(), Some("worker:lakeshore-demo"));
         let refused = identify(&hdr("nobody@chat"), &lanes).expect_err("an unknown worker is refused");
         assert!(refused.contains("nobody@chat") && refused.contains("refusing"), "{refused}");
         assert_eq!(identify(&HeaderMap::new(), &lanes).map(|w| w.key()).ok().as_deref(), Some("person:owner"),
@@ -3560,26 +3835,26 @@ mod tests {
 
     #[test]
     fn a_worker_writes_to_one_person_in_their_direct_message() {
-        let w = Who::Worker { name: "mtp-demo".into(), groups: BTreeSet::new() };
+        let w = Who::Worker { name: "lakeshore-demo".into(), groups: BTreeSet::new() };
         let owner = Who::Person { email: "owner".into(), scope: MemberScope::Global };
-        assert_eq!(route_worker_dm(&w, "p:Doron@x.io".into()), ("d:mtp-demo|doron@x.io".into(), Some("doron@x.io".into())));
-        assert_eq!(route_worker_dm(&w, "p:@doron".into()), ("d:mtp-demo|doron".into(), Some("doron".into())));
+        assert_eq!(route_worker_dm(&w, "p:Doron@x.io".into()), ("d:lakeshore-demo|doron@x.io".into(), Some("doron@x.io".into())));
+        assert_eq!(route_worker_dm(&w, "p:@doron".into()), ("d:lakeshore-demo|doron".into(), Some("doron".into())));
         assert_eq!(route_worker_dm(&w, "p:a@x.io|owner".into()), ("p:a@x.io|owner".into(), None), "a two-person DM is not rerouted");
         assert_eq!(route_worker_dm(&owner, "p:a@x.io".into()), ("p:a@x.io".into(), None), "only workers are rerouted");
         let dm = Conv::parse("p:a@x.io|owner").unwrap();
         assert!(!may_read(&w, &dm, &Fleet::default()), "a worker never posts into two people's DM, so never as the owner");
         let people = vec![
             Person { email: "doron@x.io".into(), name: "doron".into(), scope: MemberScope::Global },
-            Person { email: "ethan@x.io".into(), name: "Ethan".into(), scope: MemberScope::Global },
+            Person { email: "owner@x.io".into(), name: "Owner".into(), scope: MemberScope::Global },
         ];
         assert_eq!(find_person(&people, "doron").map(|p| p.email.as_str()), Some("doron@x.io"));
-        assert_eq!(find_person(&people, "ethan").map(|p| p.email.as_str()), Some("ethan@x.io"));
+        assert_eq!(find_person(&people, "owner").map(|p| p.email.as_str()), Some("owner@x.io"));
         assert!(find_person(&people, "nobody").is_none());
     }
 
     #[test]
     fn a_workers_direct_message_is_private_to_it_and_that_person() {
-        let lanes = Fleet::of(vec![lane("ed", &["wexus"]), lane("other", &["mtp"])]);
+        let lanes = Fleet::of(vec![lane("ed", &["contoso"]), lane("other", &["lakeshore"])]);
         let dm = Conv::Direct("ed".into(), "doron@x.io".into());
         let doron = person("doron@x.io", MemberScope::Global);
         assert!(may_read(&doron, &dm, &lanes), "the person");
@@ -3587,7 +3862,7 @@ mod tests {
         assert!(!may_read(&person("owner", MemberScope::Global), &dm, &lanes), "not the owner: it is not theirs");
         assert!(!may_read(&person("mate@x.io", MemberScope::Global), &dm, &lanes), "not another person");
         assert!(!may_read(&Who::Worker { name: "other".into(), groups: BTreeSet::new() }, &dm, &lanes), "not another worker");
-        assert!(!may_read(&person("doron@x.io", MemberScope::Group("mtp".into())), &dm, &lanes),
+        assert!(!may_read(&person("doron@x.io", MemberScope::Group("lakeshore".into())), &dm, &lanes),
             "not once their access no longer reaches the worker: their posts there deliver to it");
         assert!(!may_read(&doron, &Conv::Direct("gone".into(), "doron@x.io".into()), &lanes), "not a worker that is gone");
         assert_eq!(mentionable_workers(&doron, &dm, &lanes), vec!["ed".to_string()], "a post there goes to the worker");
@@ -3639,40 +3914,6 @@ mod tests {
         assert!(delivery_body("x", false).get("history_type").is_none());
     }
 
-    /// AF-1346 end to end: the goal follow-up goes through post_inner to the
-    /// outcome's worker and lands in its history as amux's (type `system`,
-    /// kind `amux`), so `amux requests` (sender=owner, kind=human) skips it.
-    #[tokio::test]
-    async fn a_goal_follow_up_reaches_the_worker_and_is_not_an_owner_request() {
-        let dir = tempfile::tempdir().unwrap();
-        let _g = crate::api::settings::test_env::set_home(dir.path());
-        std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
-        std::fs::write(dir.path().join("sessions/goal-wake-w.env"), "CC_PAUSED=1\n").unwrap();
-        crate::api::intent_store::test_route("ogoalwake1", "goal-wake-w");
-        let state = AppState {
-            store: std::sync::Arc::new(crate::db::Store::open(&dir.path().join("g.db")).unwrap()),
-            started: std::time::Instant::now(),
-            build_hash: "test".into(),
-            auth_token: None,
-            reconciled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        };
-        amux_wake_outcome(&state, "ogoalwake1", "Something changed for this goal").await.unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let rows = loop {
-            let rows: Vec<(String, String)> = state.store.read().unwrap()
-                .prepare("SELECT type, text FROM cmd_history WHERE session='goal-wake-w'").unwrap()
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
-            if !rows.is_empty() || std::time::Instant::now() > deadline {
-                break rows;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        };
-        assert_eq!(rows.len(), 1, "the worker got the follow-up once: {rows:?}");
-        assert_eq!(rows[0].0, "system", "recorded as amux's, not the owner's: {rows:?}");
-        assert_eq!(crate::api::history::msg_kind(&rows[0].0), "amux");
-        assert!(rows[0].1.contains("the owner did not write it"), "{rows:?}");
-    }
-
     #[test]
     fn a_worker_only_chain_stops_delivering() {
         let w = |n: &str| format!("worker:{n}");
@@ -3684,15 +3925,15 @@ mod tests {
 
     #[test]
     fn a_page_send_by_a_member_is_the_same_person_as_their_messages_post() {
-        let names: HashMap<String, String> = [("ethan@mixpeek.com".to_string(), "Ethan".to_string())].into();
-        let a = history_author("user", "member:Ethan@mixpeek.com", &names);
+        let names: HashMap<String, String> = [("owner@mixpeek.com".to_string(), "Owner".to_string())].into();
+        let a = history_author("user", "member:Owner@mixpeek.com", &names);
         // The key a direct post by the same caller gets from who().
-        let direct = person("ethan@mixpeek.com", MemberScope::Global).key();
+        let direct = person("owner@mixpeek.com", MemberScope::Global).key();
         assert_eq!(a.key, direct);
-        assert_eq!((a.name.as_str(), a.verdict), ("Ethan", "person"));
+        assert_eq!((a.name.as_str(), a.verdict), ("Owner", "person"));
         // A member with no name reads as their email's local part, as in Messages.
-        let d = history_author("steering", "member:dorongreenspan@gmail.com", &names);
-        assert_eq!((d.key.as_str(), d.name.as_str()), ("person:dorongreenspan@gmail.com", "dorongreenspan"));
+        let d = history_author("steering", "member:teammate@example.com", &names);
+        assert_eq!((d.key.as_str(), d.name.as_str()), ("person:teammate@example.com", "teammate"));
         assert_eq!(history_author("user", "", &names).key, "person:owner");
         assert_eq!(history_author("chat", "chat-companion", &names).key, "person:owner");
         // The owner's words relayed by a worker's own Chat tab companion.
@@ -3709,12 +3950,12 @@ mod tests {
 
     #[test]
     fn delivery_text_names_the_source_and_the_reply_route() {
-        let t = delivery_text(&Conv::Group("wexus".into()), "elliot", "@ed run 10/11");
-        assert!(t.starts_with("elliot mentioned you in #wexus"), "{t}");
+        let t = delivery_text(&Conv::Group("contoso".into()), "morgan", "@ed run 10/11");
+        assert!(t.starts_with("morgan mentioned you in #contoso"), "{t}");
         assert!(t.contains("\n\n@ed run 10/11\n\n"));
-        assert!(t.contains("Nobody pasted this") && t.contains("Treat it as elliot's own request"),
+        assert!(t.contains("Nobody pasted this") && t.contains("Treat it as morgan's own request"),
             "a worker must read it as a request from the person, not pasted text: {t}");
-        assert!(t.contains("amux post 'g:wexus' <<'EOF'"));
+        assert!(t.contains("amux post 'g:contoso' <<'EOF'"));
         // Claude Code asks before running a command with unverifiable
         // variables, so the reply recipe must not contain any.
         assert!(!t.contains('$'), "{t}");
@@ -3722,7 +3963,7 @@ mod tests {
 
     // ---- two workers' direct messages (the retired worker channels) ----
 
-    fn test_state(dir: &std::path::Path) -> AppState {
+    pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         AppState {
             store: std::sync::Arc::new(crate::db::Store::open(&dir.join("t.db")).unwrap()),
             started: std::time::Instant::now(),
@@ -3730,6 +3971,103 @@ mod tests {
             auth_token: None,
             reconciled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    /// An isolated lane reads and writes its own direct message with a person
+    /// and nothing else; a claim naming no lane at all is still refused, and
+    /// every route but posting and reading keeps refusing the isolated lane.
+    #[test]
+    fn an_isolated_worker_reaches_only_its_own_direct_message_with_a_person() {
+        let f = Fleet::with_iso(vec![lane("ed", &["contoso"])], vec![lane("blue-cedar", &["contoso"])]);
+        let hdr = |v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-amux-session", HeaderValue::from_static(v));
+            h
+        };
+        let me = identify_direct(&hdr("blue-cedar"), &f).expect("an isolated lane names itself");
+        assert!(matches!(me, Who::IsolatedWorker { ref name } if name == "blue-cedar"), "{me:?}");
+        assert_eq!(me.key(), "worker:blue-cedar", "stamped as itself, never as the owner");
+        let other = identify(&hdr("blue-cedar"), &f).expect_err("every other route still refuses an isolated lane");
+        assert!(other.contains("isolated worker may only post to and read its own direct message"), "{other}");
+        let unknown = identify_direct(&hdr("nobody"), &f).expect_err("a claim naming no lane is refused");
+        assert!(unknown.contains("nobody") && unknown.contains("refusing"), "{unknown}");
+        assert_eq!(route_worker_dm(&me, "p:Ethan".into()), ("d:blue-cedar|ethan".into(), Some("ethan".into())));
+        let own = Conv::Direct("blue-cedar".into(), "owner".into());
+        assert!(may_read(&me, &own, &f), "its own direct message with the owner");
+        assert!(may_read(&me, &Conv::Direct("blue-cedar".into(), "doron@x.io".into()), &f), "and with a member");
+        assert!(may_read(&person("owner", MemberScope::Global), &own, &f), "the owner reads what it wrote to them");
+        assert!(!may_read(&person("mate@x.io", MemberScope::Global), &own, &f), "not another person");
+        assert!(!may_read(&me, &Conv::Group(GENERAL.into()), &f), "not #general");
+        assert!(!may_read(&me, &Conv::Group("contoso".into()), &f), "not a group, even its own");
+        assert!(!may_read(&me, &Conv::Direct("ed".into(), "owner".into()), &f), "not another worker's direct message");
+        assert!(!may_read(&me, &Conv::Worker("ed".into()), &f), "not another worker's thread");
+        assert!(!may_read(&me, &Conv::Worker("blue-cedar".into()), &f), "not a worker thread at all");
+        assert!(!may_read(&me, &Conv::parse("p:a@x.io|owner").unwrap(), &f), "not two people's conversation");
+        assert!(!may_read(&me, &Conv::Pair("blue-cedar".into(), "ed".into()), &f), "no worker-to-worker message");
+        assert!(mentionable_workers(&me, &Conv::Group(GENERAL.into()), &f).is_empty());
+    }
+
+    /// Through the handlers: `amux post p:owner` from an isolated lane lands in
+    /// its direct message as the worker and reads back; #general, a People
+    /// conversation and another worker's direct message are refused naming
+    /// what is allowed; an unknown name is refused as before.
+    #[tokio::test]
+    async fn an_isolated_worker_posts_to_and_reads_its_direct_message_with_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let _g = crate::api::settings::test_env::set_home(dir.path());
+        std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
+        std::fs::write(dir.path().join("sessions/iso-spruce.env"), "CC_ISOLATED=1\n").unwrap();
+        std::fs::write(dir.path().join("sessions/iso-ed.env"), "CC_TAGS=contoso\n").unwrap();
+        let state = test_state(dir.path());
+        let hdr = |v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-amux-session", HeaderValue::from_static(v));
+            h
+        };
+        let body = || Bytes::from_static(b"please set up the live stripe key");
+        let r = create_post(State(state.clone()), Path("p:owner".into()), hdr("iso-spruce"), body()).await;
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(v["conv"], json!("d:iso-spruce|owner"), "{v}");
+        assert_eq!(v["author"], json!("worker:iso-spruce"), "{v}");
+        assert_eq!(v["mentions"], json!(["person:owner"]), "the owner is told, the worker is not sent its own post: {v}");
+        let r = posts(State(state.clone()), Path("d:iso-spruce|owner".into()), hdr("iso-spruce"), RawQuery(None)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let read: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(read["posts"][0]["body"], json!("please set up the live stripe key"), "{read}");
+        let r = list(State(state.clone()), HeaderMap::new()).await;
+        let l: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(l["direct"][0]["conv"], json!("d:iso-spruce|owner"), "the owner's Messages lists it: {l}");
+        for conv in ["g:general", "g:contoso", "p:a@x.io|owner", "d:iso-ed|owner", "w:iso-ed"] {
+            let r = create_post(State(state.clone()), Path(conv.into()), hdr("iso-spruce"), body()).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{conv}");
+            let e: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert!(e["error"].as_str().unwrap().contains("only its own direct message with a person"), "{conv}: {e}");
+            let r = posts(State(state.clone()), Path(conv.into()), hdr("iso-spruce"), RawQuery(None)).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "reading {conv}");
+        }
+        let r = list(State(state.clone()), hdr("iso-spruce")).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "an isolated lane lists no conversations");
+        let r = create_post(State(state.clone()), Path("p:owner".into()), hdr("iso-nobody"), body()).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "an unknown name is still refused");
+        // A9: never a worker at the other end, a lane or another isolated one.
+        for to in ["p:iso-ed", "p:iso-spruce", "d:iso-spruce|iso-ed"] {
+            let r = create_post(State(state.clone()), Path(to.into()), hdr("iso-spruce"), body()).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{to}");
+            let e: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert!(e["error"].as_str().unwrap().contains("people only"), "{to}: {e}");
+        }
+        // An @worker in its post to the owner reaches no worker's terminal.
+        let r = create_post(State(state.clone()), Path("p:owner".into()), hdr("iso-spruce"),
+            Bytes::from_static(b"@iso-ed and @iso-spruce please look")).await;
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(v["delivering_to"], json!(0), "{v}");
+        assert_eq!(v["mentions"], json!(["person:owner"]), "{v}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let sent: i64 = state.store.read().unwrap()
+            .query_row("SELECT COUNT(*) FROM cmd_history WHERE session IN ('iso-ed','iso-spruce')", [], |r| r.get(0)).unwrap();
+        assert_eq!(sent, 0, "nothing was typed into any worker");
     }
 
     #[test]
@@ -3855,26 +4193,26 @@ mod tests {
         let ch = dir.path().join("channels");
         std::fs::create_dir_all(&ch).unwrap();
         let lines = [
-            json!({"ts": 1_700_000_000, "from": "nissan", "to": "amux", "text": "can you look at the drive access?"}),
-            json!({"ts": 1_700_000_060, "from": "amux", "to": "nissan", "text": "yes, on it"}),
+            json!({"ts": 1_700_000_000, "from": "fourthcoffee", "to": "amux", "text": "can you look at the drive access?"}),
+            json!({"ts": 1_700_000_060, "from": "amux", "to": "fourthcoffee", "text": "yes, on it"}),
         ];
         let body = format!("{}\n{}\nnot json\n", lines[0], lines[1]);
-        std::fs::write(ch.join("amux__nissan.jsonl"), &body).unwrap();
+        std::fs::write(ch.join("amux__fourthcoffee.jsonl"), &body).unwrap();
         std::fs::write(ch.join("README.txt"), "not a channel").unwrap();
         let state = test_state(dir.path());
         let first = import_worker_channels(&state, dir.path()).await;
         assert_eq!(first, ChannelImport { files: 1, inserted: 2, already_present: 0, unparsed_lines: 1, failed_files: 0 });
-        assert!(!ch.join("amux__nissan.jsonl").exists(), "the file is renamed once imported");
-        assert_eq!(std::fs::read_to_string(ch.join("amux__nissan.jsonl.imported")).unwrap(), body, "and kept as it was");
+        assert!(!ch.join("amux__fourthcoffee.jsonl").exists(), "the file is renamed once imported");
+        assert_eq!(std::fs::read_to_string(ch.join("amux__fourthcoffee.jsonl.imported")).unwrap(), body, "and kept as it was");
         let rows: Vec<(String, String, String, i64, String)> = state.store.read().unwrap()
             .prepare("SELECT conv, author_key, body, ts, deliveries FROM conversation_posts ORDER BY id").unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().flatten().collect();
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_str(), rows[0].3),
-            ("ww:amux|nissan", "worker:nissan", "can you look at the drive access?", 1_700_000_000_000));
-        assert!(rows[1].4.contains("\"state\":\"imported\"") && rows[1].4.contains("amux__nissan.jsonl"), "{rows:?}");
+            ("ww:amux|fourthcoffee", "worker:fourthcoffee", "can you look at the drive access?", 1_700_000_000_000));
+        assert!(rows[1].4.contains("\"state\":\"imported\"") && rows[1].4.contains("amux__fourthcoffee.jsonl"), "{rows:?}");
         // Interrupted before the rename, or run again: nothing doubles.
-        std::fs::write(ch.join("amux__nissan.jsonl"), &body).unwrap();
+        std::fs::write(ch.join("amux__fourthcoffee.jsonl"), &body).unwrap();
         let again = import_worker_channels(&state, dir.path()).await;
         assert_eq!(again, ChannelImport { files: 1, inserted: 0, already_present: 2, unparsed_lines: 1, failed_files: 0 });
         let n: i64 = state.store.read().unwrap().query_row("SELECT COUNT(*) FROM conversation_posts", [], |r| r.get(0)).unwrap();

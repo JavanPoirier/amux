@@ -150,6 +150,13 @@ fn socket_ownership_failure(verdict: &str) -> bool {
 }
 
 pub async fn observe() -> Observation {
+    if crate::rmux::active() {
+        // Each terminal is a process with a socket of its own: there is no shared
+        // server for another to replace.
+        let host = tokio::task::spawn_blocking(crate::rmux::any_host).await.ok().flatten();
+        return Observation { measured: true, n_considered: 1, why_unmeasured: None, socket_path: String::new(),
+            responding_pid: host, probe_error: None, owners: Vec::new(), verdict: "a_process_per_terminal".into() };
+    }
     observe_with_evidence(true).await
 }
 
@@ -216,6 +223,9 @@ async fn observe_with_evidence(capture: bool) -> Observation {
 /// Capture the first probe timeout without depending on the main runtime's
 /// ability to schedule its invariant monitor during a host-wide stall.
 pub(crate) fn capture_after_probe_timeout(probe: serde_json::Value) {
+    if crate::rmux::active() {
+        return; // the evidence is about a tmux server
+    }
     // Unit fixtures intentionally create hung children; they must not probe
     // the operator's real fleet or write incident samples into their home.
     #[cfg(test)]
@@ -223,7 +233,9 @@ pub(crate) fn capture_after_probe_timeout(probe: serde_json::Value) {
     #[cfg(not(test))]
     {
         let now = crate::config::now_f64();
-        if !crate::log_dedupe::first_this_bucket("tmux-timeout-sample", (now / 60.0) as i64) {
+        // Same 15-minute bucket as the capture below: the observation this
+        // gate admits is itself a socket and process scan.
+        if !crate::log_dedupe::first_this_bucket("tmux-timeout-sample", (now / 900.0) as i64) {
             return;
         }
         if let Err(error) = std::thread::Builder::new()
@@ -304,7 +316,7 @@ fn lane_dirs() -> Vec<(String, String)> {
 /// own tree (`.../ai-for-smbs/smb-workspace/backend/.venv/bin/python`).
 ///
 /// LONGEST PREFIX WINS, and that is not a detail. Lane CC_DIRs NEST: measured
-/// 2026-09-16 there are 102 distinct ones and `/Users/ethan/Dev` is itself a
+/// 2026-09-16 there are 102 distinct ones and `/Users/owner/Dev` is itself a
 /// lane's CC_DIR, so those ai-for-smbs python processes match three lanes at
 /// once. Reporting the first match would name whichever lane happened to sort
 /// first and blame the wrong owner, which is worse than reporting none: the
@@ -454,8 +466,14 @@ async fn capture_stall_evidence(
 ) {
     let now = crate::config::now_f64();
     let key = format!("tmux-stall-evidence:{trigger}:{:?}", observation.owners);
+    // Fleet probe timeouts: at most one capture per 15 minutes (desktop,
+    // 2026-12-07). Per-minute buckets produced 409 captures a day, each a
+    // `top -l 1 -n 200`, a full `ps` and a 1 s `/usr/bin/sample` of the fleet's
+    // own tmux server. `sample` suspends that single-threaded server on every
+    // tick, so the evidence of a stall was feeding the next stall; four
+    // captures an hour still show its shape.
     let bucket = if trigger == "fleet_probe_timeout" {
-        (now / 60.0) as i64
+        (now / 900.0) as i64
     } else {
         crate::log_dedupe::hour_bucket(now)
     };
@@ -618,7 +636,7 @@ const THROWAWAY_PREFIXES: &[&str] = &[
 /// call returns as though it worked.
 ///
 /// That is not hypothetical. A fixture lane called `client-left-fixture` was
-/// created this way, running Claude Code in /Users/ethan. The server adopted it
+/// created this way, running Claude Code in /Users/owner. The server adopted it
 /// ("re-armed pipe-pane"), the staged guard named it as a committer, and
 /// ba203699 permanently carries `Amux-Committer: client-left-fixture` for a
 /// lane that never existed (AMUX-4602, AMUX-4724).
@@ -671,9 +689,48 @@ pub(crate) fn spawn_allowed_here() -> Result<(), String> {
     r
 }
 
+const SETTLE_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+const SETTLE_STEP: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Look again while a server holds the socket but does not answer.
+///
+/// The probe and lsof are two readings. When another start is creating the
+/// server between them, the probe finds no socket and lsof finds its owner,
+/// which reads exactly like a stuck server. Three sidecars started together on
+/// a fresh server lost one that way, with nothing to retry it (AMUX-9178). A
+/// server that is really stuck still reads so after `max`, and is refused.
+async fn settled<F, Fut>(mut look: F, max: std::time::Duration, step: std::time::Duration) -> (Observation, usize)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Observation>,
+{
+    let t0 = std::time::Instant::now();
+    let mut o = look().await;
+    let mut looks = 1;
+    while o.verdict == "live_server_unreachable" && t0.elapsed() < max {
+        tokio::time::sleep(step).await;
+        o = look().await;
+        looks += 1;
+    }
+    (o, looks)
+}
+
 /// Whether new-session may create a server. False means pass tmux's -N flag.
 pub async fn may_create_server() -> Result<bool, String> {
-    let observation = observe().await;
+    if crate::rmux::active() {
+        return Ok(true);
+    }
+    let t0 = std::time::Instant::now();
+    let (observation, looks) = settled(|| observe_with_evidence(false), SETTLE_FOR, SETTLE_STEP).await;
+    if looks > 1 {
+        let settled = !socket_ownership_failure(&observation.verdict);
+        tracing::info!(target: "amux::tmux", verdict = if settled { "tmux_server_start_settled" } else { "tmux_server_start_not_settled" },
+            looks, ms = t0.elapsed().as_millis() as u64, reading = %observation.verdict, measured = true, n_considered = looks,
+            "a tmux server that did not answer yet was looked at again before a worker start was decided");
+    }
+    if socket_ownership_failure(&observation.verdict) {
+        capture_stall_evidence(&observation, "socket_ownership", None).await;
+    }
     let _ = observation.invariant();
     let result = observation.may_create_server();
     if let Err(error) = &result {
@@ -709,7 +766,7 @@ mod tests {
         // POSITIVE CONTROL: a real home still spawns. Without this the cell
         // passes for a guard that refuses everything and stops the fleet.
         assert!(
-            spawn_allowed_from(std::path::Path::new("/Users/ethan/.amux"), false).is_ok(),
+            spawn_allowed_from(std::path::Path::new("/Users/owner/.amux"), false).is_ok(),
             "a real AMUX_HOME must still be allowed to spawn"
         );
 
@@ -772,8 +829,8 @@ bogus  1G 1G 1.0 unparseable
 202 1 S 5.0 2097152 /usr/bin/honest
 303 1 S 1.0 921600 /Users/e/Dev/other/bin/tool
 ";
-        // CC_DIRs NEST in reality: measured 2026-09-16, /Users/ethan/Dev is
-        // itself a lane's CC_DIR alongside /Users/ethan/Dev/ai-for-smbs, so a
+        // CC_DIRs NEST in reality: measured 2026-09-16, /Users/owner/Dev is
+        // itself a lane's CC_DIR alongside /Users/owner/Dev/ai-for-smbs, so a
         // lane process matches several. The fixture reproduces that.
         let lanes = vec![
             ("/Users/e/Dev".to_string(), "broad-lane".to_string()),
@@ -928,6 +985,48 @@ bogus  1G 1G 1.0 unparseable
         assert_eq!(o.may_create_server(), Ok(true));
         o.measured = false;
         assert!(o.may_create_server().is_err());
+    }
+
+    fn unreachable_server() -> Observation {
+        Observation {
+            measured: true,
+            n_considered: 1,
+            why_unmeasured: None,
+            socket_path: "/socket/default".into(),
+            responding_pid: None,
+            probe_error: Some("No such file or directory".into()),
+            owners: vec![SocketOwner { pid: 3179, path: "/socket/default".into() }],
+            verdict: "live_server_unreachable".into(),
+        }
+    }
+
+    /// AMUX-9178: a server another start is still creating answers a moment later.
+    #[tokio::test]
+    async fn a_server_still_starting_is_looked_at_again_and_a_stuck_one_is_refused() {
+        use std::time::Duration;
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let (o, looks) = settled(
+            || {
+                let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    let mut o = unreachable_server();
+                    if i >= 2 {
+                        o.responding_pid = Some(3179);
+                        o.verdict = "ok".into();
+                    }
+                    o
+                }
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(looks, 3);
+        assert_eq!(o.may_create_server(), Ok(false), "join the server that came up");
+
+        let (o, looks) = settled(|| async { unreachable_server() }, Duration::from_millis(20), Duration::from_millis(1)).await;
+        assert!(looks > 1);
+        assert!(o.may_create_server().is_err(), "a stuck server's socket is never replaced");
     }
 
     fn lsof_output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {

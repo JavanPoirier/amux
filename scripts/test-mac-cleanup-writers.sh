@@ -5,6 +5,7 @@
 # uptime, so ts-dropin-mx (1102G in 28h) is named in the escalation itself.
 # Each cell fails if its guard is removed (ethos rule 7).
 set -euo pipefail
+. "$(dirname "$0")/mac-cleanup-test-env.sh"
 HERE=$(cd "$(dirname "$0")" && pwd)
 TICK="$HERE/mac-cleanup-tick.sh"
 FIX=$(mktemp -d)                      # never a fixed name: /tmp is shared by every lane

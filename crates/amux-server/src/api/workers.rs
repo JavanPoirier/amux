@@ -12,6 +12,7 @@
 //! changes (Invariant 43), and `PendingEvent`s for every real change so
 //! SSE/delta-sync consumers see it (Invariant 35).
 
+use super::lifecycle_turns::{Ticket, Turn};
 use super::aliases::{alias_fields, FieldStyle};
 use super::health::{Admission, AdmissionOverride};
 use super::worker_projection;
@@ -78,7 +79,7 @@ pub fn routes() -> Router<AppState> {
         // load-bearing (D1's exit condition and turn-boundary delivery), and
         // they need their store-managed semantics decided rather than extracted.
         .route("/{id}/pause", post(pause_worker))
-        .route("/{id}/resume", post(resume_worker))
+        .route("/{id}/resume", post(resume_worker_route))
         .route("/{id}/wake", post(wake_worker))
         .route("/{id}/reset", post(reset_worker))
         .route("/{id}/clear", post(clear_worker))
@@ -1367,7 +1368,29 @@ fn record_owner_lifecycle(
 /// any) is ended as Killed. Stopping a stopped worker is an honest no-op.
 /// Stop types `/exit` and waits for the shell before it records the stop, so a
 /// dropped request must not end between the two (`run_to_completion`).
-pub async fn stop_worker(State(state): State<AppState>, Path(key): Path<String>) -> Response {
+pub async fn stop_worker(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    // Only the owner or the worker itself may stop a worker
+    // (`session_verbs::worker_stop_refusal`, Ethan 2026-12-10).
+    let display = state
+        .store
+        .read()
+        .ok()
+        .and_then(|conn| queries::get_worker(&conn, &key).ok().flatten())
+        .map(|row| row.display_name);
+    if let Some(refusal) =
+        super::session_verbs::worker_stop_refusal(&state, &headers, &key, display.as_deref())
+    {
+        return refusal;
+    }
+    stop_worker_ungated(state, key).await
+}
+
+/// The stop itself, for server-internal callers (pause) that already decided.
+async fn stop_worker_ungated(state: AppState, key: String) -> Response {
     let target = key.clone();
     crate::db::interactions::run_to_completion("stop", &target, stop_worker_inner(state, key)).await
 }
@@ -1471,6 +1494,8 @@ async fn delete_worker_inner(State(state): State<AppState>, Path(key): Path<Stri
     let slot: Arc<Mutex<Option<StepOutcome>>> = Arc::new(Mutex::new(None));
     let slot_w = slot.clone();
     let key_w = key.clone();
+    let hook: Arc<Mutex<Option<(String, String, String)>>> = Arc::new(Mutex::new(None));
+    let hook_w = hook.clone();
     let write = state
         .store
         .write_async(move |conn| {
@@ -1495,7 +1520,8 @@ async fn delete_worker_inner(State(state): State<AppState>, Path(key): Path<Stri
             let mut after = row.clone();
             after.lifecycle = WorkerLifecycle::Deleted;
             after.deleted_at = Some(now_s.clone());
-            after.updated_at = now_s;
+            after.updated_at = now_s.clone();
+            *hook_w.lock().unwrap_or_else(|p| p.into_inner()) = Some((row.display_name.clone(), row.cwd.clone(), now_s));
             finish(
                 &slot_w,
                 StepOutcome::Applied {
@@ -1508,6 +1534,15 @@ async fn delete_worker_inner(State(state): State<AppState>, Path(key): Path<Stri
             )
         })
         .await;
+    // The `worker.deleted` hook (api/worker_deleted.rs). This path leaves the
+    // folder alone, so reading git after the write still sees it as it was.
+    let deleted = if write.is_ok() { hook.lock().unwrap_or_else(|p| p.into_inner()).take() } else { None };
+    if let Some((name, cwd, at)) = deleted {
+        use crate::api::worker_deleted as wd;
+        let git = wd::probe(&cwd).await;
+        let data = wd::event_data(&name, "workers", &at, &cwd, &git, &wd::AmuxReclaim::default());
+        wd::emit(&state, &name, data).await;
+    }
     step_response(write, slot, &key, StatusCode::OK)
 }
 
@@ -1592,9 +1627,73 @@ pub(crate) fn lifecycle_lock(name: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 // Pause stops the process tree and resume starts it; neither may end halfway
 // because the client left (`run_to_completion`).
-pub async fn pause_worker(State(state): State<AppState>, Path(key): Path<String>) -> Response {
+/// `?schedules=hold` holds the worker's enabled schedules until resume;
+/// `keep` (the default) leaves them running (#574).
+#[derive(Debug, Default, Deserialize)]
+pub struct PauseParams {
+    #[serde(default)]
+    schedules: Option<String>,
+}
+
+pub async fn pause_worker(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Query(params): Query<PauseParams>,
+) -> Response {
+    let hold = match params.schedules.as_deref().map(str::trim) {
+        None | Some("") | Some("keep") => false,
+        Some("hold") => true,
+        Some(other) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                json!({"error": format!("schedules must be hold or keep, not '{other}'")}),
+            )
+        }
+    };
+    // A pause stops the worker, so the same rule as stop: the owner or the
+    // worker itself (`session_verbs::worker_stop_refusal`, Ethan 2026-12-10).
+    let display = state
+        .store
+        .read()
+        .ok()
+        .and_then(|conn| queries::get_worker(&conn, &key).ok().flatten())
+        .map(|row| row.display_name);
+    if let Some(refusal) =
+        super::session_verbs::worker_stop_refusal(&state, &headers, &key, display.as_deref())
+    {
+        return refusal;
+    }
     let target = key.clone();
-    crate::db::interactions::run_to_completion("pause", &target, change_pause(state, key, true, None)).await
+    crate::db::interactions::run_to_completion("pause", &target, change_pause(state, key, true, None, hold)).await
+}
+
+/// The pause itself, for the server's own goal keeper (a timed backoff that
+/// resumes on its own). Never reachable by a worker's request.
+pub(crate) async fn pause_worker_internal(state: AppState, key: String) -> Response {
+    let target = key.clone();
+    crate::db::interactions::run_to_completion("pause", &target, change_pause(state, key, true, None, false)).await
+}
+
+/// `POST /api/workers/{id}/resume`. Resume starts the worker, so on a host out
+/// of memory it says so and leaves the worker as it was; `?force=1` goes ahead.
+pub async fn resume_worker_route(
+    State(state): State<AppState>,
+    admission: Option<Extension<AdmissionOverride>>,
+    Path(key): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if q.get("force").is_some_and(|v| v == "1") {
+        return resume_worker(State(state), Some(Extension(AdmissionOverride(Admission::Allow))), Path(key)).await;
+    }
+    // Any worker that is not running, not only a paused one: Resume starts an
+    // expired worker too.
+    if admission.is_none() && !crate::api::session_verbs::is_running(&key).await {
+        if let Some(refusal) = super::idle_workers::memory_refusal(&state, &key).await {
+            return refusal;
+        }
+    }
+    resume_worker(State(state), admission, Path(key)).await
 }
 
 pub async fn resume_worker(
@@ -1603,7 +1702,65 @@ pub async fn resume_worker(
     Path(key): Path<String>,
 ) -> Response {
     let target = key.clone();
-    crate::db::interactions::run_to_completion("resume", &target, change_pause(state, key, false, admission)).await
+    crate::db::interactions::run_to_completion("resume", &target, change_pause(state, key, false, admission, false)).await
+}
+
+/// What a pause or resume does with the worker's schedules (#574). A pause
+/// lists the worker's enabled schedules and holds them when asked; a resume
+/// turns back on the ones a pause held. The answer carries both, so the
+/// caller sees what keeps running while the worker is paused.
+async fn pause_schedules(state: &AppState, name: &str, paused: bool, hold: bool) -> Value {
+    use crate::runtime_jobs::schedule_lifecycle as sl;
+    let n = name.to_string();
+    let slot = Arc::new(Mutex::new(json!({})));
+    let slot_w = slot.clone();
+    let res = state
+        .store
+        .write_async(move |conn| {
+            let listed = if paused { sl::enabled_schedules_of(conn, &n)? } else { vec![] };
+            let changed = if !paused {
+                sl::release_after_resume(conn, &n, "api-resume")?
+            } else if hold {
+                sl::hold_for_pause(conn, &n, "api-pause")?
+            } else {
+                vec![]
+            };
+            let events = changed
+                .iter()
+                .map(|(id, _)| PendingEvent {
+                    entity_type: EntityType::Schedule,
+                    entity_id: id.clone(),
+                    mutation: MutationKind::Updated,
+                    payload: None,
+                })
+                .collect::<Vec<_>>();
+            let ids = |rows: &[(String, String)]| rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            *slot_w.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = if paused {
+                json!({
+                    "schedules": listed.iter().map(|(id, title, kind)| json!({"id": id, "title": title, "kind": kind})).collect::<Vec<_>>(),
+                    "schedules_action": if hold { "held" } else { "kept" },
+                    "schedules_held": ids(&changed[..]),
+                })
+            } else {
+                json!({"schedules_released": ids(&changed[..])})
+            };
+            Ok(WriteOutcome { applied: !events.is_empty(), events })
+        })
+        .await;
+    if let Err(e) = res {
+        tracing::warn!(session = name, paused, hold, error = %e, verdict = "pause_schedules_failed",
+            measured = false, n_considered = 0, "could not read or change the worker's schedules on pause or resume");
+        return json!({"schedules_error": e.to_string()});
+    }
+    let out = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if paused && !hold {
+        let n = out["schedules"].as_array().map_or(0, Vec::len);
+        if n > 0 {
+            tracing::info!(session = name, kept = n, verdict = "schedules_kept_on_pause", measured = true, n_considered = n,
+                "worker paused with its schedules kept running; what they send peers is refused while it is paused");
+        }
+    }
+    out
 }
 
 /// `admission` only matters on Resume, which starts the worker through
@@ -1613,14 +1770,34 @@ async fn change_pause(
     key: String,
     paused: bool,
     admission: Option<Extension<AdmissionOverride>>,
+    hold_schedules: bool,
 ) -> Response {
     use crate::api::session_verbs as fleet;
     let name = match resolve_key(&state, key.clone()).await {
         Ok(n) => n,
         Err(r) => return r,
     };
+    // Taken before the lock, so a request that waits knows what came after it.
+    let ticket = Ticket::arrive(&name, crate::db::interactions::current_id().as_deref(), paused);
+    crate::api::sessions_legacy::invalidate_sessions_cache();
     let lock = lifecycle_lock(&name);
     let _guard = lock.lock().await;
+    let turn = ticket.turn();
+    if turn != Turn::Act {
+        let superseded = turn == Turn::Superseded;
+        tracing::info!(session = name, paused, superseded, measured = true, n_considered = 1,
+            verdict = "lifecycle_request_stood_aside",
+            "a newer pause or resume for this worker came in while this one waited; it did nothing");
+        let newest_pauses = paused != superseded;
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "applied": false, "name": name, "superseded": superseded,
+                "lifecycle": if newest_pauses { "paused" } else { "active" },
+            })),
+        )
+            .into_response();
+    }
     if !paused {
         if let Err(error) = restore_retired_legacy_for_resume(&name) {
             return err(
@@ -1685,8 +1862,10 @@ async fn change_pause(
             return response;
         }
     }
+    let mut schedules = json!({});
     let outcome: anyhow::Result<Value> = async {
         fleet::set_legacy_paused(&name, paused)?;
+        schedules = pause_schedules(&state, &name, paused, hold_schedules).await;
         if let (Some(row), Some(protocol)) = (&row, crate::opencode::process_protocol()) {
             let worker = WorkerId::parse(&row.id)?;
             let result = if paused {
@@ -1739,7 +1918,7 @@ async fn change_pause(
         } else if paused {
             let row = row.as_ref().unwrap();
             // End the durable session first so bootstrap cannot re-adopt it.
-            let response = stop_worker(State(state.clone()), Path(row.id.clone())).await;
+            let response = stop_worker_ungated(state.clone(), row.id.clone()).await;
             anyhow::ensure!(
                 response.status().is_success(),
                 "could not end worker session"
@@ -1788,6 +1967,9 @@ async fn change_pause(
     crate::api::sessions_legacy::invalidate_sessions_cache();
     match outcome {
         Ok(mut body) => {
+            if let (Some(body), Some(extra)) = (body.as_object_mut(), schedules.as_object()) {
+                body.extend(extra.clone());
+            }
             body["applied"] = json!(current != target);
             body["lifecycle"] = json!(target.as_str());
             body["name"] = json!(name);
@@ -2151,6 +2333,14 @@ async fn resolve_key(state: &AppState, key: String) -> Result<String, Response> 
     })
     .await;
     match joined {
+        Ok(Ok(Some(row))) if crate::api::worker_control::name_leaves_its_folder(&row.display_name) && {
+            tracing::warn!(key = ?row.display_name, verdict = "worker_name_is_a_path", measured = true, n_considered = 1,
+                "a stored worker name that is a path was refused");
+            true
+        } => Err(err(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid session name", "code": "invalid_worker_name", "why": "this worker's stored name is a path; rename it from the dashboard"}),
+        )),
         Ok(Ok(Some(row))) if !row.display_name.is_empty() => Ok(row.display_name),
         // A row with no display name has no env file to address either, so the
         // key the caller used is the best remaining handle; the verb's own
@@ -2167,6 +2357,7 @@ pub async fn instructions_worker(
     State(state): State<AppState>,
     Path(key): Path<String>,
     method: axum::http::Method,
+    headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> Response {
     let name = match resolve_key(&state, key).await {
@@ -2180,6 +2371,9 @@ pub async fn instructions_worker(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
     };
+    if let Some(r) = crate::api::session_verbs::context_write_refused(&headers, "worker", &name, "instructions") {
+        return r;
+    }
     crate::api::session_verbs::instructions_post_verb(&state, &name, &body).await
 }
 
@@ -2191,6 +2385,7 @@ pub async fn memory_worker(
     State(state): State<AppState>,
     Path(key): Path<String>,
     method: axum::http::Method,
+    headers: HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> Response {
     let name = match resolve_key(&state, key).await {
@@ -2204,7 +2399,10 @@ pub async fn memory_worker(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
     };
-    crate::api::session_verbs::memory_post_verb(&name, &body)
+    if let Some(r) = crate::api::session_verbs::context_write_refused(&headers, "worker", &name, "memory (worker scope)") {
+        return r;
+    }
+    crate::api::session_verbs::memory_post_verb(&name, &body, &crate::api::session_verbs::memory_actor(&headers))
 }
 
 /// The read sub-verbs of the git group: `commits`, `commit-detail`, `diff`.
@@ -2344,7 +2542,8 @@ pub async fn config_worker(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
     };
-    if let Some(refusal) = crate::api::session_verbs::membership_patch_refusal(&headers, body.get("tags").is_some()) { return refusal; }
+    if let Some(refusal) = crate::api::session_verbs::membership_patch_refusal(&headers, body.get("tags").is_some() || body.get("tag_expires").is_some())
+        .or_else(|| crate::api::session_verbs::reach_patch_refusal(&headers, &body)) { return refusal; }
     let body = crate::api::session_verbs::with_desc_writer(&body, &headers);
     crate::api::session_verbs::config_patch(&state, &name, &body).await
 }
@@ -2860,8 +3059,15 @@ mod tests {
         std::fs::create_dir_all(home.path().join("sessions")).unwrap();
         std::fs::write(home.path().join("escaped.env"), "CC_DIR=/tmp\n").unwrap();
         let _home = crate::api::settings::test_env::set_home(home.path());
-        let (app, _dir) = app();
-        let id = create(&app, "../escaped").await;
+        let (app, dir) = app();
+        // A new worker can no longer take such a name (worker_control.rs), so this is one
+        // stored before that rule.
+        let id = create(&app, "fine").await;
+        let changed = rusqlite::Connection::open(dir.path().join("amux-test.db"))
+            .unwrap()
+            .execute("UPDATE _amux_workers SET display_name='../escaped' WHERE id=?1", [&id])
+            .unwrap();
+        assert_eq!(changed, 1, "the old name is on record");
 
         let (st, _, v) = send(
             &app,
@@ -3227,6 +3433,41 @@ mod tests {
             Some("1"),
             "resume must not leave archived outranking paused"
         );
+    }
+
+    /// Requests that waited behind a slow start do not all run: the newest one
+    /// does. Driven through the routes, with the lock held as a start holds it.
+    #[tokio::test]
+    async fn only_the_newest_of_several_waiting_requests_acts() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::api::settings::test_env::set_home(home.path());
+        let (app, _dir) = app();
+        let id = create(&app, "turns-probe").await;
+        let held = lifecycle_lock("turns-probe").lock_owned().await;
+        let press = |verb: &'static str| {
+            let (app, id) = (app.clone(), id.clone());
+            tokio::spawn(async move { send(&app, "POST", &format!("/api/workers/{id}/{verb}"), None).await })
+        };
+        let mut waiting = vec![];
+        for (verb, shown) in [("pause", "pausing"), ("resume", "resuming"), ("pause", "pausing")] {
+            waiting.push(press(verb));
+            while crate::api::lifecycle_turns::pending("turns-probe") != Some(shown) {
+                tokio::task::yield_now().await;
+            }
+        }
+        drop(held);
+        let mut answers = vec![];
+        for w in waiting {
+            let (status, _, body) = w.await.unwrap();
+            answers.push((status, body));
+        }
+        assert_eq!(answers[0].0, StatusCode::ACCEPTED, "an older copy of the same wish: {answers:?}");
+        assert_eq!(answers[0].1["superseded"], false);
+        assert_eq!(answers[1].1["superseded"], true, "the resume was replaced: {answers:?}");
+        assert_eq!(answers[1].1["lifecycle"], "paused");
+        assert_eq!(answers[2].0, StatusCode::OK);
+        assert_eq!(answers[2].1["applied"], true, "only the newest acted: {answers:?}");
+        assert_eq!(crate::api::lifecycle_turns::pending("turns-probe"), None);
     }
 
     #[tokio::test]
@@ -3598,7 +3839,7 @@ mod tests {
             ("linked", "ses-linked"),
             ("multiple", "ses-multiple"),
             ("sticky", "ses-sticky"),
-            ("tubescience", "ses-tubescience"),
+            ("tailspin", "ses-tailspin"),
             ("released", "ses-released"),
             ("conflict", "ses-conflict"),
             ("decomposed", "ses-decomposed"),
@@ -3622,7 +3863,7 @@ mod tests {
             ("MULTI-1", "multiple"),
             ("MULTI-2", "multiple"),
             ("STICKY-1", "sticky"),
-            ("TUBES-2459", "tubescience"),
+            ("TSPIN-2459", "tailspin"),
             ("CONFLICT-1", "conflict"),
             ("CONFLICT-2", "conflict"),
             ("DECOMP-1", "decomposed"),
@@ -3663,14 +3904,14 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO issues (id, title, status, session, creator, created, updated) \
-             VALUES ('TUBES-2496', 'renewed clearance', 'backlog', 'tubescience', 'test', ?1, ?1)",
+             VALUES ('TSPIN-2496', 'renewed clearance', 'backlog', 'tailspin', 'test', ?1, ?1)",
             rusqlite::params![now],
         )
         .unwrap();
         conn.execute(
-            "UPDATE issues SET depends_on='[\"TUBES-2496\"]', \
+            "UPDATE issues SET depends_on='[\"TSPIN-2496\"]', \
                     blocked_on='writer stopped at cursor 429000 pending renewed clearance' \
-             WHERE id='TUBES-2459'",
+             WHERE id='TSPIN-2459'",
             [],
         )
         .unwrap();
@@ -3678,7 +3919,7 @@ mod tests {
             ("linked", "LINKED-1"),
             ("multiple", "MULTI-1"),
             ("sticky", "STICKY-1"),
-            ("tubescience", "TUBES-2459"),
+            ("tailspin", "TSPIN-2459"),
             ("released", "RELEASED-1"),
             ("conflict", "CONFLICT-1"),
             ("conflict", "CONFLICT-2"),
@@ -3701,7 +3942,7 @@ mod tests {
             ("sticky", "control-prompt"),
             // The historical transport-only marker from the live specimen is
             // deliberately invalid. It cannot make substantive work cardless.
-            ("tubescience", "explicit-no-board"),
+            ("tailspin", "explicit-no-board"),
             ("released", "informational-query"),
         ] {
             conn.execute(
@@ -3790,45 +4031,45 @@ mod tests {
         );
         assert_eq!(sticky["task_board_id"], json!("STICKY-1"), "{sticky}");
 
-        let tubescience = rows
+        let tailspin = rows
             .iter()
-            .find(|row| row["name"] == "tubescience")
-            .expect("active TubeScience row");
+            .find(|row| row["name"] == "tailspin")
+            .expect("active Tailspin row");
         assert_eq!(
-            tubescience["status"],
+            tailspin["status"],
             json!("unattributed"),
-            "{tubescience}"
+            "{tailspin}"
         );
         assert_eq!(
-            tubescience["runtime_board"]["status"],
+            tailspin["runtime_board"]["status"],
             json!("active-card-invalid"),
-            "{tubescience}"
+            "{tailspin}"
         );
         assert_eq!(
-            tubescience["runtime_board"]["blocked_doing_count"],
+            tailspin["runtime_board"]["blocked_doing_count"],
             json!(1),
-            "{tubescience}"
+            "{tailspin}"
         );
         assert_eq!(
-            tubescience["runtime_board"]["card_count"],
+            tailspin["runtime_board"]["card_count"],
             json!(0),
-            "{tubescience}"
+            "{tailspin}"
         );
         assert!(
-            tubescience["runtime_board"]["card_id"].is_null(),
-            "{tubescience}"
+            tailspin["runtime_board"]["card_id"].is_null(),
+            "{tailspin}"
         );
         assert!(
-            tubescience["task_board_id"]
+            tailspin["task_board_id"]
                 .as_str()
                 .unwrap_or_default()
                 .is_empty(),
-            "{tubescience}"
+            "{tailspin}"
         );
         assert_eq!(
-            tubescience["runtime_board"]["observed_card_id"],
-            json!("TUBES-2459"),
-            "the rejected stale claim remains diagnostic evidence, never current truth: {tubescience}"
+            tailspin["runtime_board"]["observed_card_id"],
+            json!("TSPIN-2459"),
+            "the rejected stale claim remains diagnostic evidence, never current truth: {tailspin}"
         );
 
         let released = rows
@@ -3902,7 +4143,7 @@ mod tests {
 
         let conn = rusqlite::Connection::open(dir.path().join("amux-test.db")).unwrap();
         conn.execute(
-            "UPDATE _amux_workers SET state = '{\"state\":\"idle\"}' WHERE display_name = 'tubescience'",
+            "UPDATE _amux_workers SET state = '{\"state\":\"idle\"}' WHERE display_name = 'tailspin'",
             [],
         )
         .unwrap();
@@ -3916,35 +4157,35 @@ mod tests {
             "idle discovery-race control must execute"
         );
         assert_eq!(status, StatusCode::OK, "{idle_payload}");
-        let idle_tubescience = idle_payload
+        let idle_tailspin = idle_payload
             .as_array()
-            .and_then(|rows| rows.iter().find(|row| row["name"] == "tubescience"))
-            .expect("idle TubeScience row");
+            .and_then(|rows| rows.iter().find(|row| row["name"] == "tailspin"))
+            .expect("idle Tailspin row");
         assert_eq!(
-            idle_tubescience["status"],
+            idle_tailspin["status"],
             json!("idle"),
-            "{idle_tubescience}"
+            "{idle_tailspin}"
         );
         assert_eq!(
-            idle_tubescience["runtime_board"]["status"],
+            idle_tailspin["runtime_board"]["status"],
             json!("runtime-not-active"),
-            "{idle_tubescience}"
+            "{idle_tailspin}"
         );
         assert!(
-            idle_tubescience["runtime_board"]["card_id"].is_null(),
-            "{idle_tubescience}"
+            idle_tailspin["runtime_board"]["card_id"].is_null(),
+            "{idle_tailspin}"
         );
         assert!(
-            idle_tubescience["task_board_id"]
+            idle_tailspin["task_board_id"]
                 .as_str()
                 .unwrap_or_default()
                 .is_empty(),
-            "{idle_tubescience}"
+            "{idle_tailspin}"
         );
         assert_eq!(
-            idle_tubescience["runtime_board"]["blocked_doing_count"],
+            idle_tailspin["runtime_board"]["blocked_doing_count"],
             json!(1),
-            "{idle_tubescience}"
+            "{idle_tailspin}"
         );
     }
 

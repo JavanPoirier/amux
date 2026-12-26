@@ -3,7 +3,7 @@
 //!
 //! # The split, and why it is the whole design
 //!
-//! Ethan asked for an inbox scored and ranked by "properties that are important
+//! The owner asked for an inbox scored and ranked by "properties that are important
 //! to the user", where those properties are inferred from the themes of the
 //! messages he sends amux, recomputed periodically, using the Meta-task model
 //! from Settings.
@@ -869,10 +869,10 @@ mod tests {
     fn matching_two_themes_outranks_matching_one() {
         let th = themes(vec![
             t("Billing", 5.0, &["invoice"], &[]),
-            t("Customer", 5.0, &["autodesk"], &[]),
+            t("Customer", 5.0, &["proseware"], &[]),
         ]);
-        let (both, hits) = score_email(&th, "a@b.com", "Autodesk invoice", "");
-        let (one, _) = score_email(&th, "a@b.com", "Autodesk hello", "");
+        let (both, hits) = score_email(&th, "a@b.com", "Proseware invoice", "");
+        let (one, _) = score_email(&th, "a@b.com", "Proseware hello", "");
         assert!(both > one);
         assert_eq!(hits.len(), 2, "and it must SAY which two: {hits:?}");
     }

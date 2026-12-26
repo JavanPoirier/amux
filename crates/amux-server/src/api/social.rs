@@ -19,6 +19,9 @@
 //!   posting times; `scheduled_at: "next"` queues into the next free one.
 //! - `GET  /api/social/analytics`: stored windows summed per account
 //!   (api/social_slots.rs).
+//! - `GET  /api/social/{platform}/analytics`: the platform's accounts (followers
+//!   and the rest, with their change over 24h, 72h and 7d) beside its posts'
+//!   windows (api/social_account.rs).
 //!
 //! `POST /api/social/posts` with `scheduled_at`, or with several `platforms`,
 //! queues instead of publishing now (api/social_publish.rs). Each platform is a
@@ -56,16 +59,17 @@ pub const WINDOWS: &[(&str, i64)] = &[("24h", 86_400), ("72h", 259_200), ("7d", 
 /// Largest file `POST /api/social/posts` reads into memory for one upload.
 const MAX_UPLOAD_BYTES: u64 = 1 << 30;
 
-/// What each platform needs before it can post, for `GET /api/social`. Only
-/// YouTube is built; the rest say what gates them so a caller can tell "not
-/// built" from "broken".
+/// What each platform needs before it can post, for `GET /api/social`. Every
+/// platform listed here is built; a row marked not_built answers 501 with its
+/// gate so a caller can tell "not built" from "broken".
 const PLATFORMS: &[(&str, &str, &str)] = &[
     ("youtube", "built", "google-youtube connector. Uploads stay private until Google's YouTube API audit passes."),
     ("devto", "built", "devto connector (DEVTO_API_KEY). Articles are saved as drafts until AMUX_SOCIAL_PUBLIC=1."),
     ("instagram", "built", "native API only (Instagram API with Instagram Login): needs the instagram connector's INSTAGRAM_ACCESS_TOKEN, AMUX_SOCIAL_MEDIA_BUCKET (a gs:// bucket the media is served from by signed URL) and AMUX_SOCIAL_PUBLIC=1. One JPEG is an image post, one video a Reel, several files (`files`) a carousel. Metrics from the media insights (reach, likes, comments, shares, saved, total_interactions, views for Reels)."),
-    ("tiktok", "not_built", "Content Posting API: posts are visible only to the account until TikTok audits the app."),
+    ("tiktok", "built", "browser publisher: TikTok Studio's web uploader in the signed-in profile. Account \"mixpeek\" posts as @mixpeek from the `ethan` profile; another account names its profile with AMUX_TIKTOK_PROFILE_<ACCOUNT>. One video per post. privacy public (Everyone) or friends needs AMUX_SOCIAL_PUBLIC=1; private (Only you) does not; draft uploads, fills and discards. No metrics yet."),
+    ("threads", "built", "browser publisher: threads.com's composer in the signed-in profile. Account \"mixpeek\" posts as @mixpeekai from the `ethan` profile; another account names its profile with AMUX_THREADS_PROFILE_<ACCOUNT>. Text up to 500 characters plus up to 10 images or videos. Every Threads post is public, so it needs AMUX_SOCIAL_PUBLIC=1; privacy draft fills the composer and cancels. No metrics yet."),
     ("x", "built", "native X API v2 when the x connector's X_ACCESS_TOKEN (or X_ACCESS_TOKEN_<ACCOUNT>) is set: text, up to 4 images or one video by chunked upload, metrics from public and owner-only tweet metrics. Otherwise the browser publisher: account \"ethan\" posts as @ethansteininger from the `ethan` profile; account \"amux\" posts as the company account from the `amux-x` profile (AMUX_X_AMUX_PROFILE) once AMUX_X_AMUX_HANDLE names its handle. A worker's post waits for the owner; needs AMUX_SOCIAL_PUBLIC=1 (privacy draft composes and discards). Browser posts have no metrics."),
-    ("linkedin", "built", "native Posts API when the linkedin connector's LINKEDIN_ACCESS_TOKEN (or LINKEDIN_ACCESS_TOKEN_<ACCOUNT>) is set: account \"amux\" posts as the company page (AMUX_SOCIAL_LINKEDIN_ORG, or AMUX_SOCIAL_LINKEDIN_ORG_<ACCOUNT> for another page), any other as the token's member; one image or video; likes and comments from socialActions. Otherwise the browser publisher on the `ethan` profile: account \"amux\" posts as the amux company page, \"ethan\" on Ethan Steininger's own profile; needs AMUX_SOCIAL_PUBLIC=1 (privacy draft composes and discards). Metrics come from the amux page's analytics table (page posts only, last 14 days)."),
+    ("linkedin", "built", "native Posts API when the linkedin connector's LINKEDIN_ACCESS_TOKEN (or LINKEDIN_ACCESS_TOKEN_<ACCOUNT>) is set: account \"amux\" posts as the company page (AMUX_SOCIAL_LINKEDIN_ORG, or AMUX_SOCIAL_LINKEDIN_ORG_<ACCOUNT> for another page), any other as the token's member; one image or video; likes and comments from socialActions. Otherwise the browser publisher on the `ethan` profile: account \"amux\" posts as the amux company page, \"ethan\" on the owner's own profile; needs AMUX_SOCIAL_PUBLIC=1 (privacy draft composes and discards). Metrics come from the amux page's analytics table (page posts only, last 14 days)."),
 ];
 
 /// Every platform call names amux. dev.to answers 403 to a request with no
@@ -192,6 +196,7 @@ pub fn routes_with(ctx: SocialCtx) -> Router<AppState> {
         .route("/queue", axum::routing::get(super::social_publish::list))
         .route("/queue/{id}/cancel", axum::routing::post(super::social_publish::cancel))
         .route("/queue/{id}/reschedule", axum::routing::post(super::social_publish::reschedule))
+        .route("/queue/{id}/edit", axum::routing::post(super::social_publish::edit))
         .route("/queue/{id}/approve", axum::routing::post(super::social_publish::approve_route))
         .route("/queue/{id}/reject", axum::routing::post(super::social_publish::reject_route))
         .route("/slots", axum::routing::get(super::social_slots::list_slots))
@@ -199,6 +204,7 @@ pub fn routes_with(ctx: SocialCtx) -> Router<AppState> {
         .route("/analytics", axum::routing::get(super::social_slots::analytics_route))
         .route("/tokens", axum::routing::get(tokens_list))
         .route("/tokens/refresh", axum::routing::post(tokens_refresh))
+        .route("/{platform}/analytics", axum::routing::get(super::social_account::route))
         .route("/{platform}/{verb}", axum::routing::post(super::social_verbs::verb_route))
         .layer(Extension(Arc::new(ctx)))
 }
@@ -235,14 +241,66 @@ pub(crate) fn env_val(ctx: &SocialCtx, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// The longest X post an account may send. X counts 280 for an account
+/// without Premium and 25,000 for one with it; amux cannot read which an
+/// account has, so the owner names the Premium accounts in
+/// `AMUX_SOCIAL_X_LONG_ACCOUNTS` (comma-separated amux account names, e.g.
+/// `ethan`). Owner, 2026-12-14: "Why can't amux scheduler take that? I have a
+/// Premium account" (a 1,221-character post for ethan was refused at 280).
+pub(crate) const X_MAX_CHARS: usize = 280;
+pub(crate) const X_PREMIUM_MAX_CHARS: usize = 25_000;
+pub(crate) fn x_max_chars(ctx: &SocialCtx, account: &str) -> usize {
+    let account = account.trim().to_ascii_lowercase();
+    let long = env_val(ctx, "AMUX_SOCIAL_X_LONG_ACCOUNTS").unwrap_or_default();
+    if !account.is_empty() && long.split(',').any(|a| a.trim().to_ascii_lowercase() == account) {
+        X_PREMIUM_MAX_CHARS
+    } else {
+        X_MAX_CHARS
+    }
+}
+
+/// The over-limit refusal, naming the switch when it is the 280 limit.
+pub(crate) fn x_too_long(ctx: &SocialCtx, account: &str, n: usize) -> Option<String> {
+    let max = x_max_chars(ctx, account);
+    (n > max).then(|| {
+        tracing::info!(target: "amux::social", account, n, max, verdict = "x_post_too_long", measured = true, n_considered = 1,
+            "an X post is over its account's limit");
+        if max == X_MAX_CHARS {
+            format!("an X post is at most {max} characters; this one is {n}. If {account:?} has X Premium, add it to AMUX_SOCIAL_X_LONG_ACCOUNTS (server.env or the Scope tab) for up to {X_PREMIUM_MAX_CHARS}")
+        } else {
+            format!("an X post is at most {max} characters for a Premium account; this one is {n}")
+        }
+    })
+}
+
 /// The account a platform posts as: the request's, else
 /// `AMUX_SOCIAL_<PLATFORM>_ACCOUNT` from server.env.
 pub(crate) fn account_for(ctx: &SocialCtx, platform: &str, requested: Option<&str>) -> Option<String> {
-    requested
+    let account = requested
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .map(String::from)
-        .or_else(|| env_val(ctx, &format!("AMUX_SOCIAL_{}_ACCOUNT", platform.to_ascii_uppercase())))
+        .or_else(|| env_val(ctx, &format!("AMUX_SOCIAL_{}_ACCOUNT", platform.to_ascii_uppercase())))?;
+    Some(match (platform, &ctx.oauth_home) {
+        ("youtube", Some(home)) => youtube_brand_alias(home, account),
+        _ => account,
+    })
+}
+
+/// `mixpeek` posts as `mixpeek@youtube.brand` when that channel is connected
+/// and no Google account is stored under the bare name.
+fn youtube_brand_alias(home: &std::path::Path, account: String) -> String {
+    use crate::integrations::oauth_store;
+    let brand = format!("{account}{}", oauth_store::YOUTUBE_BRAND_SUFFIX);
+    let held = |name: &str| {
+        oauth_store::family_path(home, "google", name).is_ok_and(|p| p.exists())
+            || home.join("gmail-tokens").join(format!("{name}.json")).exists()
+    };
+    if account.contains('@') || !oauth_store::is_youtube_brand(&brand) || held(&account) || !held(&brand) {
+        return account;
+    }
+    tracing::debug!(platform = "youtube", %account, %brand, verdict = "youtube_brand_alias_resolved", "a bare channel label resolved to its brand account");
+    brand
 }
 
 /// A platform credential for an account, from the connector's env key: the
@@ -284,6 +342,9 @@ async fn discover(Extension(ctx): Extension<Arc<SocialCtx>>) -> Response {
                 "status": status,
                 "gate": gate,
                 "account": account_for(&ctx, id, None),
+                // Its row in Settings > Connectors, where it is connected and
+                // its status read (MSG-165372).
+                "connector": super::connectors::connector_for_platform(id),
             })
         })
         .collect();
@@ -338,6 +399,20 @@ struct PublishBody {
     /// Why a worker posts this; shown on the owner's approval card.
     #[serde(default)]
     reason: Option<String>,
+    /// Instagram trial reel: `true` (graduates when the owner says, MANUAL),
+    /// `"MANUAL"` or `"SS_PERFORMANCE"`. Applies to the Instagram draft only.
+    #[serde(default)]
+    trial: Option<Value>,
+}
+
+/// The trial strategy a request asked for: `true` is MANUAL, a string is
+/// passed upper-cased for the publisher to check, `false` or none is no trial.
+fn trial_strategy(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::Bool(true) => Some("MANUAL".into()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_ascii_uppercase()),
+        _ => None,
+    }
 }
 
 /// A YouTube title: the given one, else the caption's first line, cut to the
@@ -384,16 +459,17 @@ async fn publish(
             title: body.title.clone(),
             privacy: body.privacy.clone(),
             tags: body.tags.clone(),
+            trial: if p == "instagram" { trial_strategy(body.trial.as_ref()) } else { None },
         })
         .collect();
-    // A worker's public post waits in the queue for the owner's approval
-    // (social_publish::needs_owner), so it goes through enqueue even when it
-    // was asked for now.
+    // A worker's public post goes through the queue even when it was asked
+    // for now, so it shows in the social scheduler; it waits for the owner
+    // only while worker posts are held (social_publish::needs_owner).
     let next = body.scheduled_at.as_ref().and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case("next"));
     if body.slot && body.scheduled_at.is_some() && !next {
         return err(StatusCode::BAD_REQUEST, "slot: true picks the time; leave scheduled_at out (or set it to \"next\")");
     }
-    if next || body.slot || body.scheduled_at.is_some() || body.platforms.len() > 1 || social_publish::needs_owner(&ctx, &headers, &drafts) {
+    if next || body.slot || body.scheduled_at.is_some() || body.platforms.len() > 1 || social_publish::worker_public(&ctx, &headers, &drafts) {
         let when = if next || body.slot {
             social_publish::When::NextSlot(body.tz.clone())
         } else {
@@ -929,10 +1005,10 @@ async fn youtube_metrics(ctx: &SocialCtx, token: &str, video: &str, posted_at: i
 /// `(post row, window)`. Unmeasured rows are retried up to `max_attempts`.
 pub fn due_windows(conn: &rusqlite::Connection, at: i64, max_attempts: i64) -> rusqlite::Result<Vec<(i64, &'static str)>> {
     let mut out = Vec::new();
-    let marks = vec!["?"; social_publish::PUBLISHERS.len()].join(", ");
+    let marks = vec!["?"; social_publish::MEASURED.len()].join(", ");
     let mut st = conn.prepare(&format!("SELECT id, posted_at FROM social_posts WHERE platform IN ({marks})"))?;
     let posts: Vec<(i64, i64)> = st
-        .query_map(rusqlite::params_from_iter(social_publish::PUBLISHERS), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(rusqlite::params_from_iter(social_publish::MEASURED), |r| Ok((r.get(0)?, r.get(1)?)))?
         .flatten()
         .collect();
     for (id, posted_at) in posts {
@@ -1052,7 +1128,7 @@ mod tests {
         conn.execute("INSERT INTO social_posts (platform, account, post_id, posted_at) VALUES ('youtube', 'a', 'v1', 1000)", []).unwrap();
         conn.execute("INSERT INTO social_posts (platform, account, post_id, posted_at) VALUES ('tiktok', 'a', 't1', 1000)", []).unwrap();
         assert!(due_windows(&conn, 1000 + 86_399, 3).unwrap().is_empty());
-        assert_eq!(due_windows(&conn, 1000 + 86_400, 3).unwrap(), vec![(1, "24h")], "unbuilt platforms are not polled");
+        assert_eq!(due_windows(&conn, 1000 + 86_400, 3).unwrap(), vec![(1, "24h")], "platforms with no metrics read are not polled");
         assert_eq!(due_windows(&conn, 1000 + 700_000, 3).unwrap().len(), 3);
         conn.execute("INSERT INTO social_post_metrics (post_row, win, fetched_at, metrics, measured, attempts) VALUES (1, '24h', 1, '{}', 1, 1)", []).unwrap();
         conn.execute("INSERT INTO social_post_metrics (post_row, win, fetched_at, metrics, measured, attempts) VALUES (1, '72h', 1, 'null', 0, 1)", []).unwrap();
@@ -1075,5 +1151,25 @@ mod metrics_status_tests {
         assert_eq!(metrics_failure_status(none_yet), StatusCode::OK);
         assert_eq!(metrics_failure_status("HTTP 500 Internal: x"), StatusCode::BAD_GATEWAY);
         assert_eq!(metrics_failure_status("connection reset"), StatusCode::BAD_GATEWAY);
+    }
+}
+
+#[cfg(test)]
+mod youtube_brand_alias_tests {
+    use super::youtube_brand_alias;
+
+    #[test]
+    fn a_bare_label_posts_as_its_brand_channel_unless_an_account_holds_the_name() {
+        let home = tempfile::tempdir().unwrap();
+        let google = home.path().join("connectors").join("google");
+        std::fs::create_dir_all(&google).unwrap();
+        let alias = |a: &str| youtube_brand_alias(home.path(), a.to_string());
+        assert_eq!(alias("mixpeek"), "mixpeek", "no channel connected: the name is left alone");
+        std::fs::write(google.join("mixpeek@youtube.brand.json"), "{}").unwrap();
+        assert_eq!(alias("mixpeek"), "mixpeek@youtube.brand");
+        assert_eq!(alias("mixpeek@youtube.brand"), "mixpeek@youtube.brand");
+        assert_eq!(alias("hello@amux.io"), "hello@amux.io", "an email is never aliased");
+        std::fs::write(google.join("mixpeek.json"), "{}").unwrap();
+        assert_eq!(alias("mixpeek"), "mixpeek", "a stored account of that exact name wins");
     }
 }

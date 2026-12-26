@@ -189,7 +189,7 @@ pub fn export_rows(conn: &Connection, q: &ExportQuery) -> rusqlite::Result<(Vec<
     let mut st = conn.prepare(
         "SELECT seq, event_id, ts, kind, actor, claimed, on_behalf_of, authority, policy_version, action,
                 resource, decision, outcome, trace_id, span_id, parent_span_id, cost_microusd,
-                prev_hash, hash, redacted_at
+                prev_hash, hash, redacted_at, client
            FROM _amux_ledger
           WHERE ts >= ?1 AND ts <= ?2
             AND (?3 = '' OR actor = ?3 OR claimed = ?3 OR on_behalf_of = ?3)
@@ -216,7 +216,7 @@ pub fn export_rows(conn: &Connection, q: &ExportQuery) -> rusqlite::Result<(Vec<
                 "parent_span_id": r.get::<_, Option<String>>(15)?, "cost_microusd": r.get::<_, Option<i64>>(16)?,
                 "prev_hash": r.get::<_, Option<String>>(17)?, "hash": hash,
                 "redacted": r.get::<_, Option<i64>>(19)?.is_some(),
-                "chain_verified": verified,
+                "chain_verified": verified, "client": r.get::<_, Option<String>>(20)?,
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -235,7 +235,7 @@ pub fn export_rows(conn: &Connection, q: &ExportQuery) -> rusqlite::Result<(Vec<
 const CSV_COLS: &[&str] = &[
     "seq", "event_id", "ts", "at", "kind", "actor", "claimed", "on_behalf_of", "authority", "policy_version",
     "action", "resource", "decision", "outcome", "trace_id", "span_id", "parent_span_id", "cost_microusd",
-    "prev_hash", "hash", "redacted", "chain_verified",
+    "prev_hash", "hash", "redacted", "chain_verified", "client",
 ];
 
 fn csv_cell(v: &Value) -> String {
@@ -588,7 +588,9 @@ pub fn person(conn: &Connection, s: &Subject) -> rusqlite::Result<Value> {
 fn not_kept_here() -> Value {
     json!([
         "messages they wrote (Messages posts) and files they uploaded",
+        "the text of drafts that were decided on (decision_records): DELETE /api/decisions/<id> removes one and its exported copies",
         "worker terminal transcripts and agent CLI session files",
+        "the files each worker turn started from (turn_captures, ~/.amux/replay): POST /api/replay/forget deletes a turn or a worker",
         "the request log (_amux_request_log, 14 days) and server logs under logs/",
         "their org_members row: remove it with offboarding (POST /api/org/members/<id>/offboard)",
     ])
@@ -635,7 +637,7 @@ pub fn erase(conn: &Connection, s: &Subject, p: &Principal, dry_run: bool) -> ru
     }
     let redact = |col: &str| format!("{col} = CASE WHEN {} THEN ?3 ELSE {col} END", names(col, "?2"));
     let sql = format!(
-        "UPDATE _amux_ledger SET {}, {}, {}, {}, redacted_at = ?4 WHERE seq = ?1",
+        "UPDATE _amux_ledger SET {}, {}, {}, {}, client = NULL, redacted_at = ?4 WHERE seq = ?1",
         redact("actor"), redact("claimed"), redact("on_behalf_of"), redact("resource"));
     let res: rusqlite::Result<()> = (|| {
         for seq in &seqs {
@@ -671,12 +673,13 @@ pub fn erase(conn: &Connection, s: &Subject, p: &Principal, dry_run: bool) -> ru
         receipts += conn.execute("UPDATE _amux_policy_receipts SET actor = ?2, rationale = ?3 WHERE id = ?1",
             rusqlite::params![rid, actor, rationale])?;
     }
+    let decisions = super::decision_record::erase_person(conn, &s.email, &token)?;
     counters::bump(&counters::ERASURES, 1);
     counters::bump(&counters::ERASED_ROWS, n as u64);
     tracing::warn!(erasure = %id, ledger_rows = n, interactions = gone, receipts, verdict = "person_erased",
         measured = true, n_considered = n, "a person's name was erased from the ledger; hashes kept");
     Ok(json!({"ok": true, "erasure_id": id, "token": token, "ledger_rows": n, "interactions_deleted": gone,
-        "policy_receipts_redacted": receipts, "digest": digest, "ledger_event_id": event_id,
+        "policy_receipts_redacted": receipts, "decisions_redacted": decisions, "digest": digest, "ledger_event_id": event_id,
         "not_erased": not_kept_here()}))
 }
 
@@ -754,7 +757,7 @@ pub fn outbound_kind(method: &Method, path: &str) -> Option<&'static str> {
     }
     if path == "/api/page-links" || path == "/api/page-links/site-view"
         || (path.starts_with("/api/page-links/")
-            && (path.ends_with("/approve") || path.ends_with("/api") || path.ends_with("/app-token") || path.ends_with("/open")))
+            && (path.ends_with("/approve") || path.ends_with("/api") || path.ends_with("/app-token") || path.ends_with("/open") || path.contains("/domains")))
     {
         return Some("publish");
     }
@@ -897,17 +900,17 @@ mod tests {
     }
 
     fn seed(c: &Connection) {
-        ledger::append(c, &ev("a1", 100, "member:ann@x.io", "worker:wexus"));
-        ledger::append(c, &ev("w1", 200, "worker:wexus", "worker:wexus/send"));
+        ledger::append(c, &ev("a1", 100, "member:ann@x.io", "worker:contoso"));
+        ledger::append(c, &ev("w1", 200, "worker:contoso", "worker:contoso/send"));
         ledger::append(c, &ev("a2", 300, "owner", "member:ann@x.io"));
-        ledger::append(c, &ev("b1", 400, "member:bob@x.io", "worker:rothco"));
+        ledger::append(c, &ev("b1", 400, "member:bob@x.io", "worker:fabrikam"));
     }
 
     #[test]
     fn a_held_row_stops_the_retention_prune_and_cannot_be_deleted() {
         let c = db();
         seed(&c);
-        place(&c, &HoldBody { actor: Some("worker:wexus".into()), ..Default::default() }, &owner()).unwrap();
+        place(&c, &HoldBody { actor: Some("worker:contoso".into()), ..Default::default() }, &owner()).unwrap();
         // Everything is past the cutoff; the prune stops before the held row.
         let n = ledger::prune(&c, 10_000).unwrap();
         assert_eq!(n, 1, "only a1, before the held w1, is pruned");
@@ -924,7 +927,7 @@ mod tests {
     fn a_lifted_hold_lets_the_prune_through_and_both_are_in_the_ledger() {
         let c = db();
         seed(&c);
-        let h = place(&c, &HoldBody { worker: Some("wexus".into()), ..Default::default() }, &owner()).unwrap();
+        let h = place(&c, &HoldBody { worker: Some("contoso".into()), ..Default::default() }, &owner()).unwrap();
         assert_eq!(h["held_rows"], 2, "{h}");
         lift(&c, h["id"].as_str().unwrap(), &owner()).unwrap();
         assert_eq!(lift(&c, h["id"].as_str().unwrap(), &owner()).unwrap()["ok"], false, "lifted once");
@@ -975,7 +978,7 @@ mod tests {
     fn erasing_ann_leaves_joann_whose_address_contains_hers() {
         let c = db();
         seed(&c);
-        ledger::append(&c, &ev("j1", 500, "member:joann@x.io", "worker:rothco"));
+        ledger::append(&c, &ev("j1", 500, "member:joann@x.io", "worker:fabrikam"));
         let ann = subject("ann@x.io").unwrap();
         let export = person(&c, &ann).unwrap();
         assert!(!export.to_string().contains("joann"), "ann's export holds only ann: {export}");
@@ -1045,7 +1048,7 @@ mod tests {
     fn export_marks_rows_past_a_break_as_unverified_and_filters_by_worker() {
         let c = db();
         seed(&c);
-        let (rows, s) = export_rows(&c, &ExportQuery { worker: Some("wexus".into()), ..Default::default() }).unwrap();
+        let (rows, s) = export_rows(&c, &ExportQuery { worker: Some("contoso".into()), ..Default::default() }).unwrap();
         let ids: Vec<&str> = rows.iter().map(|r| r["event_id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["a1", "w1"]);
         assert_eq!(s["chain_ok"], true);
@@ -1113,6 +1116,6 @@ mod tests {
     fn a_subject_is_a_person() {
         assert_eq!(subject("member:Ann@X.io").unwrap().actor, "member:ann@x.io");
         assert!(subject("owner").is_none());
-        assert!(subject("worker:wexus").is_none());
+        assert!(subject("worker:contoso").is_none());
     }
 }

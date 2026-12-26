@@ -53,7 +53,6 @@ async function composer(page: Page) {
   await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
   await page.route(/\/api\/sessions(?:\?.*)?$/, r => r.fulfill({json:[{name:'mobile-upload',running:true,status:'idle',dir:'/tmp/mobile-upload'}]}));
   await page.route(/\/api\/sessions\/mobile-upload\/peek\?/, r => r.fulfill({json:{name:'mobile-upload',live:'Mobile worker terminal',history:''}}));
-  await page.route('**/api/sessions/mobile-upload/subagents', r => r.fulfill({json:{session:'mobile-upload',subagents:[]}}));
   await page.goto('/');
   await page.evaluate(() => (window as any).openPeek('mobile-upload'));
   await expect(page.locator('#peek-overlay')).toHaveCSS('opacity','1');
@@ -75,7 +74,7 @@ test('mobile composer restores attachment bytes after reload and can remove them
   await expect(page.locator('#peek-cmd-input')).toHaveValue('Review the attached output');
   offline = false;
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await expect(chips).toContainText('✓',{timeout:15000});
+  await expect(chips.locator('svg[data-ic="check"]').first()).toBeVisible({timeout:15000});
   expect(await page.evaluate(async () => {
     const rows = await _idb.getUploads();
     const row = rows.find((r:any) => r.name === 'persist-me.txt');
